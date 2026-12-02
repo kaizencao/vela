@@ -972,8 +972,11 @@
     let ballShowT = 0, ballHideT = 0;
     const stackOpen = () => stackEl.classList.contains('open');
     const setStack = (open) => {
+      const was = stackOpen();
       stackEl.classList.toggle('open', open);
       ballEl.classList.toggle('hide', open);
+      // 形态变了可停范围也跟着变（动作列比球高得多）：球停在视口边时整列要挪回可视范围
+      if (was !== open) applyAnchor();
     };
     const confirmEl = root.querySelector('.om-w-confirm');
     const confirmOpen = () => !confirmEl.hasAttribute('hidden');
@@ -1006,8 +1009,41 @@
     const POS_KEY = 'om-widget-pos';
     let dragClickSuppressed = false;
     let dragging = false, dragFromPill = false, dragMoved = false, dragStartY = 0, dragAnchor = 0;
-    const clampAnchor = (y) => Math.max(60, Math.min(window.innerHeight - 60, y));
-    const applyAnchor = (y) => { host.style.top = `${clampAnchor(y)}px`; };
+    // 记忆锚点 = 收起态（悬浮球）的中心 y（px）；null = 默认态（CSS 38%，未固化）。
+    // 可停范围随形态变：球只有 40px 高，中心离上下沿留 60 就够；展开后的动作列高约 300px，
+    // 按球的范围放会让半截列（含胶囊——展开态唯一的拖动手柄）掉出视口，再也拖不回来。
+    // 所以落位一律按「当前形态」夹取：球停在底部时展开，整列上移进视口，收起后球回原位
+    const EDGE = 60;       // 球态：球心距视口上下沿的最小距离（沿用旧值，存量记忆位置无需迁移）
+    const STACK_EDGE = 10; // 展开态：动作列上下沿距视口边的最小距离
+    let ballAnchor = null;
+    const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+    // 视口可视高度：标准模式下 documentElement.clientHeight 不含横向滚动条——fixed 定位的
+    // 包含块同样不含，按它算才贴实际可停范围；quirks 怪异模式退回 innerHeight
+    const viewH = () => {
+      const h = document.compatMode === 'CSS1Compat' ? document.documentElement.clientHeight : 0;
+      return h > 0 ? h : window.innerHeight;
+    };
+    // 留白比视口还矮时范围退化为视口中线（[h/2, h/2]），不出现 lo > hi 的空区间
+    const ballRange = () => {
+      const h = viewH();
+      return [Math.min(EDGE, h / 2), Math.max(h - EDGE, h / 2)];
+    };
+    const stackRange = () => {
+      const h = viewH();
+      const half = stackEl.offsetHeight / 2; // 展开态才有高度（收起时 display:none 为 0）
+      return [Math.min(STACK_EDGE + half, h / 2), Math.max(h - STACK_EDGE - half, h / 2)];
+    };
+    const applyAnchor = () => {
+      const [lo, hi] = stackOpen() ? stackRange() : ballRange();
+      if (ballAnchor == null) {
+        // 默认态不固化：38% 落在当前形态范围内就原样交给 CSS，越界（视口很矮）才落成 px
+        host.style.top = '38%';
+        const y = anchorY();
+        if (y < lo || y > hi) host.style.top = `${clamp(y, lo, hi)}px`;
+        return;
+      }
+      host.style.top = `${clamp(clamp(ballAnchor, ...ballRange()), lo, hi)}px`;
+    };
     // 锚点 = host 中心（translateY(-50%) 中心对位）。默认态 style.top 是 '38%'，
     // parseFloat 会得出 38px 的错值——未固化为 px 时一律按几何位置算
     const anchorY = () => {
@@ -1018,7 +1054,7 @@
     };
     try {
       chrome.storage.local.get(POS_KEY).then(({ [POS_KEY]: v }) => {
-        if (v && Number.isFinite(v.y)) applyAnchor(v.y);
+        if (v && Number.isFinite(v.y)) { ballAnchor = v.y; applyAnchor(); }
       }).catch(() => { /* 读不到就用默认 38% */ });
     } catch { /* 上下文失效：跳过记忆位置 */ }
     const startDrag = (e, fromPill) => {
@@ -1027,7 +1063,7 @@
       dragFromPill = fromPill;
       dragMoved = false;
       dragStartY = e.clientY;
-      dragAnchor = anchorY();
+      dragAnchor = anchorY(); // 按下时的实际中心：展开态可能已被上移，不等于记忆锚点
     };
     ballEl.addEventListener('mousedown', (e) => startDrag(e, false));
     pillEl.addEventListener('mousedown', (e) => {
@@ -1042,7 +1078,11 @@
       clearTimeout(ballShowT); // 按住拖动不展开动作列
       clearTimeout(ballHideT); // 展开态拖动不收起
       (dragFromPill ? pillEl : ballEl).classList.add('dragging');
-      applyAnchor(dragAnchor + dy);
+      // 各按自己形态的可停范围夹取。展开态被夹在边界、实际没挪动时不动记忆锚点——
+      // 否则「拖不动」的那一下松手后球会自己换位
+      const pos = clamp(dragAnchor + dy, ...(dragFromPill ? stackRange() : ballRange()));
+      if (!dragFromPill || pos !== dragAnchor) ballAnchor = pos;
+      applyAnchor();
       e.preventDefault(); // 拖动不该选中页面文字
     });
     document.addEventListener('mouseup', (e) => {
@@ -1058,12 +1098,13 @@
         ballHideT = setTimeout(() => { if (!stackPinned()) setStack(false); }, 300);
       }
       try {
-        chrome.storage.local.set({ [POS_KEY]: { y: clampAnchor(anchorY()) } });
+        if (ballAnchor != null) chrome.storage.local.set({ [POS_KEY]: { y: ballAnchor } });
       } catch { /* 上下文失效：本次会话内仍生效 */ }
     });
-    // 窗口变矮时把已固化的记忆锚点拉回视口内（默认 38% 态不固化，交给 CSS）
+    // 窗口变矮时把已固化的记忆锚点拉回视口内（默认 38% 态不固化，交给 CSS；
+    // 只有默认态被挪成 px 的情况才需要在这里跟着重新对位）
     window.addEventListener('resize', () => {
-      if (host.isConnected && /px$/.test(host.style.top)) applyAnchor(parseFloat(host.style.top));
+      if (host.isConnected && !dragging && (ballAnchor != null || /px$/.test(host.style.top))) applyAnchor();
     });
     document.addEventListener('click', (e) => {
       if (e.composedPath().includes(host)) return;

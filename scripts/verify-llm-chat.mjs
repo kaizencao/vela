@@ -21,7 +21,9 @@ const EXT_MARKER = 'EXT-MARKER-7';
 // 被读取的网页 + 外链（计数：验证拒绝时没有发出请求）
 let extHits = 0;
 const web = createServer((req, res) => {
-  if (req.url === '/page') {
+  // /page2 与 /page 同一篇测试文章：第 9 节先在 /page 开卡（续用独立聊天页的会话），再在
+  // 另一个网页 /page2 开卡验证「新建绑页会话」——同一网页第二次开卡走的是页匹配，测不到新建
+  if (req.url === '/page' || req.url === '/page2') {
     res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
     // target=_blank 链接与列表：第 13 节验证点击开出新标签页的三种处置与采集自动拦截
     res.end(`<!doctype html><html><head><title>测试文章</title></head><body><nav>导航</nav><article><h1>测试文章</h1>
@@ -304,26 +306,58 @@ try {
   check('设置页保存聊天引擎默认值与步数上限，不丢其他设置', st.llmSettings.chat?.defaultEngine === 'llm-tools' && st.llmSettings.chat?.toolMaxSteps === 5 && st.llmSettings.providers.length === 3, st.llmSettings.chat);
   opt.close();
 
-  // ---- 9. 页内聊天卡（扩展源 iframe 嵌在网页里）：任务模式读宿主页 ----
+  // ---- 9. 页内聊天卡（扩展源 iframe 嵌在网页里）：续用无页绑定会话 / 新建绑页会话读宿主页 ----
+  let firstCardId = null; // 9a 在 /page 开的卡（之后一直开着，9b 找新卡时要排除）
   {
+    // 9a. 本页还没有自己的会话，而全局最近活跃的会话没绑任何页（独立聊天页正在聊的这个）→
+    //     聊天卡续用它并绑到本页：工具栏图标回落到独立聊天页后聊到一半，回到网页里开卡接着聊，
+    //     不另起空会话（绑了别的页的会话不在此列，见 9b）
     const pageT = (await browser.targets()).find((t) => t.type === 'page' && t.url === `${WEB}/page`);
     await browser.activate(pageT.id);
     await sleep(500);
+    const chatConvId = await E(`document.querySelector('.om-conv-item.om-active')?.dataset.convId || ''`);
+    const nConv = (await store()).conversations.length;
     const sw2 = await browser.sw();
     await sw2.evaluate(`chrome.tabs.query({ url: '${WEB}/page' }).then(([t]) => chrome.tabs.sendMessage(t.id, { type: 'om:open-card' })).then(() => 'ok')`);
     sw2.close();
     const cardT = await waitFor(async () => (await browser.targets()).find((t) => t.type === 'iframe' && t.url.includes('/src/sidepanel/sidepanel.html')), { timeout: 10000 });
     check('页内聊天卡 iframe 打开', !!cardT, cardT?.url);
+    firstCardId = cardT?.id ?? null;
     if (cardT) {
       const { connect } = await import('./lib/cdp.mjs');
       const card = await connect(cardT.webSocketDebuggerUrl);
       await card.send('Runtime.enable');
       await waitFor(() => card.evaluate(`!!document.getElementById('om-engine')`));
-      // 聊天卡按宿主页绑定会话：该网页第一次开卡 → 新建绑页会话（pageKey + 宿主页标题），
-      // 不再串独立聊天页正在聊的会话
+      const adopted = await waitFor(async () => {
+        const c = (await store()).conversations.find((x) => x.id === chatConvId);
+        return c?.pageKey === `${WEB}/page` && c.pageCtx?.url === `${WEB}/page` ? c : null;
+      }, { timeout: 6000 });
+      check('聊天卡续用最近活跃的无页绑定会话（独立聊天页正在聊的）并绑到宿主页，不另起会话',
+        !!chatConvId && !!adopted && (await card.evaluate(`document.querySelector('.om-conv-item.om-active')?.dataset.convId || ''`)) === chatConvId
+        && (await store()).conversations.length === nConv,
+        (await store()).conversations.map((c) => [c.title, c.pageKey]));
+      card.close();
+    }
+  }
+  {
+    // 9b. 最近活跃的会话已经绑了别的页（9a）→ 另一个网页第一次开卡照旧新建绑页会话
+    //     （pageKey + 宿主页标题），不把别的页的会话串过来
+    const page2 = await browser.openTab(`${WEB}/page2`, { wait: 2200 });
+    await page2.send('Page.bringToFront');
+    await sleep(500);
+    const sw2 = await browser.sw();
+    await sw2.evaluate(`chrome.tabs.query({ url: '${WEB}/page2' }).then(([t]) => chrome.tabs.sendMessage(t.id, { type: 'om:open-card' })).then(() => 'ok')`);
+    sw2.close();
+    const cardT = await waitFor(async () => (await browser.targets()).find((t) => t.type === 'iframe' && t.id !== firstCardId && t.url.includes('/src/sidepanel/sidepanel.html')), { timeout: 10000 });
+    check('另一个网页：页内聊天卡 iframe 打开', !!cardT, cardT?.url);
+    if (cardT) {
+      const { connect } = await import('./lib/cdp.mjs');
+      const card = await connect(cardT.webSocketDebuggerUrl);
+      await card.send('Runtime.enable');
+      await waitFor(() => card.evaluate(`!!document.getElementById('om-engine')`));
       const cardConv = await waitFor(async () => {
         const cs = await store();
-        return cs.conversations.find((c) => (c.pageKey || '').includes('/page') && c.pageCtx?.url === `${WEB}/page`) || null;
+        return cs.conversations.find((c) => (c.pageKey || '').includes('/page2') && c.pageCtx?.url === `${WEB}/page2`) || null;
       }, { timeout: 6000 });
       check('聊天卡为宿主页新建绑定会话（pageKey + 宿主页标题）',
         !!cardConv && cardConv.items.length === 0 && cardConv.title === '测试文章',
@@ -435,7 +469,8 @@ try {
     const sw3 = await browser.sw();
     await sw3.evaluate(`chrome.tabs.query({ url: '${WEB}/page' }).then(([t]) => chrome.tabs.sendMessage(t.id, { type: 'om:open-card' })).then(() => 'ok')`);
     sw3.close();
-    const cardT = await waitFor(async () => (await browser.targets()).find((t) => t.type === 'iframe' && t.url.includes('/src/sidepanel/sidepanel.html')), { timeout: 10000 });
+    // 第 9 节起有两个网页开着卡（/page、/page2）：任务由可见实例消费，这里要连 /page 那张
+    const cardT = await waitFor(async () => (await browser.targets()).find((t) => t.type === 'iframe' && t.id === firstCardId), { timeout: 10000 });
     check('网页总结：聊天卡就绪', !!cardT, cardT?.url);
     if (cardT) {
       const { connect } = await import('./lib/cdp.mjs');

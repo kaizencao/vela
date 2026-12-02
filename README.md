@@ -27,7 +27,7 @@ Unlike account-based assistants metered by per-day quotas, Vela leaves both cont
 
 | Capability | Description |
 |---|---|
-| Three chat surfaces | Native side panel (`Ctrl+M`), standalone chat page (`Ctrl+Shift+M`), and an in-page chat card (toggled from the floating widget, follows the host page context) |
+| Three chat surfaces | Native side panel (opened from Chrome's side-panel menu), an in-page chat card (toggled by the toolbar icon / `Ctrl+M` or by the floating widget — same card, same conversation; follows the host page context), and a standalone chat page (`Ctrl+Shift+M`; also the fallback on pages where the card can't run, such as the New Tab page) |
 | Three engines | **Agent** (local CLI, default) · **LLM Chat** (direct provider streaming) · **LLM Tasks** (model-driven tool loop) |
 | Page summary | Extracts the article and streams a summary; ask follow-ups |
 | Full-page translation | Viewport-driven, bilingual / immersive modes, translates as you scroll; bubble menu to switch mode or restore |

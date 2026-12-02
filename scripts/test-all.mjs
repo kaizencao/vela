@@ -30,6 +30,7 @@ const SUITES = [
   ['search_files 覆盖完整性 + fetch_url 404 处理 单元', ['scripts/test-search-unit.mjs']],
   ['思维导图大纲 / 导出 纯函数 单元', ['scripts/test-mindmap-unit.mjs']],
   ['连续阅读链接跟随 / prompt 单元', ['scripts/test-read-unit.mjs']],
+  ['工具栏图标路由 / 独立聊天页复用 单元', ['scripts/test-chat-tab-unit.mjs']],
   ['品牌标识一致性', ['scripts/test-brand.mjs']],
   ['打包扩展', ['scripts/package.mjs']],
   ['扩展冒烟（SW / 三页面 / 会话交互）', ['scripts/smoke-test.mjs']],

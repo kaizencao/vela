@@ -133,8 +133,10 @@ try {
   // Windows 下会给 powershell 加 DETACHED_PROCESS，Start-Process 的重定向随之失效，
   // bridge 拉不起来（实测交互运行正常、从 node detached spawn 必失败）。父进程随后
   // 的轮询期足够 powershell 退出，父进程退出不连坐子进程。
+  // 命令串开头先设 VELA_NO_PROTOCOL_REGISTER：测试恢复出来的 bridge 不去改 vela-bridge:// 的注册表项
+  // （Start-Process 起的子进程继承这份环境；test-all.mjs 的 ensureBridge 同样带上）。
   spawn('powershell', ['-NoProfile', '-Command',
-    `Start-Process -FilePath 'node' -ArgumentList 'index.js' -WorkingDirectory '${BRIDGE_DIR}' -WindowStyle Hidden -RedirectStandardOutput '${join(BRIDGE_DIR, 'bridge-detached.log')}' -RedirectStandardError '${join(BRIDGE_DIR, 'bridge-detached.err.log')}'`],
+    `$env:VELA_NO_PROTOCOL_REGISTER='1'; Start-Process -FilePath 'node' -ArgumentList 'index.js' -WorkingDirectory '${BRIDGE_DIR}' -WindowStyle Hidden -RedirectStandardOutput '${join(BRIDGE_DIR, 'bridge-detached.log')}' -RedirectStandardError '${join(BRIDGE_DIR, 'bridge-detached.err.log')}'`],
   { stdio: 'ignore' });
   // 轮询最多 10s 等端口回来（node 冷启动 + 单实例锁检查需要一点时间）
   let restored = false;

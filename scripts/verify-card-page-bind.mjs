@@ -8,6 +8,9 @@
 //   5. 同标签页 SPA 换页（卡开着、会话有消息）：新建绑新页的会话，旧会话保留
 //   6. 老会话（只有 pageCtx、无 pageKey）在同一页开卡：按页认领，不重复新建
 //   7. LLM 流式中关宿主页标签：mock 侧连接中断（页面销毁中止请求），已流出内容落盘
+//   8. 同页 query 漂移：续原会话，正文变了上下文跟着刷新
+//   9. 本页没有自己的会话时：全局最近活跃的对话若没绑任何页（独立聊天页 / 原生侧边栏里聊的）
+//      → 卡续用它并绑页；它若绑了别的页（含老格式只带 pageCtx 的）、或是空的 → 照旧按页新建
 // 用法：node scripts/verify-card-page-bind.mjs
 import { createServer } from 'node:http';
 import { launch, sleep, waitFor, connect, createChecker, seedStorage } from './lib/cdp.mjs';
@@ -16,7 +19,10 @@ import { startMockLlm } from './lib/mock-llm.mjs';
 const { check, summary } = createChecker();
 const FILL = '内容填充'.repeat(30);
 const page = (title, marker) => `<!doctype html><html><head><meta charset="utf-8"><title>${title}</title></head><body><article><h1>${title}</h1><p>${marker} ${FILL}</p></article></body></html>`;
-const PAGES = { '/a': ['Page A', 'PAGE-A-MARKER'], '/b': ['Page B', 'PAGE-B-MARKER'], '/legacy': ['Legacy Page', 'LEGACY-MARKER'] };
+const PAGES = {
+  '/a': ['Page A', 'PAGE-A-MARKER'], '/b': ['Page B', 'PAGE-B-MARKER'], '/legacy': ['Legacy Page', 'LEGACY-MARKER'],
+  '/f': ['Page F', 'PAGE-F-MARKER'], '/g': ['Page G', 'PAGE-G-MARKER'], '/h': ['Page H', 'PAGE-H-MARKER'],
+};
 const web = createServer((q, r) => {
   // /a?v=2 返回 V2 正文：页身份键不含 query，正文漂移要能刷新上下文（§8 断言用）
   const path = q.url.split('?')[0];
@@ -211,6 +217,70 @@ try {
   check('漂移刷新后正文已换：上下文刷新为 V2 正文', !!reqD && reqD.messages.some((m) => m.role === 'system' && (m.text || '').includes('PAGE-A-V2-MARKER')), 'system=' + (reqD?.messages.find((m) => m.role === 'system')?.text || '').slice(0, 80));
   await tabAction(`${BASE}/a?v=2`, 'om:close-card');
   cardD2.close();
+
+  // ---- 9. 最近活跃的对话没绑页 → 卡续用并绑页；绑了别的页 / 空的 → 按页新建 ----
+  const itemsOf = (q, a) => [
+    { id: `msg:${q}`, type: 'question', content: q, createdAt: Date.now(), parentItemId: '' },
+    { id: `msg:${a}`, type: 'answer', content: a, createdAt: Date.now(), parentItemId: `msg:${q}`, model: 'm', error: '', stopped: false },
+  ];
+  // 现在是最近活跃的一条：老格式、只带 pageCtx（按页认领规则它属于 /legacy）→ 不许被别的页续用
+  await swDo(`chrome.storage.local.get('conversations').then((o) => chrome.storage.local.set({ conversations: [{
+    id: 'conv:legacy2', title: 'Legacy 2', engine: 'llm', llmMode: 'chat', createdAt: ${Date.now()}, updatedAt: ${Date.now()},
+    pageCtx: { title: 'Legacy Page', url: '${BASE}/legacy', text: 'LEGACY-MARKER ${FILL}' },
+    items: ${JSON.stringify(itemsOf('老格式追问', '老格式回答'))},
+  }, ...o.conversations] })).then(() => 1)`);
+  const openNew = async (path) => {
+    const tab = await browser.openTab(`${BASE}${path}`, { wait: 2200 });
+    await tab.send('Page.bringToFront');
+    const card = await openCard(`${BASE}${path}`);
+    await sleep(1500);
+    return card;
+  };
+  let n = (await store()).length;
+  const cardF = await openNew('/f');
+  convs = await store();
+  const activeF = await activeConv(cardF);
+  check('最近活跃的老格式会话（带 pageCtx、属于别的页）：F 页开卡不续用，新建绑 F 的会话',
+    convs.length === n + 1 && activeF !== 'conv:legacy2' && convs.find((c) => c.id === activeF)?.pageKey === `${BASE}/f`
+    && convs.find((c) => c.id === 'conv:legacy2').items.length === 2,
+    convs.map((c) => [c.title, c.pageKey]));
+  await tabAction(`${BASE}/f`, 'om:close-card');
+  cardF.close();
+  await sleep(400);
+
+  // 最近活跃的一条没绑任何页（独立聊天页 / 原生侧边栏里聊的）且有消息 → G 页的卡续用它
+  await swDo(`chrome.storage.local.get('conversations').then((o) => chrome.storage.local.set({ conversations: [{
+    id: 'conv:free', title: '自由对话', engine: 'llm', llmMode: 'chat', createdAt: ${Date.now()}, updatedAt: ${Date.now()},
+    items: ${JSON.stringify(itemsOf('自由提问', '自由回答'))},
+  }, ...o.conversations] })).then(() => 1)`);
+  n = (await store()).length;
+  const cardG = await openNew('/g');
+  convs = await store();
+  const free = convs.find((c) => c.id === 'conv:free');
+  check('最近活跃的对话没绑任何页：G 页开卡续用它（不新建），消息都在',
+    convs.length === n && (await activeConv(cardG)) === 'conv:free' && free.items.length === 2, convs.map((c) => [c.title, c.pageKey]));
+  check('续用后绑到 G 页并挂上 G 页上下文', free.pageKey === `${BASE}/g` && free.pageCtx?.url === `${BASE}/g` && /Page G/.test(await chip(cardG)), [free.pageKey, free.pageCtx?.url]);
+  const nReq = mock.requests.length;
+  await sendMsg(cardG, '自由对话接着问');
+  check('在卡里接着聊：带上 G 页正文上下文与之前的消息',
+    mock.requests[nReq].messages.some((m) => m.role === 'system' && (m.text || '').includes('PAGE-G-MARKER'))
+    && mock.requests[nReq].messages.some((m) => m.role === 'user' && (m.text || '').includes('自由提问')));
+  await tabAction(`${BASE}/g`, 'om:close-card');
+  cardG.close();
+  await sleep(400);
+
+  // 最近活跃的一条是空的（刚点了「新对话」没发消息）：不续用，照旧按页新建
+  await swDo(`chrome.storage.local.get('conversations').then((o) => chrome.storage.local.set({ conversations: [{
+    id: 'conv:empty', title: '新对话', engine: 'llm', llmMode: 'chat', createdAt: ${Date.now()}, updatedAt: ${Date.now()}, items: [],
+  }, ...o.conversations] })).then(() => 1)`);
+  n = (await store()).length;
+  const cardH = await openNew('/h');
+  convs = await store();
+  const activeH = await activeConv(cardH);
+  check('最近活跃的是空对话：H 页开卡不续用，新建绑 H 的会话（空对话原样留着）',
+    convs.length === n + 1 && activeH !== 'conv:empty' && activeH !== 'conv:free' && convs.find((c) => c.id === activeH)?.pageKey === `${BASE}/h`
+    && convs.find((c) => c.id === 'conv:empty').items.length === 0 && convs.find((c) => c.id === 'conv:free').pageKey === `${BASE}/g`,
+    convs.map((c) => [c.title, c.pageKey]));
 } catch (e) {
   check('执行异常', false, e.stack || e.message);
 } finally {

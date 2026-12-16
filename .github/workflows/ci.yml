@@ -1,0 +1,36 @@
+# 自动检查：每次 push 和 pull request 跑一遍离线测试（不开浏览器、不产生模型调用）。
+# 浏览器 e2e 与需要网络 / 真实模型的车道不在这里跑，本机用 node scripts/test-all.mjs 跑；
+# 新增的测试必须登记进 scripts/lib/suites.mjs，否则这里的防漏检查会失败。
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  offline-tests:
+    name: 离线测试（单元 / 语法 / 打包）
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - name: 装 bridge 依赖（按锁文件）
+        run: npm ci
+        working-directory: bridge
+      - name: 跑离线测试
+        run: node scripts/test-all.mjs --offline
+      # 测试跑完工作区必须干净：不许改动被跟踪的文件，也不许在仓库里留下杂物
+      - name: 工作区必须干净
+        if: "success() || failure()"
+        run: |
+          if [ -n "$(git status --porcelain)" ]; then
+            echo "测试跑完后工作区有改动："
+            git status --porcelain
+            exit 1
+          fi

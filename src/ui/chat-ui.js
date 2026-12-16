@@ -96,6 +96,7 @@ export async function createChatView() {
   // （旧版缓存 widget 开的）保持旧回退。pt 是 widget 顺带传来的页面标题，用作新会话标题
   let currentId = '';
   let cardNew = null; // { pageKey, title }：卡按页新建会话的参数（初始会话块消费）
+  let cardAdopt = null; // 卡续用的无页绑定会话 id：宿主页上下文回来后补挂上下文并绑页（settleAdopted 消费）
   const isCard = window.parent !== window;
   const cardParams = isCard ? new URLSearchParams(location.search) : null;
   const wantedConv = cardParams?.get('conv') || '';
@@ -109,6 +110,19 @@ export async function createChatView() {
   }
   if (!currentId && cardPageKey) currentId = conversations.find((c) => pageKey(c.pageKey) === cardPageKey
     || (c.pageCtx && pageKey(c.pageCtx.url) === cardPageKey))?.id ?? '';
+  if (!currentId && cardPageKey) {
+    // 本页还没有自己的会话：先看全局最近活跃的那个能不能续——它没绑任何页（在独立聊天页 /
+    // 原生侧边栏里聊的，还没在任何网页的卡里出现过）且已有消息，就在卡里续聊。图标落在开不了
+    // 页内卡的页面（新标签页 / chrome:// 等）时开的是独立聊天页，在那边聊到一半回到网页上
+    // 点胶囊，不该另起一个空会话——两个入口看着像互不相干的两个聊天框。只认「最近活跃」
+    // 这一个（更早的旧会话不翻出来）；绑了别的页的不认（页绑定要拦的串会话）；
+    // 空会话不认（照旧按页新建）
+    const latest = conversations.slice().sort((a, b) => lastActive(b) - lastActive(a))[0];
+    if (latest && latest.items?.length && !pageKey(latest.pageKey) && !(latest.pageCtx && pageKey(latest.pageCtx.url))) {
+      currentId = latest.id;
+      cardAdopt = latest.id;
+    }
+  }
   if (!currentId && cardPageKey) cardNew = { pageKey: cardPageKey, title: (cardParams.get('pt') || '').trim() || '新对话' };
   if (!currentId && !cardNew) currentId = conversations.slice().sort((a, b) => lastActive(b) - lastActive(a))[0]?.id ?? '';
   let streaming = null; // {kind:'llm', abort, flushNow, persistStopped} | {kind:'agent', sessionId}
@@ -3060,6 +3074,22 @@ export async function createChatView() {
     showToast(R.toast, '页面已变化：已为当前网页新建对话，原对话保留在列表里');
   }
 
+  // 卡续用的无页绑定会话（init 顶部 cardAdopt）：补挂当前页网页上下文并绑到本页——续聊的
+  // 同时能就当前网页提问（上下文 chip 可移除）；之后在本页重开卡续这个会话，别的页不会串到它。
+  // 不走 attachPageCtx（它只挂「还没说过话」的会话，防进行中的会话被悄悄换上下文）：
+  // 这里是无上下文的会话首次挂上，不是换
+  async function settleAdopted() {
+    if (!cardAdopt || cardAdopt !== currentId) return;
+    const conv = conversations.find((c) => c.id === cardAdopt);
+    cardAdopt = null;
+    if (!conv) return;
+    if (!conv.pageCtx && cardCtx) conv.pageCtx = cardCtx;
+    conv.pageKey = cardPageKey;
+    delete conv.pageCtxSent; // agent 会话：新网页上下文要随下一条 prompt 注入
+    await saveConversations(conversations);
+    renderCtxRow();
+  }
+
   if (window.parent !== window) {
     window.addEventListener('message', (ev) => {
       if (ev.source !== window.parent || ev.data?.type !== 'om:card-ctx') return;
@@ -3606,6 +3636,7 @@ export async function createChatView() {
   (window.parent !== window ? hostReady : Promise.resolve()).then(async () => {
     uiReady = true;
     await reconcileHostCtx();
+    await settleAdopted(); // 卡续用的无绑定会话：补挂网页上下文并绑到本页
     await consumePdfJob(); // PDF 标签页任务（独立聊天页专用 hash），无 hash 即跳过
     consumePendingTask();
   });
@@ -3643,6 +3674,32 @@ export async function createChatView() {
       syncEngineUi();
     }, 200);
   });
+
+  // 独立聊天页（wide 变体）与工具栏图标的配合——图标落在开不了页内聊天卡的页面（新标签页 /
+  // chrome:// 等）时后台回落到独立聊天页，且不再每点一次新开一个标签页（chat-tab.js）：
+  //   报到：后台看不到扩展自己页面的地址，记不下「哪个标签页是聊天页」，由本页加载完自报；
+  //   om:chat-show-latest：后台正把本页切到前台 → 停到最近活跃会话（与新开一页初始所见一致，
+  //     接着刚才的话聊）；应答同时证明本页确实是加载完的聊天页；
+  //   om:toggle-card：图标落在聊天页自己身上——后台照例向当前标签页发开关卡消息，本页没有卡
+  //     可开（聊天界面就是当前页）：同样停到最近活跃会话并应答，后台据此不再回落另开聊天页。
+  // 流式 / 发送准备 / 翻译进行中不切会话（与会话列表点击同约定），照常应答。
+  // 聊天卡与原生侧边栏不参与
+  if (!isCard && variant === 'wide') {
+    try { chrome.runtime.sendMessage({ type: 'om:chat-page-open' }).catch(() => {}); } catch { /* 上下文失效：忽略 */ }
+    chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+      if (msg?.type !== 'om:chat-show-latest' && msg?.type !== 'om:toggle-card') return;
+      if (!streaming && !preparing && !translating) {
+        const latest = conversations.slice().sort((a, b) => lastActive(b) - lastActive(a))[0];
+        if (latest && latest.id !== currentId) {
+          currentId = latest.id;
+          renderConvList();
+          renderMessages();
+          syncEngineUi();
+        }
+      }
+      sendResponse({ ok: true });
+    });
+  }
 
   // 页面销毁前尽力收尾（聊天卡随宿主页关闭 / 独立聊天页与侧边栏关标签页都触发）：
   // agent 轮向 bridge 发取消——pagehide 时 WS 通常还开着，帧能发出；bridge「断开不杀、

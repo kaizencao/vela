@@ -5,6 +5,7 @@ import { loadSettings, DEFAULT_QUICK_ACTIONS } from '../llm/store.js';
 import { DRAFT_KEY, DRAFT_MAX_PAGES, PAGE_CTX_MAX, pageKeyOf, addItem, removeItems, setPageText } from '../mindmap/draft.js';
 import { isPdfUrl, pdfNameFromUrl } from '../page/pdf-doc.js';
 import { pageToMarkdown } from '../content/injected.js';
+import { openOrFocusChatTab, rememberChatTab } from './chat-tab.js';
 
 const MENU_ROOT = 'om-root';
 const MENU_CHAT_TAB = 'om-chat-tab';
@@ -129,6 +130,11 @@ async function closeCardsInAllTabs() {
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg?.type === 'om:refresh-menus') {
     rebuildMenus();
+    return;
+  }
+  if (msg?.type === 'om:chat-page-open') {
+    // 独立聊天页加载完报到：记下本窗口的聊天页标签页（工具栏图标回落路径复用，见 chat-tab.js）
+    rememberChatTab(sender?.tab);
     return;
   }
   if (msg?.type === 'om:panel-visible') {
@@ -403,13 +409,13 @@ async function downloadMarkdown(tab) {
   return downloadViaOffscreen(String(md), mdFilename(title));
 }
 
-// 工具栏图标 / Ctrl+M（_execute_action）：开关当前标签页的页内聊天卡；
-// PDF 页默认发起总结（注入不了浮窗）；无浮窗页面（chrome:// 新标签页等）回落独立聊天页标签。
+// 工具栏图标 / Ctrl+M（_execute_action）：开关当前标签页的页内聊天卡（与浮窗胶囊同一个卡、
+// 同一个会话）；PDF 页默认发起总结（注入不了浮窗）；无浮窗页面（chrome:// 新标签页等）回落
+// 独立聊天页——已有的聊天页标签页切过去复用，不再每点一次开一个新标签（见 chat-tab.js）。
+// 当前就在聊天页上点：聊天页自己应答 om:toggle-card（停在最近活跃会话），不落到回落路径
 chrome.action.onClicked.addListener(async (tab) => {
   if (await openPdfJob(tab, 'summary')) return;
-  if (!(await messageWidget(tab, { type: 'om:toggle-card' }))) {
-    await chrome.tabs.create({ url: chrome.runtime.getURL('src/chatpage/chat.html') });
-  }
+  if (!(await messageWidget(tab, { type: 'om:toggle-card' }))) await openOrFocusChatTab(tab.windowId);
 });
 
 chrome.contextMenus.onClicked.addListener(async (info, tab) => {

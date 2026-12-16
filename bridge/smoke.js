@@ -1,6 +1,7 @@
 // 协议冒烟：进程内起 server + ws 客户端走一遍关键 op。node bridge/smoke.js
 // 需先 npm i。agents.list 会真实探测本机 claude；不做真实 LLM 轮次。
 import { randomUUID } from 'node:crypto';
+import { spawnSync } from 'node:child_process';
 import { homedir, tmpdir } from 'node:os';
 import { mkdtempSync, readFileSync, rmSync, existsSync, mkdirSync } from 'node:fs';
 import { join, dirname } from 'node:path';
@@ -62,7 +63,14 @@ assert('hello 通过并回协议版本', hello.v === 1);
 
 const { agents } = await req(ws, 'agents.list', {});
 const claude = agents.find((a) => a.id === 'claude-code');
-assert('探测到 claude code', !!claude && !!claude.version, claude ? `v=${claude.version} authed=${claude.authed}` : '未安装');
+// 本机有没有 claude 命令：和 agents/claude.js 的版本探测同一个找法，都按 PATH 找——
+// Windows 下那边带 shell 跑 `claude --version`，这里用 where；其它系统那边不带 shell，这里用 command -v。
+// 探测命令自己出错（找不到 shell、超时）按没装算
+const claudeProbe = spawnSync(process.platform === 'win32' ? 'where claude' : 'command -v claude', { shell: true, stdio: 'ignore', timeout: 10_000 });
+const claudeInstalled = claudeProbe.status === 0;
+if (!claudeInstalled) console.log('SKIP claude 版本探测 — 本机没有 claude 命令，没验证版本探测');
+// 装了 claude 就必须探测到版本；没装（比如 CI 的 runner）只要求 agents.list 里有这个条目
+assert('探测到 claude code', !!claude && (!!claude.version || !claudeInstalled), claude ? `v=${claude.version} authed=${claude.authed}` : '未安装');
 
 const fsHome = await req(ws, 'fs.check', { path: '~' });
 assert('fs.check ~ 目录', fsHome.exists === true && fsHome.isDirectory === true, `home=${homedir()}`);
@@ -247,17 +255,23 @@ try {
   const listBad = await req(ws, 'fs.list', { path: 'Z:/definitely/not/exist' }).catch((e) => e);
   assert('fs.list 不可读路径报 bad-path', listBad.code === 'bad-path', `code=${listBad.code}`);
 
-  // 盘根列出所有存在的盘符（含当前盘），跨盘浏览不困在 C 盘
-  const driveRoot = /^[A-Za-z]:[\\/]/.exec(expectedRoot)?.[0] ?? 'C:\\';
-  const rootListing = await req(ws, 'fs.list', { path: driveRoot });
-  const driveEntries = rootListing.entries.filter((e) => /^[A-Z]:$/.test(e.name));
-  assert(
-    'fs.list 盘根列盘符且钉在最前',
-    rootListing.path.endsWith('\\')
-      && driveEntries.some((e) => e.path === driveRoot)
-      && driveEntries.every((e) => rootListing.entries.indexOf(e) < driveEntries.length),
-    `drives=${driveEntries.map((e) => e.name).join(',')}`,
-  );
+  // 盘根列出所有存在的盘符（含当前盘），跨盘浏览不困在 C 盘。
+  // 只有 Windows 有盘符：其它系统上路径里没有盘符就不测这一段（Windows 照旧，路径里没有盘符时退回 C:\）
+  const driveLetter = /^[A-Za-z]:[\\/]/.exec(expectedRoot)?.[0];
+  if (process.platform !== 'win32' && !driveLetter) {
+    console.log('SKIP fs.list 盘根列盘符 — 本机路径里没有盘符，没验证盘根列盘符');
+  } else {
+    const driveRoot = driveLetter ?? 'C:\\';
+    const rootListing = await req(ws, 'fs.list', { path: driveRoot });
+    const driveEntries = rootListing.entries.filter((e) => /^[A-Z]:$/.test(e.name));
+    assert(
+      'fs.list 盘根列盘符且钉在最前',
+      rootListing.path.endsWith('\\')
+        && driveEntries.some((e) => e.path === driveRoot)
+        && driveEntries.every((e) => rootListing.entries.indexOf(e) < driveEntries.length),
+      `drives=${driveEntries.map((e) => e.name).join(',')}`,
+    );
+  }
 
   // ---- workspace.remove：删会话工作区，幂等 ----
   const removed = await req(ws, 'workspace.remove', { cwdBase: tmpBase, workspaceId: 'conv:smoke_ws-1' });

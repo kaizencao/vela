@@ -20,13 +20,16 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 cd /d E:\code\vela\bridge && node index.js    # 或双击 bridge\start.bat；--port 可改端口
 
 # bridge 测试（都在 bridge/ 目录下跑）
-npm test                    # = node turn.test.js && node codex-adapter.test.js（hub 与 codex 适配器自测）
+npm test                    # = turn.test.js && claude-options.test.js && codex-adapter.test.js（三个自测串行）
 node smoke.js               # 协议冒烟：进程内起 server + ws 客户端走关键 op（需先 npm i）
 node claude-options.test.js
 node live-check.js          # 真实 claude turn，产生真实调用，不进 CI
 
 # 扩展全量自动化测试（仓库根）：单元 → 打包 → 浏览器 e2e，串行；需要 bridge 的项自动拉起
-node scripts/test-all.mjs              # 离线全量（LLM 走本地 mock，不产生真实调用）
+node scripts/test-all.mjs              # 默认：离线 + 浏览器全跑（LLM 走本地 mock，不产生真实调用）
+node scripts/test-all.mjs --offline    # 只跑离线部分：bridge 单测 / 冒烟、语法、单元、登记检查、打包
+node scripts/test-all.mjs --e2e        # 只跑浏览器测试（含需要 bridge 的 6 项）；--offline + --e2e = 默认全集
+node scripts/test-all.mjs --list       # 只列登记项与分组，不跑；叠加 --offline / --e2e / --only= 可看会跑哪些
 node scripts/test-all.mjs --network    # 追加真实网页车道；--real-llm 追加真实供应商/agent 调用
 node scripts/test-all.mjs --only=llm   # 按名称过滤
 node scripts/test-kb-unit.mjs          # 本机知识库 / 文件工具单元（内存假文件系统）
@@ -43,6 +46,8 @@ node scripts/make-icons.mjs      # 图标生成（零依赖 PNG 编码）
 ```
 
 `scripts/verify-*.mjs` 是 e2e / 诊断脚本，用本机 Playwright Chromium 驱动真实浏览器（`scripts/lib/chrome.mjs` 自动挑 `%LOCALAPPDATA%\ms-playwright` 下最新的 chromium-*，`VELA_CHROME` 可覆盖；品牌版 Chrome 137+ 已禁用 `--load-extension`）。新写的 e2e 用 `scripts/lib/cdp.mjs`（拉起浏览器 / 连 target / 真实鼠标）与 `scripts/lib/mock-llm.mjs`（OpenAI + Anthropic 双协议 SSE mock，含工具调用）。真供应商类脚本先跑 `node scripts/tmp-extract-llm.mjs`（从已安装扩展的 LevelDB 提取 llmSettings 到 `%TEMP%/vela-llm-settings.json`，key 不落日志）。
+
+**测试登记**：全部测试登记在 `scripts/lib/suites.mjs`（唯一一份登记表），`test-all.mjs` 和防漏检查 `scripts/test-registration.mjs` 都从这里读。`scripts/` 顶层新增 `verify-*` / `diag-*` / `test-*` / `*-test.mjs` 必须同步在登记表里加一行并标明分组（`offline` / `bridge` / `network` / `realLlm` / `diag`；都不标 = 普通浏览器测试），否则防漏检查失败——没登记的脚本总入口永远跑不到。GitHub 自动检查（`.github/workflows/ci.yml`）在 push 和 pull request 时跑 `node scripts/test-all.mjs --offline`，并要求测试跑完工作区干净；浏览器 e2e 与需要网络 / 真实模型的车道只在本地跑。
 
 ## 架构
 

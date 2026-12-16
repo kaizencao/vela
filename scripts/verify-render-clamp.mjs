@@ -11,7 +11,7 @@ const HUGE_Q = '超长提问正文。HUGE-Q-MARKER ' + '甲'.repeat(2_000_000);
 const HUGE_A = '超长回答正文。ANS-MARKER ' + '乙'.repeat(1_000_000);
 
 const mock = await startMockLlm({ respond: () => ({ text: 'mock 默认回答' }) });
-const browser = await launch({ port: 9377 });
+const browser = await launch({ port: 9378 }); // 9377 与 verify-card-page-bind.mjs 撞过，这里错开
 const exceptions = [];
 try {
   const sw = await browser.sw();

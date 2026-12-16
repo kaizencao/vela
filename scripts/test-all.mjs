@@ -1,74 +1,67 @@
 // 全量自动化测试入口：单元测试 → 打包 → 浏览器 e2e，逐个串行跑（多数 e2e 用固定调试端口）。
+// 登记项在 scripts/lib/suites.mjs，只有这一份；新写测试必须在那里登记（scripts/test-registration.mjs 防漏）。
 // 判定：退出码非 0，或输出里出现以 FAIL / ✖ 开头的行，都算失败（个别旧诊断脚本出错仍 exit 0）。
 // 需要 bridge 的 e2e 运行前确认 127.0.0.1:39217 在线，不在就拉起本仓库 bridge（结束时停掉自己拉起的）。
 // 用法：
-//   node scripts/test-all.mjs              # 默认：离线可跑的全部（mock LLM，不产生真实调用）
+//   node scripts/test-all.mjs              # 默认：离线 + 浏览器全部（mock LLM，不产生真实调用）
+//   node scripts/test-all.mjs --offline    # 只跑离线部分：bridge 单测 / 冒烟、语法、单元、登记检查、打包
+//   node scripts/test-all.mjs --e2e        # 只跑浏览器测试（含需要 bridge 的那几项）
+//   node scripts/test-all.mjs --list       # 只列登记项和分组，不跑；可叠加 --offline / --e2e / --only= 看会跑哪些
 //   node scripts/test-all.mjs --network    # 追加真实网页车道（访问 nightlies.apache.org）
 //   node scripts/test-all.mjs --real-llm   # 追加真实供应商/agent 调用（需本机已配置，产生费用）
 //   node scripts/test-all.mjs --only=llm   # 只跑名字含 llm 的项
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { createConnection } from 'node:net';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { SUITES, BRIDGE, groupOf, GROUP_LABELS } from './lib/suites.mjs';
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
-const BRIDGE = join(ROOT, 'bridge');
 const args = process.argv.slice(2);
 const flag = (f) => args.includes(f);
 const only = args.find((a) => a.startsWith('--only='))?.slice(7);
 
-// [名称, 命令参数, 选项]
-const SUITES = [
-  ['bridge 单元（turn hub）', ['turn.test.js'], { cwd: BRIDGE }],
-  ['bridge 协议冒烟', ['smoke.js'], { cwd: BRIDGE }],
-  ['bridge claude 选项', ['claude-options.test.js'], { cwd: BRIDGE }],
-  ['bridge codex 适配器', ['codex-adapter.test.js'], { cwd: BRIDGE }],
-  ['语法检查（全部 ES module）', ['--experimental-vm-modules', 'scripts/check-syntax.mjs']],
-  ['LLM 适配器 / 路由 / 工具循环 单元', ['scripts/test-llm-unit.mjs']],
-  ['本机知识库 / 文件工具 单元', ['scripts/test-kb-unit.mjs']],
-  ['search_files 覆盖完整性 + fetch_url 404 处理 单元', ['scripts/test-search-unit.mjs']],
-  ['思维导图大纲 / 导出 纯函数 单元', ['scripts/test-mindmap-unit.mjs']],
-  ['连续阅读链接跟随 / prompt 单元', ['scripts/test-read-unit.mjs']],
-  ['工具栏图标路由 / 独立聊天页复用 单元', ['scripts/test-chat-tab-unit.mjs']],
-  ['品牌标识一致性', ['scripts/test-brand.mjs']],
-  ['打包扩展', ['scripts/package.mjs']],
-  ['扩展冒烟（SW / 三页面 / 会话交互）', ['scripts/smoke-test.mjs']],
-  ['LLM 问答 + 任务模式 e2e（mock LLM）', ['scripts/verify-llm-chat.mjs']],
-  ['本机知识库 + 文件工具 e2e（mock LLM）', ['scripts/verify-kb-tools.mjs']],
-  ['聊天卡网页上下文跟随宿主页（mock LLM）', ['scripts/verify-card-ctx.mjs']],
-  ['划词工具条全量', ['scripts/verify-selection.mjs']],
-  ['高亮真实输入路径', ['scripts/verify-highlight-input.mjs']],
-  ['高亮像素终验', ['scripts/verify-hl-pixel.mjs']],
-  ['高亮自检告警', ['scripts/verify-hl-diag.mjs']],
-  ['高亮强制深色', ['scripts/verify-hl-forcedark.mjs']],
-  ['跨行高亮不误报遮挡', ['scripts/verify-hl-multiline.mjs']],
-  ['划词与页面滚动', ['scripts/verify-sel-scroll.mjs']],
-  ['扩展重载后划词可用', ['scripts/verify-ext-reload.mjs']],
-  ['扩展重载后旧聊天卡不刷错误并自动刷新', ['scripts/verify-ctx-invalid.mjs']],
-  ['打包产物高亮', ['scripts/verify-package-hl.mjs']],
-  ['剪贴板兜底', ['scripts/verify-copy-fallback.mjs']],
-  ['沉浸式翻译回填', ['scripts/verify-immersive.mjs']],
-  ['ARIA div 表格翻译（x.ai 型）', ['scripts/verify-aria-table.mjs']],
-  ['顶栏导航与弹层翻译（x.ai 型）', ['scripts/verify-top-modal.mjs']],
-  ['面板追问转 agent', ['scripts/verify-followup-agent.mjs']],
-  ['agent 模型下拉跟随所选 agent（mock bridge）', ['scripts/verify-agent-models.mjs']],
-  ['划词思维导图 e2e（mock LLM）', ['scripts/verify-mindmap.mjs']],
-  ['网页媒体悬停 e2e（mock LLM）', ['scripts/verify-media.mjs']],
-  ['连续阅读（跟随下一页）e2e（mock LLM）', ['scripts/verify-read-series.mjs']],
-  ['下载网页为 Markdown e2e', ['scripts/verify-download-md.mjs']],
-  ['知识库同步到 Agent 工作区（bridge）', ['scripts/verify-kb-agent-sync.mjs'], { bridge: true }],
-  ['卡片里 LLM 任务经 bridge 读写本机路径（bridge）', ['scripts/verify-kb-bridge.mjs'], { bridge: true }],
-  ['会话导出（bridge）', ['scripts/verify-export.mjs'], { bridge: true }],
-  ['设置页自动配对（bridge）', ['scripts/verify-auto-pair.mjs'], { bridge: true }],
-  ['设置页检测/启动序列（bridge）', ['scripts/verify-button-sequence.mjs'], { bridge: true }],
-  ['设置页启停按钮（bridge，含停止）', ['scripts/verify-agent-buttons.mjs'], { bridge: true }],
-  ['真实页高亮（Flink 文档）', ['scripts/diag-highlight-real.mjs'], { network: true }],
-  ['打包产物 × 真实页高亮', ['scripts/verify-package-hl-flink.mjs'], { network: true }],
-  ['真实供应商整页翻译', ['scripts/verify-translate-real.mjs'], { realLlm: true }],
-  ['真实供应商 LLM 问答 + 任务模式', ['scripts/verify-llm-real.mjs'], { realLlm: true }],
-  ['bridge 真实 claude turn', ['live-check.js'], { cwd: BRIDGE, realLlm: true, bridge: false }],
-];
+// 某次调用会不会跑这一项（flags = 那次调用的命令行参数）：
+//   诊断用：任何模式都不跑；
+//   分组模式（--offline / --e2e，可同时给）：只取对应分组，两个合起来正好是默认全集；
+//   默认：离线 + 浏览器全跑，网络 / 真实模型车道按各自开关追加。
+function selected(opts = {}, flags = args) {
+  const g = groupOf(opts);
+  if (g === 'diag') return false;
+  if (flags.includes('--offline') || flags.includes('--e2e')) {
+    if (g === 'offline') return flags.includes('--offline');
+    return (g === 'e2e' || g === 'bridge') && flags.includes('--e2e');
+  }
+  if (opts.network && !flags.includes('--network')) return false;
+  if (opts.realLlm && !flags.includes('--real-llm')) return false;
+  return true;
+}
+// --only= 过滤：名字（不分大小写）或命令行含该子串
+function matchesOnly(name, cmd) {
+  return !only || name.toLowerCase().includes(only.toLowerCase()) || cmd.join(' ').includes(only);
+}
+
+// ---- --list：只列登记项 ----
+if (flag('--list')) {
+  const filtered = ['--offline', '--e2e', '--network', '--real-llm'].some(flag) || !!only;
+  const count = (pred) => SUITES.filter(([name, cmd, opts]) => pred(opts || {})).length;
+  const nOffline = count((o) => groupOf(o) === 'offline');
+  const nBrowser = count((o) => ['e2e', 'bridge'].includes(groupOf(o)));
+  const nDefault = count((o) => selected(o, []));
+  const byGroup = {};
+  for (const [, , opts] of SUITES) byGroup[groupOf(opts)] = (byGroup[groupOf(opts)] || 0) + 1;
+  // 终端列宽：非 ASCII（中文、全角标点）按 2 格算
+  const pad = (s, n) => s + ' '.repeat(Math.max(0, n - [...s].reduce((w, c) => w + (c.codePointAt(0) > 0x7f ? 2 : 1), 0)));
+  console.log(`登记项共 ${SUITES.length} 个：${Object.keys(GROUP_LABELS).map((g) => `${GROUP_LABELS[g]} ${byGroup[g] || 0}`).join(' · ')}`);
+  console.log(`默认跑 ${nDefault} 项 = --offline ${nOffline} 项 + --e2e ${nBrowser} 项；需要网络 / 真实模型的车道要显式开关，诊断用不跑\n`);
+  SUITES.forEach(([name, cmd, opts], i) => {
+    const marks = [`默认${selected(opts, []) ? '跑' : '不跑'}`];
+    if (filtered) marks.push(`本次${selected(opts) && matchesOnly(name, cmd) ? '跑' : '不跑'}`);
+    console.log(`${String(i + 1).padStart(3)}. [${pad(`${GROUP_LABELS[groupOf(opts)]}`, 26)}] ${name}  (${cmd.join(' ')})  ${marks.join('，')}`);
+  });
+  process.exit(0);
+}
 
 function portOpen(port) {
   return new Promise((res) => {
@@ -78,14 +71,33 @@ function portOpen(port) {
   });
 }
 
+// bridge 依赖（ws 等）没装就先装：有锁文件走 npm ci，只落在本仓库 bridge/node_modules 里。
+// 离线组和默认运行的第一项就是 bridge 单测，所以等于「第一项之前先确认依赖装好」；只查一次。
+let depsReady = null;
+function ensureBridgeDeps() {
+  if (depsReady !== null) return depsReady;
+  const pkg = join(BRIDGE, 'package.json');
+  const deps = Object.keys(JSON.parse(readFileSync(pkg, 'utf8')).dependencies || {});
+  const installed = () => deps.every((d) => existsSync(join(BRIDGE, 'node_modules', d, 'package.json')));
+  if (installed()) return (depsReady = true);
+  const ci = existsSync(join(BRIDGE, 'package-lock.json'));
+  console.log(`  bridge 依赖未安装，执行 npm ${ci ? 'ci' : 'install'} …`);
+  // Windows 上 npm 是 npm.cmd：不带 shell 直接拉会报 EINVAL，带 shell 就把命令拼成一整串传
+  // （参数数组配 shell 会触发 Node 的 DEP0190 弃用警告）
+  const r = process.platform === 'win32'
+    ? spawnSync(`npm ${ci ? 'ci' : 'install'} --no-audit --no-fund`, { cwd: BRIDGE, stdio: 'inherit', shell: true })
+    : spawnSync('npm', [ci ? 'ci' : 'install', '--no-audit', '--no-fund'], { cwd: BRIDGE, stdio: 'inherit' });
+  depsReady = r.status === 0 && installed();
+  if (!depsReady) console.log('  bridge 依赖安装失败');
+  return depsReady;
+}
+
 let bridgeChild = null;
 async function ensureBridge() {
   if (await portOpen(39217)) return true;
-  if (!existsSync(join(BRIDGE, 'node_modules'))) {
-    console.log('  bridge 依赖未安装，执行 npm install …');
-    spawnSync(process.platform === 'win32' ? 'npm.cmd' : 'npm', ['install', '--no-audit', '--no-fund'], { cwd: BRIDGE, stdio: 'inherit', shell: process.platform === 'win32' });
-  }
-  bridgeChild = spawn(process.execPath, ['index.js'], { cwd: BRIDGE, stdio: 'ignore' });
+  if (!ensureBridgeDeps()) return false;
+  // 测试拉起的 bridge 一律不写协议注册表：否则 vela-bridge:// 会被改指到跑测试的这份 bridge
+  bridgeChild = spawn(process.execPath, ['index.js'], { cwd: BRIDGE, stdio: 'ignore', env: { ...process.env, VELA_NO_PROTOCOL_REGISTER: '1' } });
   for (let i = 0; i < 30; i++) {
     await new Promise((r) => setTimeout(r, 300));
     if (await portOpen(39217)) return true;
@@ -113,9 +125,13 @@ function run(name, cmd, opts = {}) {
 
 const results = [];
 for (const [name, cmd, opts = {}] of SUITES) {
-  if (opts.network && !flag('--network')) continue;
-  if (opts.realLlm && !flag('--real-llm')) continue;
-  if (only && !name.toLowerCase().includes(only.toLowerCase()) && !cmd.join(' ').includes(only)) continue;
+  if (!selected(opts)) continue;
+  if (!matchesOnly(name, cmd)) continue;
+  if (opts.cwd === BRIDGE && !ensureBridgeDeps()) {
+    results.push({ name, ok: false, passes: 0, fails: ['FAIL bridge 依赖没装上'], secs: '0' });
+    console.log(`✗ ${name} — bridge 依赖没装上`);
+    continue;
+  }
   if (opts.bridge && !(await ensureBridge())) {
     results.push({ name, ok: false, passes: 0, fails: ['FAIL bridge 无法启动'], secs: '0' });
     console.log(`✗ ${name} — bridge 无法启动`);
@@ -132,6 +148,7 @@ for (const [name, cmd, opts = {}] of SUITES) {
 }
 if (bridgeChild) bridgeChild.kill();
 
+if (!results.length) console.log('没有选中任何一项：检查 --only= 和开关组合（node scripts/test-all.mjs --list 看登记表）');
 const failed = results.filter((r) => !r.ok);
 const total = results.reduce((a, r) => a + r.passes, 0);
 console.log(`\n共 ${results.length} 组，${results.length - failed.length} 组通过，断言通过 ${total} 项${failed.length ? `；失败：${failed.map((r) => r.name).join('、')}` : '；全部通过'}`);

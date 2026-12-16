@@ -1,0 +1,110 @@
+// 测试登记表——全量入口（scripts/test-all.mjs）与防漏检查（scripts/test-registration.mjs）共用的唯一一份。
+// scripts/ 顶层新增 verify-* / diag-* / test-* / *-test.mjs 必须在这里登记，否则防漏检查失败：
+// 没登记的脚本总入口永远跑不到，等于没有测试。
+//
+// 每项 [名称, 命令参数, 选项]，按执行顺序排列（浏览器 e2e 多用固定调试端口，只能串行）。选项：
+//   cwd     工作目录（缺省仓库根）
+//   offline 离线组：不开浏览器、不联网——bridge 单测 / 冒烟、语法检查、单元、登记检查、打包
+//   bridge  浏览器测试且需要 bridge 在线（127.0.0.1:39217 不在线时入口拉起本仓库 bridge）
+//   network 需要真实外网，只有 --network 才跑
+//   realLlm 需要真实模型，只有 --real-llm 才跑（产生调用）
+//   diag    人工诊断用：任何模式都不跑（--list 可见），要用直接 node scripts/<文件>
+// 以上都没标的是普通浏览器测试（e2e，mock LLM / mock bridge，不需要 bridge 在线）。
+// 分组判定见 groupOf。
+import { join, dirname } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const ROOT = dirname(dirname(dirname(fileURLToPath(import.meta.url))));
+export const BRIDGE = join(ROOT, 'bridge');
+
+export const SUITES = [
+  // ---- 离线组：不开浏览器、不联网（--offline；CI 只跑这一组）----
+  ['bridge 单元（turn hub）', ['turn.test.js'], { cwd: BRIDGE, offline: true }],
+  ['bridge 协议冒烟', ['smoke.js'], { cwd: BRIDGE, offline: true }],
+  ['bridge claude 选项', ['claude-options.test.js'], { cwd: BRIDGE, offline: true }],
+  ['bridge codex 适配器', ['codex-adapter.test.js'], { cwd: BRIDGE, offline: true }],
+  ['语法检查（全部 ES module）', ['--experimental-vm-modules', 'scripts/check-syntax.mjs'], { offline: true }],
+  ['LLM 适配器 / 路由 / 工具循环 单元', ['scripts/test-llm-unit.mjs'], { offline: true }],
+  ['本机知识库 / 文件工具 单元', ['scripts/test-kb-unit.mjs'], { offline: true }],
+  ['search_files 覆盖完整性 + fetch_url 404 处理 单元', ['scripts/test-search-unit.mjs'], { offline: true }],
+  ['思维导图大纲 / 导出 纯函数 单元', ['scripts/test-mindmap-unit.mjs'], { offline: true }],
+  ['连续阅读链接跟随 / prompt 单元', ['scripts/test-read-unit.mjs'], { offline: true }],
+  ['工具栏图标路由 / 独立聊天页复用 单元', ['scripts/test-chat-tab-unit.mjs'], { offline: true }],
+  ['品牌标识一致性', ['scripts/test-brand.mjs'], { offline: true }],
+  ['打包扩展', ['scripts/package.mjs'], { offline: true }],
+  ['测试登记完整性（防漏检查）', ['scripts/test-registration.mjs'], { offline: true }],
+
+  // ---- 浏览器组：mock LLM / mock bridge，不需要 bridge 在线 ----
+  ['扩展冒烟（SW / 三页面 / 会话交互）', ['scripts/smoke-test.mjs']],
+  ['LLM 问答 + 任务模式 e2e（mock LLM）', ['scripts/verify-llm-chat.mjs']],
+  ['本机知识库 + 文件工具 e2e（mock LLM）', ['scripts/verify-kb-tools.mjs']],
+  ['聊天卡网页上下文跟随宿主页（mock LLM）', ['scripts/verify-card-ctx.mjs']],
+  ['划词工具条全量', ['scripts/verify-selection.mjs']],
+  ['高亮真实输入路径', ['scripts/verify-highlight-input.mjs']],
+  ['高亮像素终验', ['scripts/verify-hl-pixel.mjs']],
+  ['高亮自检告警', ['scripts/verify-hl-diag.mjs']],
+  ['高亮强制深色', ['scripts/verify-hl-forcedark.mjs']],
+  ['跨行高亮不误报遮挡', ['scripts/verify-hl-multiline.mjs']],
+  ['划词与页面滚动', ['scripts/verify-sel-scroll.mjs']],
+  ['扩展重载后划词可用', ['scripts/verify-ext-reload.mjs']],
+  ['扩展重载后旧聊天卡不刷错误并自动刷新', ['scripts/verify-ctx-invalid.mjs']],
+  ['打包产物高亮', ['scripts/verify-package-hl.mjs']],
+  ['剪贴板兜底', ['scripts/verify-copy-fallback.mjs']],
+  ['沉浸式翻译回填', ['scripts/verify-immersive.mjs']],
+  ['ARIA div 表格翻译（x.ai 型）', ['scripts/verify-aria-table.mjs']],
+  ['顶栏导航与弹层翻译（x.ai 型）', ['scripts/verify-top-modal.mjs']],
+  ['面板追问转 agent', ['scripts/verify-followup-agent.mjs']],
+  ['agent 模型下拉跟随所选 agent（mock bridge）', ['scripts/verify-agent-models.mjs']],
+  ['划词思维导图 e2e（mock LLM）', ['scripts/verify-mindmap.mjs']],
+  ['网页媒体悬停 e2e（mock LLM）', ['scripts/verify-media.mjs']],
+  ['连续阅读（跟随下一页）e2e（mock LLM）', ['scripts/verify-read-series.mjs']],
+  ['下载网页为 Markdown e2e', ['scripts/verify-download-md.mjs']],
+  // 排在下载之后、bridge 之前：相邻两项不用同一个调试端口（下载与 PDF 都是 9393）
+  ['悬浮球 / 胶囊拖动换位与位置记忆', ['scripts/verify-ball-drag.mjs']],
+  ['本页暂停（浮窗 / 划词 / 媒体钮让路）', ['scripts/verify-page-pause.mjs']],
+  ['聊天入口一致性（图标 / 胶囊 / 独立聊天页，mock LLM）', ['scripts/verify-chat-entry.mjs']],
+  ['聊天卡按页绑定会话 + 关页停跑（mock LLM）', ['scripts/verify-card-page-bind.mjs']],
+  ['收起聊天卡不杀任务 + 任务角标（mock LLM）', ['scripts/verify-card-collapse-keep.mjs']],
+  ['超长消息渲染截断（mock LLM）', ['scripts/verify-render-clamp.mjs']],
+  ['PDF 标签页总结管线（mock LLM）', ['scripts/verify-pdf-doc.mjs']],
+  ['LLM 任务循环点击采集 + 同页链接拦截（mock LLM）', ['scripts/verify-extract.mjs']],
+
+  // ---- 浏览器组：需要 bridge 在线（入口确认 127.0.0.1:39217，不在线就拉起本仓库 bridge）----
+  ['知识库同步到 Agent 工作区（bridge）', ['scripts/verify-kb-agent-sync.mjs'], { bridge: true }],
+  ['卡片里 LLM 任务经 bridge 读写本机路径（bridge）', ['scripts/verify-kb-bridge.mjs'], { bridge: true }],
+  ['会话导出（bridge）', ['scripts/verify-export.mjs'], { bridge: true }],
+  ['设置页自动配对（bridge）', ['scripts/verify-auto-pair.mjs'], { bridge: true }],
+  ['设置页检测/启动序列（bridge）', ['scripts/verify-button-sequence.mjs'], { bridge: true }],
+  ['设置页启停按钮（bridge，含停止）', ['scripts/verify-agent-buttons.mjs'], { bridge: true }],
+
+  // ---- 需要真实外网：--network 才跑 ----
+  ['真实页高亮（Flink 文档）', ['scripts/diag-highlight-real.mjs'], { network: true }],
+  ['打包产物 × 真实页高亮', ['scripts/verify-package-hl-flink.mjs'], { network: true }],
+
+  // ---- 需要真实模型：--real-llm 才跑（产生调用）----
+  ['真实供应商整页翻译', ['scripts/verify-translate-real.mjs'], { realLlm: true }],
+  ['真实供应商 LLM 问答 + 任务模式', ['scripts/verify-llm-real.mjs'], { realLlm: true }],
+  ['bridge 真实 claude turn', ['live-check.js'], { cwd: BRIDGE, realLlm: true, bridge: false }],
+
+  // ---- 人工诊断用：默认 / --offline / --e2e 都不跑，只进 --list ----
+  ['高亮无色问题人工诊断（真实页 nightlies.apache.org）', ['scripts/diag-hl-real.mjs'], { diag: true }],
+];
+
+// 分组：登记项归属哪条车道。判定顺序即优先级，从特例到一般。
+export function groupOf(opts = {}) {
+  if (opts.diag) return 'diag';
+  if (opts.realLlm) return 'realLlm';
+  if (opts.network) return 'network';
+  if (opts.offline) return 'offline';
+  if (opts.bridge) return 'bridge';
+  return 'e2e';
+}
+
+export const GROUP_LABELS = {
+  offline: '离线',
+  e2e: '浏览器',
+  bridge: '浏览器+bridge',
+  network: '需要网络（--network）',
+  realLlm: '需要真实模型（--real-llm）',
+  diag: '诊断用',
+};

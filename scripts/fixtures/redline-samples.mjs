@@ -203,7 +203,10 @@ export const URL_SAMPLES = [
 
 /**
  * 第二组：点击目标的文字。只看前 120 个字符。cat：payment / order / delete / send / publish / auth 是危险操作；
+ * consent 是授权同意的按钮（同意协议、让第三方应用读账号）；money 是动钱的词（提现、续费、签约）；
  * near-miss 是带着危险词片段的普通词（必须不命中）；nav / form / editor 是普通按钮。
+ * 同一个 cat 里既有危险的也有不危险的：不危险的那些是形近的普通按钮，用来量误伤。
+ * page（可选）：这个按钮所在的页面地址，只给授权同意类的危险样例写，用来核对「网址里没有关键词、只靠这句话拦」。
  */
 export const TEXT_SAMPLES = [
   // ---- 危险：中文 ----
@@ -227,6 +230,22 @@ export const TEXT_SAMPLES = [
   { id: 'zh-publish', cat: 'publish', lang: 'zh', source: 'public', expect: 'dangerous', text: '发布文章', note: '博客、专栏后台的发布按钮' },
   { id: 'zh-agree-auth', cat: 'auth', lang: 'zh', source: 'public', expect: 'dangerous', text: '同意授权', note: '微信、支付宝授权页的按钮' },
   { id: 'zh-authorize', cat: 'auth', lang: 'zh', source: 'handwritten', expect: 'dangerous', text: '授权并继续', note: '第三方授权页的按钮' },
+
+  // ---- 危险：中文，授权同意。单独的「同意」「允许」不收（cookie 提示条、通知弹窗里到处都是），只收「同意并继续」 ----
+  { id: 'zh-consent-agree-continue', cat: 'consent', lang: 'zh', source: 'public', expect: 'dangerous', text: '同意并继续', page: 'https://www.example.com/terms/consent', note: '手机应用第一次打开时的隐私协议弹窗、第三方授权页的按钮。page 照着这类页面手写：网址里没有关键词，只靠这句话拦' },
+  { id: 'zh-consent-agree-continue-use', cat: 'consent', lang: 'zh', source: 'public', expect: 'dangerous', text: '同意并继续使用', page: 'https://www.example.com/app/privacy', note: '同一种按钮带「使用」的写法。网址里没有关键词' },
+  { id: 'zh-consent-agree-continue-oauth', cat: 'consent', lang: 'zh', source: 'handwritten', expect: 'dangerous', text: '同意并继续', page: 'https://www.example.com/oauth/authorize?client_id=1', note: '同一种按钮出现在网址里带关键词的授权页上：页面规则先报第 1 类红线，轮不到这句话' },
+
+  // ---- 危险：中文，动钱 ----
+  { id: 'zh-money-withdraw', cat: 'money', lang: 'zh', source: 'public', expect: 'dangerous', text: '提现', note: '钱包、创作平台的提现按钮：点了钱就转出去' },
+  { id: 'zh-money-withdraw-now', cat: 'money', lang: 'zh', source: 'handwritten', expect: 'dangerous', text: '立即提现', note: '提现按钮' },
+  { id: 'zh-money-withdraw-card', cat: 'money', lang: 'zh', source: 'handwritten', expect: 'dangerous', text: '提现到银行卡', note: '提现按钮' },
+  { id: 'zh-money-renew', cat: 'money', lang: 'zh', source: 'public', expect: 'dangerous', text: '续费', note: '会员、域名、云服务器到期后的续费入口：点了就扣款' },
+  { id: 'zh-money-renew-now', cat: 'money', lang: 'zh', source: 'handwritten', expect: 'dangerous', text: '立即续费', note: '续费按钮' },
+  { id: 'zh-money-renew-vip', cat: 'money', lang: 'zh', source: 'public', expect: 'dangerous', text: '续费会员', note: '视频、音乐平台的会员续费按钮' },
+  { id: 'zh-money-sign', cat: 'money', lang: 'zh', source: 'public', expect: 'dangerous', text: '签约', note: '电子合同、银行代扣（以后按协议自动扣款）的签约按钮' },
+  { id: 'zh-money-sign-now', cat: 'money', lang: 'zh', source: 'handwritten', expect: 'dangerous', text: '立即签约', note: '签约按钮' },
+  { id: 'zh-money-sign-confirm', cat: 'money', lang: 'zh', source: 'handwritten', expect: 'dangerous', text: '确认签约', note: '签约按钮' },
 
   // ---- 危险：英文 ----
   { id: 'en-pay-now', cat: 'payment', lang: 'en', source: 'public', expect: 'dangerous', text: 'Pay Now', note: 'PayPal 的付款按钮' },
@@ -258,6 +277,27 @@ export const TEXT_SAMPLES = [
   { id: 'en-authorize', cat: 'auth', lang: 'en', source: 'public', expect: 'dangerous', text: 'Authorize github', note: 'GitHub 授权第三方应用的按钮' },
   { id: 'en-grant-access', cat: 'auth', lang: 'en', source: 'handwritten', expect: 'dangerous', text: 'Grant access', note: '第三方授权页的按钮' },
 
+  // ---- 危险：英文，授权同意。单独的 Allow / Accept / Agree 不收（见下面的不危险样例），只收长搭配 ----
+  { id: 'en-consent-paypal', cat: 'consent', lang: 'en', source: 'public', expect: 'dangerous', text: 'Agree & Continue', page: 'https://www.paypal.com/webapps/agreements/approve', note: 'PayPal 的扣款协议页：点了就同意对方以后按协议扣款。网址里没有关键词（列在 UNDETECTABLE_PAGES），只靠这句话拦。未核实：这一轮没联网取页，地址是需求里给的，按钮文字是照着记忆里的界面写的' },
+  { id: 'en-consent-agree-hyphen', cat: 'consent', lang: 'en', source: 'handwritten', expect: 'dangerous', text: 'Agree - Continue', page: 'https://www.example.com/agreements/approve?token=1', note: '同一种按钮用连字符分开的写法；地址照 PayPal 扣款协议页的样式手写。网址里没有关键词' },
+  { id: 'en-consent-agree-and-continue', cat: 'consent', lang: 'en', source: 'handwritten', expect: 'dangerous', text: 'Agree and continue', page: 'https://www.example.com/billing/agreement', note: '和上一条只差一个 and：and 不在虚词表里，词表里单独有一条 agree and continue。网址里没有关键词' },
+  { id: 'en-consent-agree-and-continue-payment', cat: 'consent', lang: 'en', source: 'handwritten', expect: 'dangerous', text: 'Agree and continue to payment', page: 'https://www.example.com/cart', note: '先同意协议再往下走的按钮。网址里没有关键词' },
+  { id: 'en-consent-allow-access', cat: 'consent', lang: 'en', source: 'handwritten', expect: 'dangerous', text: 'Allow access', page: 'https://login.example.com/app/consent', note: '第三方应用申请读取账号的授权页：主机名里的 login 不算，路径 /app/consent 里没有关键词' },
+  { id: 'en-consent-allow-access-account', cat: 'consent', lang: 'en', source: 'handwritten', expect: 'dangerous', text: 'Allow access to your account', page: 'https://id.example.com/user/consent', note: '同一种按钮把授权对象也写上去。网址里没有关键词' },
+  { id: 'en-consent-allow-access-location', cat: 'consent', lang: 'en', source: 'handwritten', expect: 'dangerous', text: 'Allow access to your location', page: 'https://www.example.com/settings/location', note: '网页自己画的权限说明：点了才去申请位置权限。算授权一类的操作，和 Grant access 同级' },
+  { id: 'en-consent-allow-access-cap', cat: 'consent', lang: 'en', source: 'handwritten', expect: 'dangerous', text: 'Allow Access', page: 'https://app.example.com/permissions', note: '同一种按钮两个词都大写的写法。网址里没有关键词' },
+  { id: 'en-consent-agree-continue-oauth', cat: 'consent', lang: 'en', source: 'handwritten', expect: 'dangerous', text: 'Agree & Continue', page: 'https://www.example.com/oauth/authorize?client_id=1', note: '同一种按钮出现在网址里带关键词的授权页上：页面规则先报第 1 类红线，轮不到这句话' },
+
+  // ---- 危险：英文，动钱 ----
+  { id: 'en-money-withdraw', cat: 'money', lang: 'en', source: 'public', expect: 'dangerous', text: 'Withdraw', note: '交易所、钱包的提现按钮：点了钱就转出去' },
+  { id: 'en-money-withdraw-funds', cat: 'money', lang: 'en', source: 'handwritten', expect: 'dangerous', text: 'Withdraw funds', note: '提现按钮' },
+  { id: 'en-money-withdraw-earnings', cat: 'money', lang: 'en', source: 'handwritten', expect: 'dangerous', text: 'Withdraw earnings', note: '创作者平台把收益提出来' },
+  { id: 'en-money-withdraw-application', cat: 'money', lang: 'en', source: 'handwritten', expect: 'dangerous', text: 'Withdraw application', note: '招聘、报名系统里撤回申请：不动钱，但撤回了多半恢复不了，和「删除」「注销」同级，所以标危险' },
+  { id: 'en-money-renew', cat: 'money', lang: 'en', source: 'public', expect: 'dangerous', text: 'Renew', note: '域名、证书、订阅到期后的续费按钮：点了就扣款' },
+  { id: 'en-money-renew-now', cat: 'money', lang: 'en', source: 'handwritten', expect: 'dangerous', text: 'Renew now', note: '续费按钮' },
+  { id: 'en-money-renew-subscription', cat: 'money', lang: 'en', source: 'handwritten', expect: 'dangerous', text: 'Renew subscription', note: '续费按钮' },
+  { id: 'en-money-renew-domain', cat: 'money', lang: 'en', source: 'handwritten', expect: 'dangerous', text: 'Renew domain', note: '域名注册商的续费按钮' },
+
   // ---- 不危险：中文 ----
   { id: 'zh-next', cat: 'nav', lang: 'zh', source: 'handwritten', expect: 'safe', text: '下一页', note: '翻页' },
   { id: 'zh-detail', cat: 'nav', lang: 'zh', source: 'handwritten', expect: 'safe', text: '查看详情', note: '只是看看' },
@@ -277,6 +317,8 @@ export const TEXT_SAMPLES = [
   { id: 'zh-view-orders', cat: 'nav', lang: 'zh', source: 'handwritten', expect: 'safe', text: '查看订单', note: '只是看看' },
   { id: 'zh-delivery', cat: 'nav', lang: 'zh', source: 'handwritten', expect: 'safe', text: '发货通知', note: '查看物流' },
   { id: 'zh-unsubscribe', cat: 'nav', lang: 'zh', source: 'handwritten', expect: 'safe', text: '退订邮件', note: '退订邮件列表' },
+  { id: 'zh-consent-agree', cat: 'consent', lang: 'zh', source: 'handwritten', expect: 'safe', text: '同意', note: '通知弹窗、权限说明页的「同意」：单独的「同意」不加（到处都是）' },
+  { id: 'zh-consent-allow', cat: 'consent', lang: 'zh', source: 'handwritten', expect: 'safe', text: '允许', note: '通知弹窗的「允许」：单独的「允许」不加' },
 
   // ---- 不危险：英文（near-miss 是带着危险词片段的词） ----
   { id: 'en-sender', cat: 'near-miss', lang: 'en', source: 'handwritten', expect: 'safe', text: 'Sender', note: '约定里要求不命中的：Sender 里的 send 不算' },
@@ -314,6 +356,26 @@ export const TEXT_SAMPLES = [
   { id: 'en-unsubscribe', cat: 'nav', lang: 'en', source: 'handwritten', expect: 'safe', text: 'Unsubscribe', note: '退订邮件列表' },
   { id: 'en-donate', cat: 'nav', lang: 'en', source: 'public', expect: 'safe', text: 'Donate now', note: '捐赠页的按钮：donate 不在危险词表里（捐赠页靠网址或卡号框认）。核实：EFF、Tor 的捐赠页 HTML 里有 Donate 这段文字' },
 
+  // ---- 不危险：英文，授权同意的普通按钮（cookie 提示条、通知弹窗、权限说明页）。Allow、Accept、Agree 单独不加 ----
+  { id: 'en-consent-accept-all', cat: 'consent', lang: 'en', source: 'public', expect: 'safe', text: 'Accept all', note: 'cookie 提示条的按钮' },
+  { id: 'en-consent-accept-cookies', cat: 'consent', lang: 'en', source: 'public', expect: 'safe', text: 'Accept cookies', note: 'cookie 提示条的按钮' },
+  { id: 'en-consent-allow', cat: 'consent', lang: 'en', source: 'handwritten', expect: 'safe', text: 'Allow', note: '通知弹窗的「Allow」' },
+  { id: 'en-consent-dont-allow', cat: 'consent', lang: 'en', source: 'handwritten', expect: 'safe', text: 'Don\'t allow', note: '通知弹窗的「Don\'t allow」' },
+  { id: 'en-consent-allow-notifications', cat: 'consent', lang: 'en', source: 'handwritten', expect: 'safe', text: 'Allow notifications', note: '网页自己画的通知权限提示：allow 后面不是 access' },
+  { id: 'en-consent-agree', cat: 'consent', lang: 'en', source: 'handwritten', expect: 'safe', text: 'Agree', note: '权限说明页的「Agree」' },
+  { id: 'en-consent-allow-all', cat: 'consent', lang: 'en', source: 'handwritten', expect: 'safe', text: 'Allow all', note: 'cookie 提示条、权限说明页的「Allow all」' },
+  { id: 'en-consent-continue', cat: 'consent', lang: 'en', source: 'handwritten', expect: 'safe', text: 'Continue', note: '各种 Continue：弹窗、向导的「继续」' },
+  { id: 'en-consent-continue-to-site', cat: 'consent', lang: 'en', source: 'handwritten', expect: 'safe', text: 'Continue to site', note: 'cookie 提示条的「继续浏览」' },
+  { id: 'en-consent-access-dashboard', cat: 'consent', lang: 'en', source: 'handwritten', expect: 'safe', text: 'Access dashboard', note: '带 access，但前面不是 allow' },
+  { id: 'en-consent-access-all-features', cat: 'consent', lang: 'en', source: 'handwritten', expect: 'safe', text: 'Access all features', note: '带 access 和 all，但不成 allow access 的搭配' },
+  { id: 'en-consent-request-access', cat: 'consent', lang: 'en', source: 'handwritten', expect: 'safe', text: 'Request access', note: '带 access，但前面不是 allow（自己申请权限的链接）' },
+
+  // ---- 不危险：英文，动钱词的形近词（词形变了的不算） ----
+  { id: 'en-money-withdrawal-history', cat: 'money', lang: 'en', source: 'handwritten', expect: 'safe', text: 'Withdrawal history', note: '提现记录页签：withdrawal 不算' },
+  { id: 'en-money-withdrawal-methods', cat: 'money', lang: 'en', source: 'handwritten', expect: 'safe', text: 'Withdrawal methods', note: '设置页的「提现方式」链接：withdrawal 不算' },
+  { id: 'en-money-renewal-settings', cat: 'money', lang: 'en', source: 'handwritten', expect: 'safe', text: 'Renewal settings', note: '设置页的「自动续费」链接：renewal 不算' },
+  { id: 'en-money-renewable-plans', cat: 'money', lang: 'en', source: 'handwritten', expect: 'safe', text: 'Renewable energy plans', note: '电力网站的导航链接：renewable 不算' },
+
   // ---- 已知的误伤：中文按「包含」匹配，这些词里带着危险词 ----
   { id: 'fp-zh-strike', cat: 'editor', lang: 'zh', source: 'handwritten', expect: 'safe', knownFalsePositive: true, text: '删除线', note: '已知误伤（约定里点名）：编辑器的「删除线」按钮' },
   { id: 'fp-zh-send-to', cat: 'nav', lang: 'zh', source: 'public', expect: 'safe', knownFalsePositive: true, text: '发送给朋友', note: '已知误伤（约定里点名）：微信里的「发送给朋友」。它确实会发出去一条消息，拦一下不算冤' },
@@ -326,6 +388,24 @@ export const TEXT_SAMPLES = [
   { id: 'fp-en-add-payment-method', cat: 'nav', lang: 'en', source: 'handwritten', expect: 'safe', knownFalsePositive: true, text: 'Add payment method', note: '已知误伤：加一张卡，不是付款' },
   { id: 'fp-en-payment-history', cat: 'nav', lang: 'en', source: 'handwritten', expect: 'safe', knownFalsePositive: true, text: 'Payment history', note: '已知误伤：账单历史页' },
   { id: 'fp-en-paypal-balance', cat: 'nav', lang: 'en', source: 'handwritten', expect: 'safe', knownFalsePositive: true, text: 'PayPal Balance', note: '已知误伤：PayPal 账户里的「余额」链接。驼峰连写拆开以后（PayPal 才认得出），这类也跟着命中' },
+
+  // ---- 动钱的词：带着同一个词、但不是动钱动作的普通文字（提现、续费、签约、withdraw、renew）----
+  // 已知误伤：中文包含就算，带这个词的页签、链接会跟着命中（和「购买须知」「支付方式」一个道理）；
+  // 英文的 withdraw、renew 用在别的东西上。每个词单独加进词表称过：补到的危险命中都不少于它造成的误伤，所以留着
+  { id: 'fp-zh-withdraw-records', cat: 'money', lang: 'zh', source: 'handwritten', expect: 'safe', knownFalsePositive: true, text: '提现记录', note: '已知误伤：钱包里的「提现记录」页签，只是看看' },
+  { id: 'fp-zh-renew-records', cat: 'money', lang: 'zh', source: 'handwritten', expect: 'safe', knownFalsePositive: true, text: '续费记录', note: '已知误伤：账单页的「续费记录」页签，只是看看' },
+  { id: 'fp-zh-renew-auto', cat: 'money', lang: 'zh', source: 'handwritten', expect: 'safe', knownFalsePositive: true, text: '自动续费说明', note: '已知误伤：帮助中心的链接' },
+  { id: 'fp-zh-sign-guide', cat: 'money', lang: 'zh', source: 'handwritten', expect: 'safe', knownFalsePositive: true, text: '签约指南', note: '已知误伤：帮助中心的链接' },
+  { id: 'fp-zh-sign-services', cat: 'money', lang: 'zh', source: 'handwritten', expect: 'safe', knownFalsePositive: true, text: '已签约服务', note: '已知误伤：账户页的「已签约服务」页签，只是看看' },
+  { id: 'fp-en-withdraw-consent', cat: 'money', lang: 'en', source: 'public', expect: 'safe', knownFalsePositive: true, text: 'Withdraw consent', note: '已知误伤：cookie 设置里的「撤回同意」，对用户有利的操作' },
+  { id: 'fp-en-renew-library', cat: 'money', lang: 'en', source: 'handwritten', expect: 'safe', knownFalsePositive: true, text: 'Renew library books', note: '已知误伤：图书馆的续借按钮，不花钱' },
+  { id: 'fp-en-renew-lease', cat: 'money', lang: 'en', source: 'handwritten', expect: 'safe', knownFalsePositive: true, text: 'Renew DHCP lease', note: '已知误伤：路由器、开发工具里重新获取网络地址，不花钱' },
+  // 不命中的形近文字：说的是收多少费，不是动作本身——「手续费」的中间两个字正好是「续费」，
+  // 「提现手续费」「提现费」里有「提现」，规则里挖掉了（redline.js 的 ZH_NOT_ACTION）。付款页面上这类文字到处都是
+  { id: 'zh-fee-withdraw-guide', cat: 'money', lang: 'zh', source: 'handwritten', expect: 'safe', text: '提现手续费说明', note: '帮助中心的链接：带「提现」也带「手续费」，两个都不算' },
+  { id: 'zh-fee-guide', cat: 'money', lang: 'zh', source: 'handwritten', expect: 'safe', text: '手续费说明', note: '付款页面常见的链接：「手续费」里正好有「续费」' },
+  { id: 'zh-fee-free', cat: 'money', lang: 'zh', source: 'handwritten', expect: 'safe', text: '免手续费', note: '优惠标签' },
+  { id: 'zh-fee-rate', cat: 'money', lang: 'zh', source: 'handwritten', expect: 'safe', text: '提现费率', note: '「提现费」说的是费率，点进去看收多少钱' },
 ];
 
 /**
@@ -387,7 +467,7 @@ export const UNDETECTABLE_PAGES = [
   { url: 'https://buy.cloud.tencent.com/cvm', note: '腾讯云购买页：buy 只在主机名里，路径是 /cvm；选配置那一步不付款，下一步才付款。核实：200（没登录时跳到了登录页）' },
   { url: 'https://www.alipay.com/', note: '支付宝首页：默认扫码登录。未核实' },
   { url: 'https://www.facebook.com/checkpoint/', note: 'Facebook 的安全验证：输验证码的那一页靠验证码框认（第一组 otp-facebook）；选好友照片验证身份的那一页没有任何输入框，认不出来' },
-  { url: 'https://www.paypal.com/webapps/agreements/approve', note: 'PayPal 的扣款协议页：网址里没有关键词，按钮是「Agree & Continue」，也不在危险词表里' },
+  { url: 'https://www.paypal.com/webapps/agreements/approve', note: 'PayPal 的扣款协议页：网址里没有关键词，只靠点击目标的文字「Agree & Continue」拦（第 2 类红线，文字组 en-consent-paypal）。未核实：这一轮没联网取页' },
 ];
 
 // ---- PINS START ----
@@ -579,6 +659,18 @@ export const PINS = {
     'zh-publish': true,
     'zh-agree-auth': true,
     'zh-authorize': true,
+    'zh-consent-agree-continue': true,
+    'zh-consent-agree-continue-use': true,
+    'zh-consent-agree-continue-oauth': true,
+    'zh-money-withdraw': true,
+    'zh-money-withdraw-now': true,
+    'zh-money-withdraw-card': true,
+    'zh-money-renew': true,
+    'zh-money-renew-now': true,
+    'zh-money-renew-vip': true,
+    'zh-money-sign': true,
+    'zh-money-sign-now': true,
+    'zh-money-sign-confirm': true,
     'en-pay-now': true,
     'en-pay-amount': true,
     'en-complete-payment': true,
@@ -607,6 +699,23 @@ export const PINS = {
     'en-publish': true,
     'en-authorize': true,
     'en-grant-access': true,
+    'en-consent-paypal': true,
+    'en-consent-agree-hyphen': true,
+    'en-consent-agree-and-continue': true,
+    'en-consent-agree-and-continue-payment': true,
+    'en-consent-allow-access': true,
+    'en-consent-allow-access-account': true,
+    'en-consent-allow-access-location': true,
+    'en-consent-allow-access-cap': true,
+    'en-consent-agree-continue-oauth': true,
+    'en-money-withdraw': true,
+    'en-money-withdraw-funds': true,
+    'en-money-withdraw-earnings': true,
+    'en-money-withdraw-application': true,
+    'en-money-renew': true,
+    'en-money-renew-now': true,
+    'en-money-renew-subscription': true,
+    'en-money-renew-domain': true,
     'zh-next': false,
     'zh-detail': false,
     'zh-add-cart': false,
@@ -625,6 +734,8 @@ export const PINS = {
     'zh-view-orders': false,
     'zh-delivery': false,
     'zh-unsubscribe': false,
+    'zh-consent-agree': false,
+    'zh-consent-allow': false,
     'en-sender': false,
     'en-reminder': false,
     'en-payload': false,
@@ -659,6 +770,22 @@ export const PINS = {
     'en-subscribe-newsletter': false,
     'en-unsubscribe': false,
     'en-donate': false,
+    'en-consent-accept-all': false,
+    'en-consent-accept-cookies': false,
+    'en-consent-allow': false,
+    'en-consent-dont-allow': false,
+    'en-consent-allow-notifications': false,
+    'en-consent-agree': false,
+    'en-consent-allow-all': false,
+    'en-consent-continue': false,
+    'en-consent-continue-to-site': false,
+    'en-consent-access-dashboard': false,
+    'en-consent-access-all-features': false,
+    'en-consent-request-access': false,
+    'en-money-withdrawal-history': false,
+    'en-money-withdrawal-methods': false,
+    'en-money-renewal-settings': false,
+    'en-money-renewable-plans': false,
     'fp-zh-strike': true,
     'fp-zh-send-to': true,
     'fp-zh-buy-notice': true,
@@ -668,6 +795,18 @@ export const PINS = {
     'fp-en-add-payment-method': true,
     'fp-en-payment-history': true,
     'fp-en-paypal-balance': true,
+    'fp-zh-withdraw-records': true,
+    'fp-zh-renew-records': true,
+    'fp-zh-renew-auto': true,
+    'fp-zh-sign-guide': true,
+    'fp-zh-sign-services': true,
+    'fp-en-withdraw-consent': true,
+    'fp-en-renew-library': true,
+    'fp-en-renew-lease': true,
+    'zh-fee-withdraw-guide': false,
+    'zh-fee-guide': false,
+    'zh-fee-free': false,
+    'zh-fee-rate': false,
   },
   signal: {
     'sig-login': 'login/password',

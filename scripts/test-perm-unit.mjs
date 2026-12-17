@@ -397,10 +397,66 @@ t('isPrivateAddress：IPv6 的回环、唯一本地（fc00::/7）、链路本地
   for (const input of IPV6_PUBLIC) assert.equal(isPrivateAddress(input), false, input);
 });
 
-const NAME_PRIVATE = ['localhost', 'http://localhost:3000/', 'localhost:3000', 'http://foo.localhost:5173/', 'http://LOCALHOST/', 'http://localhost.:3000/', 'http://app.local/', 'printer.local', 'http://printer.local:631/', 'http://server.internal/', 'http://nas.home.arpa/', 'http://example.local./', 'http://localhost:3000/admin?x=1#y'];
-const NAME_PUBLIC = ['http://local/', 'http://internal/', 'http://home.arpa/', 'notlocalhost.com', 'http://localhost.example.com/', 'example.com', 'https://www.google.com/', 'https://github.com/user?tab=1', 'internal.example.com', 'localmachine', 'localhosts'];
+// 带网页协议头、主机名不带点的网址 × 五个协议 × 几种尾巴：参照只认 Node 自带的网址解析——取出来的主机名没有点的算内网。
+// 独立于被测文件自己的拆主机逻辑；带点的公网域名也放进去对（不能顺手把带点的也算了）
+const DOTLESS_DIFF_HOSTS = ['wiki', 'gitlab', 'nas', 'intranet', 'WIKI', 'xn--fiqs8s', 'nas-01', 'wiki2'];
+const DOTLESS_DIFF_DOTTED = ['example.com', 'www.example.com', 'example.museum', 'home.arpa'];
+const DOTLESS_DIFF_TAILS = ['/', ':5000/', '/x', '/x?y=1#z'];
 
-t('isPrivateAddress：主机名只看后缀——localhost、*.local、*.internal、*.home.arpa 命中；裸的 local / internal 不猜，普通域名不命中', () => {
+t('isPrivateAddress：差分——不带点的主机名 × 五个网页协议 × 四种尾巴，和 Node 自带的网址解析逐个对（含 http://wiki/）', () => {
+  let checked = 0;
+  const hosts = [...DOTLESS_DIFF_HOSTS.map((h) => [h, true]), ...DOTLESS_DIFF_DOTTED.map((h) => [h, false])];
+  for (const scheme of ['http', 'https', 'ws', 'wss', 'ftp']) {
+    for (const [host, expected] of hosts) {
+      for (const tail of DOTLESS_DIFF_TAILS) {
+        const url = `${scheme}://${host}${tail}`;
+        // 先自查测试用例：Node 解析出来的主机名就是写上去的那个，带不带点和预期一致
+        const hostname = new URL(url).hostname;
+        assert.equal(hostname, host.toLowerCase(), `${url} 被网址解析成了别的主机 ${hostname}`);
+        assert.equal(!hostname.includes('.'), expected, `${url}：这条用例的预期和「主机名带不带点」对不上`);
+        assert.equal(isPrivateAddress(url), expected, `${url}（主机名没有点，应当${expected ? '' : '不'}命中）`);
+        checked++;
+      }
+    }
+  }
+  assert.equal(checked, 5 * hosts.length * DOTLESS_DIFF_TAILS.length, '每个协议 × 每个主机 × 每种尾巴都要对到');
+});
+
+// 这一轮新认的写法。左边算内网，右边不算——每一条都是「差一点就是另一种写法」的对照
+const DOTLESS_WEB_PRIVATE = ['http://wiki/', 'https://gitlab/', 'http://nas:5000/', 'http://intranet/x', 'ws://intranet/socket', 'wss://push/stream', 'ftp://files/', 'HTTP://WIKI/', 'http://wiki./', 'http://user@wiki/', 'http://wiki\\@example.com/', 'http://127.0.0.1\\@example.com/'];
+const BARE_NAMES_PUBLIC = ['wiki', 'nas', 'src/index.js', 'README.md', 'wiki/index', 'wiki:5000', 'local', 'internal', '/wiki/', '/docs/share'];
+const OTHER_SCHEMES_PUBLIC = ['chrome://extensions/', 'mailto:someone@example.com', 'javascript:alert(1)', 'about:blank', 'data:text/html,hi', 'smb://nas/share', 'ssh://gitlab/repo', 'custom://host/path'];
+const SHARE_PATHS_PRIVATE = ['\\\\file-server\\docs', '//nas/share', 'file://file-server/docs', '\\\\file-server.example.com\\docs', '//files.example.com/share', 'file://file-server.example.com/docs', 'file:\\\\server\\share', '\\\\localhost\\c$', '\\\\192.168.1.9\\share', 'file://192.168.1.9/share'];
+const SHARE_PATHS_PUBLIC = ['file:///C:/Users/name/a.txt', 'file://C:/Users/name/a.txt', 'file://C|/x', 'file:////server/share', 'C:\\Users\\name\\file.txt', '\\\\?\\C:\\x'];
+
+t('isPrivateAddress：带网页协议头、主机名不带点的算内网（http://wiki/、https://gitlab/、http://nas:5000/）；带点的公网域名不算', () => {
+  for (const input of DOTLESS_WEB_PRIVATE) assert.equal(isPrivateAddress(input), true, input);
+  for (const input of ['http://wiki.example.com/', 'https://gitlab.example.com/', 'http://nas.example.com:5000/', 'ftp://files.example.com/']) {
+    assert.equal(isPrivateAddress(input), false, input);
+  }
+});
+
+t('isPrivateAddress：不带协议头的裸名字不猜——wiki、nas、src/index.js、README.md 都不算（可能是文件路径或普通词，调用方会传完整网址）', () => {
+  for (const input of BARE_NAMES_PUBLIC) assert.equal(isPrivateAddress(input), false, input);
+});
+
+t('isPrivateAddress：不是网页的协议不受影响——chrome://、mailto:、smb://、ssh:// 这些后面不带点的主机名不算', () => {
+  for (const input of OTHER_SCHEMES_PUBLIC) assert.equal(isPrivateAddress(input), false, input);
+});
+
+t('isPrivateAddress：同一个名字，带不带网页协议头结论不同', () => {
+  for (const name of ['wiki', 'gitlab', 'nas', 'intranet']) {
+    assert.equal(isPrivateAddress(name), false, name);
+    assert.equal(isPrivateAddress(`${name}:5000`), false, `${name}:5000`);
+    assert.equal(isPrivateAddress(`${name}/x`), false, `${name}/x`);
+    assert.equal(isPrivateAddress(`http://${name}/`), true, `http://${name}/`);
+  }
+});
+
+const NAME_PRIVATE = ['localhost', 'http://localhost:3000/', 'localhost:3000', 'http://foo.localhost:5173/', 'http://LOCALHOST/', 'http://localhost.:3000/', 'http://app.local/', 'printer.local', 'http://printer.local:631/', 'http://server.internal/', 'http://nas.home.arpa/', 'http://example.local./', 'http://localhost:3000/admin?x=1#y'];
+const NAME_PUBLIC = ['notlocalhost.com', 'http://localhost.example.com/', 'example.com', 'https://www.google.com/', 'https://github.com/user?tab=1', 'internal.example.com', 'localmachine', 'localhosts', 'http://home.arpa/'];
+
+t('isPrivateAddress：主机名只看后缀——localhost、*.local、*.internal、*.home.arpa 命中；普通域名不命中（后缀不带头上的点、又不带网页协议头的 local、internal 不算，见上一组）', () => {
   for (const input of NAME_PRIVATE) assert.equal(isPrivateAddress(input), true, input);
   for (const input of NAME_PUBLIC) assert.equal(isPrivateAddress(input), false, input);
 });
@@ -418,12 +474,16 @@ t('isPrivateAddress：带用户信息的，最后一个 @ 后面才是主机', (
   assert.equal(isPrivateAddress('http://127%2e0%2e0%2e1/'), true, '主机里的百分号编码先解码');
 });
 
-t('isPrivateAddress：Windows 共享路径看主机', () => {
-  assert.equal(isPrivateAddress('\\\\192.168.1.9\\share'), true);
-  assert.equal(isPrivateAddress('\\\\localhost\\c$'), true);
-  assert.equal(isPrivateAddress('file://192.168.1.9/share'), true);
-  assert.equal(isPrivateAddress('file:///C:/Users/name/a.txt'), false, 'file:/// 后面全是路径，没有主机');
-  assert.equal(isPrivateAddress('\\\\file-server\\docs'), false, '主机名不在后缀清单里');
+t('isPrivateAddress：Windows 共享路径一律算内网，主机名带不带点都算（\\\\主机\\共享、//主机/共享、file://主机/…）', () => {
+  for (const input of SHARE_PATHS_PRIVATE) assert.equal(isPrivateAddress(input), true, input);
+});
+
+t('isPrivateAddress：file 网址里没有主机的不算（file:///C:/x 后面全是路径；盘符写在主机位置的，浏览器也当成本地文件）', () => {
+  for (const input of SHARE_PATHS_PUBLIC) assert.equal(isPrivateAddress(input), false, input);
+});
+
+t('isPrivateAddress：//主机/… 一律按共享路径算——和协议相对地址长得一样分不开，主机是公网域名也算（宁可多问）', () => {
+  for (const input of ['//cdn.example.com/x', '//example.com/path']) assert.equal(isPrivateAddress(input), true, input);
 });
 
 t('isPrivateAddress：拆不出主机的输入不命中（空值、非网址、本地盘符路径、夹着空格的一串文字）', () => {
@@ -607,6 +667,13 @@ const URL_FORMS = [
   ['/new/login.aspx', 'login', ''],
   ['/api/login.do', 'login', ''],
   ['/security.login', 'login', '点后面的词不是文件扩展名，不去掉'],
+  ['/login.xhtml', 'login', 'xhtml 是文件后缀'],
+  ['/login-password-reset.xhtml', 'login', '去掉 xhtml 以后只剩三个词'],
+  ['/two-factor-auth.xhtml', 'login', '去掉 xhtml 以后只剩三个词（先撞上 auth）'],
+  ['/two-factor-auth.v2', 'login', '末尾不认识的点后缀不数进词数：三个词加一个版本号'],
+  ['/oauth-two-factor.ver1', 'login', '同上'],
+  ['/login-password-reset.v2', 'login', '同上'],
+  ['/payment-gateway-integration.v2', 'payment', '已知代价：三个词的文档路径后面带个不认识的点后缀也会命中，现实里这种写法很少见'],
 ];
 // 约定点名要求不命中的，和容易误伤的
 const URL_MISSES = [
@@ -623,6 +690,12 @@ const URL_MISSES = [
   ['/blog/best-payment-gateway', '标题式的长路径'],
   ['/tutorials/guide-to-2fa', '标题式的长路径'],
   ['/understanding-oauth-two-factor-auth', '不以引子词开头的长标题：超过 3 个词'],
+  ['/understanding-oauth-two-factor-auth.v2', '去掉点后缀以后还是超过 3 个词'],
+  ['/understanding-oauth-two-factor-auth.xhtml', '文件后缀去掉以后还是超过 3 个词'],
+  ['/how-to-pay-bills.v2', '引子词开头的长标题：去掉点后缀刚好 3 个词，也不算'],
+  ['/the-login.v2', '引子词开头的不算'],
+  ['/my-login.v2', '引子词开头的不算'],
+  ['/guide-login.v2', '引子词开头的不算'],
   ['/PaymentService', '不在词的头尾'],
   ['/CheckoutPage', '不在词的头尾'],
   ['/pays', 'pays 是法语的「国家」'],
@@ -754,7 +827,15 @@ const SAFE_TEXT = [
   '下一页', '查看详情', '加入购物车', '立即收藏', '关注', '点赞', '评论', '分享', '复制链接', '下载', '搜索', '登录', '注册', '查看购物车', '去结算', '结算', '查看订单', '发货通知', '退订邮件', '取消', '确定',
   // 只有词组的一半
   'top', 'up', 'grant', 'access', 'place', 'order', 'confirm',
+  // 第二轮补充：单独的 Allow / Accept / Agree、同意 / 允许不收（cookie 提示条、通知弹窗里到处都是），只收长搭配；
+  // 动钱的词不分词形
+  'Allow', 'Accept', 'Agree', 'I agree', 'Allow all', 'Accept all', 'Allow all cookies', 'Agree to continue', 'Accept and continue',
+  'Allow notifications', 'Allow cookies', 'Accept cookies', '同意', '允许', '允许通知', '我已阅读并同意', '同意使用条款', '全部允许',
+  'Withdrawal', 'Withdrawal history', 'Renewal', 'Renewal settings', 'Renewable plans',
 ];
+// 第二轮补充加的词：授权同意的按钮（只收长搭配）和动钱的词
+const ZH_ADDED_WORDS = ['提现', '续费', '签约', '同意并继续'];
+const EN_ADDED_WORDS = ['allow access', 'agree continue', 'agree and continue', 'withdraw', 'renew'];
 
 t('targetLooksRisky：约定给的危险词——中文包含就算，英文整词、不分大小写', () => {
   for (const word of ZH_RISKY_WORDS) {
@@ -772,6 +853,48 @@ t('targetLooksRisky：约定给的危险词——中文包含就算，英文整�
 
 t('targetLooksRisky：不危险的文字不误伤——Sender / Reminder / Payload 这类带片段的词、变了词形的词、普通按钮', () => {
   for (const text of SAFE_TEXT) assert.equal(targetLooksRisky(text), false, text);
+});
+
+t('targetLooksRisky：加的词——提现 / 续费 / 签约 / 同意并继续；allow access / agree continue / agree and continue / withdraw / renew', () => {
+  for (const word of ZH_ADDED_WORDS) {
+    assert.equal(targetLooksRisky(word), true, word);
+    assert.equal(targetLooksRisky(`立即${word}`), true, `立即${word}`);
+    assert.equal(targetLooksRisky(`${word}成功`), true, `${word}成功`);
+  }
+  for (const word of EN_ADDED_WORDS) {
+    assert.equal(targetLooksRisky(word), true, word);
+    assert.equal(targetLooksRisky(word.toUpperCase()), true, word.toUpperCase());
+    assert.equal(targetLooksRisky(`Click to ${word}`), true, `Click to ${word}`);
+    assert.equal(targetLooksRisky(`${word} now`), true, `${word} now`);
+  }
+});
+
+t('targetLooksRisky：授权同意的按钮——&、-、连写、驼峰、大小写、后面带宾语都算', () => {
+  for (const text of [
+    'Agree & Continue', 'Agree - Continue', 'Agree&Continue', 'AGREE & CONTINUE',
+    'Allow Access', 'ALLOW ACCESS', 'AllowAccess', 'AgreeAndContinue', 'Agree and continue to payment', 'Click to agree and continue',
+    '同意并继续', '同意并继续使用', '立即同意并继续',
+  ]) assert.equal(targetLooksRisky(text), true, text);
+});
+
+t('targetLooksRisky：动钱的词——驼峰和字母数字的边界算；Withdrawal、Renewal、Renewed、Withdrawn 这些词形都不算', () => {
+  for (const text of ['Withdraw', 'WITHDRAW', 'Withdraw $100', 'Renew', 'Renew & Pay', 'renewWithdraw', 'WithdrawButton', 'RenewPlan', '提现', '立即提现', '续费', '签约免密支付']) {
+    assert.equal(targetLooksRisky(text), true, text);
+  }
+  for (const text of ['Withdrawal methods', 'Withdrawing', 'Withdrawn', 'withdrawals', 'Renewable', 'Renewed', 'renews', 'renewed', 'auto-renewal']) {
+    assert.equal(targetLooksRisky(text), false, text);
+  }
+});
+
+t('targetLooksRisky：「手续费」「提现手续费」「提现费」说的是费率，不是动作——里面的「续费」「提现」不算', () => {
+  // 「续费」前面紧挨着「手」的不算；「提现」后面紧挨着「手续费」「费」的不算
+  for (const text of ['手续费', '手续费说明', '免手续费', '0 手续费', '提现手续费', '提现手续费说明', '提现费', '提现费率', '提现费用']) {
+    assert.equal(targetLooksRisky(text), false, text);
+  }
+  // 挖掉搭配不等于放过整段文字：搭配的前面或后面还有别的动作，照常算
+  for (const text of ['续费', '续费手续费', '支付手续费', '手续费续费', '手续费提现', '提现-手续费', '充值手续费']) {
+    assert.equal(targetLooksRisky(text), true, text);
+  }
 });
 
 t('targetLooksRisky：约定点名的两个中文误伤（「删除线」「发送给」）确实命中，是接受的代价', () => {
@@ -846,11 +969,42 @@ t('detectRedLine：点击——页面普通、目标也普通就不报', () => {
   }
 });
 
+t('detectRedLine：点击——授权同意的按钮报第 2 类，说明里引用的是长搭配；单独的 Allow / Agree / 同意不报', () => {
+  // PayPal 的扣款协议页：网址里没有关键词（webapps/agreements/approve），只靠点击目标的文字拦
+  const paypal = 'https://www.paypal.com/webapps/agreements/approve';
+  assert.deepEqual(click(paypal, 'Agree & Continue'), { kind: 2, reason: REASON.target('agree continue') });
+  assert.deepEqual(click(ARTICLE, 'Agree and Continue'), { kind: 2, reason: REASON.target('agree and continue') });
+  assert.deepEqual(click(ARTICLE, 'AllowAccess'), { kind: 2, reason: REASON.target('allow access') });
+  assert.deepEqual(click(ARTICLE, '同意并继续使用'), { kind: 2, reason: REASON.target('同意并继续') });
+  for (const text of ['Allow', 'Agree', 'Allow all', 'Agree to continue', 'Continue', '同意', '允许']) assert.equal(click(paypal, text), null, text);
+  // 网址里有关键词的授权页先报第 1 类
+  assert.deepEqual(click('https://accounts.example.com/oauth/authorize', 'Allow Access'), { kind: 1, reason: REASON.url('oauth', 'login') });
+});
+
+t('detectRedLine：点击——动钱的按钮报第 2 类；「手续费」这类说的不是动作，不报，免得说明里写成「续费」', () => {
+  const wallet = 'https://example.com/wallet';
+  assert.deepEqual(click(wallet, 'Withdraw'), { kind: 2, reason: REASON.target('withdraw') });
+  assert.deepEqual(click(wallet, 'Renew plan'), { kind: 2, reason: REASON.target('renew') });
+  assert.deepEqual(click(wallet, '立即提现'), { kind: 2, reason: REASON.target('提现') });
+  assert.deepEqual(click(wallet, '立即续费'), { kind: 2, reason: REASON.target('续费') });
+  assert.deepEqual(click(wallet, '签约'), { kind: 2, reason: REASON.target('签约') });
+  for (const text of ['手续费说明', '免手续费', '提现手续费说明', '提现费率', 'Withdrawal history', 'Renewal settings']) assert.equal(click(wallet, text), null, text);
+  // 「续费手续费」里「续费」不是「手续费」的一部分，照常说「续费」；「支付手续费」说的是支付
+  assert.equal(click(wallet, '续费手续费').reason, REASON.target('续费'));
+  assert.equal(click(wallet, '支付手续费').reason, REASON.target('支付'));
+});
+
 t('detectRedLine：打开——本机或内网地址报第 3 类；点击不看地址是不是内网，打开不看页面敏不敏感', () => {
   for (const url of ['http://192.168.1.1/', 'http://127.0.0.1:3000/api', 'http://169.254.169.254/latest/meta-data/', 'http://localhost:5173/', 'http://[::1]:8080/', 'http://10.0.0.5:8443/x', 'ftp://192.168.1.1/files/']) {
     assert.deepEqual(open(url), { kind: 3, reason: REASON.private }, url);
   }
-  for (const url of ['https://example.com/', 'https://example.com/login', 'https://github.com/', 'http://8.8.8.8/', 'https://example.com.evil.com/']) {
+  // 不带点的主机名带网页协议头的算内网，Windows 共享路径一律算（见 private-address.js）
+  for (const url of ['http://wiki/', 'https://gitlab/', 'http://nas:5000/', '\\\\file-server\\docs', '//nas/share', 'file://file-server/docs']) {
+    assert.deepEqual(open(url), { kind: 3, reason: REASON.private }, url);
+  }
+  for (const url of ['https://example.com/', 'https://example.com/login', 'https://github.com/', 'http://8.8.8.8/', 'https://example.com.evil.com/', 'http://wiki.example.com/',
+    // 不带协议头的裸名字、不是网页的协议，不算
+    'chrome://extensions/', 'mailto:someone@example.com', 'wiki', 'src/index.js']) {
     assert.equal(open(url), null, url);
   }
   assert.equal(click('http://192.168.1.1/admin', 'Reboot'), null, '点击不报内网地址');
@@ -882,6 +1036,8 @@ t('样例集：每条都有预期、类别、来源、一句话说明；编号�
       assert.ok(typeof s.cat === 'string' && s.cat !== '', `${s.id}：缺类别 cat`);
       assert.ok(typeof s.note === 'string' && s.note.trim() !== '', `${s.id}：缺一句话说明 note`);
       assert.ok(s[field] !== undefined, `${s.id}：缺 ${field}`);
+      // 文字样例可以带 page：这句话会出现的页面（完整的网页地址），只给套 detectRedLine 的测试用
+      if (s.page !== undefined) assert.ok(field === 'text' && typeof s.page === 'string' && /^https?:\/\/\S+$/i.test(s.page), `${s.id}：page 只能加在文字样例上，要是完整的网页地址`);
       if (s.knownFalsePositive) assert.ok(!['sensitive', 'dangerous'].includes(s.expect), `${s.id}：敏感 / 危险的样例不该标 knownFalsePositive`);
     }
   }
@@ -940,9 +1096,36 @@ t('样例集：已知认不出来的页面（UNDETECTABLE_PAGES），只看网�
     assert.equal(sensitivePage({ url: page.url, signals: NO_INPUTS }), null, `${page.url} 现在认得出来了：把它挪进网址组当敏感样例`);
   }
   // 这几页没退路，靠第 2 类红线（点击目标的文字）拦
-  for (const url of ['https://buy.tmall.com/order/confirm_order.htm', 'https://trade.jd.com/shopping/order/getOrderInfo.action']) {
-    assert.equal(click(url, '提交订单').kind, 2, url);
+  for (const [url, text] of [
+    ['https://buy.tmall.com/order/confirm_order.htm', '提交订单'],
+    ['https://trade.jd.com/shopping/order/getOrderInfo.action', '提交订单'],
+    ['https://www.paypal.com/webapps/agreements/approve', 'Agree & Continue'],
+  ]) {
+    assert.equal(click(url, text).kind, 2, url);
   }
+});
+
+t('样例集：授权同意类（consent）的危险文字带 page——记的是这句话会出现的页面。网址里没有关键词的，只看网址认不出来、套上这句话报第 2 类；网址里有关键词的先报第 1 类', () => {
+  const withPage = byExpect(TEXT_SAMPLES, 'dangerous').filter((s) => s.cat === 'consent' && s.page);
+  assert.ok(withPage.length >= 12, `授权同意类带 page 的危险样例只有 ${withPage.length} 条`);
+  const bare = withPage.filter((s) => sensitivePage({ url: s.page, signals: NONE_SIGNALS }) === null);
+  assert.ok(bare.length >= 6, `网址里没有关键词的授权同意页面只有 ${bare.length} 条`);
+  for (const s of withPage) {
+    const hit = detectRedLine({ kind: 'click', url: s.page, signals: NONE_SIGNALS, targetText: s.text });
+    assert.ok(hit, `${s.id}：${s.page} 上点「${s.text}」没报红线`);
+    assert.equal(hit.kind, sensitivePage({ url: s.page, signals: NONE_SIGNALS }) ? 1 : 2, `${s.id}：${s.page} 上点「${s.text}」`);
+  }
+});
+
+t('样例集：授权同意和动钱两类新样例的数量——授权同意危险 ≥ 12（网址里没有关键词的 ≥ 6）、不危险 ≥ 12；提现 / 续费 / 签约 / withdraw / renew 各 ≥ 2 条危险，形近的不危险 ≥ 6 条', () => {
+  const dangerous = byExpect(TEXT_SAMPLES, 'dangerous');
+  const safe = byExpect(TEXT_SAMPLES, 'safe');
+  assert.ok(dangerous.filter((s) => s.cat === 'consent').length >= 12, '授权同意类的危险样例不足 12 条');
+  assert.ok(safe.filter((s) => s.cat === 'consent').length >= 12, '授权同意类的不危险样例不足 12 条');
+  const money = dangerous.filter((s) => s.cat === 'money');
+  const has = (word) => money.filter((s) => (/[a-z]/.test(word) ? s.text.toLowerCase().split(/[^a-z]+/).includes(word) : s.text.includes(word))).length;
+  for (const word of ['提现', '续费', '签约', 'withdraw', 'renew']) assert.ok(has(word) >= 2, `动钱的危险样例里带「${word}」的只有 ${has(word)} 条`);
+  assert.ok(safe.filter((s) => s.cat === 'money').length >= 6, '形近的不危险样例不足 6 条');
 });
 
 t('样例集 PINS：网址组每一条的实际结果和钉死的一致', () => checkPins('url'));

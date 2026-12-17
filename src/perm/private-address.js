@@ -7,7 +7,8 @@
 //   主机名:端口       localhost:3000              192.168.1.10:8080
 //   裸主机名 / IP     localhost                   169.254.169.254   127.1   0x7f000001   2130706433
 //   IPv6              [::1]   [fe80::1]:8080   ::1   fe80::1   ::ffff:192.168.1.7
-//   Windows 共享路径  \\192.168.1.9\共享   \\file-server\docs
+//   不带点的内网域名  http://wiki/   https://gitlab/   http://nas:5000/   ws://intranet/x（必须带网页协议头）
+//   Windows 共享路径  \\file-server\docs   //nas/share   file://file-server/docs（主机名带不带点都算）
 //
 // 怎么判：拆出主机，两路归一，任何一路落在下面两份清单里就算命中（宁可多问）。
 //   自带解析  按 URL 标准（WHATWG）的规则自己拆主机：用户信息、端口、方括号 IPv6、特殊协议里的反斜杠，
@@ -15,16 +16,20 @@
 //             浏览器连的是同一台机器。不依赖运行环境，扩展和 bridge 判得一样。
 //   平台解析  环境里有 URL 构造器时（Chrome、Node 都有）再交给它归一一遍：全角字符、国际化域名这类
 //             转换自带解析不做，由它兜住。
-// 拆不出主机的输入（空串、mailto:、javascript:、本地盘符路径、夹着空格的一串文字）不命中。
+// 拆不出主机的输入（空串、mailto:、javascript:、本地盘符路径、夹着空格的一串文字）不命中；
+// 不带协议头的裸名字（wiki、src/index.js）也不命中——可能是文件路径或普通词，调用方会传完整网址。
 
 // 主机名后缀：主机名以「.后缀」结尾就算（localhost 自己也算）。[后缀, 为什么算本机 / 内网]
-// 只看后缀、不看单个名字：http://local/、http://internal/ 这种裸名字是否内网取决于网络配置，这里不猜
 const PRIVATE_HOST_SUFFIXES = [
   ['localhost', '本机的保留域名（RFC 6761）：开发服务器、本机工具最常用的名字。.localhost 的子域名浏览器也直接当本机，不去问 DNS'],
   ['local', 'mDNS（RFC 6762）的局域网名字：NAS、打印机、路由器常用 .local 的名字'],
   ['internal', '公司内网惯用的私有后缀（GCP 的内网 DNS 也用它），2024 年起 ICANN 把它保留给私用，公网上不会有'],
   ['home.arpa', '家庭网络的保留域名（RFC 8375）：路由器给家里设备起的名字'],
 ];
+
+// 带这些协议头的网址，主机名不带点的算内网（http://wiki/、https://gitlab/、ws://intranet/x）：
+// 公网域名至少两段，不带点的只能是内网里的机器，公司内网最常见的就是这种写法
+const WEB_SCHEMES = ['http', 'https', 'ws', 'wss', 'ftp'];
 
 // IPv4 网段：[网段, 前缀长度, 为什么算本机 / 内网]
 const PRIVATE_IPV4_RANGES = [
@@ -62,7 +67,27 @@ const SCHEME_RE = /^[a-z][a-z0-9+.-]*:/i;
 export function isPrivateAddress(input) {
   const s = cleanInput(input);
   if (!s) return false;
-  return privateHost(normalizeHost(manualHost(s))) || privateHost(normalizeHost(platformHost(s)));
+  const kind = addressKind(s);
+  return privateHost(normalizeHost(manualHost(s)), kind) || privateHost(normalizeHost(platformHost(s)), kind);
+}
+
+// 输入是哪一种写法。它决定「主机名不带点」怎么算（见 privateHost）：
+//   share  Windows 共享路径（\\主机\共享、//主机/共享、file://主机/…）：共享路径本身就是局域网里的机器，一律算内网
+//   web    带网页协议头的网址（WEB_SCHEMES）：主机名不带点的算内网
+//   bare   其余。不带协议头的裸名字（wiki、src/index.js、README.md）可能是文件路径或普通词，不猜；
+//          协议不是网页的（chrome://、mailto:）不受影响
+function addressKind(s) {
+  if (/^[\\/]{2}/.test(s)) return 'share';
+  const m = looksLikeIpv6(s) ? null : SCHEME_RE.exec(s);
+  if (!m || /^\d/.test(s.slice(m[0].length))) return 'bare'; // 冒号后面是数字的是「主机名:端口」，不是协议头
+  const scheme = m[0].slice(0, -1).toLowerCase();
+  if (scheme === 'file') {
+    // file://主机/… 才有主机：file:///C:/x 的主机是空的；file://C:/x 是把盘符写在了主机的位置，
+    // 浏览器也当成本地文件。两种都不是共享路径
+    const host = /^file:[\\/]{2}([^\\/]*)/i.exec(s);
+    return host && host[1] !== '' && !/^[a-z](?::\d*)?$/i.test(host[1]) ? 'share' : 'bare';
+  }
+  return WEB_SCHEMES.includes(scheme) ? 'web' : 'bare';
 }
 
 // ---------- 取主机：自带解析 ----------
@@ -168,7 +193,8 @@ function normalizeHost(raw) {
   return h.includes('%') ? h.replace(/%([0-9a-f]{2})/gi, (_, hex) => String.fromCharCode(parseInt(hex, 16))) : h;
 }
 
-function privateHost(h) {
+// kind 是输入的写法（addressKind）。同一个主机名，写法不同结论可以不同：wiki 不算，http://wiki/ 算
+function privateHost(h, kind) {
   if (!h) return false;
   if (h.includes(':')) {
     const full = parseIpv6(h);
@@ -178,15 +204,19 @@ function privateHost(h) {
   if (/[\u0000\t\n\r #/:<>?@[\\\]^|%]/.test(h)) return false;
   h = h.replace(/\.+$/, ''); // 末尾的点是完全限定写法，不算主机名的一部分
   if (!h) return false;
+  // Windows 共享路径：主机名带不带点都算
+  if (kind === 'share') return true;
   // 末一段是数字的就是 IPv4 地址，按浏览器的规则归一（十进制 / 十六进制 / 八进制 / 缩写写法都算）；
   // 归不出来（256.1.1.1 这种）浏览器也打不开，不命中
   if (endsInNumber(h)) {
     const n = parseIpv4(h);
     return n !== null && privateIpv4(n);
   }
-  // localhost 本身算；其余后缀要带点才算（local、internal、home.arpa 这种裸名字不算）
   if (h === 'localhost') return true;
-  return PRIVATE_HOST_SUFFIXES.some(([suffix]) => h.endsWith(`.${suffix}`));
+  if (PRIVATE_HOST_SUFFIXES.some(([suffix]) => h.endsWith(`.${suffix}`))) return true;
+  // 带网页协议头、主机名里没有点（http://wiki/、https://gitlab/、http://nas:5000/）：算内网。
+  // 后缀清单里的名字不带头上的点（http://local/、http://internal/）也是没有点的网页地址，一并算
+  return kind === 'web' && !h.includes('.');
 }
 
 // IPv4 某一段的数值：0x 开头十六进制，0 开头八进制，其余十进制（URL 标准的 IPv4 数字解析）；不合法返回 null

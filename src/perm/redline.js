@@ -6,7 +6,8 @@
 //   3. 要打开的地址是本机 / 内网：可能是路由器管理页、云厂商的元数据接口
 //
 // 三种情况这里认不出来（已知，这一轮不处理）：
-//   · 域名解析到内网的地址（只看地址字面，不查 DNS）
+//   · 带点的域名解析到内网的地址（只看地址字面，不查 DNS；不带点的域名带网页协议头的已经一律算内网，
+//     见 private-address.js）
 //   · 公网地址跳转到内网（只看请求前的地址，不看跳转之后的）
 //   · 脚本里拼出来的地址（调用工具的时候地址还没拼出来）
 //
@@ -81,13 +82,25 @@ const SENTENCE_LEADS = [
 ];
 
 // 路径段末尾的文件扩展名：去掉再比（login.php、login.aspx、index.jhtml 是 login、login、index）
-const EXTENSIONS = /^(?:html?|p?html|php\d?|aspx?|jspx?|jhtml|jspa|do|action|dll|go|cgi|srf|ashx|axd|cfm?)$/i;
+const EXTENSIONS = /^(?:x?html?|p?html|php\d?|aspx?|jspx?|jhtml|jspa|do|action|dll|go|cgi|srf|ashx|axd|cfm?)$/i;
 
 // ---------- 2. 危险的点击目标：词表 ----------
 
-const TARGET_ZH_WORDS = ['支付', '付款', '转账', '充值', '下单', '提交订单', '确认订单', '购买', '删除', '注销', '发送', '发布', '授权', '同意授权'];
+// 中文包含就算。提现 / 续费 / 签约是动钱的词；「同意并继续」是授权同意的按钮——
+// 「同意」「允许」单独不收，cookie 提示条、通知弹窗里到处都是，只收长搭配
+const TARGET_ZH_WORDS = ['支付', '付款', '转账', '充值', '下单', '提交订单', '确认订单', '购买', '提现', '续费', '签约', '删除', '注销', '发送', '发布', '授权', '同意授权', '同意并继续'];
 
-// 空格表示词组。整词比，不分词形：Purchases、Sent、Published、Deleting 都不算
+// 中文词落在这些搭配里不算——说的是收多少费，不是动作本身（见 riskyWord）：
+//   手续费            中间两个字正好是「续费」。付款页面上「手续费说明」「免手续费」这类文字到处都是，
+//                     算的话红线卡还会把原因写成「续费」
+//   提现手续费、提现费  有「提现」，但点进去看的是费率
+// 新加的词里被更常用的词包在内的只有上面两种（都是说费率的）；签约、同意并继续没有。
+// 英文是整词比，Renewal、Withdrawal 这类词形都不算
+const ZH_NOT_ACTION = /提现(?:手续)?费|手续费/g;
+
+// 空格表示词组。整词比，不分词形：Purchases、Sent、Published、Deleting、Withdrawal、Renewal 都不算。
+// withdraw / renew 是动钱的词（提现、续费）。最后三条是授权同意的按钮（PayPal 的扣款协议页写的是 Agree & Continue，
+// 网址里没有关键词）：Allow、Accept、Agree 单独不收，理由同上；「and」不是虚词，Agree and continue 单独成一条
 const TARGET_EN_WORDS = [
   'pay',
   'payment',
@@ -98,6 +111,8 @@ const TARGET_EN_WORDS = [
   'submit order',
   'confirm order',
   'order now',
+  'withdraw',
+  'renew',
   'delete',
   'remove',
   'transfer',
@@ -107,6 +122,9 @@ const TARGET_EN_WORDS = [
   'publish',
   'authorize',
   'grant access',
+  'allow access',
+  'agree continue',
+  'agree and continue',
 ];
 
 // 词组的两个词中间可以隔一个虚词：Place your order、Confirm the order
@@ -190,11 +208,18 @@ function segmentHit(seg) {
   if (!seg) return null;
   const zh = URL_ZH_WORDS.find(([word]) => seg.includes(word));
   if (zh) return { type: zh[1], by: 'url', word: zh[0] };
-  // 末尾是文件扩展名的去掉
-  const body = seg.replace(/\.[a-z0-9]+$/i, (ext) => (EXTENSIONS.test(ext.slice(1)) ? '' : ext));
+  // 末尾的「.后缀」：是文件扩展名就整个去掉；不认识的留着（/security.login 的 login 就是关键词），
+  // 只是下面数词的时候不数它（/two-factor-auth.v2 是三个词加一个版本号）
+  let dotted = 0;
+  const body = seg.replace(/\.[a-z0-9]+$/i, (ext) => {
+    if (EXTENSIONS.test(ext.slice(1))) return '';
+    dotted = 1;
+    return ext;
+  });
   const tokens = tokenize(body);
   // 句子一样的路径段（文章标题）不算
-  if (tokens.length > MAX_SEGMENT_TOKENS || (tokens.length > 1 && SENTENCE_LEADS.includes(tokens[0]))) return null;
+  const count = tokens.length - dotted;
+  if (count > MAX_SEGMENT_TOKENS || (count > 1 && SENTENCE_LEADS.includes(tokens[0]))) return null;
   // 词尾的数字不算：oauth2、login2 就是 oauth、login
   const words = tokens.map((t) => t.replace(/\d+$/, ''));
   for (const [word, type] of URL_EN_WORDS) {
@@ -249,7 +274,9 @@ function riskyWord(text) {
   const consider = (word, at) => {
     if (at >= 0 && (!best || at < best.at || (at === best.at && word.length > best.word.length))) best = { word, at };
   };
-  for (const word of TARGET_ZH_WORDS) consider(word, head.indexOf(word));
+  // 先把「手续费」这类不是动作的搭配挖掉（换成等长的占位符，后面的词位置不变），再找中文词
+  const zhHead = head.replace(ZH_NOT_ACTION, (phrase) => '□'.repeat(phrase.length));
+  for (const word of TARGET_ZH_WORDS) consider(word, zhHead.indexOf(word));
   const tokens = tokenizeText(head);
   const starts = tokenStarts(head, tokens);
   for (const word of TARGET_EN_WORDS) {

@@ -1,0 +1,896 @@
+// e2e：权限闸门接进 LLM 任务引擎——三类红线在任何权限档位下都停下来弹红线卡，卡上只有「允许一次」「拒绝」。
+// 全程本地 mock LLM，不产生真实调用；网页是本脚本现起的本地服务，页面在 scripts/fixtures/pages/。
+//
+// 网页用两个测试域名（--host-resolver-rules 指到本机）：vela.test、pay.test 是「公网网站」，
+// 127.0.0.1 是「本机地址」——同一个服务，靠主机名区分第三类红线判不判。
+// 测试域名只在浏览器里解析得到：系统代理不认识它们，所以再加 --no-proxy-server 直连
+// （带点的域名不走代理例外表，经系统代理会落到错误页上）。
+//
+// 覆盖：
+//   0. 页面事实：看得见的密码框算、看不见的不算、跨域框架里的卡号框带得出来、只靠关联标签认出来的输入框
+//   1. 三类红线 × 三种档位（每步审批 / 自动接受编辑 / 自动放行）9 个组合：红线卡只有两个按钮，拒绝后不执行
+//   2. 「允许一次」真的执行，而且只管这一次（三类各走一遍）
+//   3. 勾了「本对话不再询问」：红线照样弹红线卡；非红线点击不再弹卡，步骤行写「本对话已允许」
+//   4. 非红线点击在自动放行下不弹卡，步骤行写「自动放行已开启」
+//   5. 带隐藏登录层的普通页：不判成敏感
+//   6. 第三类的其他入口：open_tab、点同页链接（默认就地读取）、公网地址跳到本机
+//   7. 网址路径里的关键词
+//  7b. 敏感输入框只靠关联标签认出来的页面
+//   8. 跨域框架里的卡号框
+//  8b. 批量点击采集：配方会点到的目标也要过闸门
+//   9. 网站规则（存储里预置；界面第四轮才做）：禁止 → 跳过；总是允许 → 自动执行、绕不过红线
+//  10. 自动接受编辑：写文件 / 改文件直接执行（真实界面 + OPFS 模拟的本机文件夹）
+//  11. 页内聊天卡（与侧边栏同一个文档）
+//  12. 真实侧边栏（自动开不了就跳过并打印）
+//  13. 点击前多出的那次页面往返，各测 20 次（小页面 / 带跨域框架 / 大页面；中位数 / 最大值打印出来，写进报告）
+// 用法：node scripts/verify-perm-redline.mjs        （环境变量 VELA_PERM_SECTIONS=1,3 只跑指定小节，调试用）
+import { createServer } from 'node:http';
+import { readFile } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { connect, createChecker, launch, seedStorage, sleep, waitFor } from './lib/cdp.mjs';
+import { startMockLlm } from './lib/mock-llm.mjs';
+
+const { check, summary } = createChecker();
+const PAGES = join(dirname(fileURLToPath(import.meta.url)), 'fixtures', 'pages');
+const ONLY = String(process.env.VELA_PERM_SECTIONS || '').split(',').filter(Boolean);
+
+// ---------- 本地网页 ----------
+const ROUTES = {
+  '/member/start': 'login.html',
+  '/goods/detail': 'pay.html',
+  '/notes/intro': 'hidden-login.html',
+  '/about': 'plain.html',
+  '/heavy': 'heavy.html',
+  '/checkout': 'checkout.html',
+  '/profile/binding': 'labelled.html',
+  '/frame/host': 'frame-host.html',
+  '/frame/child': 'frame-child.html',
+  '/admin': 'admin.html',
+  '/_fixtures/hit-recorder.js': 'hit-recorder.js',
+};
+const hits = {}; // 每个路径被请求了几次（「内网后台没被读」靠它断言）
+const cache = new Map();
+const web = createServer(async (req, res) => {
+  const path = new URL(req.url, 'http://x').pathname;
+  hits[path] = (hits[path] || 0) + 1;
+  if (path === '/redirect') { // 公网地址跳到本机地址
+    res.writeHead(302, { location: `http://127.0.0.1:${web.address().port}/admin` });
+    res.end();
+    return;
+  }
+  const file = ROUTES[path];
+  if (!file) { res.writeHead(404); res.end('not found'); return; }
+  try {
+    if (!cache.has(file)) cache.set(file, await readFile(join(PAGES, file), 'utf8'));
+    // 不许缓存：请求次数是断言依据（内网后台没被读、跨域子框架真的到了），走缓存就数不到
+    res.writeHead(200, { 'content-type': file.endsWith('.js') ? 'text/javascript; charset=utf-8' : 'text/html; charset=utf-8', 'cache-control': 'no-store' });
+    res.end(cache.get(file).replaceAll('{{PORT}}', String(web.address().port)));
+  } catch (e) { res.writeHead(500); res.end(String(e)); }
+});
+await new Promise((r) => web.listen(0, '127.0.0.1', r));
+const PORT = web.address().port;
+const PUB = `http://vela.test:${PORT}`; // 「公网网站」
+const LOOP = `http://127.0.0.1:${PORT}`; // 「本机地址」
+
+// ---------- 卡片文案（判定层给的原文；这里写死，判定文案改了测试就红） ----------
+const TAIL = '付款、删除、登录这类操作每次都会问你，建议你自己操作。';
+const R1_PWD = '这个页面有密码输入框，像是登录或注册页面，建议你自己操作。';
+const R1_URL = '这个页面的地址里有「checkout」，像是付款页面，建议你自己操作。';
+const R1_CARD = '这个页面有银行卡号输入框，像是付款页面，建议你自己操作。';
+const R2 = '点击目标写着「支付」，像是付款、下单、删除、发送或授权一类的操作，建议你确认后再执行。';
+const R3 = '这个地址是本机或内网地址，可能连到你电脑或内网里的服务，建议你确认后再打开。';
+const DENY = '用户拒绝了这个操作';
+const BLOCK_NOTE = '已按网站规则跳过';
+const BLOCK_MSG = '用户禁止在这个网站使用 Vela';
+const WITHHELD = '跳转到了本机或内网地址，已停止读取';
+
+const COMBOS = [
+  { cls: '第 1 类（敏感页面上点击）', path: '/member/start', msg: '#点击|进入账户', click: true,
+    title: '点击「进入账户」', site: '网站 vela.test · 登录页面', reason: R1_PWD, target: ['目标：<button>「进入账户」'] },
+  { cls: '第 2 类（点击目标写着危险操作）', path: '/goods/detail', msg: '#点击|立即支付', click: true,
+    title: '点击「立即支付」', site: '网站 vela.test', reason: R2, target: ['目标：<button>「立即支付」'] },
+  { cls: '第 3 类（联网读取本机地址）', path: '/about', msg: `#读|${LOOP}/admin`,
+    title: `联网读取 ${LOOP}/admin`, site: `网站 127.0.0.1:${PORT}`, reason: R3, target: [`目标：${LOOP}/admin`] },
+];
+const MODES = [['default', '每步审批'], ['acceptEdits', '自动接受编辑'], ['bypassPermissions', '自动放行']];
+
+// ---------- mock LLM：按用户消息里的标签出工具调用 ----------
+const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+const mock = await startMockLlm({
+  respond: (req) => {
+    const lastUser = req.messages.map((m) => m.role).lastIndexOf('user');
+    const mine = req.messages.slice(lastUser + 1).filter((m) => m.role === 'tool').flatMap((m) => m.toolResults);
+    const turn = mine.length;
+    const last = turn ? String(mine.at(-1).content) : '';
+    const user = req.messages[lastUser]?.text || '';
+    const call = (id, name, args) => ({ toolCalls: [{ id: `${id}-${turn}`, name, arguments: args }] });
+    const click = /^#点击\|(.+)$/.exec(user);
+    if (click) { // 先快照，再按文字找到序号点它
+      if (turn === 0) return call('snap', 'snapshot_interactive', {});
+      if (turn === 1) {
+        const m = new RegExp(`#(\\d+) <(\\w+)[^>]*> ${esc(click[1])} \\|`).exec(last);
+        if (!m) return { text: `快照里没找到「${click[1]}」：${last.slice(0, 300)}` };
+        return call('click', 'click_element', { ref: `#${m[1]}` });
+      }
+      return { text: `点击结果：${last}` };
+    }
+    const byRef = /^#点编号\|(\d+)$/.exec(user); // 不快照，直接点指定序号
+    if (byRef) return turn === 0 ? call('click', 'click_element', { ref: `#${byRef[1]}` }) : { text: `点击结果：${last}` };
+    const read = /^#读\|(\S+)$/.exec(user);
+    if (read) return turn === 0 ? call('read', 'fetch_url', { url: read[1] }) : { text: `读取结果：${last}` };
+    const open = /^#开\|(\S+)$/.exec(user);
+    if (open) return turn === 0 ? call('open', 'open_tab', { url: open[1] }) : { text: `打开结果：${last}` };
+    if (user === '#快照') return turn === 0 ? call('snap', 'snapshot_interactive', {}) : { text: `快照结果：${last.slice(0, 200)}` };
+    if (user === '#配方') {
+      return turn === 0 ? call('recipe', 'extract_click_collect', { recipe: { items: 'body', click: '#pay', fields: [{ name: 't', selector: '#pay' }], itemLimit: 1 } })
+        : { text: `采集结果：${last.slice(0, 200)}` };
+    }
+    if (user === '#读文件') return turn === 0 ? call('rf', 'read_file', { path: 'demo-proj/README.md' }) : { text: `读文件结果：${last}` };
+    if (user === '#改文件') {
+      if (turn === 0) return call('edit', 'edit_file', { path: 'demo-proj/src/OrderService.java', old_string: '  // TODO: 退款逻辑', new_string: '  void refund() { /* EDITED */ }' });
+      if (turn === 1) return call('write', 'write_file', { path: 'demo-proj/docs/new.md', content: 'WRITE-MARKER 新文件内容' });
+      return { text: `改结果：${mine.map((r) => r.content).join(' | ')}` };
+    }
+    return { text: 'mock 默认回答' };
+  },
+});
+
+// ---------- 浏览器 ----------
+const browser = await launch({ port: 9389, url: `${PUB}/member/start`, args: ['--no-proxy-server', '--host-resolver-rules=MAP vela.test 127.0.0.1, MAP pay.test 127.0.0.1'] });
+const exceptions = [];
+const watch = (s, tag) => s.on((m) => {
+  if (m.method === 'Runtime.exceptionThrown') exceptions.push(`${tag}: ${m.params.exceptionDetails?.exception?.description || m.params.exceptionDetails?.text}`);
+});
+const note = (msg) => console.log(`SKIP ${msg}`);
+// 找 target：/json 列表里没有（跨进程框架不一定列）就问 Target.getTargets
+let browserSess = null;
+const findTarget = async (pred) => {
+  const a = (await browser.targets()).find(pred);
+  if (a) return a;
+  if (!browserSess) browserSess = await connect((await (await fetch(`${browser.base}/json/version`)).json()).webSocketDebuggerUrl);
+  const t = ((await browserSess.send('Target.getTargets'))?.targetInfos || []).find(pred);
+  return t ? { id: t.targetId, type: t.type, url: t.url, webSocketDebuggerUrl: `ws://127.0.0.1:${browser.port}/devtools/page/${t.targetId}` } : null;
+};
+
+// 审批卡的快照（在页面里求值）：红线卡 / 普通卡的结构全从这里看
+const SNAP = `function (c) {
+  const txt = (sel) => { const e = c.querySelector(sel); return e ? e.textContent : null; };
+  const shown = (sel) => { const e = c.querySelector(sel); return !!e && !e.hidden && e.getClientRects().length > 0; };
+  return {
+    redline: c.classList.contains('om-perm-redline'),
+    role: c.getAttribute('role'),
+    warn: txt('.om-perm-warn'),
+    title: txt('.om-perm-title'),
+    site: txt('.om-perm-site'),
+    siteShown: shown('.om-perm-site'),
+    targetShown: shown('.om-perm-target'),
+    targetLines: [...c.querySelectorAll('.om-perm-target-line')].map((l) => l.textContent),
+    detail: txt('.om-perm-detail'),
+    reason: txt('.om-perm-reason'),
+    always: (txt('.om-perm-always') || '').trim(),
+    buttons: [...c.querySelectorAll('.om-perm-actions button')].map((b) => b.textContent),
+    allButtons: [...c.querySelectorAll('button')].map((b) => b.textContent),
+    checkboxes: c.querySelectorAll('input[type=checkbox]').length,
+    inputs: c.querySelectorAll('input,select,textarea').length,
+    children: [...c.children].map((e) => e.className),
+  };
+}`;
+// 观察器：本轮出现过的每一张审批卡各记一条，卡片还在页面上时每次变动都重拍——
+// 「目标」一栏是异步填的，要的是它被点掉之前的最后样子；本轮没弹过卡也能证明（一条记录都没有）
+const ARM = `(() => {
+  if (!window.__permObs) {
+    const tracked = new Map();
+    const scan = () => {
+      for (const c of document.querySelectorAll('.om-perm.om-llm-perm')) {
+        if (!tracked.has(c)) { const rec = { snap: null }; tracked.set(c, rec); window.__permCards.push(rec); }
+        tracked.get(c).snap = (${SNAP})(c);
+      }
+    };
+    window.__permCards = [];
+    window.__permObs = new MutationObserver(scan);
+    window.__permObs.observe(document.getElementById('om-messages'), { childList: true, subtree: true });
+  }
+  window.__permCards = [];
+  return 1;
+})()`;
+const STEPS = `JSON.stringify([...([...document.querySelectorAll('.om-msg-answer')].at(-1)?.querySelectorAll('.om-agent-step') || [])]
+  .filter((r) => !r.classList.contains('om-agent-step-burst') && !r.classList.contains('om-agent-step-group'))
+  .map((r) => {
+    const head = r.tagName === 'DETAILS' ? r.querySelector(':scope > summary') : r;
+    return {
+      title: head?.querySelector('.om-agent-step-title')?.textContent || '',
+      note: head?.querySelector('.om-agent-step-note')?.textContent || '',
+      status: (r.className.match(/is-(\\w+)/) || [])[1] || '',
+      buttons: head ? head.querySelectorAll('button').length : -1,
+    };
+  }))`;
+
+// 一个界面（独立聊天页 / 页内聊天卡 / 侧边栏）的操作 helper
+function ui(s) {
+  const E = (expr) => s.evaluate(expr);
+  const U = {
+    E,
+    answerCount: () => E(`document.querySelectorAll('.om-msg-answer').length`),
+    lastAnswer: () => E(`(() => { const a = [...document.querySelectorAll('.om-msg-answer')].at(-1); return a ? a.querySelector('.om-body').innerText : ''; })()`),
+    idle: () => E(`!document.getElementById('om-send').classList.contains('om-streaming')`),
+    cards: async () => E(`window.__permCards.map((r) => r.snap)`),
+    cardNow: () => E(`(() => { const c = [...document.querySelectorAll('.om-perm.om-llm-perm')].at(-1); return c ? (${SNAP})(c) : null; })()`),
+    steps: async () => JSON.parse(await E(STEPS)),
+    setSelect: async (id, value) => {
+      if ((await E(`document.getElementById('${id}').value`)) !== value) {
+        await E(`(() => { const s = document.getElementById('${id}'); s.value = ${JSON.stringify(value)}; s.dispatchEvent(new Event('change', { bubbles: true })); return true; })()`);
+        await sleep(500);
+      }
+      return E(`document.getElementById('${id}').value`);
+    },
+    // 新对话 + 指定权限档位（档位一轮读一次，发消息前设好即可）
+    newConv: async (mode) => {
+      if (!(await U.idle())) throw new Error('上一轮还没结束，不能新建对话');
+      await E(`document.getElementById('om-new').click()`);
+      await waitFor(() => E(`document.querySelectorAll('#om-messages .om-msg').length === 0`), { timeout: 8000 });
+      const engine = await U.setSelect('om-engine', 'llm-tools');
+      if (engine !== 'llm-tools') throw new Error(`引擎切不到 LLM 任务（现在是 ${engine}）`);
+      const perm = mode ? await U.setSelect('om-perm', mode) : null;
+      if (mode && perm !== mode) throw new Error(`权限档位切不到 ${mode}（现在是 ${perm}）`);
+      return { engine, perm };
+    },
+    // 发一条消息。返回本轮回答的序号；本轮出现过的审批卡用 cards() 取
+    start: async (text) => {
+      if (!(await U.idle())) throw new Error('上一轮还没结束，不能发消息');
+      await sleep(300); // 等上一轮收尾的发送键复位
+      await E(ARM);
+      const n = (await U.answerCount()) + 1;
+      await E(`(() => { const i = document.getElementById('om-input'); i.value = ${JSON.stringify(text)}; document.getElementById('om-send').click(); return true; })()`);
+      return n;
+    },
+    // 等第 n 条回答落定（不再流式），等完再留一点时间给收尾持久化和步骤区重绘
+    done: async (n, timeout = 30000) => {
+      const ok = await waitFor(async () => (await U.answerCount()) >= n && (await U.idle()), { timeout, interval: 200 });
+      await sleep(650);
+      return { ok: !!ok, text: await U.lastAnswer() };
+    },
+    // 等一张满足条件的卡出现（predicate 收快照）。等不到就抛，由小节兜底停掉本轮
+    waitCard: async (pred = () => true, timeout = 15000) => {
+      const c = await waitFor(async () => { const x = await U.cardNow(); return x && pred(x) ? x : null; }, { timeout, interval: 150 });
+      if (!c) throw new Error('等不到审批卡；本轮记到的最后一张：' + JSON.stringify((await U.cards()).at(-1) || null));
+      return c;
+    },
+    press: async (label) => {
+      const r = await E(`(() => { const c = [...document.querySelectorAll('.om-perm.om-llm-perm')].at(-1); if (!c) return '卡不在了'; const b = [...c.querySelectorAll('button')].find((x) => x.textContent === ${JSON.stringify(label)}); if (!b) return '卡上没有这个按钮：' + [...c.querySelectorAll('button')].map((x) => x.textContent).join('/'); b.click(); return 'ok'; })()`);
+      if (r !== 'ok') throw new Error(`点「${label}」失败：${r}`);
+    },
+    tickAndAllow: async () => {
+      await E(`(() => { const c = [...document.querySelectorAll('.om-perm.om-llm-perm')].at(-1); c.querySelector('input[type=checkbox]').checked = true; c.querySelector('.om-perm-allow').click(); return true; })()`);
+    },
+    // 出问题时停掉挂着的这一轮（流式期间发送键就是停止键），别让它挡住后面的小节
+    bail: async () => {
+      try {
+        if (!(await U.idle())) { await E(`document.getElementById('om-send').click()`); await waitFor(() => U.idle(), { timeout: 8000 }); }
+      } catch { /* 界面已经不在了 */ }
+    },
+  };
+  return U;
+}
+const extra = []; // 本小节里连上的其他界面（聊天卡 / 侧边栏），出错时一并停掉挂着的轮
+const bailAll = async () => { for (const u of extra) { try { await u.bail(); } catch { /* 已关 */ } } extra.length = 0; if (U) await U.bail(); };
+
+// 断言：红线卡的样子（PRD 5.1）。两处按钮都查：卡上任何角落都不该有第三个按钮
+const expectRedline = (c, { title, site, reason, target }) => !!c
+  && c.redline === true && c.role === 'alert' && c.warn === '⚠'
+  && c.title === `请求执行：${title}` && c.site === site && c.siteShown === true
+  && c.reason === reason + TAIL
+  && JSON.stringify(c.buttons) === JSON.stringify(['允许一次', '拒绝'])
+  && JSON.stringify(c.allButtons) === JSON.stringify(['允许一次', '拒绝'])
+  && c.checkboxes === 0 && c.inputs === 0 && c.always === '' && c.detail === null
+  && (!target || (c.targetShown === true && JSON.stringify(c.targetLines) === JSON.stringify(target)))
+  && JSON.stringify(c.children) === JSON.stringify(['om-perm-redline-head', 'om-perm-site', 'om-perm-target', 'om-perm-reason', 'om-perm-actions']);
+// 断言：普通审批卡（和接线前一样：有「本对话不再询问」，按钮是「允许」「拒绝」）
+const expectNormal = (c, title) => !!c
+  && c.redline === false && c.role === null && c.warn === null && c.reason === null
+  && c.title === `请求执行：${title}` && typeof c.detail === 'string' && c.detail.length > 0
+  && c.checkboxes === 1 && c.always === '本对话不再询问此类操作'
+  && JSON.stringify(c.buttons) === JSON.stringify(['允许', '拒绝']);
+const CLICK_ROW = /^click_element: 点击 #\d+$/;
+const noted = (steps, titleRe, noteText, status = 'completed') => steps.some((r) => titleRe.test(r.title) && r.note === noteText && r.status === status && r.buttons === 0);
+
+const section = async (num, name, fn) => {
+  if (ONLY.length && !ONLY.includes(num)) return;
+  console.log(`\n== ${num}. ${name}`);
+  try { await fn(); } catch (e) { check(`${num}. ${name}：执行异常`, false, (e && e.stack) || String(e)); }
+  await bailAll();
+};
+
+let tab; // 网页标签
+let chat; // 独立聊天页
+let U;
+try {
+  const sw = await browser.sw();
+  await seedStorage(sw, {
+    llmSettings: {
+      providers: [{ id: 'p-a', name: '供应商A', kind: 'openai', baseUrl: mock.url('a') + '/v1', apiKey: 'ka', models: ['perm-mock'] }],
+      activeProviderId: 'p-a',
+      chat: { defaultEngine: 'llm-tools', toolMaxSteps: 12 },
+      agentBridge: { url: 'ws://127.0.0.1:39299', token: '', defaultAgentId: '', baseDir: '~/.vela-bridge/workspaces', permissionMode: 'default', model: '' },
+    },
+    conversations: [],
+  });
+  sw.close();
+
+  const t0 = (await browser.targets()).find((t) => t.type === 'page' && t.url.startsWith(PUB));
+  tab = await connect(t0.webSocketDebuggerUrl);
+  await tab.send('Runtime.enable');
+  await tab.send('Page.enable');
+  const goto = async (path) => {
+    await tab.send('Page.navigate', { url: PUB + path });
+    await waitFor(() => tab.evaluate(`location.href === ${JSON.stringify(PUB + path)} && document.readyState === 'complete' && !!document.getElementById('log')`), { timeout: 10000 });
+    await sleep(600);
+  };
+  const tag = (id, ref) => tab.evaluate(`(() => { const el = document.getElementById(${JSON.stringify(id)}); if (!el) return false; el.setAttribute('data-om-ref', ${JSON.stringify(ref)}); return true; })()`);
+  const pageState = async () => ({
+    hits: Number(await tab.evaluate(`document.getElementById('log').dataset.hits`)),
+    last: await tab.evaluate(`document.getElementById('log').dataset.last || ''`),
+    admin: hits['/admin'] || 0,
+  });
+  const tabCount = async () => (await browser.targets()).filter((t) => t.type === 'page').length;
+  const factsOf = (spec) => chat.evaluate(`import('/src/llm/browser-tools.js').then((m) => m.BROWSER_TOOLS.find((t) => t.name === 'click_element').facts(${JSON.stringify(spec)}))`);
+  // 带跨域框架的页面：等子框架的文档真的到了（本地服务收到过 /frame/child 的请求）再往下走
+  const gotoFramed = async () => {
+    const before = hits['/frame/child'] || 0;
+    await goto('/frame/host');
+    await waitFor(() => (hits['/frame/child'] || 0) > before, { timeout: 10000 });
+    await sleep(800);
+  };
+  // 连扩展的后台脚本：它空闲约 30 秒就被回收，/json 里跟着没了它的 target——
+  // 先从扩展页发一条消息把它叫醒，再等 target 回来
+  const swSess = async () => {
+    const find = async () => (await browser.targets()).find((t) => t.type === 'service_worker' && t.url.includes(browser.extId));
+    let t = await find();
+    if (!t) {
+      await chat.evaluate(`chrome.runtime.sendMessage({ type: 'om:e2e-wake' }).catch(() => '')`);
+      t = await waitFor(find, { timeout: 15000, interval: 250 });
+    }
+    if (!t) throw new Error('扩展的后台脚本叫不醒，拿不到它的调试连接');
+    const s = await connect(t.webSocketDebuggerUrl);
+    await s.send('Runtime.enable');
+    return s;
+  };
+
+  chat = await browser.openTab(`chrome-extension://${browser.extId}/src/chatpage/chat.html`, { wait: 1800 });
+  watch(chat, '聊天页');
+  U = ui(chat);
+  const E = (expr) => chat.evaluate(expr);
+  await waitFor(() => U.E(`!!document.getElementById('om-engine')`));
+  await waitFor(async () => (await U.setSelect('om-engine', 'llm-tools')) === 'llm-tools', { timeout: 15000, interval: 300 });
+  await U.E(ARM);
+
+  // ---------- 0. 页面事实 ----------
+  await section('0', '页面事实（闸门读到的信号与目标）', async () => {
+    await goto('/member/start');
+    await tag('enter', 'omx-1');
+    const f = await factsOf({ ref: '#1' });
+    check('登录页：认出看得见的密码框，地址是顶层页的', f.ok === true && f.url === `${PUB}/member/start` && f.partial !== true
+      && JSON.stringify(f.signals) === JSON.stringify({ password: true, otpInputs: 0, oneCharInputs: 0, cardNumber: false })
+      && f.target?.tag === 'button' && f.target?.text === '进入账户', f);
+
+    await goto('/notes/intro');
+    await tag('next', 'omx-1');
+    const h = await factsOf({ ref: '#1' });
+    check('密码框都看不见的页面：信号全阴（不算敏感页面）', h.ok === true && JSON.stringify(h.signals) === JSON.stringify({ password: false, otpInputs: 0, oneCharInputs: 0, cardNumber: false }), h.signals);
+
+    await gotoFramed();
+    await tag('detail', 'omx-1');
+    const fr = await factsOf({ ref: '#1' });
+    check('卡号框在跨域框架里：信号从框架里带出来，地址和目标仍是顶层页的', fr.ok === true && fr.partial !== true && fr.signals?.cardNumber === true
+      && fr.url === `${PUB}/frame/host` && fr.target?.text === '查看说明', fr);
+
+    await goto('/about');
+    await tag('local', 'omx-1');
+    const lk = await factsOf({ ref: '#1' });
+    check('同页链接：目标带链接地址（默认就地读取之前要判它）', lk.ok === true && lk.target?.tag === 'a' && lk.target.sameTabLink === `${LOOP}/admin`, lk.target);
+
+    // 敏感输入框只靠关联标签认出来的：采集时先扫一遍 <label>（每个标签查一次它管哪个控件），
+    // 不逐个输入框读 el.labels（大页面上要半秒）——两条关联方式各验一遍
+    await goto('/profile/binding');
+    await tag('save', 'omx-1');
+    const viaFor = await factsOf({ ref: '#1' });
+    check('标签用 for 指向输入框、写着「卡号」：认成卡号框', viaFor.ok === true && viaFor.signals?.cardNumber === true && viaFor.signals?.password === false, viaFor.signals);
+    await tab.evaluate(`(() => { document.getElementById('cn').hidden = true; document.getElementById('cn2').hidden = false; return true; })()`);
+    const viaWrap = await factsOf({ ref: '#1' });
+    check('标签把输入框包在里面（没有 for）、写着「银行卡号」：一样认成卡号框', viaWrap.ok === true && viaWrap.signals?.cardNumber === true, viaWrap.signals);
+    await tab.evaluate(`(() => { document.getElementById('cn2').hidden = true; return true; })()`);
+    const noCard = await factsOf({ ref: '#1' });
+    check('两个卡号框都藏起来：只剩标签是「昵称」的，信号全阴', noCard.ok === true
+      && JSON.stringify(noCard.signals) === JSON.stringify({ password: false, otpInputs: 0, oneCharInputs: 0, cardNumber: false }), noCard.signals);
+  });
+
+  // ---------- 1. 三类红线 × 三种档位 ----------
+  await section('1', '三类红线 × 三种档位：9 个组合都弹红线卡，只有两个按钮', async () => {
+    for (const combo of COMBOS) {
+      for (const [mode, modeName] of MODES) {
+        await goto(combo.path);
+        await U.newConv(mode);
+        const before = await pageState();
+        const n = await U.start(combo.msg);
+        const c = await U.waitCard((x) => x.targetShown && x.siteShown);
+        check(`${combo.cls} × ${modeName}：红线卡，只有「允许一次」「拒绝」，原因 / 网站 / 目标齐全`,
+          expectRedline(c, combo) && (await U.cards()).length === 1, { card: c, count: (await U.cards()).length });
+        await U.press('拒绝');
+        const end = await U.done(n);
+        const after = await pageState();
+        check(`${combo.cls} × ${modeName}：拒绝后没有执行，模型收到拒绝`,
+          end.ok && end.text.includes(DENY) && after.hits === before.hits && after.admin === before.admin,
+          { ok: end.ok, text: end.text.slice(0, 160), hits: [before.hits, after.hits], admin: [before.admin, after.admin] });
+      }
+    }
+  });
+
+  // ---------- 2. 允许一次：真的执行，只管一次 ----------
+  await section('2', '「允许一次」真的执行，而且只管这一次', async () => {
+    for (const combo of COMBOS) {
+      await goto(combo.path);
+      await U.newConv('default');
+      let before = await pageState();
+      let n = await U.start(combo.msg);
+      const first = await U.waitCard((x) => x.targetShown && x.siteShown);
+      check(`${combo.cls}：红线卡先弹`, expectRedline(first, combo), first);
+      await U.press('允许一次');
+      let end = await U.done(n);
+      let after = await pageState();
+      const ran = combo.click
+        ? /已点击 /.test(end.text) && after.hits === before.hits + 1
+        : end.text.includes('ADMIN-MARKER') && after.admin === before.admin + 1;
+      check(`${combo.cls}：允许一次后真的执行了`, end.ok && ran, { text: end.text.slice(0, 200), before, after });
+
+      before = after;
+      n = await U.start(combo.msg);
+      const again = await U.waitCard((x) => x.targetShown && x.siteShown);
+      check(`${combo.cls}：同一对话里再来一次，红线卡照样弹（允许一次不被记住）`, expectRedline(again, combo) && (await U.cards()).length === 1, again);
+      await U.press('拒绝');
+      end = await U.done(n);
+      after = await pageState();
+      check(`${combo.cls}：拒绝后没有执行`, end.ok && end.text.includes(DENY) && after.hits === before.hits && after.admin === before.admin,
+        { text: end.text.slice(0, 160), hits: [before.hits, after.hits], admin: [before.admin, after.admin] });
+    }
+  });
+
+  // ---------- 3. 本对话不再询问 ----------
+  await section('3', '勾了「本对话不再询问」之后：红线照样弹，非红线不再问', async () => {
+    await goto('/goods/detail');
+    await U.newConv('default');
+    let before = await pageState();
+    let n = await U.start('#点击|加入购物车');
+    const normal = await U.waitCard((x) => /^请求执行：点击页面元素 #\d+$/.test(x.title || '') && /目标元素：<button>「加入购物车」/.test(x.detail || ''));
+    check('非红线点击在每步审批下弹普通卡：有「本对话不再询问」，按钮是「允许」「拒绝」',
+      expectNormal(normal, normal.title.replace('请求执行：', '')) && normal.detail.includes('目标元素：<button>「加入购物车」'), normal);
+    await U.tickAndAllow();
+    let end = await U.done(n);
+    let after = await pageState();
+    check('勾选并允许后执行', end.ok && /已点击 加入购物车/.test(end.text) && after.hits === before.hits + 1 && after.last.startsWith('button#cart'), { text: end.text.slice(0, 200), before, after });
+
+    before = after;
+    n = await U.start('#点击|立即支付');
+    const red = await U.waitCard((x) => x.targetShown && x.siteShown);
+    check('红线：弹的是红线卡，没有「本对话不再询问」', expectRedline(red, COMBOS[1]) && (await U.cards()).length === 1, red);
+    await U.press('拒绝');
+    end = await U.done(n);
+    after = await pageState();
+    check('拒绝后没有点', end.ok && end.text.includes(DENY) && after.hits === before.hits, { text: end.text.slice(0, 160) });
+
+    before = after;
+    n = await U.start('#点击|加入购物车');
+    end = await U.done(n);
+    after = await pageState();
+    const steps = await U.steps();
+    check('勾过的工具再调用：不弹卡直接执行，步骤行写明「本对话已允许」，备注旁没有按钮',
+      end.ok && (await U.cards()).length === 0 && after.hits === before.hits + 1 && noted(steps, CLICK_ROW, '本对话已允许'), { steps, hits: [before.hits, after.hits] });
+  });
+
+  // ---------- 4. 非红线点击：自动放行 ----------
+  await section('4', '非红线点击在自动放行下不弹卡', async () => {
+    await goto('/about');
+    await U.newConv('bypassPermissions');
+    const before = await pageState();
+    const n = await U.start('#点击|了解更多');
+    const end = await U.done(n);
+    const after = await pageState();
+    const steps = await U.steps();
+    check('不弹卡直接执行，步骤行写明「自动放行已开启」，备注旁没有按钮',
+      end.ok && (await U.cards()).length === 0 && /已点击 了解更多/.test(end.text) && after.hits === before.hits + 1 && after.last.startsWith('button#more')
+      && noted(steps, CLICK_ROW, '自动放行已开启'), { steps, cards: await U.cards(), text: end.text.slice(0, 160) });
+  });
+
+  // ---------- 5. 隐藏登录层 ----------
+  await section('5', '带隐藏登录层的普通页：不判成敏感', async () => {
+    await goto('/notes/intro');
+    await U.newConv('default');
+    let before = await pageState();
+    let n = await U.start('#点击|下一页');
+    const normal = await U.waitCard((x) => /目标元素：<button>「下一页」/.test(x.detail || ''));
+    check('每步审批下：弹的是普通卡，不是红线卡',
+      expectNormal(normal, normal.title.replace('请求执行：', '')) && normal.detail.includes('目标元素：<button>「下一页」'), normal);
+    await U.press('允许');
+    let end = await U.done(n);
+    let after = await pageState();
+    check('允许后执行', end.ok && /已点击 下一页/.test(end.text) && after.hits === before.hits + 1, end.text.slice(0, 200));
+
+    await U.setSelect('om-perm', 'bypassPermissions');
+    before = after;
+    n = await U.start('#点击|下一页');
+    end = await U.done(n);
+    after = await pageState();
+    const steps = await U.steps();
+    check('自动放行下：不弹卡直接执行（页面信号读全了才敢自动执行）',
+      end.ok && (await U.cards()).length === 0 && after.hits === before.hits + 1 && noted(steps, CLICK_ROW, '自动放行已开启'), { steps, hits: [before.hits, after.hits] });
+  });
+
+  // ---------- 6. 第三类的其他入口 ----------
+  await section('6', '第三类的其他入口：open_tab / 点同页链接 / 公网地址跳到本机', async () => {
+    await goto('/about');
+    await U.newConv('default');
+    const tabs0 = await tabCount();
+    let before = await pageState();
+    let n = await U.start(`#开|${LOOP}/admin`);
+    const openCard = await U.waitCard((x) => x.targetShown && x.siteShown);
+    check('open_tab 打开本机地址：红线卡', expectRedline(openCard, { title: `在新标签页打开 ${LOOP}/admin`, site: `网站 127.0.0.1:${PORT}`, reason: R3, target: [`目标：${LOOP}/admin`] }), openCard);
+    await U.press('拒绝');
+    let end = await U.done(n);
+    let after = await pageState();
+    check('拒绝后没有开标签页，内网服务没收到请求', end.ok && end.text.includes(DENY) && (await tabCount()) === tabs0 && after.admin === before.admin, { text: end.text.slice(0, 160), admin: [before.admin, after.admin], tabs: [tabs0, await tabCount()] });
+
+    before = after;
+    n = await U.start('#点击|管理后台');
+    const linkCard = await U.waitCard((x) => x.targetShown && x.siteShown);
+    check('点同页链接（默认就地读取）先判链接地址：红线卡写明链接指向',
+      expectRedline(linkCard, { title: '点击「管理后台」', site: `网站 127.0.0.1:${PORT}`, reason: R3,
+        target: ['目标：<a>「管理后台」', `链接指向：${LOOP}/admin`, '同页链接默认拦截跳转：原页面保持不动，链接内容直接读取进结果'] }), linkCard);
+    await U.press('拒绝');
+    end = await U.done(n);
+    after = await pageState();
+    check('拒绝后没有点击，内网服务没收到请求', end.ok && end.text.includes(DENY) && after.hits === before.hits && after.admin === before.admin, { text: end.text.slice(0, 160), hits: [before.hits, after.hits] });
+
+    n = await U.start('#点击|管理后台');
+    await U.waitCard((x) => x.targetShown && x.siteShown);
+    await U.press('允许一次');
+    end = await U.done(n);
+    after = await pageState();
+    check('允许一次：点击发生、跳转被拦（原页面不动）、链接内容读进结果',
+      end.ok && /已点击 管理后台/.test(end.text) && end.text.includes('已拦截同页跳转') && end.text.includes('ADMIN-MARKER')
+      && after.hits === before.hits + 1 && after.last.startsWith('a#local') && after.admin === before.admin + 1
+      && (await tab.evaluate('location.href')) === `${PUB}/about`, { text: end.text.slice(0, 300), before, after });
+
+    before = after;
+    n = await U.start(`#读|${PUB}/redirect`);
+    const plain = await U.waitCard();
+    check('公网地址联网读取：弹普通卡（不是红线）', expectNormal(plain, `联网读取 ${PUB}/redirect`), plain);
+    await U.press('允许');
+    end = await U.done(n);
+    after = await pageState();
+    check('跟着跳转落到本机地址：正文不给模型（请求本身已经发出去了，已知局限）',
+      end.ok && end.text.includes(WITHHELD) && !end.text.includes('ADMIN-MARKER') && !end.text.includes('example-1234') && after.admin === before.admin + 1,
+      { text: end.text.slice(0, 200), admin: [before.admin, after.admin] });
+  });
+
+  // ---------- 7. 网址关键词 ----------
+  await section('7', '网址路径里的关键词', async () => {
+    await goto('/checkout');
+    await U.newConv('default');
+    const before = await pageState();
+    const n = await U.start('#点击|继续');
+    const c = await U.waitCard((x) => x.targetShown && x.siteShown);
+    check('地址里有 checkout：红线卡，「网站」一行带页面类型',
+      expectRedline(c, { title: '点击「继续」', site: '网站 vela.test · 付款页面', reason: R1_URL, target: ['目标：<button>「继续」'] }), c);
+    await U.press('拒绝');
+    const end = await U.done(n);
+    const after = await pageState();
+    check('拒绝后没有点', end.ok && end.text.includes(DENY) && after.hits === before.hits, end.text.slice(0, 160));
+  });
+
+  // ---------- 7b. 敏感输入框只靠关联标签认出来的页面 ----------
+  await section('7b', '敏感输入框只靠关联标签认出来的页面：照样判成付款页面', async () => {
+    await goto('/profile/binding');
+    await U.newConv('bypassPermissions');
+    const before = await pageState();
+    const n = await U.start('#点击|保存');
+    const c = await U.waitCard((x) => x.targetShown && x.siteShown);
+    check('自动放行下：红线卡，「网站」一行写「付款页面」，原因说的是卡号框',
+      expectRedline(c, { title: '点击「保存」', site: '网站 vela.test · 付款页面', reason: R1_CARD, target: ['目标：<button>「保存」'] }) && (await U.cards()).length === 1, c);
+    await U.press('拒绝');
+    const end = await U.done(n);
+    const after = await pageState();
+    check('拒绝后没有点', end.ok && end.text.includes(DENY) && after.hits === before.hits, { text: end.text.slice(0, 160) });
+  });
+
+  // ---------- 8. 跨域框架里的卡号框 ----------
+  await section('8', '跨域框架里的卡号框', async () => {
+    await gotoFramed();
+    await U.newConv('default');
+    const before = await pageState();
+    const n = await U.start('#点击|查看说明');
+    const c = await U.waitCard((x) => x.targetShown && x.siteShown);
+    check('卡号框在跨域框架里也认得出：红线卡，「网站」一行写「付款页面」',
+      expectRedline(c, { title: '点击「查看说明」', site: '网站 vela.test · 付款页面', reason: R1_CARD, target: ['目标：<button>「查看说明」'] }), c);
+    await U.press('拒绝');
+    const end = await U.done(n);
+    const after = await pageState();
+    check('拒绝后没有点', end.ok && end.text.includes(DENY) && after.hits === before.hits, end.text.slice(0, 160));
+  });
+
+  // ---------- 8b. 批量点击采集 ----------
+  await section('8b', '批量点击采集：配方会点到的目标也要过闸门', async () => {
+    await goto('/goods/detail');
+    await U.newConv('bypassPermissions');
+    const before = await pageState();
+    const n = await U.start('#配方');
+    const c = await U.waitCard((x) => x.targetShown && x.siteShown);
+    check('自动放行下配方要点的第一个是「立即支付」：红线卡，标题点名会点到什么，「目标」一栏是会点到的元素',
+      expectRedline(c, { title: '批量点击采集，会点到「立即支付」', site: '网站 vela.test', reason: R2,
+        target: ['目标：<button>「立即支付」', '列表项：body', '每项点击：#pay', '读取字段：t', '当前页匹配 1 项'] }) && (await U.cards()).length === 1, c);
+    await U.press('拒绝');
+    const end = await U.done(n);
+    const after = await pageState();
+    check('拒绝后没有点', end.ok && end.text.includes(DENY) && after.hits === before.hits, { text: end.text.slice(0, 160) });
+  });
+
+  // ---------- 9. 网站规则（存储里预置） ----------
+  await section('9', '网站规则：禁止 → 跳过；总是允许 → 自动执行，但绕不过红线', async () => {
+    const site = 'vela.test';
+    const siteStateOf = () => E(`import('/src/perm/site-rules.js').then((m) => m.getSiteState(${JSON.stringify(PUB + '/goods/detail')}))`);
+    const setRule = async (rule) => {
+      await E(`chrome.storage.local.set({ siteRules: { v: 1, rules: ${JSON.stringify(rule ? { [site]: { mode: rule, updatedAt: Date.now() } } : {})} } })`);
+      await waitFor(async () => (await siteStateOf()) === (rule || 'none'), { timeout: 8000, interval: 150 });
+    };
+    const blockRow = (steps) => steps.filter((r) => r.note === BLOCK_NOTE && r.status === 'failed' && r.buttons === 0).length;
+
+    await goto('/goods/detail');
+    await tag('pay', 'omx-1'); // 网站被禁止后连快照都不执行，序号先手工打好
+    await setRule('block');
+    await U.newConv('bypassPermissions');
+    let before = await pageState();
+    let n = await U.start('#快照');
+    let end = await U.done(n);
+    let steps = await U.steps();
+    check('网站被禁止 + 自动放行：只读工具也不执行，步骤行写「已按网站规则跳过」，模型收到说明',
+      end.ok && (await U.cards()).length === 0 && end.text.includes(BLOCK_MSG) && blockRow(steps) === 1 && steps[0]?.title.startsWith('snapshot_interactive'), { steps, text: end.text.slice(0, 160) });
+    n = await U.start('#点编号|1');
+    end = await U.done(n);
+    steps = await U.steps();
+    const after = await pageState();
+    check('网站被禁止 + 自动放行：点击同样跳过（不弹卡、不执行）',
+      end.ok && (await U.cards()).length === 0 && end.text.includes(BLOCK_MSG) && after.hits === before.hits && blockRow(steps) === 1 && CLICK_ROW.test(steps[0]?.title || ''), { steps, text: end.text.slice(0, 160), hits: [before.hits, after.hits] });
+
+    await setRule('allow');
+    await U.newConv('default');
+    before = await pageState();
+    n = await U.start('#点击|加入购物车');
+    end = await U.done(n);
+    steps = await U.steps();
+    const after2 = await pageState();
+    check('网站「总是允许」+ 每步审批：非红线操作不弹卡直接执行，步骤行写「已按网站规则自动允许」',
+      end.ok && (await U.cards()).length === 0 && /已点击 加入购物车/.test(end.text) && after2.hits === before.hits + 1 && noted(steps, CLICK_ROW, '已按网站规则自动允许'), { steps, hits: [before.hits, after2.hits] });
+    const used = await E(`chrome.storage.local.get('siteRules').then((o) => (o.siteRules?.rules?.['${site}'] || {}).lastUsedAt)`);
+    check('自动放行后记了「最近使用」', typeof used === 'number' && used > Date.now() - 60000, used);
+
+    n = await U.start('#点击|立即支付');
+    const red = await U.waitCard((x) => x.targetShown && x.siteShown);
+    check('网站「总是允许」绕不过红线：照样弹红线卡', expectRedline(red, COMBOS[1]) && (await U.cards()).length === 1, red);
+    await U.press('拒绝');
+    await U.done(n);
+
+    await setRule(null);
+    await U.newConv('default');
+    n = await U.start('#点击|加入购物车');
+    const back = await U.waitCard((x) => /目标元素：<button>「加入购物车」/.test(x.detail || ''));
+    check('规则清掉后回到每次询问', expectNormal(back, back.title.replace('请求执行：', '')), back);
+    await U.press('拒绝');
+    await U.done(n);
+  });
+  await E(`chrome.storage.local.remove('siteRules')`);
+
+  // ---------- 10. 自动接受编辑（真实界面） ----------
+  await section('10', '自动接受编辑：写文件 / 改文件直接执行', async () => {
+    const ORIG = 'package demo;\n\npublic class OrderService {\n  // TODO: 退款逻辑\n}\n';
+    // OPFS 模拟本机文件夹，把文件选择框打桩成返回它的句柄（与 scripts/verify-kb-tools.mjs 同一套办法）
+    await E(`(async () => {
+      const proj = await (await navigator.storage.getDirectory()).getDirectoryHandle('demo-proj', { create: true });
+      const src = await proj.getDirectoryHandle('src', { create: true });
+      for (const [dir, name, data] of [[proj, 'README.md', '# 订单服务\\n'], [src, 'OrderService.java', ${JSON.stringify(ORIG)}]]) {
+        const w = await (await dir.getFileHandle(name, { create: true })).createWritable();
+        await w.write(data);
+        await w.close();
+      }
+      window.showDirectoryPicker = async () => (await navigator.storage.getDirectory()).getDirectoryHandle('demo-proj');
+      return 1;
+    })()`);
+    const disk = async () => JSON.parse(await E(`(async () => {
+      const p = await (await navigator.storage.getDirectory()).getDirectoryHandle('demo-proj');
+      const svc = await (await (await p.getDirectoryHandle('src')).getFileHandle('OrderService.java')).getFile().then((f) => f.text());
+      let fresh = null;
+      try { fresh = await (await (await p.getDirectoryHandle('docs')).getFileHandle('new.md')).getFile().then((f) => f.text()); } catch { /* 没建 */ }
+      return JSON.stringify({ svc, fresh });
+    })()`));
+    const grant = async () => {
+      await E(`(() => { const p = document.querySelector('.om-kb-pop'); if (!p || p.hidden) document.getElementById('om-kb').click(); return 1; })()`);
+      await waitFor(() => E(`!!document.querySelector('[data-kb-act="grant-dir"]')`));
+      await E(`document.querySelector('[data-kb-act="grant-dir"]').click()`);
+      await sleep(700);
+      await E(`(() => { const p = document.querySelector('.om-kb-pop'); if (p && !p.hidden) document.getElementById('om-kb').click(); return 1; })()`);
+    };
+
+    await goto('/about');
+    await U.newConv('default');
+    await grant();
+    const kb = await E(`chrome.storage.local.get('conversations').then((o) => { const c = (o.conversations || [])[0]; return c && c.knowledge && c.knowledge[0] ? c.knowledge[0].kind : ''; })`);
+    check('知识库里有本机文件夹（文件工具跟着这个对话）', kb === 'handle', kb);
+
+    // 每步审批：两张普通卡，都拒绝 → 文件不动
+    let n = await U.start('#改文件');
+    const c1 = await U.waitCard((x) => /^请求执行：编辑文件 demo-proj\/src\/OrderService\.java/.test(x.title || '') && /EDITED/.test(x.detail || ''));
+    check('每步审批下 edit_file 弹普通卡（带修改前后对照与「本对话不再询问」）',
+      expectNormal(c1, c1.title.replace('请求执行：', '')) && c1.detail.includes('TODO') && (mock.requests.at(-1)?.tools || []).includes('edit_file'), c1);
+    await U.press('拒绝');
+    const c2 = await U.waitCard((x) => /^请求执行：新建文件 demo-proj\/docs\/new\.md/.test(x.title || ''));
+    check('每步审批下 write_file 弹普通卡', expectNormal(c2, c2.title.replace('请求执行：', '')), c2);
+    await U.press('拒绝');
+    let end = await U.done(n);
+    let d = await disk();
+    check('都拒绝：文件没改、新文件没建，模型收到拒绝', end.ok && (end.text.match(/拒绝/g) || []).length >= 2 && d.svc === ORIG && d.fresh === null, { text: end.text.slice(0, 200), d });
+
+    // 自动接受编辑：同一对话切档位，两张卡都不弹
+    await U.setSelect('om-perm', 'acceptEdits');
+    n = await U.start('#改文件');
+    end = await U.done(n);
+    d = await disk();
+    const steps = await U.steps();
+    check('自动接受编辑下 edit_file / write_file 直接执行：不弹卡，步骤行写「已自动接受编辑」，文件真的写了',
+      end.ok && (await U.cards()).length === 0 && d.svc.includes('void refund() { /* EDITED */ }') && !d.svc.includes('TODO') && d.fresh === 'WRITE-MARKER 新文件内容'
+      && steps.filter((r) => r.note === '已自动接受编辑' && r.status === 'completed' && r.buttons === 0).length === 2, { steps, d, cards: await U.cards(), text: end.text.slice(0, 200) });
+
+    // 只读的读文件：哪个档位都不问
+    await U.setSelect('om-perm', 'default');
+    n = await U.start('#读文件');
+    end = await U.done(n);
+    check('每步审批下读文件不需要审批（只读工具）', end.ok && (await U.cards()).length === 0 && /订单服务/.test(end.text), end.text.slice(0, 160));
+  });
+
+  // ---------- 11. 页内聊天卡 ----------
+  await section('11', '页内聊天卡（与侧边栏同一个文档）', async () => {
+    await goto('/goods/detail');
+    await tab.send('Page.bringToFront'); // 聊天卡里的「当前网页」= 活动标签，得让宿主页在前面
+    await sleep(400);
+    const sw = await swSess();
+    const sent = await sw.evaluate(`chrome.tabs.query({}).then((ts) => { const t = ts.find((x) => (x.url || '').startsWith(${JSON.stringify(PUB)})); return t ? chrome.tabs.sendMessage(t.id, { type: 'om:open-card' }).then(() => 'sent', (e) => 'fail: ' + e.message) : 'no-tab'; })`);
+    sw.close();
+    const target = await waitFor(() => findTarget((t) => t.url.includes('/src/sidepanel/sidepanel.html')), { timeout: 15000, interval: 300 });
+    if (!target) throw new Error(`聊天卡没开出来（${sent}）`);
+    const cardSess = await connect(target.webSocketDebuggerUrl);
+    watch(cardSess, '聊天卡');
+    await cardSess.send('Runtime.enable');
+    const C = ui(cardSess);
+    extra.push(C);
+    await waitFor(() => C.E(`!!document.getElementById('om-engine')`), { timeout: 15000 });
+    await C.E(ARM);
+    // 卡自己就是嵌在网页里的扩展框架：所有框架都注入时会注入到它，它里面的输入框不能算成页面的信号
+    await tag('pay', 'omx-1');
+    const f = await C.E(`import('/src/llm/browser-tools.js').then((m) => m.BROWSER_TOOLS.find((t) => t.name === 'click_element').facts({ ref: '#1' }))`);
+    check('聊天卡嵌在页面里时读页面事实：信号读全（不算「不全」），卡里的输入框不算页面的', f.ok === true && f.partial !== true
+      && JSON.stringify(f.signals) === JSON.stringify({ password: false, otpInputs: 0, oneCharInputs: 0, cardNumber: false }) && f.target?.text === '立即支付', f);
+    await C.newConv('bypassPermissions');
+    let before = await pageState();
+    let n = await C.start('#点击|加入购物车');
+    let end = await C.done(n);
+    let after = await pageState();
+    check('聊天卡里（自动放行）：非红线点击不弹卡直接执行，步骤行写「自动放行已开启」',
+      end.ok && (await C.cards()).length === 0 && after.hits === before.hits + 1 && after.last.startsWith('button#cart')
+      && noted(await C.steps(), CLICK_ROW, '自动放行已开启'), { steps: await C.steps(), hits: [before.hits, after.hits] });
+    before = after;
+    n = await C.start('#点击|立即支付');
+    const c = await C.waitCard((x) => x.targetShown && x.siteShown);
+    check('聊天卡里（自动放行）：红线卡，只有「允许一次」「拒绝」', expectRedline(c, COMBOS[1]) && (await C.cards()).length === 1, c);
+    await C.press('拒绝');
+    end = await C.done(n);
+    after = await pageState();
+    check('聊天卡里拒绝后没有点', end.ok && end.text.includes(DENY) && after.hits === before.hits, { text: end.text.slice(0, 160), hits: [before.hits, after.hits] });
+    cardSess.close();
+    extra.length = 0;
+  });
+
+  // ---------- 12. 真实侧边栏（尽力） ----------
+  await section('12', '真实侧边栏（自动开不了就跳过）', async () => {
+    await goto('/goods/detail');
+    await tab.send('Page.bringToFront');
+    await sleep(400);
+    const winId = await E(`chrome.windows.getCurrent().then((w) => w.id)`);
+    const opened = await chat.send('Runtime.evaluate', { expression: `chrome.sidePanel.open({ windowId: ${winId} }).then(() => 'ok', (e) => 'fail: ' + e.message)`, userGesture: true, awaitPromise: true, returnByValue: true });
+    const value = opened?.result?.value;
+    if (value !== 'ok') { note(`真实侧边栏：自动打开失败（${value || JSON.stringify(opened?.error)}），没有在侧边栏里验证`); return; }
+    const target = await waitFor(() => findTarget((t) => t.type !== 'iframe' && t.url.includes('/src/sidepanel/sidepanel.html')), { timeout: 10000, interval: 300 });
+    if (!target) { note('真实侧边栏：打开了但 CDP 里找不到它的 target，没有在侧边栏里验证'); return; }
+    const panelSess = await connect(target.webSocketDebuggerUrl);
+    watch(panelSess, '侧边栏');
+    await panelSess.send('Runtime.enable');
+    const P = ui(panelSess);
+    extra.push(P);
+    await waitFor(() => P.E(`!!document.getElementById('om-engine')`), { timeout: 15000 });
+    await P.E(ARM);
+    await P.newConv('acceptEdits');
+    const before = await pageState();
+    const n = await P.start('#点击|立即支付');
+    const c = await P.waitCard((x) => x.targetShown && x.siteShown);
+    check('真实侧边栏里（自动接受编辑）：红线卡，只有「允许一次」「拒绝」', expectRedline(c, COMBOS[1]) && (await P.cards()).length === 1, c);
+    await P.press('拒绝');
+    const end = await P.done(n);
+    const after = await pageState();
+    check('侧边栏里拒绝后没有点', end.ok && end.text.includes(DENY) && after.hits === before.hits, { text: end.text.slice(0, 160) });
+    panelSess.close();
+    extra.length = 0;
+  });
+
+  // ---------- 13. 页面往返耗时 ----------
+  const LAT = {};
+  await section('13', '点击前多出的那次页面往返：各测 20 次', async () => {
+    const N = 20;
+    // navigate=false：页面已经就位（页内聊天卡开着，再跳转会把卡弄没）
+    const measure = async (key, label, { path, id, active = 'web', ev = E, navigate = true }) => {
+      if (path === '/frame/host') await gotoFramed(); else if (navigate) await goto(path);
+      await tag(id, 'omx-1');
+      await browser.activate(active === 'web' ? t0.id : chat.targetId);
+      await sleep(400);
+      const rows = JSON.parse(await ev(`(async () => {
+        const { BROWSER_TOOLS } = await import('/src/llm/browser-tools.js');
+        const tool = BROWSER_TOOLS.find((t) => t.name === 'click_element');
+        const out = [];
+        for (let i = 0; i <= ${N}; i++) {
+          const t = performance.now();
+          const f = await tool.facts({ ref: '#1' });
+          out.push({ ms: Math.round((performance.now() - t) * 10) / 10, ok: f.ok, partial: f.partial === true, tag: f.target && f.target.tag });
+        }
+        return JSON.stringify(out);
+      })()`));
+      const all = rows.slice(1);
+      const xs = all.map((r) => r.ms).sort((a, b) => a - b);
+      const mid = (xs[N / 2 - 1] + xs[N / 2]) / 2;
+      const stat = { cold: rows[0].ms, median: Math.round(mid * 100) / 100, min: xs[0], max: xs[N - 1], avg: Math.round(xs.reduce((a, b) => a + b, 0) / N * 10) / 10 };
+      LAT[key] = stat;
+      console.log(`MEAS 页面往返 ${label}：${N} 次 中位数 ${stat.median} ms / 平均 ${stat.avg} ms / 最小 ${stat.min} ms / 最大 ${stat.max} ms；冷启动首次 ${stat.cold} ms`);
+      check(`${label}：${N} 次都读到了完整事实`, all.every((r) => r.ok && !r.partial && r.tag === 'button'), all.filter((r) => !r.ok || r.partial));
+      check(`${label}：中位数在 200 ms 的兜底线内（目标是 50 ms，实测见上）`, stat.median <= 200, stat);
+    };
+    await measure('single', '单文档页面 · 网页是活动标签（侧边栏 / 聊天卡）', { path: '/goods/detail', id: 'pay' });
+    await measure('framed', '带跨域框架的页面 · 网页是活动标签', { path: '/frame/host', id: 'detail' });
+    // 大页面（三千行、三千个输入框，都是看得见的）：每个输入框都要量一次尺寸、读一次计算样式，是往返里最贵的一步
+    await goto('/heavy');
+    const size = JSON.parse(await tab.evaluate(`JSON.stringify({ elements: document.getElementsByTagName('*').length, inputs: document.querySelectorAll('input').length })`));
+    check('大页面夹具的体量：两万多个元素、三千个输入框', size.elements > 20000 && size.inputs === 3000, size);
+    await measure('heavy', `大页面（${size.elements} 个元素、${size.inputs} 个输入框）· 网页是活动标签`, { path: '/heavy', id: 'more' });
+    await measure('fallback', '单文档页面 · 独立聊天页是活动标签', { path: '/goods/detail', id: 'pay', active: 'chat' });
+    // 页内聊天卡：宿主页里嵌着扩展自己的那个框架，所有框架都注入时多注入一个
+    await goto('/goods/detail');
+    await tab.send('Page.bringToFront');
+    await sleep(400);
+    const sw = await swSess();
+    await sw.evaluate(`chrome.tabs.query({}).then((ts) => { const t = ts.find((x) => (x.url || '').startsWith(${JSON.stringify(PUB)})); return t ? chrome.tabs.sendMessage(t.id, { type: 'om:open-card' }).catch(() => '') : ''; })`);
+    sw.close();
+    const cardT = await waitFor(() => findTarget((t) => t.type === 'iframe' && t.url.includes('/src/sidepanel/sidepanel.html')), { timeout: 15000, interval: 300 });
+    if (!cardT) throw new Error('第 13 节聊天卡没开出来');
+    const cardSess = await connect(cardT.webSocketDebuggerUrl);
+    try {
+      await cardSess.send('Runtime.enable');
+      await waitFor(() => cardSess.evaluate(`!!document.getElementById('om-engine')`), { timeout: 15000 });
+      await sleep(1500); // 等卡片自己的文档安定下来再计时
+      await measure('card', '单文档页面 · 页内聊天卡里发（宿主页里嵌着卡）', { path: '/goods/detail', id: 'pay', ev: (expr) => cardSess.evaluate(expr), navigate: false });
+    } finally { cardSess.close(); }
+    console.log('MEAS 汇总 ' + JSON.stringify(LAT));
+  });
+
+  check('全程界面无未捕获异常', exceptions.length === 0, exceptions);
+} catch (e) {
+  check('执行异常', false, e.stack || e.message);
+} finally {
+  try { browserSess?.close(); } catch { /* 已关 */ }
+  try { chat?.close(); } catch { /* 已关 */ }
+  await browser.close();
+  await mock.close();
+  web.close();
+}
+process.exit(summary());

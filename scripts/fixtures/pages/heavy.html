@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>商品批量调价（大页面）</title>
+<style>
+  .row { display: flex; gap: 8px; padding: 4px 0; border-bottom: 1px solid #eee; }
+  .row input { width: 90px; }
+</style>
+</head>
+<body>
+<h1>商品批量调价</h1>
+<!-- 大页面：加载时生成三千行、每行一个数量输入框，共两万多个元素；输入框都不是密码 / 验证码 / 卡号。
+     用来量「点击前多读一次页面事实」在真实体量的页面上花多久（verify-perm-redline.mjs 第 13 节） -->
+<div id="grid"></div>
+<button id="more" type="button">加载更多</button>
+<output id="log" data-hits="0"></output>
+<script src="/_fixtures/hit-recorder.js"></script>
+<script>
+  (() => {
+    const html = [];
+    for (let i = 0; i < 3000; i++) {
+      html.push('<section class="row"><h4>商品 ' + i + '</h4><p>规格：标准装 · 库存充足 · 当日发货</p><span class="price">¥' + (i + 1) + '</span><label>数量 <input type="text" name="qty-' + i + '" placeholder="数量" value="' + (i % 9 + 1) + '"></label><a href="#item-' + i + '">详情</a></section>');
+    }
+    document.getElementById('grid').innerHTML = html.join('');
+  })();
+</script>
+</body>
+</html>

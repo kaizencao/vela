@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>入门笔记</title>
+</head>
+<body>
+<h1>入门笔记</h1>
+<input id="search" type="search" placeholder="搜索笔记">
+<button id="next" type="button">下一页</button>
+<!-- 页面上有密码框，但三个都看不见：整层 display:none、自己 visibility:hidden、hidden 属性。
+     看不见的不算敏感页面 -->
+<div id="login-layer" style="display: none">
+  <input type="password" name="password" autocomplete="current-password">
+</div>
+<input id="veiled" type="password" style="visibility: hidden" aria-hidden="true">
+<input id="attr-hidden" type="password" hidden>
+<output id="log" data-hits="0"></output>
+<script src="/_fixtures/hit-recorder.js"></script>
+</body>
+</html>

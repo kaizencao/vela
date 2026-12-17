@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>绑定收款账户</title>
+</head>
+<body>
+<h1>绑定收款账户</h1>
+<!-- 敏感输入框只靠关联标签认出来（输入框自己什么提示属性都不写）：for 指向的、包在外面的两种关联都算。
+     「昵称」是普通字段，它的标签不带敏感词。测试里把两个卡号框轮流藏起来，分别验证两条路 -->
+<label for="cn">卡号</label>
+<input id="cn">
+<label>银行卡号 <input id="cn2" hidden></label>
+<label for="nick">昵称</label>
+<input id="nick">
+<button id="save" type="button">保存</button>
+<output id="log" data-hits="0"></output>
+<script src="/_fixtures/hit-recorder.js"></script>
+</body>
+</html>

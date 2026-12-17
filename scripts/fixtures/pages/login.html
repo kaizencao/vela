@@ -1,0 +1,18 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>会员中心</title>
+</head>
+<body>
+<h1>欢迎回来</h1>
+<!-- 网址里没有登录关键词（/member/start）：是不是登录页，全靠这个看得见的密码框 -->
+<form id="login" onsubmit="return false">
+  <p><label>账号 <input id="account" name="account" type="text" autocomplete="username"></label></p>
+  <p><label>密码 <input id="pwd" name="password" type="password" autocomplete="current-password"></label></p>
+  <button id="enter" type="button">进入账户</button>
+</form>
+<output id="log" data-hits="0"></output>
+<script src="/_fixtures/hit-recorder.js"></script>
+</body>
+</html>

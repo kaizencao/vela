@@ -70,6 +70,7 @@ export const SUITES = [
   ['超长消息渲染截断（mock LLM）', ['scripts/verify-render-clamp.mjs']],
   ['PDF 标签页总结管线（mock LLM）', ['scripts/verify-pdf-doc.mjs']],
   ['LLM 任务循环点击采集 + 同页链接拦截（mock LLM）', ['scripts/verify-extract.mjs']],
+  ['红线闸门：三类红线 × 三种档位弹红线卡（mock LLM）', ['scripts/verify-perm-redline.mjs']],
 
   // ---- 浏览器组：需要 bridge 在线（入口确认 127.0.0.1:39217，不在线就拉起本仓库 bridge）----
   ['知识库同步到 Agent 工作区（bridge）', ['scripts/verify-kb-agent-sync.mjs'], { bridge: true }],

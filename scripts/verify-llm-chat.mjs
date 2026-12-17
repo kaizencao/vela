@@ -2,10 +2,13 @@
 // 覆盖：顶栏引擎切换与记忆、同名模型按供应商精确路由、刷新后会话引擎/模型恢复、
 // OpenAI 与 Anthropic 两种协议的工具调用、读当前网页、下载文件审批（允许 → 文件真实落盘）、
 // 联网读取审批（拒绝不发请求 / 勾选不再询问后自动放行；页面带内联事件处理器时解析不刷 CSP 违例）、
+// 联网读取本机地址是红线（弹红线卡，没有「不再询问」；权限闸门的完整覆盖在 scripts/verify-perm-redline.mjs）、
 // 流式中停止、停止的工具轮轨迹
 // 完整性（残缺轨迹会被服务端 400 拒掉，拼装时修复）、网页总结气泡折叠正文（全文仍发模型）、
 // 点击开出新标签页的三种处置（on_new_tab: block/capture/allow）与批量采集自动拦截、
 // 页面无未捕获异常。
+// 网页用测试域名 vela.test（--host-resolver-rules 指到本机，再 --no-proxy-server 直连：系统代理
+// 不认识这个域名）：本机地址在权限闸门里是红线，这里要的是普通网站，审批卡才是「普通卡」
 // 用法：node scripts/verify-llm-chat.mjs
 import { createServer } from 'node:http';
 import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
@@ -44,7 +47,10 @@ const web = createServer((req, res) => {
   } else { res.writeHead(404); res.end(); }
 });
 await new Promise((r) => web.listen(0, '127.0.0.1', r));
-const WEB = `http://127.0.0.1:${web.address().port}`;
+// 同一个服务两个身份：vela.test 是「公网网站」，127.0.0.1 是「本机地址」
+const WEB = `http://vela.test:${web.address().port}`;
+const LOOP = `http://127.0.0.1:${web.address().port}`;
+const SITE = `127.0.0.1:${web.address().port}`;
 
 const lastResult = (req) => req.messages.at(-1)?.role === 'tool' ? req.messages.at(-1).toolResults : null;
 const mock = await startMockLlm({
@@ -62,6 +68,10 @@ const mock = await startMockLlm({
     if (/下载报告/.test(userText)) {
       if (!results) return { toolCalls: [{ id: 'tu_dl', name: 'download_file', arguments: { filename: 'vela-report.md', content: '# 报告\nREPORT-BODY' } }] };
       return { text: `下载结果: ${results[0].content}` };
+    }
+    if (/读本机外链/.test(userText)) {
+      if (!results) return { toolCalls: [{ id: `tu_fetch_local_${req.messages.length}`, name: 'fetch_url', arguments: { url: `${LOOP}/ext` } }] };
+      return { text: `外链结果: ${results[0].content.slice(0, 200)}` };
     }
     if (/读外链/.test(userText)) {
       if (!results) return { toolCalls: [{ id: `tu_fetch_${req.messages.length}`, name: 'fetch_url', arguments: { url: `${WEB}/ext` } }] };
@@ -99,7 +109,7 @@ const mock = await startMockLlm({
 });
 
 const downloadDir = mkdtempSync(join(tmpdir(), 'vela-dl-'));
-const browser = await launch({ port: 9361, url: `${WEB}/page` });
+const browser = await launch({ port: 9361, url: `${WEB}/page`, args: ['--no-proxy-server', '--host-resolver-rules=MAP vela.test 127.0.0.1'] });
 const exceptions = [];
 const securityIssues = []; // CSP 违例等安全类控制台条目（Log 域，Runtime.consoleAPICalled 收不到）
 const consoleErrs = []; // 页面 console error / warning（诊断发送被吞一类竞态用）
@@ -281,6 +291,37 @@ try {
   check('自动接受编辑下拒绝后工具不执行、结果回填', /拒绝/.test(a.text), a.text);
   await setSelect('om-perm', 'default');
   await sleep(300);
+
+  // ---- 6c. 联网读取本机地址是红线：弹红线卡（只有「允许一次」「拒绝」），第 6 节勾的「不再询问」管不到它 ----
+  const redSnap = () => E(`(() => {
+    const c = document.querySelector('.om-llm-perm');
+    if (!c) return null;
+    return {
+      redline: c.classList.contains('om-perm-redline'),
+      title: c.querySelector('.om-perm-title')?.textContent || '',
+      site: c.querySelector('.om-perm-site')?.textContent || '',
+      reason: c.querySelector('.om-perm-reason')?.textContent || '',
+      target: [...c.querySelectorAll('.om-perm-target-line')].map((l) => l.textContent),
+      buttons: [...c.querySelectorAll('button')].map((b) => b.textContent),
+      checkboxes: c.querySelectorAll('input[type=checkbox]').length,
+    };
+  })()`);
+  await sendAndConfirm('读本机外链');
+  const red = await waitFor(() => redSnap(), { timeout: 10000 });
+  check('联网读取本机地址：弹红线卡，写明地址与原因',
+    !!red && red.redline === true && red.title === `请求执行：联网读取 ${LOOP}/ext` && red.site === `网站 ${SITE}`
+      && /本机或内网地址/.test(red.reason) && JSON.stringify(red.target) === JSON.stringify([`目标：${LOOP}/ext`]), red);
+  check('红线卡上只有「允许一次」「拒绝」，没有「本对话不再询问」',
+    !!red && JSON.stringify(red.buttons) === JSON.stringify(['允许一次', '拒绝']) && red.checkboxes === 0, red);
+  await E(`document.querySelector('.om-llm-perm .om-perm-deny').click()`);
+  a = await waitAnswer(/拒绝/, 9);
+  check('拒绝后本机地址没被请求，模型收到拒绝', extHits === 2 && /拒绝/.test(a.text), `${extHits} ${a.text}`);
+  await sendAndConfirm('读本机外链');
+  const red2 = await waitFor(() => redSnap(), { timeout: 10000 });
+  check('「允许一次」不被记住：再来一次照样弹红线卡', !!red2 && red2.redline === true && red2.checkboxes === 0, red2);
+  await E(`document.querySelector('.om-llm-perm .om-perm-allow').click()`);
+  a = await waitAnswer(new RegExp(EXT_MARKER), 10);
+  check('允许一次后真的读了本机地址', extHits === 3 && a.text.includes(EXT_MARKER), `${extHits} ${a.text}`);
 
   // ---- 7. 流式中停止 ----
   await setSelect('om-engine', 'llm');

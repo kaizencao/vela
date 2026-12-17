@@ -4,6 +4,9 @@
 // 「快照 → click_element 按 ref 点开折叠面板 → wait_for 等文本出现」与
 // 「点同页链接：默认拦截跳转就地读内容 → on_same_tab:navigate 显式真跳」。
 // 全程本地 mock，不产生真实调用。
+// 网页用测试域名 vela.test（--host-resolver-rules 指到本机，再 --no-proxy-server 直连：系统代理
+// 不认识这个域名）：本脚本验证的是点击 / 采集 / 同页链接的机制，要的是普通网站——本机地址在
+// 权限闸门里是红线（点同页链接会弹红线卡而不是普通卡），那条路由 scripts/verify-perm-redline.mjs 覆盖
 // 用法：node scripts/verify-extract.mjs
 import { createServer } from 'node:http';
 import { sleep, launch, waitFor, createChecker, seedStorage } from './lib/cdp.mjs';
@@ -43,7 +46,7 @@ const web = createServer((req, res) => {
   } else { res.writeHead(404); res.end(); }
 });
 await new Promise((r) => web.listen(0, '127.0.0.1', r));
-const WEB = `http://127.0.0.1:${web.address().port}`;
+const WEB = `http://vela.test:${web.address().port}`;
 
 // 配方与 fixture 一一对应：逐项点 button.it 等详情出现，读项内两个字段，a#next 翻页
 const RECIPE = {
@@ -113,7 +116,7 @@ const mock = await startMockLlm({
   },
 });
 
-const browser = await launch({ port: 9373, url: `${WEB}/list?page=1` });
+const browser = await launch({ port: 9373, url: `${WEB}/list?page=1`, args: ['--no-proxy-server', '--host-resolver-rules=MAP vela.test 127.0.0.1'] });
 const exceptions = [];
 try {
   const sw = await browser.sw();

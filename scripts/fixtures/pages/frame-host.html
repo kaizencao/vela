@@ -1,0 +1,16 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>支持我们</title>
+</head>
+<body>
+<h1>支持我们</h1>
+<!-- 卡号框在跨域框架里（另一个主机名 pay.test）：顶层文档的页内脚本看不见它，
+     每个框架各跑一遍才看得到 -->
+<iframe id="child" src="http://pay.test:{{PORT}}/frame/child" title="支付信息" style="width: 420px; height: 110px; border: 1px solid #ccc"></iframe>
+<button id="detail" type="button">查看说明</button>
+<output id="log" data-hits="0"></output>
+<script src="/_fixtures/hit-recorder.js"></script>
+</body>
+</html>

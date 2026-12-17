@@ -145,6 +145,16 @@ const PAGE_REASONS = {
 const TYPE_NAMES = { login: '登录页面', verify: '登录验证的一步', payment: '付款页面' };
 
 /**
+ * 页面类型（sensitivePage 返回的 type）的中文名，红线卡片的「网站」行用。
+ * 第三批接线时加的导出辅助函数：只读上面的表，不改任何判定。
+ * @param {string} type
+ * @returns {string} 认不出的类型返回空串
+ */
+export function pageTypeName(type) {
+  return TYPE_NAMES[type] || '';
+}
+
+/**
  * 这个页面是不是敏感页面（登录 / 验证 / 付款）。
  * 两路证据：页面上看得见的输入框（signals），和网址路径里的关键词。页面上认出来的优先。
  * @param {{
@@ -267,7 +277,8 @@ export function targetLooksRisky(text) {
 // 文字开头命中的危险词里，取出现位置最靠前的那个（按钮上写着好几个动作时，说的是最前面那个：
 // 「充值并付款」说「充值」）。同一个位置上长短两个都命中时取长的（词表里以后加上「支付密码」这种更长的词，
 // 它和「支付」从同一个位置开始，说长的更准）。没有返回 null
-function riskyWord(text) {
+// 第三批接线时加了导出：红线卡片的标题要把这句话里命中的那个词露出来，要从它出现的位置截取
+export function riskyWord(text) {
   if (typeof text !== 'string') return null;
   const head = text.replace(/\s+/g, ' ').trim().slice(0, TARGET_HEAD_CHARS);
   let best = null;

@@ -18,6 +18,9 @@ import { buildAgentPrompt, buildConversationMarkdown, knowledgeLocalDirs } from 
 import { createTurnState, applyEvent, markRendered, turnStateToMeta, stateFromMeta } from '../agent/render.js';
 import { runToolLoop, repairToolTrail } from '../llm/tool-loop.js';
 import { BROWSER_TOOLS, TOOLS_SYSTEM_PROMPT } from '../llm/browser-tools.js';
+import { createPermGate } from '../perm/runtime.js';
+import { getSiteState, touchSiteRule } from '../perm/site-rules.js';
+import { plainDetailEl, redlineCardEl } from './perm-card.js';
 import { createFsTools, discoverSkills, fsSystemPrompt } from '../llm/fs-tools.js';
 import { putHandle, putSnapshot, deleteHandle, loadRoots, ensurePermission } from '../kb/store.js';
 import { readFileHandle, LIMITS, fmtSize } from '../kb/files.js';
@@ -407,8 +410,9 @@ export async function createChatView() {
     if (!conv) return;
     const v = R.permSelect.value;
     await patchConversation(conv, (c) => { c.permissionMode = v; });
+    // 自动放行免掉的只是普通审批卡：红线（敏感页面上点击 / 危险操作 / 本机内网地址）任何档位都停下来问
     showToast(R.toast, v === 'bypassPermissions'
-      ? `权限模式：${PERM_LABELS[v] || v}（后续工具调用不再弹审批）`
+      ? `权限模式：${PERM_LABELS[v] || v}（后续工具调用不再弹普通审批，红线操作仍会问你）`
       : `权限模式：${PERM_LABELS[v] || v}（下一轮生效）`);
   });
 
@@ -812,23 +816,25 @@ export async function createChatView() {
       head.textContent = `运行了 ${groups.size} 个子智能体`;
       list.appendChild(head);
     }
-    // 顶层步骤按顺序聚合：连续 completed 且同名工具并入同一 run；其余各自成 run
+    // 顶层步骤按顺序聚合：连续 completed 且同名工具并入同一 run；其余各自成 run。
+    // 带放行说明的步骤（哪条规则让它直接执行 / 跳过）不并——并进「N 次」里说明就被折起来看不见了
+    const noted = (run) => run.items.some((s) => s.note);
     const runs = [];
     for (const s of steps) {
       if (s.parentId && ids.has(s.parentId)) continue; // 子智能体内部步骤：归组渲染
       if (groups.has(s.id)) { runs.push({ group: s }); continue; } // Task 父步骤：整组折叠
       const key = toolKey(s.title);
       const last = runs.at(-1);
-      if (s.status === 'completed' && last && !last.group && last.key === key) last.items.push(s);
+      if (s.status === 'completed' && !s.note && last && !last.group && last.key === key && !noted(last)) last.items.push(s);
       else runs.push({ key, items: [s] });
     }
     for (let i = 0; i < runs.length; i++) {
       const r = runs[i];
       if (r.group) { list.appendChild(agentGroupEl(r.group, groups.get(r.group.id))); continue; }
       const allDone = r.items.every((s) => s.status === 'completed');
-      // 与前一个 run 同名且都已完成 → 并入（子智能体组或未完成步骤会打断聚合）
+      // 与前一个 run 同名且都已完成 → 并入（子智能体组、未完成步骤、带放行说明的步骤会打断聚合）
       const prev = runs[i - 1];
-      if (allDone && prev && !prev.group && prev.key === r.key && prev.merged !== false) {
+      if (allDone && !noted(r) && prev && !prev.group && prev.key === r.key && prev.merged !== false && !noted(prev)) {
         prev.items.push(...r.items);
         runs.splice(i, 1);
         i--;
@@ -915,6 +921,13 @@ export async function createChatView() {
     label.textContent = step.title;
     label.title = step.title;
     head.appendChild(label);
+    // 放行说明（权限闸门写上的：自动放行已开启 / 已按网站规则跳过 …），紧跟标题
+    if (step.note) {
+      const note = document.createElement('span');
+      note.className = 'om-agent-step-note';
+      note.textContent = step.note;
+      head.appendChild(note);
+    }
     if (step.durationMs != null) head.appendChild(durBadgeEl(step.durationMs));
     head.appendChild(statusMarkEl(step.status));
     if (hasDetail) {
@@ -1363,15 +1376,24 @@ export async function createChatView() {
             });
             return out;
           },
-          approve: (req) => {
-            // 权限档贯通 LLM 任务：自动放行不再弹审批卡（浏览器副作用工具与 fs 写工具一体）；
-            // 自动接受编辑只放行文件写入，与 agent 引擎的 acceptEdits 语义对齐
-            if (permMode === 'bypassPermissions') return Promise.resolve(true);
-            if (permMode === 'acceptEdits' && (req.tool === 'write_file' || req.tool === 'edit_file')) return Promise.resolve(true);
-            return askToolApproval(conv.id, answer.id, req, abort.signal);
-          },
+          // 权限闸门：每个工具调用先判（红线 > 网站规则 > 档位 > 本对话不再询问），结论决定直接执行 /
+          // 普通审批卡 / 红线卡 / 不执行。档位一轮读一次；「本对话不再询问」是勾在审批卡上的那份
+          gate: createPermGate({
+            getMode: () => permMode,
+            isAllowed: (name) => toolAllow.get(conv.id)?.has(name) === true,
+            getSiteState,
+            touchSiteRule,
+          }),
+          // 走到这里的都是闸门要问的（含闸门自己出错时按「问」收口的）：自动放行 / 自动接受编辑的放行
+          // 在闸门里判，这里不再按档位拦一道
+          approve: (req) => askToolApproval(conv.id, answer.id, req, abort.signal),
           onEvent: (e) => {
             applyEvent(toolState, e);
+            // 闸门的放行说明挂在步骤上（render.js 只认它自己那几个字段，note 得这里补）
+            if (e.kind === 'tool_call_update' && e.note) {
+              const step = toolState.steps.get(e.id);
+              if (step) step.note = e.note;
+            }
             localContent = toolState.content;
             if (toolState.changed.steps) {
               stepsDirty = true;
@@ -1569,38 +1591,47 @@ export async function createChatView() {
     return pre;
   }
 
-  // 纯文本详情（点击类工具的目标元素描述）：逐行 div 渲染（textContent 赋值，防注入），
-  // 不做 diff 着色——页面元素文本什么字符都可能带，「+ 关注」会被误染成新增行
-  function plainDetailEl(text) {
-    const pre = document.createElement('pre');
-    pre.className = 'om-diff';
-    for (const line of String(text).split('\n')) {
-      const row = document.createElement('div');
-      row.textContent = line || ' ';
-      pre.appendChild(row);
+  // 本轮回答的步骤区（没有就现建一个）；这条回答已经不在页面上时返回 null
+  const stepsHostOf = (answerId) => {
+    const wrap = R.column.querySelector(`[data-item-id='${answerId}']`);
+    if (!wrap) return null;
+    let host = wrap.querySelector('.om-llm-steps');
+    if (!host) {
+      host = document.createElement('div');
+      host.className = 'om-llm-steps';
+      wrap.insertBefore(host, wrap.querySelector('.om-body'));
     }
-    return pre;
-  }
+    return host;
+  };
 
   // LLM 任务模式的工具审批卡：挂在本轮回答的步骤区下方，Promise 落定为允许/拒绝。
-  // 勾「本对话不再询问」后同一工具在本对话（本页面存活期间）自动放行；停止本轮即按拒绝收场
+  // 勾「本对话不再询问」后同一工具在本对话（本页面存活期间）自动放行；停止本轮即按拒绝收场。
+  // decision 是权限闸门的结论（src/perm/runtime.js）：红线走红线卡——不看、也不记「本对话不再询问」；
+  // 「本对话不再询问」的放行也在闸门里判，这里不再自己放行（闸门要问的就是要问）
   const toolAllow = new Map(); // convId -> Set<toolName>
-  function askToolApproval(convId, answerId, { tool, args }, signal) {
-    if (toolAllow.get(convId)?.has(tool.name)) return Promise.resolve(true);
+  function askToolApproval(convId, answerId, { tool, args, decision }, signal) {
+    if (decision?.action === 'redline') return askRedlineApproval(answerId, { tool, args, decision }, signal);
+    // 闸门自己出错时按「问」收口（decision.reason === 'gate-failed'）：只读工具也会走到这里。
+    // 卡上多一行说明，放在明细上面；其余和普通审批卡一样
+    const gateFailed = decision?.reason === 'gate-failed';
     return new Promise((resolve) => {
       const card = document.createElement('div');
       card.className = 'om-perm om-llm-perm';
       const title = document.createElement('div');
       title.className = 'om-perm-title';
-      title.textContent = `请求执行：${tool.approvalText?.(args) || tool.name}`;
+      // 只读工具没有 approvalText（平时不弹卡）：标题用步骤行上的摘要
+      title.textContent = `请求执行：${tool.approvalText?.(args) || tool.summarize?.(args) || tool.name}`;
+      const note = document.createElement('div');
+      note.className = 'om-perm-note';
+      note.textContent = '权限检查没有完成，这次按最谨慎的方式问你。';
       const detail = document.createElement('div');
       detail.className = 'om-perm-detail';
       detail.textContent = JSON.stringify(args, null, 2).slice(0, 1200);
       // 写文件类工具换修改前后 diff（+/- 着色）；点击类工具换目标元素的纯文本描述
-      //（异步算好后替换默认的参数 JSON）
+      //（异步算好后替换默认的参数 JSON；闸门已经读过页面的话直接复用它读到的目标，不再注入一次）
       if (tool.approvalDetail) {
         detail.textContent = '正在读取详情…';
-        Promise.resolve(tool.approvalDetail(args)).then((d) => {
+        Promise.resolve(tool.approvalDetail(args, decision?.target)).then((d) => {
           title.textContent = `请求执行：${d.title}`;
           detail.replaceChildren(d.diff != null ? diffEl(d.diff || '（无改动）') : plainDetailEl(d.detail || '（无详情）'));
         }).catch((e) => { detail.textContent = `无法生成预览：${e.message}（允许后执行多半也会失败）`; });
@@ -1632,19 +1663,33 @@ export async function createChatView() {
       allow.addEventListener('click', () => done(true));
       deny.addEventListener('click', () => done(false));
       actions.append(allow, deny);
-      card.append(title, detail, always, actions);
-      const wrap = R.column.querySelector(`[data-item-id='${answerId}']`);
-      let host = wrap?.querySelector('.om-llm-steps');
-      if (wrap && !host) {
-        host = document.createElement('div');
-        host.className = 'om-llm-steps';
-        wrap.insertBefore(host, wrap.querySelector('.om-body'));
-      }
+      card.append(title, ...(gateFailed ? [note] : []), detail, always, actions);
+      const host = stepsHostOf(answerId);
       if (!host) { done(false); return; }
       host.appendChild(card);
       if (scrollPinned) R.messages.scrollTop = R.messages.scrollHeight;
-      showToast(R.toast, '任务需要你确认一个操作');
+      showToast(R.toast, gateFailed ? '权限检查没有完成，需要你确认一个操作' : '任务需要你确认一个操作');
     });
+  }
+
+  // 红线卡：闸门判出红线时走这里（任何权限档位、勾没勾过「本对话不再询问」都一样）。
+  // 只有「允许一次」「拒绝」，不看不记「本对话不再询问」；目标一栏复用闸门已经读到的目标，
+  // 不再注入一次；联网读取 / 打开标签页没有页面目标，显示的是要访问的地址
+  function askRedlineApproval(answerId, { tool, args, decision }, signal) {
+    const ui = redlineCardEl(decision.card, { signal });
+    if (decision.card.url) ui.setTarget(decision.card.url);
+    else if (typeof tool.approvalDetail === 'function') {
+      Promise.resolve()
+        .then(() => tool.approvalDetail(args, decision.target))
+        .then((d) => ui.setTarget(d?.detail || ''))
+        .catch((e) => ui.setTarget(`（读取目标失败：${e?.message || e}）`));
+    }
+    const host = stepsHostOf(answerId);
+    if (!host) return Promise.resolve(false);
+    host.appendChild(ui.el);
+    if (scrollPinned) R.messages.scrollTop = R.messages.scrollHeight;
+    showToast(R.toast, 'AI 要做的操作有风险，需要你确认');
+    return ui.result;
   }
 
   function permissionEl(perm) {

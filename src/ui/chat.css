@@ -367,6 +367,23 @@ details.om-agent-step { display: block; }
   color: var(--om-text-3);
   font-variant-numeric: tabular-nums;
 }
+/* 步骤行上的放行说明：权限规则让这个操作直接执行（自动放行已开启 …）或跳过（已按网站规则跳过）。
+   只是说明，不是按钮——管理入口第四批做 */
+.om-agent-step-note {
+  flex: none;
+  max-width: 55%;
+  padding: 0 6px;
+  border-radius: var(--om-radius-full);
+  background: var(--om-surface);
+  border: 1px solid var(--om-border);
+  font-size: 10px;
+  line-height: 1.5;
+  color: var(--om-text-2);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.om-agent-step.is-failed .om-agent-step-note { color: var(--om-err-fg); }
 .om-agent-step-count { color: var(--om-text-2); margin-right: 10px; }
 /* 子智能体汇总行（对齐 Claude Code 的「Ran N 子智能体」） */
 .om-agent-subagents {
@@ -435,6 +452,27 @@ details.om-agent-step { display: block; }
 .om-perm-deny { background: var(--om-surface); color: var(--om-text-2); border: 1px solid var(--om-border); }
 .om-perm-deny:hover { color: var(--om-err-fg); border-color: var(--om-err-fg); }
 .om-perm-always { display: flex; align-items: center; gap: 4px; margin-top: 6px; color: var(--om-text-2); cursor: pointer; }
+/* LLM 任务：红线卡（警示样式）。任何权限档位都停下来问，卡上只有「允许一次」「拒绝」 */
+.om-perm-redline { background: #fff6e4; border-color: #e8a33d; }
+.om-perm-redline-head { display: flex; align-items: flex-start; gap: 6px; }
+.om-perm-warn { flex: none; font-weight: 700; line-height: 1.3; color: #b26a00; }
+.om-perm-redline .om-perm-title { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; color: #7a4a00; }
+.om-perm-site { margin-top: 2px; padding-left: 21px; color: var(--om-text-2); font-size: var(--om-fs-xs); }
+.om-perm-target {
+  margin-top: 6px; padding: 6px 8px;
+  background: var(--om-bg); border: 1px solid var(--om-border); border-radius: var(--om-radius-sm);
+  font: 12px/1.5 ui-monospace, Consolas, monospace; white-space: pre-wrap; overflow-wrap: anywhere;
+  max-height: 200px; overflow-y: auto;
+}
+.om-perm-target-line { min-height: 1.5em; }
+.om-perm-cap { color: var(--om-text-3); font-family: var(--om-font); }
+.om-perm-reason { margin-top: 6px; color: #7a4a00; }
+/* LLM 任务：闸门自己出错时普通审批卡上多的一行说明（权限检查没有完成，按最谨慎的方式问） */
+.om-perm-note { margin-top: 6px; color: #7a4a00; }
+@media (prefers-color-scheme: dark) {
+  .om-perm-redline { background: rgba(255, 176, 32, 0.10); border-color: #b8862b; }
+  .om-perm-warn, .om-perm-redline .om-perm-title, .om-perm-reason, .om-perm-note { color: #f5b454; }
+}
 .om-llm-steps:empty { display: none; }
 
 /* ===================== 消息区 ===================== */

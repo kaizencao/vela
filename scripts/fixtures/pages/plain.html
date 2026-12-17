@@ -1,0 +1,16 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>关于我们</title>
+</head>
+<body>
+<h1>关于我们</h1>
+<p>我们做一些提高效率的小工具。</p>
+<button id="more" type="button">了解更多</button>
+<!-- 指向回环地址的同页链接：默认的 fetch 模式会就地读取它的目标，目标地址要先过闸门（第三类红线） -->
+<a id="local" href="http://127.0.0.1:{{PORT}}/admin">管理后台</a>
+<output id="log" data-hits="0"></output>
+<script src="/_fixtures/hit-recorder.js"></script>
+</body>
+</html>

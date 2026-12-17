@@ -73,13 +73,17 @@ function stepTitle(tool, args) {
  * @param {Array} o.messages 统一消息形状（见 openai.js toOpenAiMessages）
  * @param {Array} o.tools [{name, description, parameters, needsApproval?, summarize?, run(args,{signal})}]
  * @param {Function} o.callModel ({messages, tools, signal, onText}) => Promise<{toolCalls?, error?}>
- * @param {Function} o.approve ({tool, args, title}) => Promise<boolean>
+ * @param {Function} o.approve ({tool, args, title, decision}) => Promise<boolean>
+ * @param {Function} [o.gate] 权限闸门（界面侧提供）：每次工具调用在参数校验之后、审批之前问一次，返回
+ *   { action:'run', note? } 直接执行（note 写进步骤行）| { action:'ask' } 普通审批卡 |
+ *   { action:'redline', redLine, card, target } 红线卡 | { action:'block', message, note? } 不执行。
+ *   不传、抛异常或返回别的：都按没有结论算——该审批的照旧审批。只读工具也要过一遍（闸门对它应当立刻返回）。
  * @param {Function} o.onEvent 归一化事件回调
  * @param {AbortSignal} o.signal
  * @param {number} o.maxSteps 最多请求模型的轮数
  * @returns {Promise<{stopReason:'end'|'cancelled'|'max_steps'|'error', error?:string, messages}>}
  */
-export async function runToolLoop({ messages, tools, callModel, approve, onEvent, signal, maxSteps = 12 }) {
+export async function runToolLoop({ messages, tools, callModel, approve, gate, onEvent, signal, maxSteps = 12 }) {
   const history = [...messages];
   const byName = new Map(tools.map((t) => [t.name, t]));
   const emit = (e) => { try { onEvent?.(e); } catch { /* 渲染异常不打断循环 */ } };
@@ -155,9 +159,21 @@ export async function runToolLoop({ messages, tools, callModel, approve, onEvent
       if (!tool) { finish('failed', `错误：没有名为 ${call.name} 的工具`, true); continue; }
       const bad = validateArgs(tool.parameters, args);
       if (bad) { finish('failed', `参数错误：${bad}`, true); continue; }
-      if (tool.needsApproval) {
+      // 权限闸门：run 直接执行（放行规则写进步骤行），block 不执行；ask / redline 与没有结论的
+      // 都走审批卡（结论随请求交给界面：红线卡与普通卡在这里分流）。闸门出错不打断本轮
+      let verdict = null;
+      if (gate) {
+        try { verdict = await gate({ tool, args, title }); } catch { /* 按没有结论算 */ }
+        if (signal?.aborted) { finish('cancelled', '用户已停止'); return end('cancelled'); }
+      }
+      const act = verdict?.action;
+      if (act === 'run' || act === 'block') {
+        if (verdict.note) emit({ kind: 'tool_call_update', id, note: verdict.note });
+        if (act === 'block') { finish('failed', verdict.message || '用户不允许执行这个操作。', true); continue; }
+      }
+      if (act !== 'run' && (tool.needsApproval || act === 'ask' || act === 'redline')) {
         let ok = false;
-        try { ok = await approve({ tool, args, title }); } catch { ok = false; }
+        try { ok = await approve({ tool, args, title, decision: verdict }); } catch { ok = false; }
         if (signal?.aborted) { finish('cancelled', '用户已停止'); return end('cancelled'); }
         if (!ok) { finish('failed', '用户拒绝了这个操作。请不要重试同一操作，改用其他方式或直接回答。', true); continue; }
       }

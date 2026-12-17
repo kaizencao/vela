@@ -31,6 +31,7 @@ export const SUITES = [
   ['连续阅读链接跟随 / prompt 单元', ['scripts/test-read-unit.mjs'], { offline: true }],
   ['工具栏图标路由 / 独立聊天页复用 单元', ['scripts/test-chat-tab-unit.mjs'], { offline: true }],
   ['权限判定层：网站归一 / 审批判定 / 红线识别 / 敏感输入框 / 网站规则 纯函数 单元', ['scripts/test-perm-unit.mjs'], { offline: true }],
+  ['权限闸门接线：红线卡文字 / 工具循环四种结论 / 自动接受编辑 单元', ['scripts/test-perm-runtime-unit.mjs'], { offline: true }],
   ['品牌标识一致性', ['scripts/test-brand.mjs'], { offline: true }],
   ['打包扩展', ['scripts/package.mjs'], { offline: true }],
   ['测试登记完整性（防漏检查）', ['scripts/test-registration.mjs'], { offline: true }],

@@ -1,10 +1,13 @@
 // LLM 任务模式的浏览器工具集：运行在扩展页（侧边栏 / 聊天页 / 聊天卡 iframe），
 // 经 chrome.tabs / scripting / downloads 执行。工具定义同时给模型（name/description/parameters）
 // 和运行时（needsApproval/summarize/run）用。
-// 只读工具直接执行；有外部副作用或会把数据带出浏览器的（联网读取、开标签页、下载）先弹卡确认。
+// 哪些直接执行、哪些要问用户、哪些是红线，由权限闸门（src/perm/runtime.js）在审批之前判定：
+// 每个工具带一个可选的 facts(args)，给闸门提供这次调用的页面事实（网址、页面信号、点击目标）。
+// 闸门没有结论时退回这里写的 needsApproval（联网读取、开标签页、下载先弹卡确认）。
 
 import * as injected from '../content/injected.js';
 import { parseFetchedHtml } from '../common/html.js';
+import { isPrivateAddress } from '../perm/private-address.js';
 
 // 可读取的网页：白名单判定。没有 tabs 权限时扩展页/浏览器内置页的 tab.url 是 null，
 // 黑名单正则对空串不命中，会把独立聊天页自己当成「当前网页」去注入
@@ -79,10 +82,142 @@ async function runIn(tabId, fn, args = [], budgetMs = 8000) {
   }
 }
 
+// ---------- 权限闸门的页面事实 ----------
+// 每个工具的 facts(args) 返回 { ok, url, signals, target, partial? }：
+//   ok        页面事实读到了没有（读不到 = 闸门拿不准，只按网址判、并且不自动执行）
+//   url       工具作用的网页地址（顶层页面的）
+//   signals   页面信号（password / otpInputs / oneCharInputs / cardNumber）；null = 没有或没要到
+//   target    要点击的目标与其文字线索（injected.pageFacts 的形状）；undefined = 这个工具不点页面
+//   partial   true = 信号不全（有框架读不了）：闸门照样拿它找红线，但不据此自动执行
+// 只读工具的网站经 tabs API 读地址就够，不注入页面；点击类工具才注入（一次注入同时拿信号和目标）
+
+const FACTS_BUDGET_MS = 5000; // 闸门在每次点击前都要跑：卡住的页面不能把工具循环拖住，比 runIn 的预算短
+
+const noFacts = () => ({ ok: false, url: '', signals: null, target: undefined });
+const tabFacts = (tab) => ({ ok: true, url: String(tab?.url || ''), signals: null, target: undefined });
+const safeTabFacts = async (getTab) => {
+  try { return tabFacts(await getTab()); } catch { return noFacts(); }
+};
+
+// 合并各框架带回的事实（纯函数，Node 下可单测）：页面信号每个框架的并起来（取或 / 求和），
+// 地址和点击目标只取顶层框架的——快照序号打在顶层文档里，点击与配方循环也只在顶层文档里执行，
+// 别的框架里的同名元素不会被点到。没有一行是顶层框架时目标按「没读到」算。
+// 出错的那一行（部分 Chrome 把页内函数的异常放进 error 字段）不当结果；partial = 信号不全
+export function mergePageFacts(tabUrl, rows, partial = false) {
+  const isRow = (r) => !!r && typeof r === 'object';
+  const list = (Array.isArray(rows) ? rows : [])
+    .filter((r) => isRow(r) && !r.error)
+    .map((r) => ('result' in r ? r.result : r))
+    .filter((f) => !!f && typeof f === 'object');
+  if (!list.length) return noFacts();
+  const signals = { password: false, otpInputs: 0, oneCharInputs: 0, cardNumber: false };
+  let saw = false; // 有框架带回了信号
+  let top = null; // 顶层框架的那一行（结果里框架的先后没有保证，认页内函数打的 top 标记）
+  for (const f of list) {
+    if (f.signals && typeof f.signals === 'object') {
+      saw = true;
+      signals.password = signals.password || f.signals.password === true;
+      signals.cardNumber = signals.cardNumber || f.signals.cardNumber === true;
+      signals.otpInputs += Number(f.signals.otpInputs) || 0;
+      signals.oneCharInputs += Number(f.signals.oneCharInputs) || 0;
+    }
+    if (f.top && !top) top = f;
+  }
+  // undefined = 这个工具不点页面，没要目标；null = 要了，但没有顶层框架的那一行可取
+  const target = top ? top.target : null;
+  const out = { ok: true, url: String((top && top.url) || tabUrl || ''), signals: saw ? signals : null, target };
+  if (partial) out.partial = true;
+  return out;
+}
+
+// 一次注入调用（带预算：executeScript 的 promise 可能永不落定，见 runIn）。
+// 不抛错：failed = 调用落空，timedOut = 是超时（页面卡住的话再注一次还是超时，不必重试）
+async function injectFacts(tab, spec, allFrames) {
+  try {
+    const rows = await Promise.race([
+      chrome.scripting.executeScript({ target: { tabId: tab.id, allFrames }, func: injected.pageFacts, args: [spec] }),
+      new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), FACTS_BUDGET_MS)),
+    ]);
+    return { rows };
+  } catch (e) {
+    return { failed: true, timedOut: e?.message === 'timeout' };
+  }
+}
+// 结果里有出错的那一行：那个框架里的输入框就没看到
+const errored = (rows) => !Array.isArray(rows) || rows.some((r) => !!r && typeof r === 'object' && !!r.error);
+
+// 注入页内函数拿事实：所有框架都注入（卡号输入框常在跨域框架里），结果经 mergePageFacts 合并。
+// 不抛错：读不到返回 ok:false，闸门据此收口
+async function pageFactsOf(tab, spec) {
+  const first = await injectFacts(tab, spec, true);
+  if (!first.failed && !errored(first.rows)) return mergePageFacts(tab.url || '', first.rows);
+  if (first.timedOut) return noFacts();
+  // 有框架注入不了（加载失败的框架、被拦下的框架 …）：整个调用落空，或者结果里带出错的那一行。
+  // 退一步只读顶层框架——点击只在顶层文档里执行，目标的文字和顶层的页面信号还判得了；
+  // 别的框架里的输入框没看到，这份信号记成不全
+  const top = await injectFacts(tab, spec, false);
+  return top.failed || errored(top.rows) ? noFacts() : mergePageFacts(tab.url || '', top.rows, true);
+}
+
+const clickFacts = async (spec) => {
+  let tab;
+  try { tab = await currentTab(); } catch { return noFacts(); }
+  const facts = await pageFactsOf(tab, spec);
+  // 页面读不了（注入超时、不可注入的页面）时地址也留着：网站规则和网址上的红线还判得了
+  return facts.ok ? facts : { ...noFacts(), url: String(tab.url || '') };
+};
+
 // snapshot 序号归一化：'#3' / 'omx-3' / '3' 都收，统一成页内 data-om-ref 的值
 const omxRef = (raw) => `omx-${String(raw || '').replace(/^#?(omx-)?/, '').trim()}`;
-// click_element 审批卡标题：approvalText 与 approvalDetail 共用，两处文案保证一致
+// click_element 审批卡 / 红线卡标题：approvalText 与 approvalDetail 共用，两处文案保证一致
 const clickTitle = (a) => `点击页面元素 ${a.ref}${a.wait_text ? `，等「${a.wait_text}」出现` : ''}`;
+
+// click_element 的「目标」一栏：把 pageFacts 带回的目标元素翻成一行行文字。
+// 只读不点；读不到 / 找不到都不拦审批——执行时按同款 ref 查找，过期会明确失败，不会误点别的元素
+function elementLines(a, page) {
+  const d = page?.target;
+  if (!page?.ok || !d) return ['（当前页面读取不了，无法预览目标元素；执行时若序号过期会失败，不会误点别的元素）'];
+  if (d.kind !== 'element' || !d.ok) return ['（快照序号已找不到对应元素——页面可能刷新或重渲染过；执行时同样找不到会失败，不会误点别的元素）'];
+  const lines = [`目标元素：<${d.tag}${d.role ? ` role=${d.role}` : ''}>「${d.text || d.aria || d.value || '（无文本）'}」`];
+  if (d.href) {
+    lines.push(`链接指向：${d.href}`);
+    lines.push(a.on_same_tab === 'navigate'
+      ? '本次点击将导航当前页到该链接（跳转后旧快照序号失效）'
+      : '同页链接默认拦截跳转：原页面保持不动，链接内容直接读取进结果');
+  }
+  if (d.disabled) lines.push('（该元素当前是禁用状态）');
+  return lines;
+}
+
+// extract_click_collect 的「目标」一栏：配方要点 + 当前页实况预览（会点到什么）
+function recipeSpec(a) {
+  const r = a?.recipe;
+  if (validateExtractRecipe(r)) return null;
+  return {
+    items: r.items.trim(),
+    scope: (r.scope || '').trim(),
+    click: (r.click || '').trim(),
+    next: r.next?.click?.trim() || '',
+    limit: r.itemLimit,
+  };
+}
+const fmtTarget = (t) => (t ? `<${t.tag}>「${t.text || t.aria || '（无文本）'}」` : '');
+function recipeLines(page) {
+  const d = page?.target;
+  if (!page?.ok || !d) return ['（当前页面读取不了，无法预览；执行时按同款选择器查找）'];
+  if (d.kind !== 'recipe' || d.error) return [`当前页预览：${d.error || '读不到配方目标'}`];
+  const lines = [`当前页匹配 ${d.count} 项`];
+  if (d.first) lines.push(`首个点击目标：${fmtTarget(d.first)}`);
+  if (d.next) lines.push(`「下一页」控件：${fmtTarget(d.next)}${d.nextDisabled ? '（当前已禁用）' : ''}`);
+  return lines;
+}
+
+// 审批卡 / 红线卡出卡时页面事实的来源：权限闸门刚读过页面（known = 闸门带回的目标）就直接
+// 复用，不再注入一次；闸门没带（没接线，或者闸门那一次没读到）才现读
+async function knownPage(getTab, spec, known) {
+  if (known != null) return { ok: true, target: known };
+  try { return await pageFactsOf(await getTab(), spec); } catch { return { ok: false }; }
+}
 
 async function readTab(tab, maxChars) {
   if (!readable(tab.url)) throw new Error('浏览器内置页、扩展页与应用商店页面无法读取');
@@ -222,6 +357,13 @@ async function fetchUrlText(rawUrl, { signal, maxChars } = {}) {
     const type = res.headers.get('content-type') || '';
     if (!res.ok) throw new Error(`HTTP ${res.status}${res.status === 404 ? notFoundHint(u.href) : ''}`);
     if (!/text|json|xml|javascript/i.test(type) && type) throw new Error(`不支持的内容类型：${type}`);
+    // 请求前的地址闸门已经判过（本机 / 内网地址出红线卡，用户允许了才走到这里）；公网地址跟着
+    // 跳转落到本机 / 内网的在这里兜底——正文不给模型。请求本身已经发出去了（不带凭据），
+    // 拦不住，能拦的只有内容
+    if (!isPrivateAddress(u.href) && isPrivateAddress(res.url || '')) {
+      try { await res.body?.cancel(); } catch { /* 流已经关了 */ }
+      return `跳转到了本机或内网地址，已停止读取（${res.url || ''}）`;
+    }
     const raw = await readBody(res);
     const max = clampChars(maxChars);
     if (/html/i.test(type) || /^\s*</.test(raw)) {
@@ -328,6 +470,7 @@ export const BROWSER_TOOLS = [
       properties: { max_chars: { type: 'integer', description: `正文最多返回的字符数，默认 ${DEFAULT_CHARS}，上限 ${MAX_CHARS}` } },
     },
     summarize: () => '当前网页',
+    facts: () => safeTabFacts(currentTab),
     run: async (args) => readTab(await currentTab(), args.max_chars),
   },
   {
@@ -335,6 +478,7 @@ export const BROWSER_TOOLS = [
     description: '读取用户在当前网页里选中的文字。',
     parameters: { type: 'object', properties: {} },
     summarize: () => '选中内容',
+    facts: () => safeTabFacts(currentTab),
     run: async () => {
       const tab = await currentTab();
       const r = await runIn(tab.id, injected.getSelectionText);
@@ -368,6 +512,7 @@ export const BROWSER_TOOLS = [
       required: ['tab_id'],
     },
     summarize: (a) => `标签页 ${a.tab_id}`,
+    facts: (a) => safeTabFacts(() => chrome.tabs.get(a.tab_id)),
     run: async (args) => {
       let tab;
       try { tab = await chrome.tabs.get(args.tab_id); } catch { throw new Error(`找不到 tab_id=${args.tab_id} 的标签页`); }
@@ -442,6 +587,7 @@ export const BROWSER_TOOLS = [
       properties: { max_items: { type: 'integer', description: '最多列出的元素个数，默认 80，上限 300' } },
     },
     summarize: () => '可交互元素快照',
+    facts: () => safeTabFacts(currentTab),
     run: async (args) => {
       const tab = await currentTab();
       const max = Math.min(Math.max(Number(args.max_items) || 80, 10), 300);
@@ -472,33 +618,18 @@ export const BROWSER_TOOLS = [
     },
     needsApproval: true,
     approvalText: (a) => clickTitle(a),
-    // 审批卡反查目标元素的实际文本：#3 是什么用户判断不了，翻成「<button>「删除全部」」才行。
-    // 只读不点；反查失败不拦审批——执行时按同款 ref 查找，过期会明确失败，不会误点别的元素
-    approvalDetail: async (a) => {
+    // 权限闸门用：当前页的页面信号 + 点击目标的文字线索，一次注入同时拿（见 injected.pageFacts）
+    facts: (a) => clickFacts({ signals: true, ref: omxRef(a.ref) }),
+    // 卡上「目标」一栏：反查目标元素的实际文本——#3 是什么用户判断不了，翻成「<button>「删除全部」」才行。
+    // 优先用闸门刚读到的（known），不再多跑一趟注入；只读不点
+    approvalDetail: async (a, known) => {
       const title = clickTitle(a);
       const ref = omxRef(a.ref);
       const lines = [];
       if (!/^omx-\d+$/.test(ref)) {
         lines.push('（ref 不是 snapshot_interactive 返回的序号，执行会直接失败）');
       } else {
-        try {
-          const tab = await currentTab();
-          const d = await runIn(tab.id, injected.describeByRef, [ref], 5000);
-          if (d?.ok) {
-            lines.push(`目标元素：<${d.tag}${d.role ? ` role=${d.role}` : ''}>「${d.text || d.aria || d.value || '（无文本）'}」`);
-            if (d.href) {
-              lines.push(`链接指向：${d.href}`);
-              lines.push(a.on_same_tab === 'navigate'
-                ? '本次点击将导航当前页到该链接（跳转后旧快照序号失效）'
-                : '同页链接默认拦截跳转：原页面保持不动，链接内容直接读取进结果');
-            }
-            if (d.disabled) lines.push('（该元素当前是禁用状态）');
-          } else {
-            lines.push('（快照序号已找不到对应元素——页面可能刷新或重渲染过；执行时同样找不到会失败，不会误点别的元素）');
-          }
-        } catch {
-          lines.push('（当前页面读取不了，无法预览目标元素；执行时若序号过期会失败，不会误点别的元素）');
-        }
+        lines.push(...elementLines(a, await knownPage(currentTab, { ref }, known)));
       }
       if (a.wait_text) lines.push(`点击后等待文本出现：${a.wait_text}`);
       if (a.wait_selector) lines.push(`点击后等待选择器出现：${a.wait_selector}`);
@@ -574,6 +705,7 @@ export const BROWSER_TOOLS = [
       },
     },
     summarize: (a) => `等待 ${a.text || a.selector || ''}`.trim() || '等待',
+    facts: () => safeTabFacts(currentTab),
     run: async (args) => {
       if (!args.text && !args.selector && args.timeout_ms == null) throw new Error('要给 text、selector 或 timeout_ms 之一');
       const tab = await currentTab();
@@ -593,30 +725,23 @@ export const BROWSER_TOOLS = [
     },
     needsApproval: true,
     approvalText: (a) => extractTitle(a),
-    // 审批卡给配方要点 + 当前页实况预览（会点到什么），用户才判断得了这批点击的风险。
-    // 只读不点；页面读不出时仍可批准——执行时按同款选择器查找
-    approvalDetail: async (a) => {
+    // 权限闸门用：页面信号 + 配方会点到的每个目标的文字（首个点击目标、「下一页」控件、第 2 项起各项）。
+    // 一次批准就要点很多次，批准时把每个目标的文字都查一遍
+    facts: (a) => clickFacts({ signals: true, recipe: recipeSpec(a) }),
+    // 卡上「目标」一栏：配方要点 + 当前页实况预览（会点到什么），用户才判断得了这批点击的风险。
+    // 优先用闸门刚读到的；页面读不出时仍可批准——执行时按同款选择器查找
+    approvalDetail: async (a, known) => {
       const title = extractTitle(a);
       const r = a?.recipe;
       const lines = [];
-      if (r && !validateExtractRecipe(r)) {
+      const spec = recipeSpec(a);
+      if (r && spec) {
         lines.push(`列表项：${r.items}${r.scope ? `（限定在 ${r.scope} 内）` : ''}`);
         if (r.click) lines.push(`每项点击：${r.click}`);
         if (r.waitText || r.waitSelector) lines.push(`每项点击后等待：${r.waitText || r.waitSelector}`);
         if (r.next) lines.push(`翻页控件：${r.next.click}（最多 ${r.next.maxPages || 50} 页）`);
         lines.push(`读取字段：${r.fields.map((f) => f.name).join('、')}`);
-        try {
-          const tab = await currentTab();
-          const d = await runIn(tab.id, injected.describeRecipe, [r.items, r.scope || '', r.click || '', r.next?.click || ''], 5000);
-          if (d?.error) lines.push(`当前页预览：${d.error}`);
-          else if (d) {
-            lines.push(`当前页匹配 ${d.count} 项`);
-            if (d.first) lines.push(`首个点击目标：${d.first}`);
-            if (d.next) lines.push(`「下一页」控件：${d.next}${d.nextDisabled ? '（当前已禁用）' : ''}`);
-          }
-        } catch {
-          lines.push('（当前页面读取不了，无法预览；执行时按同款选择器查找）');
-        }
+        lines.push(...recipeLines(await knownPage(currentTab, { recipe: spec }, known)));
       }
       return { title, detail: lines.join('\n') || '（配方有误，无法预览）' };
     },

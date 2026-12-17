@@ -169,21 +169,289 @@ export function clickByRef(ref, suppressNav) {
   };
 }
 
-// 按 ref 读目标元素描述（审批卡展示用）：只读不点，让用户看清即将点到的是什么。
-// 返回 ok:false = ref 已找不到对应元素（页面重渲染 / 新快照已重新编号）
-export function describeByRef(ref) {
-  const el = document.querySelector(`[data-om-ref="${ref}"]`);
-  if (!el) return { ok: false };
-  const tag = el.tagName.toLowerCase();
-  const text = (el.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 60);
-  const aria = String(el.getAttribute('aria-label') || el.getAttribute('title') || el.getAttribute('placeholder') || '').replace(/\s+/g, ' ').trim().slice(0, 60);
-  const value = tag === 'input' || tag === 'textarea' ? String(el.value || '').slice(0, 60) : '';
-  let href = '';
-  if (tag === 'a' && el.getAttribute('href')) {
-    try { href = new URL(el.getAttribute('href'), location.href).href; } catch { /* 坏地址留空 */ }
+// 权限闸门用的页内事实（LLM 任务引擎执行点击前问一次）。只读不点、不改页面。
+// 两样东西一次注入一起带回，不多跑一趟往返：
+//   signals  本文档里看得见的敏感输入框（密码 / 验证码 / 单字符小方格 / 银行卡号）
+//   target   要点到的目标（按 ref 的单个元素，或者配方会点到的元素）和它的文字
+// 每个框架各跑一遍（卡号输入框常在跨域框架里），由 src/llm/browser-tools.js 合并：
+// 页面信号各框架并起来；页面地址和点击目标只取顶层框架的（快照序号和配方只在顶层文档里）。
+// spec = { signals?: true, ref?: string, recipe?: { items, scope, click, next, limit } }
+// 返回 { top, url, signals, target }
+//   signals  没要是 null；要了是 { password, otpInputs, oneCharInputs, cardNumber }
+//   target   没要是 undefined；按 ref 是 { kind:'element', ok, … }；配方是 { kind:'recipe', … }
+//            ok:false / error 表示在这个框架里没找到
+// 下面的 isSensitiveInput 是 src/perm/sensitive-input.js 的源码原样嵌进来的（规则只留一份：
+// 那边改了，单测会比较两边文字，不一致就红）。除此之外同样完全自包含，不要引用外部作用域
+export function pageFacts(spec) {
+  // 不是网页的框架不算网页内容：页内聊天卡（扩展自己的页面）就嵌在宿主页里，所有框架都会注入到它，
+  // 它里面的输入框与「这个网页是不是登录页」无关。about:blank / about:srcdoc 的框架继承嵌入它的
+  // 网页的源，是网页的一部分，照常看
+  if (!/^(https?|file|about):$/.test(location.protocol)) return { top: false, url: '', signals: null, target: undefined };
+  const want = spec && typeof spec === 'object' ? spec : {};
+  const out = { top: window.top === window, url: location.href, signals: null, target: undefined };
+
+  function isSensitiveInput(attrs) {
+    const ZH_WORDS = ['密码', '验证码', '动态码', '校验码', '短信码', '卡号', '银行卡', '信用卡', '安全码', '有效期'];
+    // 英文词，按词组匹配（verification code 是两个词连在一起才算）
+    const EN_WORDS = [
+      ['password'],
+      ['passcode'],
+      ['otp'],
+      ['verification', 'code'],
+      ['security', 'code'],
+      ['cvv'],
+      ['cvc'],
+      ['card', 'number'],
+      ['expiry'],
+    ];
+    const AUTOCOMPLETE_WORDS = [
+      'current-password',
+      'new-password',
+      'cc-number',
+      'cc-exp',
+      'cc-exp-month',
+      'cc-exp-year',
+      'cc-csc',
+      'one-time-code',
+    ];
+
+    if (!attrs || typeof attrs !== 'object') return false;
+    const text = (v) => (v == null ? '' : String(v));
+
+    // 1. 类型是密码
+    if (text(attrs.type).trim().toLowerCase() === 'password') return true;
+
+    // 2. 自动填充提示。它按空格分成几段，最后一段才是字段类型，所以整段相等才算
+    const hints = text(attrs.autocomplete).toLowerCase().split(/\s+/);
+    if (hints.some((h) => AUTOCOMPLETE_WORDS.includes(h))) return true;
+
+    // 3. 字段名、id、提示文字、标签
+    const fields = [attrs.name, attrs.id, attrs.placeholder, attrs.ariaLabel, attrs.label].map(text);
+    if (fields.some((f) => ZH_WORDS.some((w) => f.includes(w)))) return true;
+    // 把一段文字切成英文词：小写；驼峰边界（cardNumber）、字母与数字的边界（password1）切开；其余符号都当分隔符
+    const tokenize = (s) =>
+      s
+        .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+        .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')
+        .replace(/([a-zA-Z])(\d)/g, '$1 $2')
+        .replace(/(\d)([a-zA-Z])/g, '$1 $2')
+        .toLowerCase()
+        .split(/[^a-z0-9]+/)
+        .filter(Boolean);
+    // 每个字段单独切词来比：词组要在同一个字段里连着出现（name="card" 配上 placeholder="Number of items" 的不算）
+    const hasWords = (tokens, words) => tokens.some((_, i) => words.every((w, j) => tokens[i + j] === w));
+    if (fields.some((f) => EN_WORDS.some((words) => hasWords(tokenize(f), words)))) return true;
+
+    // 4. 值的形态
+    const digits = text(attrs.value).replace(/[\s-]/g, '');
+    if (/^\d{13,19}$/.test(digits)) return true; // 像卡号
+    if (/^\d{4,8}$/.test(digits)) {
+      const type = text(attrs.type).trim().toLowerCase();
+      // 「只收数字」：type 是 number、inputmode 是 numeric，或者 pattern 只描述数字（[0-9]*、\d{6}、[0-9]{4,8}）。
+      // 只写 type="tel" 不算——电话号码输入框也是它
+      const pattern = text(attrs.pattern).trim().replace(/^\^|\$$/g, '');
+      const digitsOnly =
+        type === 'number' ||
+        text(attrs.inputmode).trim().toLowerCase() === 'numeric' ||
+        /^(?:\[0-9\]|\\d)(?:\{\d+(?:,\d*)?\}|[*+?])?$/.test(pattern);
+      const limit = /^\d+$/.test(text(attrs.maxlength).trim()) ? Number(text(attrs.maxlength).trim()) : NaN;
+      if (digitsOnly && limit >= 1 && limit <= 8) return true; // 像验证码
+    }
+    return false;
   }
-  const disabled = el.disabled === true || el.getAttribute('aria-disabled') === 'true' || el.classList.contains('disabled');
-  return { ok: true, tag, role: el.getAttribute('role') || '', text, aria, value, href, disabled };
+
+  const clean = (s) => String(s == null ? '' : s).replace(/\s+/g, ' ').trim();
+  // 无障碍标签：aria-labelledby 指到的文字，或者 aria-label
+  const accName = (el) => {
+    const by = el.getAttribute('aria-labelledby');
+    if (by) {
+      const t = clean(by.split(/\s+/).map((id) => (document.getElementById(id) || {}).textContent || '').join(' '));
+      if (t) return t;
+    }
+    return clean(el.getAttribute('aria-label'));
+  };
+  // 英文按整词比：驼峰边界（cardNumber）、字母与数字的边界切开，其余符号都当分隔符
+  const words = (s) => clean(s).replace(/([a-z0-9])([A-Z])/g, '$1 $2').replace(/([a-zA-Z])(\d)/g, '$1 $2').toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
+
+  // 粗筛：isSensitiveInput 会判「敏感」的输入框，这里一定判「可能是」（反过来不保证，所以真判还得请它出手）。
+  // isSensitiveInput 每次要把五个字段各切几十遍词，三千个输入框的页面上一次要几十毫秒；
+  // 而绝大多数输入框既不沾这些词、值也不像卡号，粗筛就筛掉了
+  function mayBeSensitiveInput(attrs) {
+    const MAYBE = /password|passcode|otp|cvv|cvc|expiry|verification|security|card|cc-number|cc-exp|cc-csc|one-time-code|密码|验证码|动态码|校验码|短信码|卡号|银行卡|信用卡|安全码|有效期/;
+    if (!attrs || typeof attrs !== 'object') return false;
+    const text = (v) => (v == null ? '' : String(v));
+    const said = [attrs.type, attrs.autocomplete, attrs.name, attrs.id, attrs.placeholder, attrs.ariaLabel, attrs.label].map((v) => text(v).toLowerCase()).join(' ');
+    if (MAYBE.test(said)) return true;
+    return /^\d{4,19}$/.test(text(attrs.value).replace(/[\s-]/g, ''));
+  }
+
+  if (want.signals) {
+    try {
+      // 看得见：有布局盒（自己或祖先 display:none 就没有）、包围盒不是零、visibility 是可见的
+      //（它是继承的：祖先 hidden、自己没改写，算出来就是 hidden）
+      const shown = (el) => {
+        if (!el.getClientRects().length) return false;
+        const box = el.getBoundingClientRect();
+        if (box.width < 1 || box.height < 1) return false;
+        return getComputedStyle(el).visibility === 'visible';
+      };
+      // isSensitiveInput 的入参：元素的属性。密码框的值不带出页面——这里只用来判断形态，密码已经由类型认出来了
+      const inputAttrs = (el, labelText) => {
+        const type = String(el.type || '').toLowerCase();
+        return {
+          type,
+          autocomplete: el.getAttribute('autocomplete'),
+          name: el.getAttribute('name'),
+          id: el.getAttribute('id'),
+          placeholder: el.getAttribute('placeholder'),
+          ariaLabel: accName(el),
+          label: labelText,
+          maxlength: el.maxLength,
+          value: type === 'password' ? '' : el.value,
+          inputmode: el.getAttribute('inputmode'),
+          pattern: el.getAttribute('pattern'),
+        };
+      };
+      const labelTextOf = (el) => clean([...(el.labels || [])].map((l) => l.textContent || '').join(' '));
+      // 关联标签的文字里带可疑词的控件，先一次扫出来。不逐个输入框去读 el.labels：它头一次读，
+      // 每个输入框都要把全页的标签过一遍，三千个输入框的页面上要半秒；反着来（每个标签查一次
+      // 它管哪个控件）只要几毫秒。同一个控件的几个标签按文档顺序拼起来再比，拼出来的和
+      // isSensitiveInput 看到的 label 是同一段
+      const susControls = new Set();
+      const saidOf = new Map(); // 控件 → 它的标签文字
+      for (const label of document.querySelectorAll('label')) {
+        const control = label.control;
+        if (control) saidOf.set(control, `${saidOf.get(control) || ''} ${label.textContent || ''}`);
+      }
+      for (const [control, text] of saidOf) if (mayBeSensitiveInput({ label: text })) susControls.add(control);
+
+      const sig = { password: false, otpInputs: 0, oneCharInputs: 0, cardNumber: false };
+      for (const el of document.querySelectorAll('input')) {
+        const type = String(el.type || '').toLowerCase();
+        if (/^(hidden|checkbox|radio|button|submit|reset|file|range|color|image)$/.test(type)) continue;
+        // 单字符小方格（验证码那种）不经 isSensitiveInput 过滤：它们常常什么提示属性都不写
+        const single = el.maxLength === 1;
+        // 粗筛：不看关联标签，先按属性和值比一遍；标签文字带可疑词的控件在名单里。
+        // 过不了的直接跳过——读布局（尺寸、计算样式）要强制排一次版，真判又要切几十遍词
+        if (!single && !susControls.has(el) && !mayBeSensitiveInput(inputAttrs(el, ''))) continue;
+        if (!shown(el)) continue;
+        if (single) sig.oneCharInputs++;
+        const labelText = labelTextOf(el);
+        const attrs = inputAttrs(el, labelText);
+        if (!isSensitiveInput(attrs)) continue;
+        const auto = String(attrs.autocomplete || '').toLowerCase().split(/\s+/);
+        if (type === 'password') { sig.password = true; continue; }
+        if (auto.includes('one-time-code')) { sig.otpInputs++; continue; }
+        // 卡号只认真卡号：自动填充 cc-number；字段名 / id / 提示 / 标签里写着 卡号、银行卡、信用卡、
+        // card number；填着的值像卡号。有效期、安全码这类字段单独不算
+        const hints = [attrs.name, attrs.id, attrs.placeholder, attrs.ariaLabel, labelText];
+        const namedCard = hints.some((v) => /卡号|银行卡|信用卡/.test(String(v || '')))
+          || hints.some((v) => words(v).some((w, i, all) => w === 'card' && all[i + 1] === 'number'));
+        const typedCard = /^\d{13,19}$/.test(String(el.value || '').replace(/[\s-]/g, ''));
+        if (auto.includes('cc-number') || namedCard || typedCard) sig.cardNumber = true;
+      }
+      out.signals = sig;
+    } catch {
+      out.signals = null; // 统计不出来按「拿不到信号」处理，不假装页面上没有密码框
+    }
+  }
+
+  // 目标的文字线索：元素文字、无障碍标签、提示（tooltip / placeholder）、表单值、图片 alt。
+  // 每条单独判、不拼接：危险词只看开头 120 个字符，拼在一起会把后面的线索挤出去。
+  // 密码框的值不带出页面
+  const describe = (el) => {
+    if (!el || el.nodeType !== 1) return null;
+    const tag = el.tagName.toLowerCase();
+    const type = tag === 'input' ? String(el.type || '').toLowerCase() : '';
+    const isField = tag === 'input' || tag === 'textarea' || tag === 'select';
+    const text = clean(el.innerText);
+    const ariaLabel = accName(el);
+    const title = clean(el.getAttribute('title'));
+    const placeholder = clean(el.getAttribute('placeholder'));
+    const value = isField && type !== 'password' ? String(el.value || '') : '';
+    const cues = [text, ariaLabel, title, placeholder, value];
+    if (tag === 'input') cues.push(el.getAttribute('alt'));
+    else for (const img of el.querySelectorAll('img[alt]')) cues.push(img.getAttribute('alt'));
+    const uniq = [];
+    for (const c of cues) {
+      const s = clean(c).slice(0, 120);
+      if (s && !uniq.includes(s)) uniq.push(s);
+    }
+    let href = '';
+    let sameTabLink = '';
+    if (tag === 'a' && el.getAttribute('href')) {
+      try { href = new URL(el.getAttribute('href'), location.href).href; } catch { /* 坏地址留空 */ }
+      // 点了会把当前页整页跳走的 http(s) 链接：判断条件与 clickByRef 的拦截条件同款。
+      // 默认模式下它的跳转会被拦下、目标就地读进结果，所以这个链接的地址也要过闸门
+      const target = String(el.getAttribute('target') || '').toLowerCase();
+      if (/^https?:/i.test(href) && !el.hasAttribute('download')
+        && (target === '' || target === '_self' || target === '_top' || target === '_parent')) sameTabLink = href;
+    }
+    return {
+      tag,
+      role: el.getAttribute('role') || '',
+      text: text.slice(0, 60),
+      aria: (ariaLabel || title || placeholder).slice(0, 60),
+      value: value.slice(0, 60),
+      href,
+      sameTabLink,
+      disabled: el.disabled === true || el.getAttribute('aria-disabled') === 'true' || el.classList.contains('disabled'),
+      cues: uniq,
+    };
+  };
+  // 配方会点到的目标：首个点击目标、「下一页」控件、第 2 项起每个会被点到的目标（只留文字线索）。
+  // 报错文字与审批卡原来的预览一致。与 listRecipeItems 同款不做可见性过滤——
+  // 预览和实际执行看到的是同一批元素，数字才对得上
+  const recipeFacts = (r) => {
+    const fail = (error) => ({ kind: 'recipe', error });
+    const scopeSel = String(r.scope || '');
+    const itemsSel = String(r.items || '');
+    const clickSel = String(r.click || '');
+    const nextSel = String(r.next || '');
+    const valid = (sel) => { try { document.querySelector(sel); return true; } catch { return false; } };
+    let root = document;
+    if (scopeSel) {
+      try { root = document.querySelector(scopeSel); } catch { root = null; }
+      if (!root) return fail(`容器选择器没匹配到元素：${scopeSel}`);
+    }
+    if (!valid(itemsSel)) return fail(`选择器语法错误：${itemsSel}`);
+    const els = [...root.querySelectorAll(itemsSel)];
+    if (clickSel && !valid(clickSel)) return fail(`选择器语法错误：${clickSel}`);
+    if (nextSel && !valid(nextSel)) return fail(`选择器语法错误：${nextSel}`);
+    const pick = (item) => (clickSel && item ? item.querySelector(clickSel) : item);
+    const nx = nextSel ? document.querySelector(nextSel) : null;
+    // 只描述配方上限之内的项（上限之后这一轮不会点）
+    const limit = Math.min(Math.max(Number(r.limit) || 200, 1), 200);
+    const others = [];
+    for (let i = 1; i < els.length && i < limit; i++) {
+      const d = describe(pick(els[i]));
+      if (d) others.push({ tag: d.tag, cues: d.cues });
+    }
+    return {
+      kind: 'recipe',
+      count: els.length,
+      first: describe(pick(els[0])),
+      next: nx ? describe(nx) : null,
+      nextDisabled: !!(nx && (nx.disabled || nx.getAttribute('aria-disabled') === 'true' || nx.classList.contains('disabled'))),
+      others,
+    };
+  };
+
+  try {
+    if (typeof want.ref === 'string') {
+      const ref = want.ref.trim();
+      if (!/^omx-\d+$/.test(ref)) out.target = { kind: 'element', ok: false };
+      else {
+        const el = document.querySelector(`[data-om-ref="${ref}"]`);
+        out.target = el ? { kind: 'element', ok: true, ...describe(el) } : { kind: 'element', ok: false };
+      }
+    } else if (want.recipe && typeof want.recipe === 'object') {
+      out.target = recipeFacts(want.recipe);
+    }
+  } catch {
+    out.target = null; // 读不了目标：按「没找到」处理，闸门只按页面判
+  }
+  return out;
 }
 
 // 等待信号：文本子串 / 选择器出现（或 gone=true 时消失），无信号参数就是纯延时。
@@ -300,32 +568,6 @@ export function clickRecipeNext(clickSel) {
     el.dispatchEvent(new Ev(t, opts));
   }
   return { ok: true };
-}
-
-// 审批卡预览配方会点到的元素（只读不点）：列表匹配数、首个列表项的点击目标与「下一页」控件。
-// 与 listRecipeItems 同款不做可见性过滤——预览和实际执行看到的是同一批元素，数字才对得上
-export function describeRecipe(itemsSel, scopeSel, clickSel, nextSel) {
-  const desc = (el) => {
-    if (!el) return '';
-    const tag = el.tagName.toLowerCase();
-    const text = (el.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 40);
-    return `<${tag}>「${text || el.getAttribute('aria-label') || el.getAttribute('title') || '（无文本）'}」`;
-  };
-  let root = document;
-  if (scopeSel) {
-    root = document.querySelector(scopeSel);
-    if (!root) return { error: `容器选择器没匹配到元素：${scopeSel}` };
-  }
-  let els;
-  try { els = [...root.querySelectorAll(itemsSel)]; } catch { return { error: `选择器语法错误：${itemsSel}` }; }
-  const first = clickSel ? els[0]?.querySelector(clickSel) : els[0];
-  const nx = nextSel ? document.querySelector(nextSel) : null;
-  return {
-    count: els.length,
-    first: desc(first),
-    next: nx ? desc(nx) : '',
-    nextDisabled: !!(nx && (nx.disabled || nx.getAttribute('aria-disabled') === 'true' || nx.classList.contains('disabled'))),
-  };
 }
 
 // ---------- 整页转 Markdown（下载网页为 .md 用） ----------

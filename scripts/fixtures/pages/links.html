@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>链接页</title>
+</head>
+<body>
+<h1>链接页</h1>
+<!-- 会开新标签页、指向回环地址的链接：点了新标签页直接打开，地址要在点击前过闸门（第三类红线） -->
+<a id="local-new" href="http://127.0.0.1:{{PORT}}/admin" target="_blank">打开本机后台</a>
+<!-- 同一个链接带 rel=noopener：闸门照样判（读的是链接地址） -->
+<a id="local-new-noop" href="http://127.0.0.1:{{PORT}}/admin" target="_blank" rel="noopener">新窗口打开本机后台</a>
+<!-- 带下载标记、指向回环地址的链接：地址与页面不同源，浏览器不在不同源的地址上下载（点了是当前页跳走） -->
+<a id="local-dl" href="http://127.0.0.1:{{PORT}}/admin" download>下载对账单</a>
+<!-- 同页链接、指向回环地址：默认就地读取，显式 navigate 才真跳——两种都先判链接地址 -->
+<a id="local-same" href="http://127.0.0.1:{{PORT}}/admin">同页打开本机后台</a>
+<!-- 公网链接：会开新标签页的 / 带下载标记的 -->
+<a id="pub-new" href="/about" target="_blank">新标签页看介绍</a>
+<a id="pub-dl" href="/about" download>下载介绍</a>
+<!-- 公网地址、带下载标记、但与页面不同源（另一个测试域名）：点了不会下载，是当前页跳走 -->
+<a id="pub-dl-cross" href="http://pay.test:{{PORT}}/about" download>下载另一个站的介绍</a>
+<!-- 公网地址、跟着跳转落到回环地址：点击前读到的链接地址是公网的，落点由新标签页护栏兜底 -->
+<a id="pub-hop" href="/redirect" target="_blank">跳过去看（会跟着跳转）</a>
+<!-- 链接里的元素：点在链接内部的元素上，一样会把链接点开 -->
+<a id="pub-inner-new" href="/about" target="_blank"><span id="inner-new">看介绍（链接里的元素）</span></a>
+<a id="pub-inner-same" href="/about"><span id="inner-same">同页看介绍（链接里的元素）</span></a>
+<!-- 页面脚本自己开新窗口：目标是按钮，点击前读不到地址（兜底在新标签页护栏上） -->
+<button id="pop" type="button">弹出新窗口</button>
+<output id="log" data-hits="0"></output>
+<script src="/_fixtures/hit-recorder.js"></script>
+<script>
+document.getElementById('pop').addEventListener('click', function () {
+  window.open('http://127.0.0.1:{{PORT}}/admin', '_blank');
+});
+</script>
+</body>
+</html>

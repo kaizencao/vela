@@ -26,6 +26,9 @@
 <a id="pub-inner-same" href="/about"><span id="inner-same">同页看介绍（链接里的元素）</span></a>
 <!-- 页面脚本自己开新窗口：目标是按钮，点击前读不到地址（兜底在新标签页护栏上） -->
 <button id="pop" type="button">弹出新窗口</button>
+<!-- 同一个服务、换了主机名：页面开在 127.0.0.1 上时，localhost 与它不同源（虽然都是本机），点了照样是第三类红线。
+     放在现有交互元素之后，不打乱前面各小节用的序号 -->
+<a id="localhost-new" href="http://localhost:{{PORT}}/admin" target="_blank">换主机名打开后台</a>
 <output id="log" data-hits="0"></output>
 <script src="/_fixtures/hit-recorder.js"></script>
 <script>

@@ -32,7 +32,12 @@
 //      页面脚本 window.open、公网链接跟着跳转落到本机地址的兜底（新标签页不读、备注、关闭；护栏按默认的 capture 挂）；
 //      批量点击采集第 2 项起 / 翻页控件的链接
 //  15. 闸门自己出错：按「问」收口，只读工具也问，普通卡上多一行说明
-//  16. 批量点击采集执行中途的复查：第二页冒出「立即支付」、点到一半弹出登录框、第一页就有红线且用户允许过
+//  16. 批量点击采集执行中途的复查：第二页冒出「立即支付」、点到一半弹出登录框、第一页就有红线且用户允许过；
+//      本机地址上的页面：同源链接（每一项 /「下一页」）两页采完不停，第二页冒出不同源的本机链接照旧停；
+//      闸门没带到审批时的基线（闸门出错 / 审批时页面没读到）：第一页的目标和「下一页」控件照样查
+//  17. 本机地址上的页面自己当操作对象：点击目标带着的链接和所在网页同源的不算第三类（每步审批下是普通卡、
+//      自动放行下直接执行；新标签页落到同源地址照常读取）；换了主机名的本机地址不同源，照样红线；
+//      联网读取本机地址没有这个豁免
 // 用法：node scripts/verify-perm-redline.mjs        （环境变量 VELA_PERM_SECTIONS=1,3 只跑指定小节，调试用）
 import { createServer } from 'node:http';
 import { readFile } from 'node:fs/promises';
@@ -64,14 +69,20 @@ const hits = {}; // 每个路径被请求了几次（「内网后台没被读」
 const cache = new Map();
 // 批量点击采集的页面（现生成）：一页订单，点一项展开一行详情，每次点击页面都向本地服务报一声
 // （/click/<页>/<项>）。整页跳转的翻页会把页面自己的计数清掉，所以「停在那一项之前、那一下没点」
-// 按服务端收到的报数断言。items 每项是 [文字] 或 [文字, 'local']（这一项是指向回环地址的链接）；
+// 按服务端收到的报数断言。items 每项是 [文字]、[文字, 'local']（指向回环地址的链接）、
+// [文字, 'self']（同源相对地址的链接：页面脚本拦下跳转、只展开详情，单页应用的常见写法）或
+// [文字, 'host']（指向 localhost 的链接：与 127.0.0.1 上的页面主机名不同、不同源，虽然都是本机）；
 // pop = 点满 3 下后弹出登录框（页面变成敏感页面）。路径名避开判定层的网址关键词（login / pay / checkout …）
 const orderPage = ({ items, next = '', pop = false, page = 1 }) => [
   '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>订单列表</title></head><body>',
   '<h1>订单列表</h1><ul id="plist">',
-  ...items.map(([label, link], i) => (link
+  ...items.map(([label, link], i) => (link === 'local'
     ? `<li><a class="it" data-i="${i}" href="http://127.0.0.1:${PORT}/admin">${label}</a><div class="detail"></div></li>`
-    : `<li><button class="it" type="button" data-i="${i}">${label}</button><div class="detail"></div></li>`)),
+    : link === 'self'
+      ? `<li><a class="it" data-i="${i}" href="?item=${i + 1}" data-spa>${label}</a><div class="detail"></div></li>`
+      : link === 'host'
+        ? `<li><a class="it" data-i="${i}" href="http://localhost:${PORT}/admin">${label}</a><div class="detail"></div></li>`
+        : `<li><button class="it" type="button" data-i="${i}">${label}</button><div class="detail"></div></li>`)),
   `</ul>${next}`,
   pop ? '<div id="login-pop" hidden>请先登录 <label>密码 <input type="password" id="pw"></label></div>' : '',
   '<output id="log" data-hits="0"></output>',
@@ -81,6 +92,8 @@ const orderPage = ({ items, next = '', pop = false, page = 1 }) => [
   "document.getElementById('plist').addEventListener('click', function (e) {",
   "  var b = e.target.closest('.it');",
   '  if (!b) return;',
+  // 同源链接（data-spa）：页面脚本拦下跳转，只展开详情
+  "  if (b.hasAttribute('data-spa')) e.preventDefault();",
   "  b.closest('li').querySelector('.detail').textContent = 'DETAIL-' + PAGE + '-' + b.dataset.i + ' 详情文字';",
   "  fetch('/click/' + PAGE + '/' + b.dataset.i);",
   pop ? "  if (++window.__n === 3) document.getElementById('login-pop').hidden = false;" : '',
@@ -93,6 +106,9 @@ const ORDER_PAGES = {
   risky: [['订单 1'], ['立即支付'], ['订单 3'], ['订单 4']], // 第 1 页上就有，审批时弹红线卡
   linkItem: [['订单 1'], ['订单 2', 'local'], ['订单 3']],
   linkNext: [['订单 1'], ['订单 2'], ['订单 3']],
+  self1: [['订单 1', 'self'], ['订单 2', 'self'], ['订单 3', 'self']],
+  self2: [['订单 4', 'self'], ['订单 5', 'self'], ['订单 6', 'self']],
+  otherHost: [['订单 4', 'self'], ['订单 5', 'host'], ['订单 6', 'self']], // 第 2 页上才有：不同源的本机链接
 };
 const DYNAMIC = {
   '/orders': (q) => (q.get('page') === '2'
@@ -103,6 +119,14 @@ const DYNAMIC = {
   '/order-links': (q) => (q.get('hit') === 'next'
     ? orderPage({ items: ORDER_PAGES.linkNext, next: `<a id="next" href="http://127.0.0.1:${PORT}/admin">下一页</a>` })
     : orderPage({ items: ORDER_PAGES.linkItem })),
+  // 两页订单，每一项和「下一页」都是同源链接（第 16 节用回环地址访问：链接地址与本页一样是本机地址）。
+  // /other-host 的第二页第 2 项换了个主机名（localhost）
+  '/self-orders': (q) => (q.get('page') === '2'
+    ? orderPage({ items: ORDER_PAGES.self2, page: 2 })
+    : orderPage({ items: ORDER_PAGES.self1, next: '<a id="next" href="?page=2">下一页</a>' })),
+  '/other-host': (q) => (q.get('page') === '2'
+    ? orderPage({ items: ORDER_PAGES.otherHost, page: 2 })
+    : orderPage({ items: ORDER_PAGES.self1, next: '<a id="next" href="?page=2">下一页</a>' })),
 };
 // 大列表页（只用来量批量点击采集的页面往返）：200 张卡片、一万五千多个元素，配方会把每张卡片的点击目标都描述一遍
 const bigList = () => {
@@ -1378,7 +1402,7 @@ try {
       && JSON.stringify(rowsOf(lines).map((r) => [r._page, r._item, r.名称, r.详情])) === JSON.stringify([
         [1, 1, '订单 1', 'DETAIL-1-0 详情文字'], [1, 2, '订单 2', 'DETAIL-1-1 详情文字'], [1, 3, '订单 3', 'DETAIL-1-2 详情文字'], [2, 1, '订单 4', 'DETAIL-2-0 详情文字'],
       ]),
-      { ok: end.ok, out: lastToolOut.slice(0, 900), steps });
+      { ok: end.ok, tail: lastToolOut.slice(-160), steps, out: lastToolOut.slice(0, 900) });
     check('服务端收到的点击报数：第一页 3 下、第二页第 1 项 1 下；「立即支付」和它后面那一下都没点，页面停在第二页',
       JSON.stringify(since(c1)) === JSON.stringify({ '/click/1/0': 1, '/click/1/1': 1, '/click/1/2': 1, '/click/2/0': 1 })
       && (await tab.evaluate('location.href')) === `${PUB}/orders?page=2`, { clicks: since(c1), url: await tab.evaluate('location.href') });
@@ -1415,6 +1439,258 @@ try {
       end.ok && lastToolOut.split('\n')[0] === '采集完成：4 行 / 1 页' && !/采集中途停下/.test(lastToolOut)
       && JSON.stringify(since(c3)) === JSON.stringify({ '/click/1/0': 1, '/click/1/1': 1, '/click/1/2': 1, '/click/1/3': 1 }),
       { ok: end.ok, out: lastToolOut.slice(0, 600), clicks: since(c3) });
+
+    // 4. 页面开在本机地址上（用回环地址访问），每一项和「下一页」都是同源链接——地址全是本机地址。
+    //    和所在网页同源的链接不算第三类：每步审批下是普通卡，允许后两页采完一处不停；自动放行下不弹卡
+    const gotoLoop = async (path) => {
+      await tab.send('Page.navigate', { url: LOOP + path });
+      await waitFor(() => tab.evaluate(`location.href === ${JSON.stringify(LOOP + path)} && document.readyState === 'complete' && !!document.getElementById('log')`), { timeout: 10000 });
+      await sleep(600);
+    };
+    const where = () => tab.evaluate('location.href');
+    const SIX_ROWS = [[1, 1], [1, 2], [1, 3], [2, 1], [2, 2], [2, 3]].map(([p, i]) => [p, i, `订单 ${(p - 1) * 3 + i}`, `DETAIL-${p}-${i - 1} 详情文字`]);
+    const SIX_CLICKS = { '/click/1/0': 1, '/click/1/1': 1, '/click/1/2': 1, '/click/2/0': 1, '/click/2/1': 1, '/click/2/2': 1 };
+    const PICK_TITLE = '批量点击采集页面数据（约 10 项 × 最多 3 页）';
+    await gotoLoop('/self-orders');
+    await U.newConv('default');
+    let c4 = clicks();
+    n = await U.start('#采集|orders');
+    const card4 = await U.waitCard((x) => x.title === `请求执行：${PICK_TITLE}`);
+    check('本机地址上的页面，每一项和「下一页」都是同源链接（地址都是本机地址）：每步审批下弹的是普通卡，不是红线卡',
+      expectNormal(card4, PICK_TITLE) && JSON.stringify(card4.detailLines) === JSON.stringify([
+        '列表项：#plist > li', '每项点击：.it', '每项点击后等待：.detail:not(:empty)', '翻页控件：#next（最多 3 页）', '读取字段：名称、详情', '当前页匹配 3 项', '首个点击目标：<a>「订单 1」', '「下一页」控件：<a>「下一页」',
+      ]), card4);
+    await U.press('允许');
+    end = await U.done(n, 60000);
+    lines = lastToolOut.split('\n');
+    // 第二页没有「下一页」控件，收尾照常带一条「按末页处理」的备注；除它之外一处不停。
+    // 翻页是真跳转：紧跟在后面的那一次等待注入会撞上文档销毁窗口（本机实测每回都撞），等满预算记一条
+    //「页面注入超时」的备注（工具循环不会挂死，采集结果不受影响）——这是原有的行为，不是本轮改的，
+    // 这里只认「中途停下」没有出现
+    const END_NOTE = '没点动「下一页」（#next），按末页处理';
+    const notesOf = (out) => { const i = out.lastIndexOf('\n\n备注：\n'); return i < 0 ? [] : out.slice(i + '\n\n备注：\n'.length).split('\n').map((l) => l.replace(/^- /, '')); };
+    const calm = (out) => { const ns = notesOf(out); return ns.at(-1) === END_NOTE && ns.every((t) => t === END_NOTE || /^页面操作失败：无法操作该页面（页面注入超时/.test(t)); };
+    check('允许后：同源的链接（每一项和翻页链接）一处不停，两页 6 行照常采完',
+      end.ok && lines[0] === '采集完成：6 行 / 2 页' && !/采集中途停下/.test(lastToolOut) && calm(lastToolOut)
+      && JSON.stringify(rowsOf(lines).map((r) => [r._page, r._item, r.名称, r.详情])) === JSON.stringify(SIX_ROWS)
+      && JSON.stringify(since(c4)) === JSON.stringify(SIX_CLICKS) && (await where()) === `${LOOP}/self-orders?page=2`,
+      { ok: end.ok, tail: lastToolOut.slice(-200), clicks: since(c4), url: await where(), out: lastToolOut.slice(0, 900) });
+    await gotoLoop('/self-orders');
+    await U.newConv('bypassPermissions');
+    c4 = clicks();
+    n = await U.start('#采集|orders');
+    end = await U.done(n, 60000);
+    lines = lastToolOut.split('\n');
+    check('同一个页面在自动放行下：不弹卡，两页 6 行照常采完',
+      end.ok && (await U.cards()).length === 0 && lines[0] === '采集完成：6 行 / 2 页' && calm(lastToolOut) && rowsOf(lines).length === 6
+      && JSON.stringify(since(c4)) === JSON.stringify(SIX_CLICKS) && (await where()) === `${LOOP}/self-orders?page=2`,
+      { ok: end.ok, tail: lastToolOut.slice(-200), clicks: since(c4), url: await where(), cards: await U.cards() });
+
+    // 5. 同样的两页，第二页第 2 项的链接换了个主机名（localhost）：与 127.0.0.1 上的页面不同源，虽然都是本机。
+    //    审批时在第一页上看不到它，开跑后复查到它就停在这一点之前
+    await gotoLoop('/other-host');
+    await U.newConv('bypassPermissions');
+    const c5 = clicks();
+    n = await U.start('#采集|orders');
+    end = await U.done(n, 60000);
+    lines = lastToolOut.split('\n');
+    check('第二页第 2 项是不同源的本机链接：停在那一下之前，4 行都在，原因写的是本机 / 内网地址',
+      end.ok && (await U.cards()).length === 0
+      && head(lines, 5) === ['采集中途停下：4 行 / 2 页', '停在第 2 页第 2 项的点击之前，这一下没有点。', `原因：${R3}`, '已采到 4 行，照常返回（不算失败）。', NEXT_LINE].join('\n')
+      && rowsOf(lines).length === 4 && JSON.stringify(since(c5)) === JSON.stringify({ '/click/1/0': 1, '/click/1/1': 1, '/click/1/2': 1, '/click/2/0': 1 })
+      && (await where()) === `${LOOP}/other-host?page=2`,
+      { ok: end.ok, out: lastToolOut.slice(0, 900), clicks: since(c5), url: await where() });
+
+    // 6. 闸门没带到审批时的基线（闸门出错 / 审批时页面没读到）：开跑前现读的那一版只比页面级，
+    //    第一页的目标和「下一页」控件照样查目标级。与第 15 节同一套办法：不加产品侧的测试钩子，
+    //    在聊天页里把 extract_click_collect 的 facts 换掉，测完换回去
+    const patchPick = (mode) => E(`(async () => {
+      const { BROWSER_TOOLS } = await import('/src/llm/browser-tools.js');
+      const t = BROWSER_TOOLS.find((x) => x.name === 'extract_click_collect');
+      window.__origPickFacts = window.__origPickFacts || t.facts;
+      if (${JSON.stringify(mode)} === 'off') t.facts = window.__origPickFacts;
+      else if (${JSON.stringify(mode)} === 'throw') t.facts = async () => new Proxy({}, { get(_, k) { if (k === 'then') return undefined; throw new Error('页面事实读不出来'); } });
+      else t.facts = async (a) => { const f = await window.__origPickFacts(a); return { ok: false, url: f.url || '', signals: null, target: null }; };
+      return t.facts === window.__origPickFacts ? 'off' : ${JSON.stringify(mode)};
+    })()`);
+    try {
+      // 闸门出错：结论是「问」，不带基线。「下一页」控件是不同源的本机链接——以前拿开跑前现读的
+      // 那一版当基线，第一页上的它不查目标级，这一下就点出去了
+      await goto('/order-links?hit=next');
+      await U.newConv('bypassPermissions');
+      const on6 = await patchPick('throw');
+      let c6 = clicks();
+      n = await U.start('#采集|linkNext');
+      const card6 = await U.waitCard((x) => x.title === '请求执行：批量点击采集页面数据（约 10 项 × 最多 2 页）');
+      check('闸门出错：自动放行下也弹带说明的普通卡',
+        on6 === 'throw' && expectNormal(card6, '批量点击采集页面数据（约 10 项 × 最多 2 页）', true), { on: on6, card: card6 });
+      await U.press('允许');
+      end = await U.done(n, 60000);
+      lines = lastToolOut.split('\n');
+      check('闸门出错后开跑：没有审批时的基线——第一页三项照常点，点「下一页」之前停下（它的链接地址是用户没有在卡上看到过的本机地址）',
+        end.ok && head(lines, 5) === ['采集中途停下：3 行 / 1 页', '停在第 1 页点「下一页」之前，这一下没有点（没有翻页）。', `原因：${R3}`, '已采到 3 行，照常返回（不算失败）。', NEXT_LINE].join('\n')
+        && rowsOf(lines).length === 3 && JSON.stringify(since(c6)) === JSON.stringify({ '/click/1/0': 1, '/click/1/1': 1, '/click/1/2': 1 })
+        && (await where()) === `${PUB}/order-links?hit=next`,
+        { ok: end.ok, out: lastToolOut.slice(0, 900), clicks: since(c6), url: await where() });
+
+      // 审批时页面没读到：闸门只按网址判，结论是「问」，同样不带基线。第一页第 2 项写着「立即支付」
+      await goto('/risk-first');
+      await U.newConv('bypassPermissions');
+      const on7 = await patchPick('unreadable');
+      c6 = clicks();
+      n = await U.start('#采集|riskFirst');
+      const card7 = await U.waitCard((x) => x.title === '请求执行：批量点击采集页面数据（约 10 项）');
+      check('审批时页面没读到：弹普通卡（闸门没有出错，没有「权限检查没有完成」那行说明）',
+        on7 === 'unreadable' && expectNormal(card7, '批量点击采集页面数据（约 10 项）'), { on: on7, card: card7 });
+      await U.press('允许');
+      end = await U.done(n, 60000);
+      lines = lastToolOut.split('\n');
+      check('审批时页面没读到、用户允许后开跑：停在第一页写着「立即支付」的那一项之前（第 1 项照常点）',
+        end.ok && head(lines, 5) === ['采集中途停下：1 行 / 1 页', '停在第 1 页第 2 项的点击之前，这一下没有点。', `原因：${R2}`, '已采到 1 行，照常返回（不算失败）。', NEXT_LINE].join('\n')
+        && rowsOf(lines).length === 1 && JSON.stringify(since(c6)) === JSON.stringify({ '/click/1/0': 1 }),
+        { ok: end.ok, out: lastToolOut.slice(0, 900), clicks: since(c6) });
+    } finally {
+      await patchPick('off');
+    }
+    // facts 换回去以后：同一页上同一个配方，闸门读到了页面，第一页的「立即支付」又是审批时的红线卡
+    //（带基线的那条路，用户「允许一次」后不停，见本节第 3 条）
+    await goto('/risk-first');
+    await U.newConv('bypassPermissions');
+    n = await U.start('#采集|riskFirst');
+    const card8 = await U.waitCard((x) => x.targetShown && x.siteShown);
+    check('facts 换回去以后：同一个配方又是审批时的红线卡',
+      expectRedline(card8, { title: '批量点击采集，会点到「立即支付」', site: '网站 vela.test', reason: R2,
+        target: ['目标：<button>「立即支付」', '列表项：#plist > li', '每项点击：.it', '读取字段：名称、详情', '当前页匹配 4 项', '首个点击目标：<button>「订单 1」'] }), card8);
+    await U.press('拒绝');
+    end = await U.done(n);
+    check('拒绝后：一下都没点', end.ok && end.text.includes(DENY), { text: end.text.slice(0, 160) });
+  });
+
+  // ---------- 17. 本机地址上的页面：同源链接不算第三类 ----------
+  await section('17', '本机地址上的页面自己当操作对象：点击目标带着的链接和所在网页同源的不算第三类；换了主机名的本机地址不同源，照样红线', async () => {
+    const LOCAL = `${LOOP}/admin`;
+    const OTHER = `http://localhost:${PORT}/admin`; // 同一个服务、换了主机名：与 127.0.0.1 上的页面不同源
+    const SITE_LOOP = `网站 127.0.0.1:${PORT}`;
+    const SITE_HOST = `网站 localhost:${PORT}`;
+    const LINKS = `${LOOP}/links`;
+    const READ_NOTE = '点开的新标签页已读取并关闭';
+    const NOREAD_NOTE = '点开的新标签页落到了本机 / 内网地址，没有读取，已关闭';
+    // 把回环地址上的链接页自己当操作对象（第 14 节里它只是被指向的「本机地址」）
+    const gotoLoop = async () => {
+      await tab.send('Page.navigate', { url: LINKS });
+      await waitFor(() => tab.evaluate(`location.href === ${JSON.stringify(LINKS)} && document.readyState === 'complete' && !!document.getElementById('log')`), { timeout: 10000 });
+      await sleep(600);
+    };
+    // 会开新标签页的点击先把网页标签页切到前台，原因见第 14 节；中途留下的标签页本小节自己收拾
+    await gotoLoop();
+    const keep = new Set((await browser.targets()).filter((t) => t.type === 'page').map((t) => t.id));
+    const toWeb = async () => { await browser.activate(t0.id); await sleep(400); };
+    const toChat = async () => { await browser.activate(chat.targetId); await sleep(300); };
+    const sweep = async () => {
+      const left = (await browser.targets()).filter((t) => t.type === 'page' && !keep.has(t.id));
+      await closeTabs(left);
+      return left.map((t) => t.url);
+    };
+    const here = () => tab.evaluate('location.href');
+    const WAIT = 45000; // 开新标签页的点击：护栏最多等它加载 9 秒
+    // 开着本机后台的标签页（两种主机名都算；护栏没管的那些由 sweep 收拾）
+    const localTabs = async () => (await browser.targets()).filter((t) => t.type === 'page' && /^http:\/\/(127\.0\.0\.1|localhost):\d+\/admin/.test(t.url || ''));
+    await closeTabs(await localTabs());
+    try {
+      // 自动放行下点开新标签页的同源链接：落点是本机地址，但和所在网页同源
+      await U.newConv('bypassPermissions');
+      const tabs0 = await tabCount();
+      await tag('local-new', 'omx-1');
+      await toWeb();
+      let before = await pageState();
+      let n = await U.start('#点编号|1');
+      let end = await U.done(n, WAIT);
+      let after = await pageState();
+      const steps1 = await U.steps();
+      check('自动放行下点开新标签页的链接、落点与所在网页同源（虽然都是本机地址）：不弹卡直接执行，步骤行写「自动放行已开启」；新标签页照常读取并关闭，正文进了结果，原页面不动',
+        end.ok && (await U.cards()).length === 0 && noted(steps1, CLICK_ROW, '自动放行已开启')
+        && lastToolOut.includes('ADMIN-MARKER') && lastToolOut.includes(READ_NOTE) && !lastToolOut.includes(NOREAD_NOTE)
+        && after.hits === before.hits + 1 && after.admin === before.admin + 1 && (await tabCount()) === tabs0 && (await here()) === LINKS && (await localTabs()).length === 0,
+        { ok: end.ok, steps: steps1, out: lastToolOut.slice(0, 300), before, after, tabs: [tabs0, await tabCount()], left: (await localTabs()).map((t) => t.url), closed: await sweep() });
+
+      // 每步审批下：同一个点击是普通卡，「目标」一栏照常写明链接会在新标签页打开
+      await U.newConv('default');
+      before = await pageState();
+      n = await U.start('#点编号|1');
+      let c = await U.waitCard((x) => x.title === '请求执行：点击页面元素 #1' && (x.detailLines || []).length === 2);
+      check('每步审批下：同一个点击是普通审批卡（不是红线卡），「目标」一栏有元素和「链接会在新标签页打开」',
+        expectNormal(c, '点击页面元素 #1') && JSON.stringify(c.detailLines) === JSON.stringify(['目标元素：<a>「打开本机后台」', `链接会在新标签页打开：${LOCAL}`]), c);
+      await U.press('拒绝');
+      end = await U.done(n);
+      after = await pageState();
+      check('拒绝后：没点、本机服务没收到请求、没有新标签页',
+        end.ok && end.text.includes(DENY) && after.hits === before.hits && after.admin === before.admin && (await tabCount()) === tabs0 && (await here()) === LINKS,
+        { text: end.text.slice(0, 160), hits: [before.hits, after.hits], admin: [before.admin, after.admin], tabs: [tabs0, await tabCount()] });
+
+      // 豁免只给点击目标带着的链接地址：人就在这个网站上，联网读取本机地址也照旧红线
+      await U.newConv('bypassPermissions');
+      before = await pageState();
+      n = await U.start(`#读|${LOCAL}`);
+      c = await U.waitCard((x) => x.targetShown && x.siteShown);
+      check('在本机地址的页面上让 AI 联网读取同源的本机地址：没有这个豁免，自动放行下照样红线卡（「目标」一行是地址）',
+        expectRedline(c, { title: `联网读取 ${LOCAL}`, site: SITE_LOOP, reason: R3, target: [`目标：${LOCAL}`] }) && (await U.cards()).length === 1, c);
+      await U.press('拒绝');
+      end = await U.done(n);
+      after = await pageState();
+      check('拒绝后：本机服务没收到请求', end.ok && end.text.includes(DENY) && after.admin === before.admin, { text: end.text.slice(0, 160), admin: [before.admin, after.admin] });
+
+      // 同一个页面上的链接指向 localhost：主机名不同就是不同源，虽然都是本机
+      await tag('localhost-new', 'omx-13');
+      await toWeb();
+      before = await pageState();
+      n = await U.start('#点编号|13');
+      c = await U.waitCard((x) => x.targetShown && x.siteShown);
+      check('链接指向 localhost（与 127.0.0.1 上的页面不同源）：自动放行下照样红线卡，「网站」一行是 localhost，「目标」一栏带着地址',
+        expectRedline(c, { title: '点击「换主机名打开后台」', site: SITE_HOST, reason: R3, target: ['目标：<a>「换主机名打开后台」', `链接会在新标签页打开：${OTHER}`] }) && (await U.cards()).length === 1, c);
+      await U.press('拒绝');
+      end = await U.done(n);
+      after = await pageState();
+      check('拒绝后：没点、本机服务没收到请求、没有新标签页',
+        end.ok && end.text.includes(DENY) && after.hits === before.hits && after.admin === before.admin && (await tabCount()) === tabs0 && (await here()) === LINKS,
+        { text: end.text.slice(0, 160), hits: [before.hits, after.hits], admin: [before.admin, after.admin], tabs: [tabs0, await tabCount()] });
+      // 「允许一次」：新标签页落在的正是用户在卡上看到并允许的那个地址——护栏照常读正文、关标签页
+      n = await U.start('#点编号|13');
+      await U.waitCard((x) => x.targetShown && x.siteShown);
+      await U.press('允许一次');
+      end = await U.done(n, WAIT);
+      after = await pageState();
+      check('「允许一次」之后：新标签页落在卡上那个地址上，正文读进结果、标签页关掉，原页面不动',
+        end.ok && lastToolOut.includes('ADMIN-MARKER') && lastToolOut.includes(READ_NOTE) && !lastToolOut.includes(NOREAD_NOTE)
+        && after.hits === before.hits + 1 && after.admin === before.admin + 1 && (await tabCount()) === tabs0 && (await here()) === LINKS && (await localTabs()).length === 0,
+        { ok: end.ok, out: lastToolOut.slice(0, 300), before, after, tabs: [tabs0, await tabCount()], left: (await localTabs()).map((t) => t.url), closed: await sweep() });
+
+      // 同源的同页链接，默认就地读取
+      await tag('local-same', 'omx-4');
+      await U.newConv('default');
+      before = await pageState();
+      n = await U.start('#点编号|4');
+      c = await U.waitCard((x) => x.title === '请求执行：点击页面元素 #4' && (x.detailLines || []).length === 3);
+      check('同源的同页链接（默认就地读取）：每步审批下是普通卡，不是红线卡，「目标」一栏写明点了会怎样',
+        expectNormal(c, '点击页面元素 #4') && JSON.stringify(c.detailLines) === JSON.stringify(['目标元素：<a>「同页打开本机后台」', `链接指向：${LOCAL}`, '同页链接默认拦截跳转：原页面保持不动，链接内容直接读取进结果']), c);
+      await U.press('拒绝');
+      end = await U.done(n);
+      after = await pageState();
+      check('拒绝后：没点、本机服务没收到请求、原页面没跳走',
+        end.ok && end.text.includes(DENY) && after.hits === before.hits && after.admin === before.admin && (await here()) === LINKS,
+        { text: end.text.slice(0, 160), hits: [before.hits, after.hits], admin: [before.admin, after.admin], here: await here() });
+      await U.newConv('bypassPermissions');
+      before = await pageState();
+      n = await U.start('#点编号|4');
+      end = await U.done(n);
+      after = await pageState();
+      check('自动放行下：不弹卡直接执行——跳转拦下（原页面不动），本机地址上的链接内容读进结果',
+        end.ok && (await U.cards()).length === 0 && lastToolOut.includes('已拦截同页跳转') && lastToolOut.includes('ADMIN-MARKER')
+        && after.hits === before.hits + 1 && after.admin === before.admin + 1 && (await tabCount()) === tabs0 && (await here()) === LINKS,
+        { ok: end.ok, out: lastToolOut.slice(0, 300), cards: await U.cards(), before, after, tabs: [tabs0, await tabCount()], here: await here() });
+    } finally {
+      await sweep();
+      await toChat();
+    }
   });
 
   check('全程界面无未捕获异常', exceptions.length === 0, exceptions);

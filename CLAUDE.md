@@ -82,7 +82,7 @@ node scripts/make-icons.mjs      # 图标生成（零依赖 PNG 编码）
 
 - `decide.js`：`siteKey(input)` 网站归一（http / https 的主机名：小写、去 `www.`、去末尾的点、不带端口；子域名不合并，不是网页返回 `''`）。`decide(facts)` 判一次工具调用该怎么处理，顺序固定：网站被禁止 → `block`；只读 → `run`；红线 → `redline`（带 `redLine`）；自动放行（`bypassPermissions` / 本对话已允许 / 网站规则「总是允许」/ `acceptEdits` 且是改文件）→ `run`；其余 `ask`。`reason` 是稳定的英文代码，缺字段按最保守的算。
 - `redline.js`：`sensitivePage({ url, signals })` 敏感页面（路径里的关键词 + 页面信号：密码框、一排单字符输入框、验证码框、卡号框）；`targetLooksRisky(text)` 点击目标开头 120 个字符里的危险词；`detectRedLine({ kind, url, signals, targetText })` → `null` 或 `{ kind, reason }`（1 敏感页面上点击、2 目标文字危险、3 本机 / 内网地址），`reason` 是直接显示在红线卡上的一句中文。
-- `private-address.js`：`isPrivateAddress(input)` 本机 / 内网地址（回环、私有网段、链路本地、CGNAT、`localhost` / `*.local` / `*.internal` / `*.home.arpa`、IPv6 本地地址；十进制 / 十六进制 / 缩写写法先归一再判）。
+- `private-address.js`：`isPrivateAddress(input)` 本机 / 内网地址（回环、私有网段、链路本地、CGNAT、`localhost` / `*.local` / `*.internal` / `*.home.arpa`、IPv6 本地地址；十进制 / 十六进制 / 缩写写法先归一再判；带网页协议头的不带点主机名、Windows 共享路径）。
 - `sensitive-input.js`：`isSensitiveInput(attrs)` 单个输入框是不是密码 / 验证码 / 银行卡号框。文件里只有这一个函数——后面要把源码原样嵌进页面脚本，改它不能引入任何外部依赖。
 - `site-rules.js`：用户对某个网站选过「总是允许 / 禁止」之后的存取（`chrome.storage.local` 键 `siteRules`，上限 200）。读取走缓存并监听变化事件；`chrome.storage` 在调用时才取，单测往 `globalThis.chrome` 上装假存储。
 

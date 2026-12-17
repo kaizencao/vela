@@ -76,6 +76,18 @@ node scripts/make-icons.mjs      # 图标生成（零依赖 PNG 编码）
 - `search_files` 先遍历全树再并发读内容，结果末尾必须说明没搜全的原因；不要把遍历 / 读取上限改回静默截断（会让模型误判「知识库里没有」）。`node scripts/test-search-unit.mjs` 覆盖。
 - `engine:'agent'`（新会话默认；顶栏切换后的选择记入 `llmSettings.chat.defaultEngine`）：`src/agent/client.js` 单例 WS 客户端（重连退避、seq 缺口补帧、768KiB 分块上传）→ bridge → Claude Agent SDK。`render.js` 纯函数把归一化事件折叠成渲染状态（离线可从 `answer.meta.agent` 重放）；`compose.js` 纯函数组装 prompt（知识库 / 附件以工作区相对路径附加）。bridge 侧 systemPrompt preset 追加两段引导（`LARGE_TASK_HINT` 大任务拆分 + `TAB_DISCIPLINE_HINT` 标签页纪律：优先当前页导航、新标签页读完即关、绝不关用户主页面），SDK snapshot 语义只有新会话生效。
 
+### 权限判定层（`src/perm/`，纯函数，尚未接线）
+
+五个零依赖的原生 ES module。这一轮只做判定和单测，`src/` 里还没有任何调用方（扩展行为不变）；除 `site-rules.js` 外都不碰浏览器全局，Node 里可以直接 import。
+
+- `decide.js`：`siteKey(input)` 网站归一（http / https 的主机名：小写、去 `www.`、去末尾的点、不带端口；子域名不合并，不是网页返回 `''`）。`decide(facts)` 判一次工具调用该怎么处理，顺序固定：网站被禁止 → `block`；只读 → `run`；红线 → `redline`（带 `redLine`）；自动放行（`bypassPermissions` / 本对话已允许 / 网站规则「总是允许」/ `acceptEdits` 且是改文件）→ `run`；其余 `ask`。`reason` 是稳定的英文代码，缺字段按最保守的算。
+- `redline.js`：`sensitivePage({ url, signals })` 敏感页面（路径里的关键词 + 页面信号：密码框、一排单字符输入框、验证码框、卡号框）；`targetLooksRisky(text)` 点击目标开头 120 个字符里的危险词；`detectRedLine({ kind, url, signals, targetText })` → `null` 或 `{ kind, reason }`（1 敏感页面上点击、2 目标文字危险、3 本机 / 内网地址），`reason` 是直接显示在红线卡上的一句中文。
+- `private-address.js`：`isPrivateAddress(input)` 本机 / 内网地址（回环、私有网段、链路本地、CGNAT、`localhost` / `*.local` / `*.internal` / `*.home.arpa`、IPv6 本地地址；十进制 / 十六进制 / 缩写写法先归一再判）。
+- `sensitive-input.js`：`isSensitiveInput(attrs)` 单个输入框是不是密码 / 验证码 / 银行卡号框。文件里只有这一个函数——后面要把源码原样嵌进页面脚本，改它不能引入任何外部依赖。
+- `site-rules.js`：用户对某个网站选过「总是允许 / 禁止」之后的存取（`chrome.storage.local` 键 `siteRules`，上限 200）。读取走缓存并监听变化事件；`chrome.storage` 在调用时才取，单测往 `globalThis.chrome` 上装假存储。
+
+测试：`node scripts/test-perm-unit.mjs`（`node:test`，不开浏览器，已登记在离线组）。红线识别的样例集在 `scripts/fixtures/redline-samples.mjs`：标「敏感 / 危险」的必须全部命中；标「普通 / 不危险」的实际结果逐条钉在文件末尾的 `PINS` 里——以后改了词表或匹配方法，哪一条结果变了测试就红。有意改的跑 `node scripts/test-perm-unit.mjs --update-pins` 重新生成，并在提交说明里写清哪几条变了、为什么。
+
 ### bridge 内部链路
 
 `index.js`（启动 / 端口 / 单实例锁）→ `server.js`（token 自动配对、Origin 必须以 `chrome-extension://` 开头、id 配对请求 / 响应、分发 `upload.*`）→ `workspace.js`（工作区 `baseDir/<workspaceId>` 解析 + 分块上传状态机）→ `turn.js`（会话 hub：seq、500 帧环形缓冲、权限请求 / 应答）→ `agents/claude.js`（SDK 适配器，把 SDK 消息流归一化为事件）、`agents/codex.js`（spawn `codex app-server`，JSON-RPC 按行分帧，事件归一化同词汇表）。新增 agent 只加 `bridge/agents/` 适配器，协议不动。

@@ -175,11 +175,13 @@ export function clickByRef(ref, suppressNav) {
 //   target   要点到的目标（按 ref 的单个元素，或者配方会点到的元素）和它的文字
 // 每个框架各跑一遍（卡号输入框常在跨域框架里），由 src/llm/browser-tools.js 合并：
 // 页面信号各框架并起来；页面地址和点击目标只取顶层框架的（快照序号和配方只在顶层文档里）。
-// spec = { signals?: true, ref?: string, recipe?: { items, scope, click, next, limit } }
+// spec = { signals?: true, ref?: string, recipe?: { items, scope, click, next, limit }, one?: { items, scope, click, index } | { next } }
 // 返回 { top, url, signals, target }
 //   signals  没要是 null；要了是 { password, otpInputs, oneCharInputs, cardNumber }
-//   target   没要是 undefined；按 ref 是 { kind:'element', ok, … }；配方是 { kind:'recipe', … }
+//   target   没要是 undefined；按 ref 是 { kind:'element', ok, … }；配方是 { kind:'recipe', … }；
+//            one 是配方里某一个点击目标的 { kind:'element', ok, … }（批量点击采集执行中途的复查用）
 //            ok:false / error 表示在这个框架里没找到
+//   目标（按 ref / one / 配方的首个与「下一页」）都带着 link：它自己或者外层链接的地址，点了会怎样
 // 下面的 isSensitiveInput 是 src/perm/sensitive-input.js 的源码原样嵌进来的（规则只留一份：
 // 那边改了，单测会比较两边文字，不一致就红）。除此之外同样完全自包含，不要引用外部作用域
 export function pageFacts(spec) {
@@ -356,6 +358,31 @@ export function pageFacts(spec) {
     }
   }
 
+  // 目标带着的链接地址：目标自己是 <a href> / <area href>，或者它外层最近的那个 <a>（点了会跟着链接走）。
+  // 只收 http / https 的绝对地址——javascript:、mailto: 之类不是要去的页面。同时分清点了会怎样：
+  //   kind   same-tab 同页跳走 / new-tab 开新标签页 / download 下载文件
+  //   inner  目标只是链接里的元素，点击跟着外层链接走
+  //   held   click_element 默认的 fetch 模式会把它拦下就地读取（条件与 clickByRef 的拦截条件同款：
+  //          自己是 <a>、不带 download、target 是空 / _self / _top / _parent）
+  //   dlIgnored  链接带 download 标记但地址与当前文档不同源——浏览器只在同源地址上下载（HTML 规定），
+  //          跨源的标记不生效，点了按普通链接走：target 同页的当前页跳走，target=_blank 的开新标签页
+  //   sameTab  target 是不是同页（空 / _self / _top / _parent）；dlIgnored 时据此说点了会怎样
+  const linkOf = (el) => {
+    const own = (el.tagName === 'A' || el.tagName === 'AREA') && !!el.getAttribute('href');
+    const a = own ? el : (el.tagName !== 'A' && el.closest('a[href]')) || null;
+    if (!a) return '';
+    let href = '';
+    try { href = new URL(a.getAttribute('href'), location.href).href; } catch { /* 坏地址不算 */ }
+    if (!/^https?:/i.test(href)) return '';
+    const target = String(a.getAttribute('target') || '').toLowerCase();
+    const sameTab = target === '' || target === '_self' || target === '_top' || target === '_parent';
+    const download = a.hasAttribute('download');
+    const kind = download ? 'download' : sameTab ? 'same-tab' : 'new-tab';
+    let sameOrigin = false;
+    try { sameOrigin = new URL(href).origin === location.origin; } catch { /* 比不出来按不同源算 */ }
+    return { href, kind, inner: a !== el, held: own && el.tagName === 'A' && kind === 'same-tab', dlIgnored: download && !sameOrigin, sameTab };
+  };
+
   // 目标的文字线索：元素文字、无障碍标签、提示（tooltip / placeholder）、表单值、图片 alt。
   // 每条单独判、不拼接：危险词只看开头 120 个字符，拼在一起会把后面的线索挤出去。
   // 密码框的值不带出页面
@@ -377,29 +404,20 @@ export function pageFacts(spec) {
       const s = clean(c).slice(0, 120);
       if (s && !uniq.includes(s)) uniq.push(s);
     }
-    let href = '';
-    let sameTabLink = '';
-    if (tag === 'a' && el.getAttribute('href')) {
-      try { href = new URL(el.getAttribute('href'), location.href).href; } catch { /* 坏地址留空 */ }
-      // 点了会把当前页整页跳走的 http(s) 链接：判断条件与 clickByRef 的拦截条件同款。
-      // 默认模式下它的跳转会被拦下、目标就地读进结果，所以这个链接的地址也要过闸门
-      const target = String(el.getAttribute('target') || '').toLowerCase();
-      if (/^https?:/i.test(href) && !el.hasAttribute('download')
-        && (target === '' || target === '_self' || target === '_top' || target === '_parent')) sameTabLink = href;
-    }
+    const link = linkOf(el);
     return {
       tag,
       role: el.getAttribute('role') || '',
       text: text.slice(0, 60),
       aria: (ariaLabel || title || placeholder).slice(0, 60),
       value: value.slice(0, 60),
-      href,
-      sameTabLink,
+      href: link && !link.inner ? link.href : '', // 目标自己是链接时的地址（审批卡显示用）；要判断一律看 link
+      link,
       disabled: el.disabled === true || el.getAttribute('aria-disabled') === 'true' || el.classList.contains('disabled'),
       cues: uniq,
     };
   };
-  // 配方会点到的目标：首个点击目标、「下一页」控件、第 2 项起每个会被点到的目标（只留文字线索）。
+  // 配方会点到的目标：首个点击目标、「下一页」控件、第 2 项起每个会被点到的目标（留文字线索和链接地址）。
   // 报错文字与审批卡原来的预览一致。与 listRecipeItems 同款不做可见性过滤——
   // 预览和实际执行看到的是同一批元素，数字才对得上
   const recipeFacts = (r) => {
@@ -420,12 +438,13 @@ export function pageFacts(spec) {
     if (nextSel && !valid(nextSel)) return fail(`选择器语法错误：${nextSel}`);
     const pick = (item) => (clickSel && item ? item.querySelector(clickSel) : item);
     const nx = nextSel ? document.querySelector(nextSel) : null;
-    // 只描述配方上限之内的项（上限之后这一轮不会点）
+    // 只描述配方上限之内的项（上限之后这一轮不会点）。others 与列表项的下标一一对应（第 i 项是
+    // others[i - 1]）：那一项没有点击目标时是 null，不跳过——执行中途的复查按位置找审批时的那一个
     const limit = Math.min(Math.max(Number(r.limit) || 200, 1), 200);
     const others = [];
     for (let i = 1; i < els.length && i < limit; i++) {
       const d = describe(pick(els[i]));
-      if (d) others.push({ tag: d.tag, cues: d.cues });
+      others.push(d ? { tag: d.tag, cues: d.cues, link: d.link } : null);
     }
     return {
       kind: 'recipe',
@@ -437,6 +456,23 @@ export function pageFacts(spec) {
     };
   };
 
+  // 复查配方里的某一个点击目标（批量点击采集执行中途、点它之前现读一次）：第 index 个列表项的点击目标，
+  // 或者「下一页」控件。查找方式与 clickRecipeItem / clickRecipeNext 同款，带回的形状同按 ref 的目标
+  const oneFacts = (one) => {
+    let el = null;
+    if (typeof one.next === 'string') el = document.querySelector(one.next);
+    else {
+      let root = document;
+      const scopeSel = String(one.scope || '');
+      if (scopeSel) {
+        try { root = document.querySelector(scopeSel); } catch { root = null; }
+      }
+      const item = root ? root.querySelectorAll(String(one.items || ''))[Number(one.index) || 0] : null;
+      if (item) el = String(one.click || '') ? item.querySelector(String(one.click)) : item;
+    }
+    return el ? { kind: 'element', ok: true, ...describe(el) } : { kind: 'element', ok: false };
+  };
+
   try {
     if (typeof want.ref === 'string') {
       const ref = want.ref.trim();
@@ -445,6 +481,8 @@ export function pageFacts(spec) {
         const el = document.querySelector(`[data-om-ref="${ref}"]`);
         out.target = el ? { kind: 'element', ok: true, ...describe(el) } : { kind: 'element', ok: false };
       }
+    } else if (want.one && typeof want.one === 'object') {
+      out.target = oneFacts(want.one);
     } else if (want.recipe && typeof want.recipe === 'object') {
       out.target = recipeFacts(want.recipe);
     }

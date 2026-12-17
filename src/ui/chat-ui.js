@@ -1384,8 +1384,8 @@ export async function createChatView() {
             getSiteState,
             touchSiteRule,
           }),
-          // 走到这里的都是闸门要问的（或者闸门没有结论）：自动放行 / 自动接受编辑的放行在闸门里判，
-          // 这里不再按档位拦一道
+          // 走到这里的都是闸门要问的（含闸门自己出错时按「问」收口的）：自动放行 / 自动接受编辑的放行
+          // 在闸门里判，这里不再按档位拦一道
           approve: (req) => askToolApproval(conv.id, answer.id, req, abort.signal),
           onEvent: (e) => {
             applyEvent(toolState, e);
@@ -1611,12 +1611,19 @@ export async function createChatView() {
   const toolAllow = new Map(); // convId -> Set<toolName>
   function askToolApproval(convId, answerId, { tool, args, decision }, signal) {
     if (decision?.action === 'redline') return askRedlineApproval(answerId, { tool, args, decision }, signal);
+    // 闸门自己出错时按「问」收口（decision.reason === 'gate-failed'）：只读工具也会走到这里。
+    // 卡上多一行说明，放在明细上面；其余和普通审批卡一样
+    const gateFailed = decision?.reason === 'gate-failed';
     return new Promise((resolve) => {
       const card = document.createElement('div');
       card.className = 'om-perm om-llm-perm';
       const title = document.createElement('div');
       title.className = 'om-perm-title';
-      title.textContent = `请求执行：${tool.approvalText?.(args) || tool.name}`;
+      // 只读工具没有 approvalText（平时不弹卡）：标题用步骤行上的摘要
+      title.textContent = `请求执行：${tool.approvalText?.(args) || tool.summarize?.(args) || tool.name}`;
+      const note = document.createElement('div');
+      note.className = 'om-perm-note';
+      note.textContent = '权限检查没有完成，这次按最谨慎的方式问你。';
       const detail = document.createElement('div');
       detail.className = 'om-perm-detail';
       detail.textContent = JSON.stringify(args, null, 2).slice(0, 1200);
@@ -1656,12 +1663,12 @@ export async function createChatView() {
       allow.addEventListener('click', () => done(true));
       deny.addEventListener('click', () => done(false));
       actions.append(allow, deny);
-      card.append(title, detail, always, actions);
+      card.append(title, ...(gateFailed ? [note] : []), detail, always, actions);
       const host = stepsHostOf(answerId);
       if (!host) { done(false); return; }
       host.appendChild(card);
       if (scrollPinned) R.messages.scrollTop = R.messages.scrollHeight;
-      showToast(R.toast, '任务需要你确认一个操作');
+      showToast(R.toast, gateFailed ? '权限检查没有完成，需要你确认一个操作' : '任务需要你确认一个操作');
     });
   }
 

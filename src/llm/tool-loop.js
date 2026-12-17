@@ -68,16 +68,32 @@ function stepTitle(tool, args) {
   return brief ? `${tool?.name || '?'}: ${brief}` : tool?.name || '?';
 }
 
+// 闸门自己出错时的结论：按「问」收口——每个工具都问，只读工具也问（宁可多问，不猜）。
+// 交给审批的 decision 就是它，界面据 reason 在普通审批卡上多写一行说明。
+// src/perm/runtime.js 的 createPermGate 最外层出错也返回它
+export const GATE_FAILED = Object.freeze({ action: 'ask', reason: 'gate-failed' });
+
+// 闸门的结论成不成形：得是对象，action 是四种之一；redline 还得带卡片文字（界面只认 card）
+function validVerdict(v) {
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return false;
+  const act = v.action;
+  if (act === 'redline') return !!v.card && typeof v.card === 'object';
+  return act === 'run' || act === 'ask' || act === 'block';
+}
+
 /**
  * @param {object} o
  * @param {Array} o.messages 统一消息形状（见 openai.js toOpenAiMessages）
- * @param {Array} o.tools [{name, description, parameters, needsApproval?, summarize?, run(args,{signal})}]
+ * @param {Array} o.tools [{name, description, parameters, needsApproval?, summarize?, run(args,{signal, decision})}]
+ *   run 的 decision 是闸门对这次调用的结论（没交闸门时没有）：批量点击采集拿它带回审批时读到的页面事实
  * @param {Function} o.callModel ({messages, tools, signal, onText}) => Promise<{toolCalls?, error?}>
  * @param {Function} o.approve ({tool, args, title, decision}) => Promise<boolean>
  * @param {Function} [o.gate] 权限闸门（界面侧提供）：每次工具调用在参数校验之后、审批之前问一次，返回
  *   { action:'run', note? } 直接执行（note 写进步骤行）| { action:'ask' } 普通审批卡 |
  *   { action:'redline', redLine, card, target } 红线卡 | { action:'block', message, note? } 不执行。
- *   不传、抛异常或返回别的：都按没有结论算——该审批的照旧审批。只读工具也要过一遍（闸门对它应当立刻返回）。
+ *   只读工具也要过一遍（闸门对它应当立刻返回）。交了闸门而它这一次抛错、没有返回、返回的不是对象、
+ *   action 不认识：按「问」收口（GATE_FAILED）——每个工具都问，只读工具也问，宁可多问。
+ *   完全没交闸门才是接线以前的行为：按工具自己的 needsApproval。
  * @param {Function} o.onEvent 归一化事件回调
  * @param {AbortSignal} o.signal
  * @param {number} o.maxSteps 最多请求模型的轮数
@@ -159,12 +175,15 @@ export async function runToolLoop({ messages, tools, callModel, approve, gate, o
       if (!tool) { finish('failed', `错误：没有名为 ${call.name} 的工具`, true); continue; }
       const bad = validateArgs(tool.parameters, args);
       if (bad) { finish('failed', `参数错误：${bad}`, true); continue; }
-      // 权限闸门：run 直接执行（放行规则写进步骤行），block 不执行；ask / redline 与没有结论的
-      // 都走审批卡（结论随请求交给界面：红线卡与普通卡在这里分流）。闸门出错不打断本轮
+      // 权限闸门：run 直接执行（放行规则写进步骤行），block 不执行；ask / redline 走审批卡（结论随请求
+      // 交给界面：红线卡与普通卡在这里分流）。闸门自己出错不打断本轮，按「问」收口（GATE_FAILED）：
+      // 交了闸门才有这一步；没交闸门按工具自己的 needsApproval
       let verdict = null;
       if (gate) {
-        try { verdict = await gate({ tool, args, title }); } catch { /* 按没有结论算 */ }
+        let got = null;
+        try { got = await gate({ tool, args, title }); } catch { /* 抛错：下面同样按「问」收口 */ }
         if (signal?.aborted) { finish('cancelled', '用户已停止'); return end('cancelled'); }
+        verdict = validVerdict(got) ? got : GATE_FAILED;
       }
       const act = verdict?.action;
       if (act === 'run' || act === 'block') {
@@ -178,7 +197,8 @@ export async function runToolLoop({ messages, tools, callModel, approve, gate, o
         if (!ok) { finish('failed', '用户拒绝了这个操作。请不要重试同一操作，改用其他方式或直接回答。', true); continue; }
       }
       try {
-        const out = await tool.run(args, { signal });
+        // decision：闸门的结论原样交给工具（没交闸门时没有）
+        const out = await tool.run(args, { signal, ...(verdict ? { decision: verdict } : {}) });
         // 工具可返回字符串，或 { text, attachments } 带原文件附件
         if (out && typeof out === 'object' && typeof out.text === 'string') finish('completed', out.text, false, out.attachments);
         else finish('completed', typeof out === 'string' ? out : JSON.stringify(out, null, 2));

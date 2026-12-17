@@ -467,9 +467,11 @@ details.om-agent-step { display: block; }
 .om-perm-target-line { min-height: 1.5em; }
 .om-perm-cap { color: var(--om-text-3); font-family: var(--om-font); }
 .om-perm-reason { margin-top: 6px; color: #7a4a00; }
+/* LLM 任务：闸门自己出错时普通审批卡上多的一行说明（权限检查没有完成，按最谨慎的方式问） */
+.om-perm-note { margin-top: 6px; color: #7a4a00; }
 @media (prefers-color-scheme: dark) {
   .om-perm-redline { background: rgba(255, 176, 32, 0.10); border-color: #b8862b; }
-  .om-perm-warn, .om-perm-redline .om-perm-title, .om-perm-reason { color: #f5b454; }
+  .om-perm-warn, .om-perm-redline .om-perm-title, .om-perm-reason, .om-perm-note { color: #f5b454; }
 }
 .om-llm-steps:empty { display: none; }
 

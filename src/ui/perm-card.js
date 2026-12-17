@@ -80,14 +80,19 @@ export function redlineCardEl(card, { signal } = {}) {
   signal?.addEventListener('abort', onAbort, { once: true });
   if (signal?.aborted) onAbort();
 
-  // 「目标」一栏：第一行是「目标：<元素>」。审批详情里目标元素那一行（目标元素：… / 首个点击目标：…）
-  // 提到最前、去掉它自己的标签，其余各行（链接指向、等待信号、匹配数量 …）原样跟在后面
+  // 「目标」一栏：第一行是「目标：<元素>」。审批详情里目标元素那一行（目标元素：… / 首个点击目标：… /
+  // 第 N 项的点击目标：… / 「下一页」控件：…）提到最前、去掉它自己的标签，其余各行（链接指向、
+  // 等待信号、匹配数量 …）原样跟在后面。命中在第几项、哪个控件上由审批详情决定——它把那一行放在
+  // 其余预览行的前面
+  const TARGET_LINE = /^(目标元素|首个点击目标|第 \d+ 项的点击目标|「下一页」控件)：/;
   const setTarget = (text) => {
     const lines = String(text || '').split('\n').filter((l) => l.trim());
     if (!lines.length) return;
-    const at = lines.findIndex((l) => /^(目标元素|首个点击目标)：/.test(l));
-    if (at > 0) lines.unshift(...lines.splice(at, 1));
-    const first = lines[0].replace(/^(目标元素|首个点击目标)：/, '');
+    const at = lines.findIndex((l) => TARGET_LINE.test(l));
+    // 目标那一行不在最前（批量点击采集的卡：配方要点排在预览前面）才挪；紧跟它的「链接指向：」
+    // 一行跟着一起挪——红线是因为这个地址弹的，地址要紧挨着目标
+    if (at > 0) lines.unshift(...lines.splice(at, /^链接指向：/.test(lines[at + 1] || '') ? 2 : 1));
+    const first = lines[0].replace(TARGET_LINE, '');
     target.replaceChildren();
     [first, ...lines.slice(1)].forEach((line, i) => {
       const row = document.createElement('div');

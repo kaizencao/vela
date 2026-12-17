@@ -10,19 +10,25 @@
 // judge 是纯函数（scripts/test-perm-runtime-unit.mjs）；createPermGate 把它包成交给 runToolLoop 的
 // gate 回调，负责读页面事实（工具自带的 facts(args)）和网站规则。
 //
-// 有两点是接线时定的，不是判定规则的一部分：
+// 有三点是接线时定的，不是判定规则的一部分：
 //   · 页面信号拿不到（注入超时、不可注入的页面）不等于「页面上没有密码框」：只按网址判，
 //     并且本来会自动执行的改成问一次；
-//   · 网站规则读不出来：有副作用的操作照常问一次，只读工具照常执行，不让存储故障打断这一轮
+//   · 网站规则读不出来：有副作用的操作照常问一次，只读工具照常执行，不让存储故障打断这一轮；
+//   · 闸门自己出错（结论不成形）：按「问」收口——每个工具都问，只读工具也问。宁可多问，不猜。
+//
+// 批量点击采集执行中途的复查也在这里：recipeBaseline 把闸门审批时读到的页面事实收成基线，
+// recheckRecipe 判点某一个目标之前要不要停（两个都是纯函数；读页面在 src/llm/browser-tools.js）
 
 import { decide, siteKey } from './decide.js';
 import { detectRedLine, pageTypeName, riskyWord, sensitivePage } from './redline.js';
+import { GATE_FAILED } from '../llm/tool-loop.js';
 
 // ---------- 工具分类 ----------
 // tier  read 只读 / write 有副作用
 // site  按哪个网站算：page = 工具作用的那个网页；url = 参数里的地址。不写 = 不按网站算（文件、下载）
-// red   查哪几类红线：click = 敏感页面上点击 + 点击目标的文字（+ 默认 fetch 模式下同页链接的地址）；
-//       recipe = 同 click，目标换成配方会点到的每一个；open = 地址是本机 / 内网。不写 = 没有红线
+// red   查哪几类红线：click = 敏感页面上点击 + 点击目标的文字 + 它带着的链接地址（同页的、开新标签页的、
+//       下载的、外层是链接的都算）；recipe = 同 click，目标换成配方会点到的每一个；open = 地址是本机 / 内网。
+//       不写 = 没有红线
 // fileEdit  写文件 / 改文件（「自动接受编辑」只放行这一类）
 // 注意：联网读取、打开标签页不是只读工具——它们会把请求发出去、把页面打开
 const TOOL_POLICY = Object.freeze({
@@ -86,14 +92,17 @@ const TITLE_CHARS = 40; // 标题里引用的页面原话最多这么长
  *     ok       页面读到了没有；读不到时只有网址可信
  *     url      工具作用的网页地址
  *     signals  页面信号；null = 没要到
- *     target   要点击的目标与文字线索；undefined = 这个工具不点页面
+ *     target   要点击的目标与文字线索；undefined = 这个工具不点页面。目标带着的链接地址在它的 link 里
  *     partial  true = 信号不全（有框架读不了）：找红线照用，不据此自动执行
  * @returns {GateVerdict}
- *   { action:'run', reason, note }               直接执行，note 写进步骤行
- *   { action:'ask', target }                     普通审批卡；target 是已经读到的点击目标，卡片直接复用
- *   { action:'redline', redLine, card, target }  红线卡；card = { title, site, reason, url }，url 只在
- *                                                联网读取 / 打开标签页时有（卡片「目标」一行显示的地址）
+ *   { action:'run', reason, note, baseline? }        直接执行，note 写进步骤行
+ *   { action:'ask', target, baseline? }              普通审批卡；target 是已经读到的点击目标，卡片直接复用
+ *   { action:'redline', redLine, card, target, baseline? } 红线卡；card = { title, site, reason, url }，url 只在
+ *                                                联网读取 / 打开标签页时有（卡片「目标」一行显示的地址）；
+ *                                                点击 / 配方落到第三类时「目标」一栏由审批详情带上那个地址
  *   { action:'block', reason, note, message }    不执行；message 是给模型的工具结果
+ *   baseline 只批量点击采集有（闸门读到了页面时）：审批时读到的那一版页面事实收成的基线，工具循环
+ *   经 decision 交给工具，执行中途的复查拿它当对照
  */
 export function judge(o) {
   const input = o && typeof o === 'object' ? o : {};
@@ -109,7 +118,7 @@ export function judge(o) {
   const url = policy.site === 'url' ? String(args.url || '') : policy.site === 'page' ? String(page.url || '') : '';
   const site = siteKey(url);
 
-  // 2. 红线
+  // 2. 红线。点击类工具的次序固定：先第 1、2 类（页面、目标的文字），再查目标带着的链接地址（第 3 类）
   // 页面信号拿不到：只按网址判（网址上的关键词还算数），下面再决定要不要自动执行
   const hasSignals = page.ok === true && !!page.signals && typeof page.signals === 'object';
   // 信号不全（有框架读不了）：找红线照用，但不据此自动执行
@@ -119,29 +128,51 @@ export function judge(o) {
   let cue = ''; // 卡片标题里引用的那句页面原话
   let word = ''; // 命中的危险词（长文字从它出现的位置截取）
   let address = ''; // 第三类红线里那个本机 / 内网地址
+  let hitPart = null; // 配方里命中红线的那个目标（首个 / 第几项 / 「下一页」）：红线卡「目标」一栏点出它
   if (policy.red === 'click') {
     const hit = clickRedLine(url, signals, target ? [target] : []);
     if (hit) ({ redLine, cue, word } = hit);
-    // 默认的 fetch 模式会把同页链接拦下、就地读取目标：读之前这个链接的地址也要过闸门。
-    // navigate 是真跳转（跳到哪判不了），新标签页链接不在这里读，都不查
-    if (!redLine && target?.sameTabLink && args.on_same_tab !== 'navigate') {
-      const link = detectRedLine({ kind: 'open', url: target.sameTabLink });
-      if (link) {
-        redLine = link;
-        address = target.sameTabLink;
+    // 点击目标带着的链接地址过第三类：同页的、开新标签页的、下载的、外层是链接的都算，不看 on_same_tab
+    // 模式——拦下就地读取与真跳转都是去访问那个地址
+    if (!redLine) {
+      const link = linkOf(target);
+      const byLink = link ? detectRedLine({ kind: 'open', url: link }) : null;
+      if (byLink) {
+        redLine = byLink;
+        address = link;
         cue = cuesOf(target)[0] || '';
       }
     }
   } else if (policy.red === 'recipe') {
-    // 配方里没有要点击的东西（只读字段）就没有点击红线。有点击就把每个目标的文字都查一遍
+    // 配方里没有要点击的东西（只读字段）就没有点击红线。有点击就把每个目标的文字和链接地址都查一遍
     const recipe = args.recipe && typeof args.recipe === 'object' ? args.recipe : {};
     const clicks = !!String(recipe.click || '').trim();
     const paging = !!String(recipe.next?.click || '').trim();
     if (clicks || paging) {
       const list = target?.kind === 'recipe' ? target : {};
       const others = Array.isArray(list.others) ? list.others : [];
-      const hit = clickRedLine(url, signals, [...(clicks ? [list.first, ...others] : []), list.next].filter(Boolean));
+      // 会点到的目标，按执行的先后：首个、第 2 项起、最后「下一页」
+      const parts = [
+        ...(clicks ? [{ part: 'first', index: 1, t: list.first }] : []),
+        ...others.map((t, i) => ({ part: 'item', index: i + 2, t })),
+        ...(paging ? [{ part: 'next', index: 0, t: list.next }] : []),
+      ];
+      const hit = clickRedLine(url, signals, parts.map((p) => p.t));
       if (hit) ({ redLine, cue, word } = hit);
+      hitPart = hit ? parts.find((p) => p.t === hit.target) || null : null;
+      if (!redLine) {
+        for (const p of parts) {
+          const link = linkOf(p.t);
+          const byLink = link ? detectRedLine({ kind: 'open', url: link }) : null;
+          if (byLink) {
+            redLine = byLink;
+            address = link;
+            cue = cuesOf(p.t)[0] || '';
+            hitPart = p;
+            break;
+          }
+        }
+      }
     }
   } else if (policy.red === 'open') {
     const hit = detectRedLine({ kind: 'open', url });
@@ -169,37 +200,40 @@ export function judge(o) {
 
   // 4. 翻成工具循环认得的结论
   const passed = page.target === undefined ? undefined : target;
+  // 闸门读到了页面才有基线；没读到让工具开跑前自己现读一次
+  const withBase = (v) => (policy.red === 'recipe' && page.ok === true ? { ...v, baseline: recipeBaseline(page) } : v);
   if (verdict.action === 'run') {
-    return { action: 'run', reason: verdict.reason, note: NOTE_TEXT[verdict.reason] || '' };
+    return withBase({ action: 'run', reason: verdict.reason, note: NOTE_TEXT[verdict.reason] || '' });
   }
   if (verdict.action === 'block') {
     return { action: 'block', reason: 'site-blocked', note: BLOCK_NOTE, message: BLOCK_MESSAGE };
   }
   if (verdict.action === 'redline') {
-    return {
+    return withBase({
       action: 'redline',
       reason: 'redline',
       redLine: verdict.redLine,
       card: cardText({ tool, args, policy, redLine: verdict.redLine, site, url, address, signals, cue, word }),
-      target: passed,
-    };
+      // 配方里命中在第 2 项起（或是「下一页」）时把那一个点出来：审批卡原来的预览只列首个目标和翻页控件
+      target: hitPart && passed ? { ...passed, hit: { part: hitPart.part, index: hitPart.index, address } } : passed,
+    });
   }
-  return { action: 'ask', target: passed };
+  return withBase({ action: 'ask', target: passed });
 }
 
 // 点击红线：先判页面（敏感页面上点什么都算），再把每个目标的每条文字线索单独过一遍——
 // 线索不拼接：危险词只看开头 120 个字符，拼在一起会把后面的线索挤出去。
-// 返回 { redLine, cue, word }，没有红线返回 null
+// 返回 { redLine, cue, word, target }，没有红线返回 null；页面命中时 target 是 null
 function clickRedLine(url, signals, targets) {
   const page = detectRedLine({ kind: 'click', url, signals, targetText: '' });
   if (page) {
     const first = targets.find((t) => cuesOf(t).length);
-    return { redLine: page, cue: first ? cuesOf(first)[0] : '', word: '' };
+    return { redLine: page, cue: first ? cuesOf(first)[0] : '', word: '', target: null };
   }
   for (const t of targets) {
     for (const text of cuesOf(t)) {
       const hit = detectRedLine({ kind: 'click', url, signals, targetText: text });
-      if (hit) return { redLine: hit, cue: text, word: riskyWord(text) || '' };
+      if (hit) return { redLine: hit, cue: text, word: riskyWord(text) || '', target: t };
     }
   }
   return null;
@@ -209,6 +243,9 @@ function clickRedLine(url, signals, targets) {
 function cuesOf(t) {
   return t && typeof t === 'object' && Array.isArray(t.cues) ? t.cues.filter((c) => typeof c === 'string' && c) : [];
 }
+
+// 一个目标带着的链接地址（injected.pageFacts 的 target.link.href），没有是空串
+const linkOf = (t) => (t && typeof t === 'object' && t.link && typeof t.link === 'object' && typeof t.link.href === 'string' ? t.link.href : '');
 
 // 红线卡上的三段文字：标题（引用页面原话）、「网站」一行、原因一行
 function cardText({ tool, args, policy, redLine, site, url, address, signals, cue, word }) {
@@ -224,12 +261,15 @@ function cardText({ tool, args, policy, redLine, site, url, address, signals, cu
   } else if (redLine.kind === 2) {
     title = recipe ? `批量点击采集，会点到${quote(around(cue, word))}` : `点击${quote(around(cue, word))}`;
   } else if (redLine.kind === 3) {
-    // 点同页链接落到这一类时标题说的是那次点击；地址写在「网站」一行
-    if (policy.red === 'click' && cue) title = `点击${quote(head(cue))}`;
+    // 点击（含配方）落到这一类时标题说的是那次点击，没有文字线索就用原来的标题；地址的主机名写在
+    // 「网站」一行。「目标」一栏里的地址由审批详情带上（tool.approvalDetail 读 decision.target）
+    if (policy.red !== 'open' && cue) title = recipe ? `批量点击采集，会点到${quote(head(cue))}` : `点击${quote(head(cue))}`;
     const host = hostOf(address);
     if (host) siteLine = `网站 ${host}`;
   }
-  return { title, site: siteLine, reason: `${redLine.reason}${REDLINE_TAIL}`, url: policy.red === 'open' ? address : '' };
+  // 原因这句里已经说了「建议你自己操作」（敏感页面的那几句）就不再接后半句，不重复
+  const tail = redLine.reason.includes('建议你自己操作') ? '' : REDLINE_TAIL;
+  return { title, site: siteLine, reason: `${redLine.reason}${tail}`, url: policy.red === 'open' ? address : '' };
 }
 
 const head = (s) => (s.length > TITLE_CHARS ? `${s.slice(0, TITLE_CHARS)}…` : s);
@@ -246,9 +286,112 @@ function hostOf(input) {
   try { return new URL(String(input)).host; } catch { return siteKey(input); }
 }
 
+// ---------- 批量点击采集执行中途的复查 ----------
+// 审批只看到了批准那一刻的页面；循环要点几十上百次，页面中途会变（点着点着弹出登录框、翻到第二页后
+// 列表里冒出「立即支付」）。所以每次点击之前现读一次，与审批时用户看到的那一版对照。
+// 判定不另写规则：还是 redline.js 的 detectRedLine（审批时用的同一套）
+
 /**
- * 造一个交给 runToolLoop 的 gate 回调。读事实的几个函数都由界面侧注入，任何一步出错都不抛
- * （返回 null，工具循环按「没有结论」走原来的审批流程）——闸门出错不能打断这一轮。
+ * 把闸门审批时读到的页面事实收成基线：当时是不是敏感页面、第一页上限内每个点击目标的文字和地址。
+ * 纯函数。工具循环把结论经 decision 交给工具，执行中途的复查拿它当对照
+ * @param {{ ok?: boolean, url?: string, signals?: object | null, target?: object | null }} page 闸门读到的事实
+ * @returns {{ sensitive: boolean, items: Array<object | null>, next: object | null }}
+ *   items 与第一页的列表项按下标一一对应（第 i 项的点击目标就是 items[i]）；那一项没有点击目标、
+ *   或者读不到的，是 null
+ */
+export function recipeBaseline(page) {
+  const p = page && typeof page === 'object' ? page : {};
+  const d = p.target && p.target.kind === 'recipe' && !p.target.error ? p.target : {};
+  const keep = (t) => (t && typeof t === 'object' ? { cues: cuesOf(t), link: linkOf(t), linkKind: linkKindOf(t) } : null);
+  const others = (Array.isArray(d.others) ? d.others : []).map(keep);
+  const hasSignals = p.ok === true && !!p.signals && typeof p.signals === 'object';
+  return {
+    sensitive: !!detectRedLine({ kind: 'click', url: String(p.url || ''), signals: hasSignals ? p.signals : undefined, targetText: '' }),
+    // 一个点击目标都没读到（列表是空的、目标读不出来）就是空数组
+    items: d.first == null && !others.length ? [] : [keep(d.first), ...others],
+    next: keep(d.next),
+  };
+}
+
+const linkKindOf = (t) => (t && typeof t === 'object' && t.link && typeof t.link === 'object' ? String(t.link.kind || '') : '');
+
+// 基线里的那个目标与现在读到的是不是同一个：文字线索、链接地址、链接点了会怎样都一样
+function sameTarget(known, t) {
+  return JSON.stringify(known.cues) === JSON.stringify(cuesOf(t)) && known.link === linkOf(t) && known.linkKind === linkKindOf(t);
+}
+
+/**
+ * 点配方里的某一个目标之前判一次要不要停（纯函数）。停的条件只有三条：
+ *   页面级  现在是敏感页面（第 1 类）而基线里不是；
+ *   目标级  这一个目标的文字像危险操作（第 2 类）；
+ *   目标级  这一个目标的链接地址是本机 / 内网（第 3 类）。
+ * 第一页上基线里有的目标（文字、地址和基线里一样）不再查目标级：用户批准时已经看到了它，
+ * 对红线点过「允许一次」的，开跑不能立刻又停。「在本机 / 内网的页面上点击」不是红线。
+ * 页面读不到（注入超时、不可注入的页面）时只按网址判第 1 类，查不出红线就继续。
+ * @param {{
+ *   page: number,                  // 现在是第几页（从 1 起）
+ *   part: 'item' | 'next',         // 要点的是列表项里的目标，还是「下一页」控件
+ *   index: number,                 // part 为 item 时是列表项的下标（从 0 起）
+ *   now: { ok?: boolean, url?: string, signals?: object | null, target?: object | null }, // 刚读到的页面事实
+ *   base: { sensitive: boolean, items: Array<object | null>, next: object | null },     // 审批时的基线
+ * }} o
+ * @returns {{ kind: number, reason: string } | null} 要停时是 detectRedLine 的原句；不停返回 null
+ */
+export function recheckRecipe({ page, part, index, now, base } = {}) {
+  const cur = now && typeof now === 'object' ? now : {};
+  const b = base && typeof base === 'object' ? base : { sensitive: false, items: [], next: null };
+  // 1. 页面级
+  const hasSignals = cur.ok === true && !!cur.signals && typeof cur.signals === 'object';
+  const pageHit = detectRedLine({ kind: 'click', url: String(cur.url || ''), signals: hasSignals ? cur.signals : undefined, targetText: '' });
+  if (pageHit && !b.sensitive) return pageHit;
+  // 2. 目标级。目标读不到就没有可点的，不算（点击那一步自己会报找不到）
+  const t = cur.target;
+  if (!cur.ok || !t || t.kind !== 'element' || t.ok !== true) return null;
+  const known = part === 'next' ? b.next : page === 1 && Array.isArray(b.items) ? b.items[index] : null;
+  if (known && sameTarget(known, t)) return null;
+  for (const text of cuesOf(t)) {
+    const hit = detectRedLine({ kind: 'click', url: '', signals: null, targetText: text });
+    if (hit) return hit;
+  }
+  return detectRedLine({ kind: 'open', url: linkOf(t) }) || null;
+}
+
+/**
+ * 执行中途复查的一步：读一次页面（read 由工具提供），再按 recheckRecipe 判。
+ * 读的代码自己抛错按停处理——不吞掉错误接着点，reason 里写明是复查出的错
+ * @param {() => Promise<object>} read 读页面事实，返回 { ok, url, signals, target }
+ * @param {Parameters<typeof recheckRecipe>[0]} o
+ * @returns {Promise<{ kind: number, reason: string, error?: true } | null>}
+ */
+export async function recheckStep(read, o) {
+  let now = null;
+  try { now = await read(); } catch (e) {
+    return { kind: 0, error: true, reason: `执行前复查页面时出错（${(e && e.message) || String(e)}），没有继续点击` };
+  }
+  return recheckRecipe({ ...o, now });
+}
+
+/**
+ * 用户在红线卡上看到并「允许一次」的那个链接地址（纯函数）。点击类工具弹红线卡时「目标」一栏
+ * 写着会点到的那个目标和它带着的链接地址；click_element 的新标签页兜底据此放行——新标签页落到的
+ * 正是这个地址，才照常读正文（和同页链接允许后读进结果一致）。跟着跳转落过去的别的地址、页面脚本
+ * 自己 window.open 开的，没有给用户看过，不读。能走到工具这一步，红线卡一定是点了「允许一次」
+ * @param {object | null | undefined} decision 闸门交给工具的结论
+ * @returns {string} 地址；不是红线卡的结论、或者目标不带链接地址，返回空串
+ */
+export function allowedLocalAddress(decision) {
+  const d = decision && typeof decision === 'object' ? decision : null;
+  if (!d || d.action !== 'redline') return '';
+  const t = d.target && typeof d.target === 'object' ? d.target : {};
+  const hit = t.hit && typeof t.hit === 'object' ? t.hit : {};
+  return typeof hit.address === 'string' ? hit.address : linkOf(t);
+}
+
+/**
+ * 造一个交给 runToolLoop 的 gate 回调。读事实的几个函数都由界面侧注入，任何一步出错都不抛：
+ * 工具自带的 facts 抛错、读不出对象，只当「页面读不到」，照常出结论。最外层还是出错（判定
+ * 代码自己抛了）时按「问」收口——返回 GATE_FAILED，每个工具都问，只读工具也问，宁可多问。
+ * 闸门出错不能打断这一轮，也不能悄悄放行
  * @param {{
  *   getMode: () => string,                 // 本轮的权限档位（一轮读一次）
  *   isAllowed: (toolName: string) => boolean, // 这个对话里勾过「本对话不再询问此类操作」的工具
@@ -283,7 +426,8 @@ export function createPermGate({ getMode, isAllowed, getSiteState, touchSiteRule
       }
       return verdict;
     } catch {
-      return null;
+      // 判定代码自己出错：不返回「没有结论」（那样只读工具会直接执行）。按「问」收口
+      return GATE_FAILED;
     }
   };
 }

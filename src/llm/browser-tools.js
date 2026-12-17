@@ -3,11 +3,14 @@
 // 和运行时（needsApproval/summarize/run）用。
 // 哪些直接执行、哪些要问用户、哪些是红线，由权限闸门（src/perm/runtime.js）在审批之前判定：
 // 每个工具带一个可选的 facts(args)，给闸门提供这次调用的页面事实（网址、页面信号、点击目标）。
-// 闸门没有结论时退回这里写的 needsApproval（联网读取、开标签页、下载先弹卡确认）。
+// 闸门自己出错时按「问」收口（每个工具都问），不退回这里写的 needsApproval；完全没接闸门
+// （没传 gate）才按 needsApproval（联网读取、开标签页、下载先弹卡确认）。
 
 import * as injected from '../content/injected.js';
 import { parseFetchedHtml } from '../common/html.js';
+import { detectRedLine } from '../perm/redline.js';
 import { isPrivateAddress } from '../perm/private-address.js';
+import { allowedLocalAddress, recipeBaseline, recheckStep } from '../perm/runtime.js';
 
 // 可读取的网页：白名单判定。没有 tabs 权限时扩展页/浏览器内置页的 tab.url 是 null，
 // 黑名单正则对空串不命中，会把独立聊天页自己当成「当前网页」去注入
@@ -87,7 +90,8 @@ async function runIn(tabId, fn, args = [], budgetMs = 8000) {
 //   ok        页面事实读到了没有（读不到 = 闸门拿不准，只按网址判、并且不自动执行）
 //   url       工具作用的网页地址（顶层页面的）
 //   signals   页面信号（password / otpInputs / oneCharInputs / cardNumber）；null = 没有或没要到
-//   target    要点击的目标与其文字线索（injected.pageFacts 的形状）；undefined = 这个工具不点页面
+//   target    要点击的目标与其文字线索（injected.pageFacts 的形状）；undefined = 这个工具不点页面。
+//             目标带着的链接地址在 target.link（自己或者外层链接的）
 //   partial   true = 信号不全（有框架读不了）：闸门照样拿它找红线，但不据此自动执行
 // 只读工具的网站经 tabs API 读地址就够，不注入页面；点击类工具才注入（一次注入同时拿信号和目标）
 
@@ -167,24 +171,67 @@ const clickFacts = async (spec) => {
   return facts.ok ? facts : { ...noFacts(), url: String(tab.url || '') };
 };
 
+// 批量点击采集执行中途的复查读的那一次页面事实：页面信号 + 配方里某一个点击目标
+// （injected.pageFacts 的 one：第 index 个列表项的点击目标，或者「下一页」控件）。不抛错：
+// 读不到时 ok:false、地址取标签页现在的——复查只按网址判第 1 类
+export async function recipeTargetFacts(tab, one) {
+  const f = await pageFactsOf(tab, { signals: true, one });
+  if (f.ok) return f;
+  let url = String(tab.url || '');
+  try { url = await tabUrlNow(tab.id, url) || url; } catch { /* 读不到就用开跑时的地址 */ }
+  return { ...noFacts(), url };
+}
+
 // snapshot 序号归一化：'#3' / 'omx-3' / '3' 都收，统一成页内 data-om-ref 的值
 const omxRef = (raw) => `omx-${String(raw || '').replace(/^#?(omx-)?/, '').trim()}`;
 // click_element 审批卡 / 红线卡标题：approvalText 与 approvalDetail 共用，两处文案保证一致
 const clickTitle = (a) => `点击页面元素 ${a.ref}${a.wait_text ? `，等「${a.wait_text}」出现` : ''}`;
 
+// 链接点了会怎样的说明行（按 injected.pageFacts 的 target.link）：
+//   inner    目标只是链接里的元素，点击跟着外层链接走
+//   kind     same-tab 同页跳走 / new-tab 开新标签页 / download 下载文件
+//   held     click_element 默认的 fetch 模式会把它拦下就地读取（自己是 <a>、不带 download、同页）
+//   dlIgnored 带 download 标记但地址与页面不同源：浏览器只在同源地址上下载，这种点了按普通链接走
+//            （实测：跨站下载链接点了以后当前页直接跳到了那个地址，没有下载记录）
+// 只有真会被拦下就地读取的同页链接才说「同页链接默认拦截跳转」——开新标签页的、下载的、
+// 目标只是链接里元素的，各说各的
+function linkLines(a, d) {
+  const L = d.link;
+  if (!L || typeof L !== 'object' || !L.href) return [];
+  const inLink = L.inner ? ['这个元素在链接里，点击会跟着链接走'] : [];
+  if (L.kind === 'new-tab') return [...inLink, `链接会在新标签页打开：${L.href}`];
+  if (L.kind === 'download' && L.dlIgnored) {
+    return [
+      ...inLink,
+      '链接带「下载」标记，但浏览器对不同源的地址不下载，点了按普通链接走',
+      L.sameTab
+        ? `${L.inner ? '' : '点击会跟着链接走，'}当前页会跳转到：${L.href}（跳转后旧快照序号失效）`
+        : `链接会在新标签页打开：${L.href}`,
+    ];
+  }
+  if (L.kind === 'download') return [...inLink, `链接会下载文件：${L.href}`];
+  if (L.held) {
+    return [
+      `链接指向：${L.href}`,
+      a.on_same_tab === 'navigate'
+        ? '本次点击将导航当前页到该链接（跳转后旧快照序号失效）'
+        : '同页链接默认拦截跳转：原页面保持不动，链接内容直接读取进结果',
+    ];
+  }
+  // 同页链接但 clickByRef 拦不下的（<area>、链接里的元素）：点了当前页真会跳走
+  const jump = `当前页会跳转到：${L.href}（跳转后旧快照序号失效）`;
+  return L.inner ? [...inLink, jump] : [`点击会跟着链接走，${jump}`];
+}
+
 // click_element 的「目标」一栏：把 pageFacts 带回的目标元素翻成一行行文字。
-// 只读不点；读不到 / 找不到都不拦审批——执行时按同款 ref 查找，过期会明确失败，不会误点别的元素
+// 只读不点；读不到 / 找不到都不拦审批——执行时按同款 ref 查找，过期会明确失败，不会误点别的元素。
+// 红线卡（点击目标的链接地址是本机 / 内网）也用这里：「目标」一栏跟着带出那个地址
 function elementLines(a, page) {
   const d = page?.target;
   if (!page?.ok || !d) return ['（当前页面读取不了，无法预览目标元素；执行时若序号过期会失败，不会误点别的元素）'];
   if (d.kind !== 'element' || !d.ok) return ['（快照序号已找不到对应元素——页面可能刷新或重渲染过；执行时同样找不到会失败，不会误点别的元素）'];
   const lines = [`目标元素：<${d.tag}${d.role ? ` role=${d.role}` : ''}>「${d.text || d.aria || d.value || '（无文本）'}」`];
-  if (d.href) {
-    lines.push(`链接指向：${d.href}`);
-    lines.push(a.on_same_tab === 'navigate'
-      ? '本次点击将导航当前页到该链接（跳转后旧快照序号失效）'
-      : '同页链接默认拦截跳转：原页面保持不动，链接内容直接读取进结果');
-  }
+  lines.push(...linkLines(a, d));
   if (d.disabled) lines.push('（该元素当前是禁用状态）');
   return lines;
 }
@@ -201,14 +248,37 @@ function recipeSpec(a) {
     limit: r.itemLimit,
   };
 }
-const fmtTarget = (t) => (t ? `<${t.tag}>「${t.text || t.aria || '（无文本）'}」` : '');
-function recipeLines(page) {
+// 第 2 项起的目标只带回文字线索（cues），没有单独的 text
+const fmtTarget = (t) => (t ? `<${t.tag}>「${t.text || t.aria || (Array.isArray(t.cues) ? t.cues[0] : '') || '（无文本）'}」` : '');
+// hit = 红线卡上命中的那个目标（闸门的 decision.target.hit：{ part: 'first' | 'item' | 'next', index, address }）。
+// 预览里原本只列首个点击目标和翻页控件，第 2 项起的目标看不到：命中在哪一个上，就把那一个列出来、
+// 放在其余预览行的前面（卡片的「目标」一栏取第一行）；命中在链接地址上（address 非空）时紧跟一行地址
+function recipeLines(page, hit) {
   const d = page?.target;
   if (!page?.ok || !d) return ['（当前页面读取不了，无法预览；执行时按同款选择器查找）'];
   if (d.kind !== 'recipe' || d.error) return [`当前页预览：${d.error || '读不到配方目标'}`];
+  const nextLine = d.next ? `「下一页」控件：${fmtTarget(d.next)}${d.nextDisabled ? '（当前已禁用）' : ''}` : '';
+  const firstLine = d.first ? `首个点击目标：${fmtTarget(d.first)}` : '';
   const lines = [`当前页匹配 ${d.count} 项`];
-  if (d.first) lines.push(`首个点击目标：${fmtTarget(d.first)}`);
-  if (d.next) lines.push(`「下一页」控件：${fmtTarget(d.next)}${d.nextDisabled ? '（当前已禁用）' : ''}`);
+  if (hit && hit.part === 'item') {
+    const t = Array.isArray(d.others) ? d.others[hit.index - 2] : null;
+    if (t) lines.push(`第 ${hit.index} 项的点击目标：${fmtTarget(t)}`);
+    if (hit.address) lines.push(`链接指向：${hit.address}`);
+    if (firstLine) lines.push(firstLine);
+    if (nextLine) lines.push(nextLine);
+    return lines;
+  }
+  if (hit && hit.part === 'next' && nextLine) {
+    lines.push(nextLine);
+    if (hit.address) lines.push(`链接指向：${hit.address}`);
+    if (firstLine) lines.push(firstLine);
+    return lines;
+  }
+  if (firstLine) {
+    lines.push(firstLine);
+    if (hit && hit.address) lines.push(`链接指向：${hit.address}`);
+  }
+  if (nextLine) lines.push(nextLine);
   return lines;
 }
 
@@ -240,9 +310,16 @@ const NEW_TAB_GRACE_MS = 700;
 // 反映到 tabs API，600ms 足够覆盖慢一拍的站点
 const CLICK_NAV_GRACE_MS = 600;
 
+// 标签页现在的地址（跟着跳转落定的那个）；标签页没了退回记住的地址
+const tabUrlNow = async (tabId, fallback) => {
+  try { return String((await chrome.tabs.get(tabId))?.url || fallback || ''); } catch { return String(fallback || ''); }
+};
+
 // 挂护栏，返回 { finish }；allow 或模式不认识返回 null。finish() 等待与处置、摘监听，
 // 返回给模型看的说明（无新标签页时是空串）。必须在点击前挂上，否则 onCreated 已错过。
-function guardNewTabs(sourceTabId, mode) {
+// allowedLocal = 用户在红线卡上看到并允许了的那个链接地址（src/perm/runtime.js 的 allowedLocalAddress）：
+// capture 模式下新标签页落到的正是它，才照常读正文
+function guardNewTabs(sourceTabId, mode, allowedLocal = '') {
   if (!NEW_TAB_MODES.includes(mode) || mode === 'allow') return null;
   const seen = []; // {id, url, title, loaded?}
   const byId = new Map();
@@ -284,11 +361,20 @@ function guardNewTabs(sourceTabId, mode) {
         const notes = [];
         for (const t of seen) {
           if (mode === 'capture') {
-            try {
-              const body = await readTab({ id: t.id, url: t.url }, 4000);
-              notes.push(`点开的新标签页已读取并关闭：\n${body}`);
-            } catch (e) {
-              notes.push(`点开的新标签页（${t.title || t.url || t.id}）读取失败（${e.message}），已直接关闭`);
+            // 新标签页的最终地址（跟着跳转落定的那个）是本机 / 内网，而且不是用户在红线卡上看到并
+            // 允许的那个地址：不读正文，直接关。点击前的闸门只看得到点击目标带回来的链接地址——
+            // 页面脚本自己 window.open 开的、公网链接跟着跳转落到内网的，这个地址没给用户看过。
+            // 判定用 redline.js 的 detectRedLine，与闸门同一套地址规则
+            const finalUrl = await tabUrlNow(t.id, t.url);
+            if (finalUrl && detectRedLine({ kind: 'open', url: finalUrl }) && finalUrl !== allowedLocal) {
+              notes.push(`点开的新标签页落到了本机 / 内网地址，没有读取，已关闭：${finalUrl}`);
+            } else {
+              try {
+                const body = await readTab({ id: t.id, url: t.url }, 4000);
+                notes.push(`点开的新标签页已读取并关闭：\n${body}`);
+              } catch (e) {
+                notes.push(`点开的新标签页（${t.title || t.url || t.id}）读取失败（${e.message}），已直接关闭`);
+              }
             }
           } else {
             notes.push(`已拦截并关闭新标签页：${t.url || t.title || '（地址未知）'}`);
@@ -637,13 +723,17 @@ export const BROWSER_TOOLS = [
       return { title, detail: lines.join('\n') };
     },
     summarize: (a) => `点击 ${a.ref}`,
-    run: async (args, { signal } = {}) => {
+    run: async (args, ctx = {}) => {
+      const { signal } = ctx;
       const tab = await currentTab();
       const ref = omxRef(args.ref);
       if (!/^omx-\d+$/.test(ref)) throw new Error('ref 要用 snapshot_interactive 返回的序号，如 "#3"');
       const before = String(tab.url || '').split('#')[0];
-      // 护栏必须在点击前挂上，否则 onCreated 已错过；finish 里统一摘监听并处置
-      const guard = guardNewTabs(tab.id, args.on_new_tab);
+      // 护栏必须在点击前挂上，否则 onCreated 已错过；finish 里统一摘监听并处置。
+      // 模型不带 on_new_tab（系统提示里写的就是「默认 capture，不用传参」）时按 capture 挂——
+      // 此前缺省直接不挂护栏，文档和工具说明里写的默认处置从来没有生效过，新标签页一律留着不读不关。
+      // 用户在红线卡上看到并允许的那个链接地址一并交给护栏：新标签页落在它上面才读正文
+      const guard = guardNewTabs(tab.id, args.on_new_tab || 'capture', allowedLocalAddress(ctx.decision));
       let note = '';
       try {
         // 同页链接默认拦截跳转（fetch）：原页面保持不动、链接内容就地读取——聊天卡里的
@@ -725,11 +815,12 @@ export const BROWSER_TOOLS = [
     },
     needsApproval: true,
     approvalText: (a) => extractTitle(a),
-    // 权限闸门用：页面信号 + 配方会点到的每个目标的文字（首个点击目标、「下一页」控件、第 2 项起各项）。
-    // 一次批准就要点很多次，批准时把每个目标的文字都查一遍
+    // 权限闸门用：页面信号 + 配方会点到的每个目标的文字和链接地址（首个点击目标、「下一页」控件、
+    // 第 2 项起各项）。一次批准就要点很多次，批准时把每个目标都查一遍
     facts: (a) => clickFacts({ signals: true, recipe: recipeSpec(a) }),
     // 卡上「目标」一栏：配方要点 + 当前页实况预览（会点到什么），用户才判断得了这批点击的风险。
-    // 优先用闸门刚读到的；页面读不出时仍可批准——执行时按同款选择器查找
+    // 优先用闸门刚读到的（红线卡上命中在哪一个目标也由它带来）；页面读不出时仍可批准——
+    // 执行时按同款选择器查找
     approvalDetail: async (a, known) => {
       const title = extractTitle(a);
       const r = a?.recipe;
@@ -741,12 +832,15 @@ export const BROWSER_TOOLS = [
         if (r.waitText || r.waitSelector) lines.push(`每项点击后等待：${r.waitText || r.waitSelector}`);
         if (r.next) lines.push(`翻页控件：${r.next.click}（最多 ${r.next.maxPages || 50} 页）`);
         lines.push(`读取字段：${r.fields.map((f) => f.name).join('、')}`);
-        lines.push(...recipeLines(await knownPage(currentTab, { recipe: spec }, known)));
+        lines.push(...recipeLines(await knownPage(currentTab, { recipe: spec }, known), known?.hit));
       }
       return { title, detail: lines.join('\n') || '（配方有误，无法预览）' };
     },
     summarize: () => '批量采集',
-    run: async (args, { signal }) => {
+    // ctx.decision 是闸门对这次调用的结论（没交闸门时没有）：其中的 baseline 是审批时读到的页面事实
+    // 收成的基线，执行中途的复查拿它当对照
+    run: async (args, ctx = {}) => {
+      const { signal } = ctx;
       const bad = validateExtractRecipe(args.recipe);
       if (bad) throw new Error(`配方有误：${bad}`);
       const p = normRecipe(args.recipe);
@@ -758,6 +852,26 @@ export const BROWSER_TOOLS = [
       let pages = 0;
       let chars = 0;
       let stopped = false;
+      let stopNote = ''; // 复查停下时写给模型看的说明（那一下没有点，已采到的行照常返回）
+
+      // 执行中途的复查：每次点击之前现读一次页面，判还要不要点（规则在 src/perm/runtime.js 的
+      // recheckRecipe）。基线 = 用户审批时看到的那一版页面，闸门经 decision 带来；闸门没带到
+      // （没接闸门、审批时页面没读到）就开跑前现读一次当基线
+      let base = ctx.decision?.baseline;
+      if (!base || typeof base !== 'object') base = recipeBaseline(await pageFactsOf(tab, { signals: true, recipe: recipeSpec(args) }));
+      // 返回 null = 这一下可以点；不是 null 就是要停的原因。页面读不到不算停（只按网址判）
+      const recheck = (part, index, page) => {
+        const one = part === 'next' ? { next: p.next.click } : { items: p.items, scope: p.scope, click: p.click, index };
+        return recheckStep(() => recipeTargetFacts(tab, one), { page, part, index, base });
+      };
+      // 停下时写给模型和用户看的四件事：停在哪一下之前、为什么、已采到多少行、接下来怎么办
+      const stopText = (hit, page, item) => [
+        `采集中途停下：${rows.length} 行 / ${pages} 页`,
+        item ? `停在第 ${page} 页第 ${item} 项的点击之前，这一下没有点。` : `停在第 ${page} 页点「下一页」之前，这一下没有点（没有翻页）。`,
+        `原因：${hit.reason}`,
+        `已采到 ${rows.length} 行，照常返回（不算失败）。`,
+        '接下来：不要原样重试。先问用户要不要继续点这一项，或者请用户自己操作；用户明确同意后再继续。',
+      ].join('\n');
       const outCut = (s, n) => (s.length > n ? `${s.slice(0, n)}\n…（结果过大已截断，共 ${s.length} 字符——缩小 item_limit / fields 后分批重跑）` : s);
       // 采集全在指定标签页进行，中途用户切走也不受影响；每步注入间检查停止信号
       const checkAbort = () => { if (signal?.aborted) { stopped = true; notes.push('用户已停止'); } return stopped; };
@@ -785,6 +899,12 @@ export const BROWSER_TOOLS = [
         for (let i = 0; i < listing.count && rows.length < p.itemLimit && !stopped; i++) {
           if (checkAbort()) break;
           if (p.click) {
+            // 点之前复查一次：页面变成敏感页面、这个目标的文字像危险操作、它的链接地址是本机 / 内网，
+            // 命中一条就停在这一点之前
+            const hit = await recheck('item', i, page);
+            if (hit) { stopNote = stopText(hit, page, i + 1); stopped = true; break; }
+            // 复查也要等一小会儿：等的时候用户按了停止，这一下不点
+            if (checkAbort()) break;
             const c = await step(injected.clickRecipeItem, [p.items, p.scope, p.click, i]);
             if (!c?.ok) { pushError(page, i, c?.error || '点击失败'); continue; }
             const w = await step(injected.waitSignal, [p.waitText, p.waitSelector, p.waitMs], p.waitMs + 5000);
@@ -802,6 +922,9 @@ export const BROWSER_TOOLS = [
         if (!p.next) break;
         // 翻页：点「下一页」→ 等信号 → 首项文本没变说明没翻过去（末页误点、控件失灵）
         const before = await step(injected.listRecipeItems, [p.items, p.scope, 1]);
+        // 点「下一页」之前同样复查一次
+        const nhit = await recheck('next', 0, page);
+        if (nhit) { stopNote = stopText(nhit, page, 0); break; }
         const nc = await step(injected.clickRecipeNext, [p.next.click]);
         if (!nc?.ok) { notes.push(nc?.reason === 'disabled' ? '「下一页」已禁用，按末页处理' : `没点动「下一页」（${p.next.click}），按末页处理`); break; }
         await step(injected.waitSignal, [p.next.waitText, p.next.waitSelector, p.next.waitMs], p.next.waitMs + 5000);
@@ -814,7 +937,10 @@ export const BROWSER_TOOLS = [
       const g = await guard?.finish();
       if (g) notes.push(...g.split('\n'));
       const body = rows.map((r) => JSON.stringify(r)).join('\n');
-      let out = `采集完成：${rows.length} 行 / ${pages} 页\n${body || '（没有采到任何行）'}`;
+      // 复查停下：说明放在最前（结果过大被截断时也还在），已采到的行照常跟在后面
+      let out = stopNote
+        ? `${stopNote}\n${body || '（没有采到任何行）'}`
+        : `采集完成：${rows.length} 行 / ${pages} 页\n${body || '（没有采到任何行）'}`;
       if (notes.length) out += `\n\n备注：\n- ${notes.join('\n- ')}`;
       if (rows.length && empty.length === rows.length && p.click) {
         out += '\n\n注意：所有字段都是空——字段选择器很可能不对。先用 click_element 点开一项，对照展开后的 DOM 调整 fields 的 selector（并确认 rel 该选 item 还是 page），再重跑。';

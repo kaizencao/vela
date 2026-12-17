@@ -1435,7 +1435,7 @@ t('site-rules：存储里的数据不全对的时候，只留格式对的部分'
   assert.deepEqual(Object.keys(fake.data.siteRules.rules).sort(), ['bad.example', 'example.com', 'x.example', 'y.example'], '不对的条目没有再写回去');
 }));
 
-t('site-rules：存储里不是一份规则（数字、字符串、空值、数组）时当作空的', () => withStorage({}, async (fake) => {
+t('site-rules：存储里不是一份规则（数字、字符串、空值、数组）时当作空的', () => withStorage({}, (fake) => withClock(NOW, async () => {
   for (const raw of [42, 'x', null, [], { rules: [] }, { rules: 'x' }]) {
     fake.data.siteRules = raw;
     fake.emit({ siteRules: { newValue: raw } }, 'local');
@@ -1443,8 +1443,9 @@ t('site-rules：存储里不是一份规则（数字、字符串、空值、数�
     assert.equal(await siteRules.getSiteState('example.com'), 'none');
   }
   assert.deepEqual(await siteRules.setSiteRule('example.com', 'allow'), { ok: true, site: 'example.com', mode: 'allow' });
-  assert.deepEqual(await siteRules.loadSiteRules(), { 'example.com': { mode: 'allow', updatedAt: Date.now() } });
-}));
+  // 时间固定住：断言里再取一次 Date.now 可能已经跨过一毫秒，和写入时的时间对不上（偶发失败）
+  assert.deepEqual(await siteRules.loadSiteRules(), { 'example.com': { mode: 'allow', updatedAt: NOW } });
+})));
 
 t('site-rules：chrome.storage 不可用的时候报错，不悄悄当成「没有规则」', async () => {
   const unusable = [undefined, {}, { storage: {} }, { storage: { local: {} } }, { storage: { local: { get: async () => ({}) } } }, { storage: { local: { get: async () => ({}), set: async () => {} } } }];

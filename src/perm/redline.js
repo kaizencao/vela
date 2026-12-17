@@ -286,11 +286,6 @@ function tokenizeText(text) {
     .filter(Boolean);
 }
 
-// 词组在词序列里有没有
-function hasPhrase(tokens, words) {
-  return tokens.some((_, i) => phraseAt(tokens, words, i));
-}
-
 // 词组是不是从第 i 个词开始：从 i 往后逐词对，相邻两个词之间最多隔一个虚词
 function phraseAt(tokens, words, i) {
   if (tokens[i] !== words[0]) return false;

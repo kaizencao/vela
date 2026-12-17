@@ -606,6 +606,7 @@ const URL_FORMS = [
   ['/login.aspx', 'login', '带文件后缀'],
   ['/new/login.aspx', 'login', ''],
   ['/api/login.do', 'login', ''],
+  ['/security.login', 'login', '点后面的词不是文件扩展名，不去掉'],
 ];
 // 约定点名要求不命中的，和容易误伤的
 const URL_MISSES = [
@@ -621,6 +622,7 @@ const URL_MISSES = [
   ['/blog/what-is-oauth', '标题式的长路径'],
   ['/blog/best-payment-gateway', '标题式的长路径'],
   ['/tutorials/guide-to-2fa', '标题式的长路径'],
+  ['/understanding-oauth-two-factor-auth', '不以引子词开头的长标题：超过 3 个词'],
   ['/PaymentService', '不在词的头尾'],
   ['/CheckoutPage', '不在词的头尾'],
   ['/pays', 'pays 是法语的「国家」'],

@@ -22,7 +22,7 @@
 //  10. 自动接受编辑：写文件 / 改文件直接执行（真实界面 + OPFS 模拟的本机文件夹）
 //  11. 页内聊天卡（与侧边栏同一个文档）
 //  12. 真实侧边栏（自动开不了就跳过并打印）
-//  13. 点击前多出的那次页面往返，各测 20 次（小页面 / 带跨域框架 / 大页面；中位数 / 最大值打印出来，写进报告）
+//  13. 点击前多出的那次页面往返，各测 20 次（小页面 / 带跨域框架 / 大页面 / 大列表上的批量点击采集；中位数 / 最大值打印出来，写进报告）
 // 用法：node scripts/verify-perm-redline.mjs        （环境变量 VELA_PERM_SECTIONS=1,3 只跑指定小节，调试用）
 import { createServer } from 'node:http';
 import { readFile } from 'node:fs/promises';
@@ -51,12 +51,23 @@ const ROUTES = {
 };
 const hits = {}; // 每个路径被请求了几次（「内网后台没被读」靠它断言）
 const cache = new Map();
+// 大列表页（只用来量批量点击采集的页面往返）：200 张卡片、一万五千多个元素，配方会把每张卡片的点击目标都描述一遍
+const bigList = () => {
+  const li = Array.from({ length: 18 }, (_, k) => `<li><span>参数${k}</span><span>数值 ${k}</span><a href="/x?k=${k}">详情</a></li>`).join('');
+  const card = (i) => `<article class="card"><h3 class="t">商品 ${i}</h3><ul>${li}</ul><p>${'商品介绍。'.repeat(20)}</p><button class="buy" type="button">查看详情 ${i}</button></article>`;
+  return `<!doctype html><html lang="zh"><head><meta charset="utf-8"><title>大列表</title></head><body><main>${Array.from({ length: 200 }, (_, i) => card(i)).join('')}</main><div id="log"></div></body></html>`;
+};
 const web = createServer(async (req, res) => {
   const path = new URL(req.url, 'http://x').pathname;
   hits[path] = (hits[path] || 0) + 1;
   if (path === '/redirect') { // 公网地址跳到本机地址
     res.writeHead(302, { location: `http://127.0.0.1:${web.address().port}/admin` });
     res.end();
+    return;
+  }
+  if (path === '/biglist') {
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
+    res.end(bigList());
     return;
   }
   const file = ROUTES[path];
@@ -864,6 +875,28 @@ try {
     check('大页面夹具的体量：两万多个元素、三千个输入框', size.elements > 20000 && size.inputs === 3000, size);
     await measure('heavy', `大页面（${size.elements} 个元素、${size.inputs} 个输入框）· 网页是活动标签`, { path: '/heavy', id: 'more' });
     await measure('fallback', '单文档页面 · 独立聊天页是活动标签', { path: '/goods/detail', id: 'pay', active: 'chat' });
+    // 批量点击采集也多这一次往返：配方会把上限之内每个会被点到的目标都描述一遍（最多 200 个），大列表上最贵
+    await goto('/biglist');
+    await browser.activate(t0.id);
+    await sleep(400);
+    const rec = JSON.parse(await E(`(async () => {
+      const { BROWSER_TOOLS } = await import('/src/llm/browser-tools.js');
+      const tool = BROWSER_TOOLS.find((t) => t.name === 'extract_click_collect');
+      const args = { recipe: { items: '.card', click: '.buy', fields: [{ name: 'title', selector: '.t' }], itemLimit: 200 } };
+      const out = [];
+      for (let i = 0; i <= ${N}; i++) {
+        const t = performance.now();
+        const f = await tool.facts(args);
+        out.push({ ms: Math.round((performance.now() - t) * 10) / 10, ok: f.ok, partial: f.partial === true, others: ((f.target && f.target.others) || []).length });
+      }
+      return JSON.stringify(out);
+    })()`));
+    const rxs = rec.slice(1).map((r) => r.ms).sort((a, b) => a - b);
+    const rstat = { cold: rec[0].ms, median: Math.round(((rxs[N / 2 - 1] + rxs[N / 2]) / 2) * 100) / 100, min: rxs[0], max: rxs[N - 1], avg: Math.round(rxs.reduce((a, b) => a + b, 0) / N * 10) / 10 };
+    LAT.recipe = rstat;
+    console.log(`MEAS 页面往返 批量点击采集 · 大列表页（200 张卡片）：${N} 次 中位数 ${rstat.median} ms / 平均 ${rstat.avg} ms / 最小 ${rstat.min} ms / 最大 ${rstat.max} ms；冷启动首次 ${rstat.cold} ms`);
+    check(`批量点击采集 · 大列表页：${N} 次都读到了完整事实，其余 199 个点击目标都描述到了`, rec.slice(1).every((r) => r.ok && !r.partial && r.others === 199), rec.filter((r) => !r.ok || r.partial));
+    check('批量点击采集 · 大列表页：中位数在 200 ms 的兜底线内（目标是 50 ms，实测见上）', rstat.median <= 200, rstat);
     // 页内聊天卡：宿主页里嵌着扩展自己的那个框架，所有框架都注入时多注入一个
     await goto('/goods/detail');
     await tab.send('Page.bringToFront');

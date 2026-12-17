@@ -6,14 +6,18 @@
 //   src/llm/browser-tools.js  工具类别与工具定义对得上、审批卡「目标」一栏的链接地址、多框架事实合并、跳转到内网的读取兜底
 //   src/content/injected.js   pageFacts 里嵌的 isSensitiveInput 与 src/perm/sensitive-input.js 逐字相同；粗筛不漏筛；
 //                              点击目标带着的链接地址（linkOf）
-//   批量点击采集执行中途的复查  recipeBaseline / recheckRecipe / recheckStep（runtime.js）
+//   批量点击采集执行中途的复查  recipeBaseline / pageOnlyBaseline / recheckRecipe / recheckStep（runtime.js），
+//                              以及工具自己怎么用它（没带到审批时的基线时第一页的目标也查）
+//   同源链接不算第三类        sameOrigin（runtime.js）：点击目标带着的链接地址和所在网页同源的不弹红线卡；
+//                              联网读取、打开标签页没有这个豁免
 // 用法：node scripts/test-perm-runtime-unit.mjs
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import {
-  NOTE_TEXT, BLOCK_NOTE, BLOCK_MESSAGE, classify, judge, createPermGate, recipeBaseline, recheckRecipe, recheckStep, allowedLocalAddress,
+  NOTE_TEXT, BLOCK_NOTE, BLOCK_MESSAGE, classify, judge, createPermGate, recipeBaseline, pageOnlyBaseline, recheckRecipe, recheckStep,
+  allowedLocalAddress, sameOrigin,
 } from '../src/perm/runtime.js';
 import { detectRedLine } from '../src/perm/redline.js';
 import { isSensitiveInput } from '../src/perm/sensitive-input.js';
@@ -75,6 +79,23 @@ function randomInputAttrs(seed, count) {
   return out;
 }
 const FILE_ARGS = { path: 'kb/notes/a.md', content: 'x' };
+// injected.pageFacts（页面侧）里的 linkOf：从源码里取出来，在给定的页面地址上求值——它靠 location 把相对地址、
+// #锚点解析成绝对地址，闸门拿到的 target.link.href 就是这个结果
+const linkOfOn = (pageUrl) => {
+  const src = injected.pageFacts.toString();
+  const at = src.indexOf('const linkOf = (el) => {');
+  assert.ok(at >= 0, 'pageFacts 里找不到 linkOf');
+  const end = src.indexOf('\n  };', at);
+  assert.ok(end > at, 'linkOf 没有闭合');
+  return new Function('location', `return (${src.slice(at + 'const linkOf = '.length, end + '\n  }'.length)});`)(new URL(pageUrl));
+};
+// 假元素：attrs 是属性表（getAttribute / hasAttribute），outer 是外层最近的 <a>（closest 的结果）
+const fakeNode = (tagName, attrs = {}, outer = null) => ({
+  tagName,
+  getAttribute: (n) => (Object.hasOwn(attrs, n) ? attrs[n] : null),
+  hasAttribute: (n) => Object.hasOwn(attrs, n),
+  closest: () => outer,
+});
 
 // ---------- 工具类别 ----------
 
@@ -378,6 +399,234 @@ test('批量点击采集：第 2 项起的链接地址是本机 / 内网，同�
   assert.deepEqual(judge({ tool: collect, args: { recipe: RECIPE }, page: pg }).baseline, recipeBaseline(pg));
   assert.equal(judge({ tool: collect, args: { recipe: RECIPE }, page: { ok: false, url: SHOP, signals: null, target: undefined } }).baseline, undefined);
   assert.equal('baseline' in judge({ tool: click, args: { ref: '#2' }, page: page({ target: el(['下一页']) }) }), false);
+});
+
+// ---------- 点击目标带着的链接地址：和所在网页同源的不按第三类判 ----------
+
+const LOCAL_DOC = 'http://localhost:3000/docs'; // 用户正开着的一个本机上的网站
+const LOCAL_REASON = '这个地址是本机或内网地址，可能连到你电脑或内网里的服务，建议你确认后再打开。';
+const HELD = '同页链接默认拦截跳转：原页面保持不动，链接内容直接读取进结果';
+const collect = byName('extract_click_collect');
+// 本机页面上带着链接的一个点击目标：link 是 pageFacts 的 linkOf 带回的（地址已经是绝对地址）
+const linkTarget = (link, text = '查看后台') => ({ kind: 'element', ok: true, tag: 'a', text, cues: [text], href: link.href, link });
+
+test('sameOrigin：协议、主机名、端口都一样才是同源；任何一个解析不了都算不同源', () => {
+  for (const b of ['http://localhost:3000/admin', 'http://localhost:3000', 'http://LOCALHOST:3000/docs#top']) assert.equal(sameOrigin(LOCAL_DOC, b), true, b);
+  assert.equal(sameOrigin('https://Shop.Example.com:443/a', 'https://shop.example.com/b'), true, '主机名不分大小写、默认端口不算');
+  assert.equal(sameOrigin('http://shop.example.com:80/a?x=1#y', 'http://shop.example.com/b'), true);
+  for (const b of ['http://localhost:8080/admin', 'https://localhost:3000/admin', 'http://127.0.0.1:3000/admin', 'http://sub.localhost:3000/admin']) {
+    assert.equal(sameOrigin(LOCAL_DOC, b), false, b);
+  }
+  // 任何一个解析不了都算不同源（调用方照旧查红线）；相对地址、锚点到闸门这里早已是绝对地址
+  for (const bad of ['', '/admin', '#top', 'not a url', 'http://', undefined, null, 0]) {
+    for (const [a, b] of [[bad, LOCAL_DOC], [LOCAL_DOC, bad], [bad, bad]]) assert.equal(sameOrigin(a, b), false, String(bad));
+  }
+  // 网页协议之外的照样按协议、主机名、端口比（file: 的 origin 在 Chrome 和 Node 里不一样，不拿它比）
+  assert.equal(sameOrigin('file://localhost/C:/a.html', 'file://localhost/C:/b.html'), true);
+  assert.equal(sameOrigin('file://localhost/C:/a.html', 'file://192.168.1.5/share/a.html'), false);
+  assert.equal(sameOrigin('file:///C:/a.html', 'http://localhost/C:/a.html'), false);
+});
+
+test('本机 / 内网的页面上点同源链接（绝对地址、相对地址、#锚点）：不弹红线卡——默认档是普通卡，自动放行下直接执行', async () => {
+  const args = { ref: '#2' };
+  const linkOf = linkOfOn(LOCAL_DOC);
+  // [写法, 页面上的元素, 解析出来的链接地址, 普通卡「目标」一栏接在元素后面的几行]
+  const cases = [
+    ['绝对地址', fakeNode('A', { href: 'http://localhost:3000/admin' }), 'http://localhost:3000/admin', [`链接指向：http://localhost:3000/admin`, HELD]],
+    ['相对地址', fakeNode('A', { href: 'admin' }), 'http://localhost:3000/admin', [`链接指向：http://localhost:3000/admin`, HELD]],
+    ['#锚点', fakeNode('A', { href: '#top' }), 'http://localhost:3000/docs#top', [`链接指向：http://localhost:3000/docs#top`, HELD]],
+    ['开新标签页', fakeNode('A', { href: '/admin', target: '_blank' }), 'http://localhost:3000/admin', ['链接会在新标签页打开：http://localhost:3000/admin']],
+    ['下载', fakeNode('A', { href: '/admin', download: '' }), 'http://localhost:3000/admin', ['链接会下载文件：http://localhost:3000/admin']],
+  ];
+  const auto = [
+    [{ mode: 'bypassPermissions' }, 'bypass-mode', '自动放行已开启'],
+    [{ conversationAllowed: true }, 'conversation-allowed', '本对话已允许'],
+    [{ siteState: 'allow' }, 'site-allowed', '已按网站规则自动允许'],
+  ];
+  for (const [label, node, href, wantLines] of cases) {
+    const how = `${label} ${href}`;
+    const target = linkTarget(linkOf(node));
+    assert.equal(target.link.href, href, `${how}：pageFacts 带回来的已经是绝对地址`);
+    // 单看这个地址，它是本机地址
+    assert.equal(detectRedLine({ kind: 'open', url: href }).kind, 3, how);
+    // 默认档：普通审批卡，卡上照旧写明链接点了会怎样
+    assert.deepEqual(judge({ tool: click, args, page: page({ url: LOCAL_DOC, target }) }), { action: 'ask', target }, how);
+    const d = await click.approvalDetail(args, target);
+    assert.equal(d.title, '点击页面元素 #2', how);
+    assert.deepEqual(d.detail.split('\n').slice(0, 1 + wantLines.length), ['目标元素：<a>「查看后台」', ...wantLines], how);
+    for (const [extra, reason, note] of auto) {
+      assert.deepEqual(judge({ tool: click, args, page: page({ url: LOCAL_DOC, target }), ...extra }), { action: 'run', reason, note }, `${how} ${JSON.stringify(extra)}`);
+    }
+  }
+  // 同一个目标放在别的网站上（链接对这个网站来说是本机地址）：照旧弹——豁免跟着页面地址走
+  const away = linkTarget(linkOf(fakeNode('A', { href: 'http://localhost:3000/admin' })));
+  assert.equal(judge({ tool: click, args, page: page({ url: SHOP, target: away }), mode: 'bypassPermissions' }).redLine.kind, 3);
+});
+
+test('本机的页面上点不同源的本机链接（换端口、内网地址、换成 127.0.0.1）：照样弹红线卡，原因和卡片文字不变', async () => {
+  const args = { ref: '#2' };
+  const linkOf = linkOfOn(LOCAL_DOC);
+  const JUMP = (href) => `点击会跟着链接走，当前页会跳转到：${href}（跳转后旧快照序号失效）`;
+  const IGNORED = '链接带「下载」标记，但浏览器对不同源的地址不下载，点了按普通链接走';
+  // [链接地址, 卡上「网站」一行, 页面上的属性, 红线卡「目标」一栏接在元素后面的几行]
+  const cases = [
+    ['http://localhost:8080/admin', '网站 localhost:8080', { href: '//localhost:8080/admin' }, [`链接指向：http://localhost:8080/admin`, HELD]],
+    ['http://192.168.1.5/admin', '网站 192.168.1.5', { href: 'http://192.168.1.5/admin' }, [`链接指向：http://192.168.1.5/admin`, HELD]],
+    ['http://127.0.0.1:3000/admin', '网站 127.0.0.1:3000', { href: 'http://127.0.0.1:3000/admin' }, [`链接指向：http://127.0.0.1:3000/admin`, HELD]],
+    ['http://127.0.0.1:3000/admin', '网站 127.0.0.1:3000', { href: 'http://127.0.0.1:3000/admin', target: '_blank' }, ['链接会在新标签页打开：http://127.0.0.1:3000/admin']],
+    ['http://127.0.0.1:3000/admin', '网站 127.0.0.1:3000', { href: 'http://127.0.0.1:3000/admin', download: '' }, [IGNORED, JUMP('http://127.0.0.1:3000/admin')]],
+  ];
+  // 自动放行、本对话已允许、网站规则「总是允许」、每步审批：都弹
+  const autos = [{}, { mode: 'bypassPermissions' }, { conversationAllowed: true }, { mode: 'default', siteState: 'allow' }];
+  for (const [href, site, attrs, wantLines] of cases) {
+    const how = `${href} ${JSON.stringify(attrs)}`;
+    const target = linkTarget(linkOf(fakeNode('A', attrs)));
+    assert.equal(target.link.href, href, how);
+    for (const extra of autos) {
+      const v = judge({ tool: click, args, page: page({ url: LOCAL_DOC, target }), ...extra });
+      assert.equal(v.action, 'redline', `${how} ${JSON.stringify(extra)}`);
+      assert.equal(v.redLine.kind, 3, how);
+      // 同一个目标放在公网页面上：卡片文字一字不差
+      const onPublic = judge({ tool: click, args, page: page({ url: SHOP, target }), ...extra });
+      assert.equal(onPublic.action, 'redline', how);
+      assert.deepEqual(v.card, onPublic.card, `${how}：卡片文字不因为页面在本机就变`);
+      assert.deepEqual([v.target, 'baseline' in v], [target, false], how);
+    }
+    const first = judge({ tool: click, args, page: page({ url: LOCAL_DOC, target }) });
+    assert.deepEqual([first.card.title, first.card.site, first.card.reason, first.card.url], ['点击「查看后台」', site, LOCAL_REASON + TAIL, ''], how);
+    const lines = (await click.approvalDetail(args, target)).detail.split('\n');
+    assert.deepEqual(lines.slice(0, 1 + wantLines.length), ['目标元素：<a>「查看后台」', ...wantLines], how);
+  }
+});
+
+test('页面地址为空或解析不了：判不了同源，本机的链接地址照旧弹红线卡', () => {
+  const args = { ref: '#2' };
+  const target = linkTarget(linkOfOn(LOCAL_DOC)(fakeNode('A', { href: '/admin' })));
+  const v = (url) => judge({ tool: click, args, page: page({ url, target }), mode: 'bypassPermissions' });
+  assert.equal(v(LOCAL_DOC).action, 'run', '对照：页面地址读得到，链接和它同源');
+  for (const url of ['', 'not a url', '/docs', 'http://', undefined]) {
+    const got = v(url);
+    assert.deepEqual([got.action, got.redLine.kind, got.target], ['redline', 3, target], String(url));
+    assert.deepEqual([got.card.title, got.card.site, got.card.reason], ['点击「查看后台」', '网站 localhost:3000', LOCAL_REASON + TAIL], String(url));
+  }
+  // 页面没读到（注入超时、不可注入）：地址常常也没有
+  assert.equal(judge({ tool: click, args, page: { ok: false, url: '', signals: null, target }, mode: 'bypassPermissions' }).redLine.kind, 3);
+});
+
+test('同源的豁免只给点击目标带着的链接地址：联网读取、打开标签页去本机地址照旧弹红线卡（哪怕当前网页就是同一个站）', () => {
+  const ADMIN = 'http://localhost:3000/admin';
+  for (const name of ['fetch_url', 'open_tab']) {
+    const tool = byName(name);
+    const extras = [{}, { conversationAllowed: true }, { siteState: 'allow' }, { page: page({ url: LOCAL_DOC }) }, { page: page({ url: ADMIN }) }];
+    for (const mode of MODES) {
+      for (const extra of extras) {
+        const v = judge({ tool, args: { url: ADMIN }, mode, ...extra });
+        assert.deepEqual([v.action, v.redLine.kind, v.target], ['redline', 3, undefined], `${name} ${mode} ${JSON.stringify(extra)}`);
+        assert.deepEqual(v.card, { title: tool.approvalText({ url: ADMIN }), site: '网站 localhost:3000', reason: LOCAL_REASON + TAIL, url: ADMIN }, `${name} ${mode}`);
+      }
+    }
+  }
+  // 同一个地址作为点击目标带着的链接、页面就在这个站上：不弹
+  const link = linkOfOn(LOCAL_DOC)(fakeNode('A', { href: '/admin' }));
+  assert.equal(link.href, ADMIN);
+  const at = (target) => judge({ tool: click, args: { ref: '#2' }, page: page({ url: LOCAL_DOC, target }), mode: 'bypassPermissions' });
+  assert.equal(at(linkTarget(link)).action, 'run');
+  // 批量点击采集会点到的目标同理
+  assert.equal(judge({ tool: collect, args: { recipe: RECIPE }, page: page({ url: LOCAL_DOC, target: recipeTarget({ next: { tag: 'a', cues: ['下一页'], link } }) }), mode: 'bypassPermissions' }).action, 'run');
+});
+
+test('同源的链接、目标文字像危险操作：照样是红线卡（第 2 类）；敏感页面上的同源链接同理（第 1 类）', () => {
+  const args = { ref: '#2' };
+  const link = linkOfOn(LOCAL_DOC)(fakeNode('A', { href: '/admin' }));
+  // 第 1、2 类不变：同源只是不查链接地址。「网站」一行照旧是工具作用的网站（不带端口）
+  const pay = judge({ tool: click, args, page: page({ url: LOCAL_DOC, target: linkTarget(link, '立即支付') }), mode: 'bypassPermissions' });
+  assert.deepEqual([pay.action, pay.redLine.kind, pay.card.title, pay.card.site], ['redline', 2, '点击「立即支付」', '网站 localhost']);
+  assert.ok(pay.card.reason.startsWith('点击目标写着「支付」'), pay.card.reason);
+  assert.equal(allowedLocalAddress(pay), 'http://localhost:3000/admin', '红线卡「目标」一栏照样带着这个链接地址');
+  const LOGIN = 'http://localhost:3000/login';
+  const sensitive = [
+    ['网址上有关键词', page({ url: LOGIN, target: linkTarget(linkOfOn(LOGIN)(fakeNode('A', { href: '/admin' }))) })],
+    ['看得见的密码框', page({ url: LOCAL_DOC, signals: { ...NONE, password: true }, target: linkTarget(link) })],
+  ];
+  for (const [label, pg] of sensitive) {
+    const v = judge({ tool: click, args, page: pg, mode: 'bypassPermissions' });
+    assert.deepEqual([v.action, v.redLine.kind, v.card.title, v.card.site], ['redline', 1, '点击「查看后台」', '网站 localhost · 登录页面'], label);
+    assert.ok(v.card.reason.includes('建议你自己操作'), label);
+  }
+  // 对照：同样的目标、文字普通、页面不敏感 → 不弹
+  assert.equal(judge({ tool: click, args, page: page({ url: LOCAL_DOC, target: linkTarget(link) }), mode: 'bypassPermissions' }).action, 'run');
+});
+
+test('批量点击采集在本机 / 内网的页面上：目标链接都和页面同源的不弹；第 2 项起有一个不同源的本机链接就弹，卡上点出是哪一项、哪个地址', async () => {
+  const ORDERS = 'http://localhost:3000/orders';
+  const linkOf = linkOfOn(ORDERS);
+  const item = (cues, attrs) => ({ tag: 'a', cues, link: linkOf(fakeNode('A', attrs)) });
+  const all = {
+    first: item(['详情'], { href: '/admin' }),
+    others: [item(['更多'], { href: 'admin' }), item(['后台'], { href: '#x' })],
+    next: item(['下一页'], { href: '?page=2' }),
+  };
+  // 每个链接地址单看都是本机地址
+  for (const t of [all.first, ...all.others, all.next]) assert.equal(detectRedLine({ kind: 'open', url: t.link.href }).kind, 3, t.link.href);
+  const run = (o, extra = {}) => judge({ tool: collect, args: { recipe: RECIPE }, page: page({ url: ORDERS, target: recipeTarget(o) }), ...extra });
+  const pg = page({ url: ORDERS, target: recipeTarget(all) });
+  // 都和页面同源：默认档是普通卡，自动放行下直接执行
+  assert.deepEqual(run(all), { action: 'ask', target: recipeTarget(all), baseline: recipeBaseline(pg) });
+  assert.deepEqual(run(all, { mode: 'bypassPermissions' }), { action: 'run', reason: 'bypass-mode', note: '自动放行已开启', baseline: recipeBaseline(pg) });
+  assert.doesNotMatch((await collect.approvalDetail({ recipe: RECIPE }, recipeTarget(all))).detail, /链接指向|的点击目标：<a>/);
+  // [配方目标, 标题, 卡上「网站」一行, 命中, 审批详情里命中的两行]
+  const CROSS = 'http://127.0.0.1:3000/admin';
+  const hits = [
+    [{ ...all, others: [item(['更多'], { href: CROSS }), all.others[1]] }, '批量点击采集，会点到「更多」', '网站 127.0.0.1:3000', { part: 'item', index: 2, address: CROSS }, ['第 2 项的点击目标：<a>「更多」', `链接指向：${CROSS}`]],
+    [{ ...all, next: item(['下一页'], { href: 'http://192.168.1.5/admin' }) }, '批量点击采集，会点到「下一页」', '网站 192.168.1.5', { part: 'next', index: 0, address: 'http://192.168.1.5/admin' }, ['「下一页」控件：<a>「下一页」', '链接指向：http://192.168.1.5/admin']],
+  ];
+  for (const [o, title, site, hit, wantLines] of hits) {
+    const v = run(o, { mode: 'bypassPermissions' });
+    assert.equal(v.redLine.kind, 3, wantLines[0]);
+    assert.deepEqual([v.card.title, v.card.site, v.card.reason, v.card.url], [title, site, LOCAL_REASON + TAIL, '']);
+    assert.deepEqual(v.target.hit, hit);
+    const lines = (await collect.approvalDetail({ recipe: RECIPE }, v.target)).detail.split('\n');
+    const at = lines.indexOf(wantLines[0]);
+    assert.ok(at > 0, `${wantLines[0]}：${lines.join(' | ')}`);
+    assert.deepEqual(lines.slice(at, at + 2), wantLines);
+    assert.ok(!lines.slice(0, at).some((l) => /^(首个点击目标|「下一页」控件|第 \d+ 项的点击目标)：/.test(l)), '命中的目标要排在最前');
+  }
+});
+
+test('配方里链接地址每条都查，不被第 1、2 类短路：敏感页面上的配方，第 2 项的链接是不同源的本机地址 → 红线卡（原因是敏感页面），「目标」一栏点出那一条', async () => {
+  const INTRANET = 'http://10.0.0.5:8443/admin';
+  const WEB = 'https://shop.example.com/goods/2';
+  const item = (cues, href) => ({ tag: 'a', cues, link: { href, kind: 'same-tab', inner: false, held: true } });
+  const run = (o, extra = {}) => judge({ tool: collect, args: { recipe: RECIPE }, page: page({ target: recipeTarget(o), ...extra }), mode: 'bypassPermissions' });
+  const DETAIL = ['第 2 项的点击目标：<a>「本机后台」', `链接指向：${INTRANET}`];
+  // [说明, 让页面成为敏感页面的条件, 卡上「网站」一行]
+  const sensitive = [
+    ['网址上有关键词', { url: CHECKOUT }, '网站 shop.example.com · 付款页面'],
+    ['看得见的密码框', { signals: { ...NONE, password: true } }, '网站 shop.example.com · 登录页面'],
+  ];
+  for (const [label, extra, site] of sensitive) {
+    const v = run({ others: [item(['本机后台'], INTRANET), { tag: 'button', cues: ['详情'] }] }, extra);
+    assert.equal(v.action, 'redline', label);
+    assert.equal(v.redLine.kind, 1, `${label}：原因还是敏感页面`);
+    assert.deepEqual([v.card.title, v.card.site], ['批量点击采集，会点到「详情」', site], label);
+    assert.ok(v.card.reason.includes('建议你自己操作') && !v.card.reason.includes('本机或内网'), `${label}：${v.card.reason}`);
+    // 这条链接地址仍然查了：审批卡点出第 2 项和它的地址（以前第 1、2 类命中以后链接地址就不查了，而开跑后
+    // 第一页上和基线一样的目标不再查目标级，这条链接等于从头到尾没人查过）
+    assert.deepEqual(v.target.hit, { part: 'item', index: 2, address: INTRANET }, label);
+    const lines = (await collect.approvalDetail({ recipe: RECIPE }, v.target)).detail.split('\n');
+    const at = lines.indexOf(DETAIL[0]);
+    assert.ok(at > 0, `${label}：${lines.join(' | ')}`);
+    assert.deepEqual(lines.slice(at, at + 2), DETAIL, label);
+    assert.ok(!lines.slice(0, at).some((l) => /^(首个点击目标|「下一页」控件|第 \d+ 项的点击目标)：/.test(l)), `${label}：命中的目标排在最前`);
+  }
+  // 危险词在第 3 项、链接在第 2 项：原因是危险词（第 2 类，标题里引着），「目标」一栏点出带链接的那一项
+  const both = run({ others: [item(['本机后台'], INTRANET), { tag: 'button', cues: ['立即支付'] }] });
+  assert.deepEqual([both.redLine.kind, both.card.title, both.target.hit], [2, '批量点击采集，会点到「立即支付」', { part: 'item', index: 2, address: INTRANET }]);
+  assert.ok(both.card.reason.startsWith('点击目标写着「支付」'), both.card.reason);
+  // 对照：第 2 项是公网地址 → 「目标」一栏点出第 3 项（危险词），不带地址
+  const pub = run({ others: [item(['本机后台'], WEB), { tag: 'button', cues: ['立即支付'] }] });
+  assert.equal(pub.redLine.kind, 2);
+  assert.deepEqual(pub.target.hit, { part: 'item', index: 3, address: '' });
 });
 
 // ---------- judge：红线之外的结论 ----------
@@ -1268,6 +1517,55 @@ test('recheckRecipe：第一页上基线里有的目标不再查目标级；第�
   assert.equal(recheckRecipe({ page: 1, part: 'item', index: 0, now: page({ target: one(['立即支付']) }) }).kind, 2, '没给基线');
 });
 
+test('recheckRecipe：第二页起的目标是同源链接的不停（和审批时同一条规则）；不同源的本机链接照旧停；现在的页面地址读不到时照旧查', () => {
+  const ORDERS = 'http://localhost:3000/orders';
+  const SAME = 'http://localhost:3000/admin';
+  const CROSS = 'http://127.0.0.1:3000/admin';
+  const P2 = `${ORDERS}?page=2`;
+  // 同源的链接：列表项（同页的、开新标签页的）、「下一页」控件都不停
+  assert.equal(ck('item', 1, page({ url: P2, target: one(['详情'], L(SAME)) }), BASE, 2), null);
+  assert.equal(ck('item', 1, page({ url: P2, target: one(['详情'], L(SAME, 'new-tab')) }), BASE, 2), null);
+  assert.equal(ck('next', 0, page({ url: ORDERS, target: one(['下一页'], L(`${ORDERS}?page=3`)) }), BASE), null);
+  // 不同源的本机链接（换了个主机名，虽然都是本机）：停，原因句不变
+  assert.deepEqual(ck('item', 1, page({ url: P2, target: one(['详情'], L(CROSS)) }), BASE, 2), detectRedLine({ kind: 'open', url: CROSS }));
+  assert.deepEqual(ck('next', 0, page({ url: ORDERS, target: one(['下一页'], L(CROSS)) }), BASE), detectRedLine({ kind: 'open', url: CROSS }));
+  assert.equal(ck('item', 1, page({ url: P2, target: one(['详情'], L(CROSS)) }), BASE, 2).reason, LOCAL_REASON);
+  // 现在的页面地址读不到（空、解析不了）：判不了同源，照旧查
+  for (const url of ['', 'not a url']) {
+    assert.equal(ck('item', 1, page({ url, target: one(['详情'], L(SAME)) }), BASE, 2).kind, 3, String(url));
+    assert.equal(ck('next', 0, page({ url, target: one(['下一页'], L(SAME)) }), BASE).kind, 3, String(url));
+  }
+  // 同源的链接上写着危险操作：照旧停（第 2 类）；「下一页」控件和审批时的基线里一样：不停
+  assert.deepEqual(ck('item', 1, page({ url: ORDERS, target: one(['立即支付'], L(SAME)) }), BASE), RED2('立即支付'));
+  const seen = recipeBaseline(recipePage({ next: { tag: 'a', cues: ['下一页'], link: L(SAME) } }));
+  assert.equal(ck('next', 0, page({ url: ORDERS, target: one(['下一页'], L(SAME)) }), seen), null);
+});
+
+test('pageOnlyBaseline：闸门没带到审批时的基线时用的那一版——只留「是不是敏感页面」，第一页的目标和「下一页」都算没有', () => {
+  const fresh = recipePage({ first: { tag: 'button', cues: ['立即支付'] }, next: { tag: 'a', cues: ['下一页'], link: L(INTRANET) }, others: [{ tag: 'button', cues: ['确认订单'] }] });
+  assert.deepEqual(pageOnlyBaseline(fresh), { sensitive: false, items: [], next: null });
+  assert.deepEqual(Object.keys(pageOnlyBaseline(fresh)), Object.keys(recipeBaseline(fresh)), '形状与 recipeBaseline 相同，只加字段不减字段');
+  // 现读的这一版是敏感页面（网址上的关键词、看得见的输入框）：记下，开跑后页面还是这样就不因为页面停
+  assert.equal(pageOnlyBaseline(recipePage({}, { url: CHECKOUT })).sensitive, true);
+  assert.equal(pageOnlyBaseline(recipePage({}, { signals: { ...NONE, password: true } })).sensitive, true);
+  assert.equal(pageOnlyBaseline(recipePage({}, { url: CHECKOUT, signals: null })).sensitive, true, '信号没要到：只按网址判');
+  assert.equal(pageOnlyBaseline(recipePage({}, { signals: null })).sensitive, false);
+  // 读不到的种种：不是敏感页面、没有目标
+  for (const p of [undefined, null, {}, 'x', page({ signals: null }), { ok: false, url: SHOP, signals: null, target: undefined }]) {
+    assert.deepEqual(pageOnlyBaseline(p), { sensitive: false, items: [], next: null }, JSON.stringify(p) || String(p));
+  }
+  // 拿它当基线：第一页上和开跑前一模一样的目标照样查目标级（对照审批时的基线：用户看过，不停）
+  const only = pageOnlyBaseline(fresh);
+  assert.deepEqual(ck('item', 0, page({ target: one(['立即支付']) }), only), RED2('立即支付'));
+  assert.equal(ck('item', 0, page({ target: one(['立即支付']) }), recipeBaseline(fresh)), null);
+  assert.deepEqual(ck('next', 0, page({ target: one(['下一页'], L(INTRANET)) }), only), RED3);
+  assert.equal(ck('next', 0, page({ target: one(['下一页'], L(INTRANET)) }), recipeBaseline(fresh)), null);
+  // 页面级照样比：开跑前就是敏感页面，之后还是 → 不因为页面停
+  const onLogin = pageOnlyBaseline(recipePage({}, { signals: { ...NONE, password: true } }));
+  assert.equal(ck('item', 1, page({ signals: { ...NONE, password: true }, target: one(['详情']) }), onLogin), null);
+  assert.equal(ck('item', 1, page({ signals: { ...NONE, cardNumber: true }, target: one(['详情']) }), onLogin), null);
+});
+
 test('recheckRecipe / recheckStep：页面读不到只按网址判；读页面的代码抛错按停', async () => {
   const lost = (url) => ({ ok: false, url, signals: null, target: undefined }); // 注入超时、不可注入的页面
   // 页面读不到、网址干净：继续点（目标没读到，没有可查的）
@@ -1372,16 +1670,9 @@ test('pageFacts 里的 linkOf：目标自己或者外层链接的地址、点了
   assert.ok(at >= 0, 'pageFacts 里找不到 linkOf');
   const end = src.indexOf('\n  };', at);
   assert.ok(end > at, 'linkOf 没有闭合');
-  const body = src.slice(at + 'const linkOf = '.length, end + '\n  }'.length);
   const ORIGIN = 'https://shop.example.com';
-  const linkOf = new Function('location', `return (${body});`)(new URL(`${ORIGIN}/goods/1`));
-  // 假元素：attrs 是属性表（getAttribute / hasAttribute），outer 是外层最近的 <a>（closest 的结果）
-  const el = (tagName, attrs = {}, outer = null) => ({
-    tagName,
-    getAttribute: (n) => (Object.hasOwn(attrs, n) ? attrs[n] : null),
-    hasAttribute: (n) => Object.hasOwn(attrs, n),
-    closest: () => outer,
-  });
+  const linkOf = linkOfOn(`${ORIGIN}/goods/1`);
+  const el = fakeNode;
   const base = { inner: false, dlIgnored: false };
   const DL = 'https://docs.example.com/a.zip';
   const cases = [
@@ -1408,48 +1699,61 @@ test('pageFacts 里的 linkOf：目标自己或者外层链接的地址、点了
 
 // ---------- click_element 的新标签页护栏 ----------
 
-test('click_element：不带 on_new_tab 时护栏照样挂上（capture 是默认）——落点是本机 / 内网的关掉不读，红线卡上允许过的地址才读；allow 不挂', async () => {
+const SRC_TAB = 7; // 源标签页（点击发生的那个）
+const NEW_TAB = 8; // 点击开出的新标签页
+// 在假浏览器里跑一段：护栏靠计时器等宽限（新标签页 700ms、同页导航 600ms），runIn 给每次注入挂 8 秒的竞速
+// 计时器且落定后不清（扩展页里无妨，Node 里会让进程多等 8 秒才退出）。假浏览器里事件次序是确定的，计时一律缩短
+const inFakeBrowser = async (fn) => {
   const had = globalThis.chrome;
   const realSetTimeout = globalThis.setTimeout;
-  // 护栏靠计时器等宽限（新标签页 700ms、同页导航 600ms），runIn 给每次注入挂 8 秒的竞速计时器且落定后不清
-  //（扩展页里无妨，Node 里会让进程多等 8 秒才退出）。假浏览器里事件次序是确定的，计时一律缩短
-  globalThis.setTimeout = (fn, ms, ...rest) => realSetTimeout(fn, Math.max(5, Math.round(ms / 10)), ...rest);
-  const SRC = 7; // 源标签页（点击发生的那个）
-  const NEW = 8; // 点击开出的新标签页
-  const DOC = 'https://docs.example.com/a';
-  // 假浏览器：点击注入一返回，新标签页就创建出来并加载完，落点是 landed
-  const fake = (landed) => {
-    const listeners = { created: [], updated: [] };
-    const removed = [];
-    const reads = [];
-    const source = { id: SRC, url: SHOP, windowId: 1 };
-    globalThis.chrome = {
-      tabs: {
-        query: async (q) => [source],
-        get: async (id) => (id === SRC ? source : { id: NEW, url: landed, title: '' }),
-        remove: async (id) => { removed.push(id); },
-        onCreated: { addListener: (f) => listeners.created.push(f), removeListener: (f) => { listeners.created = listeners.created.filter((x) => x !== f); } },
-        onUpdated: { addListener: (f) => listeners.updated.push(f), removeListener: (f) => { listeners.updated = listeners.updated.filter((x) => x !== f); } },
-      },
-      scripting: {
-        // 点击那一次注入带回「已点击」；之后注入的是读新标签页的正文
-        executeScript: async ({ func }) => {
-          if (func === injected.clickByRef) {
-            setTimeout(() => {
-              for (const f of [...listeners.created]) f({ id: NEW, openerTabId: SRC, url: '', title: '' });
-              for (const f of [...listeners.updated]) f(NEW, { status: 'complete', url: landed });
-            }, 0);
-            return [{ result: { ok: true, clicked: '打开本机后台', url: SHOP, heldNav: null } }];
-          }
-          reads.push(1);
-          return [{ result: { title: '后台', url: landed, text: 'ADMIN-MARKER 正文' } }];
-        },
-      },
-    };
-    return { listeners, removed, reads };
-  };
-  const CLICKED = '已点击 打开本机后台（页面：https://shop.example.com/goods/1）';
+  globalThis.setTimeout = (f, ms, ...rest) => realSetTimeout(f, Math.max(5, Math.round(ms / 10)), ...rest);
   try {
+    await fn();
+  } finally {
+    globalThis.setTimeout = realSetTimeout;
+    if (had === undefined) delete globalThis.chrome; else globalThis.chrome = had;
+  }
+};
+// 假浏览器：点击注入一返回，新标签页就创建出来并加载完，落点是 landed；源标签页的地址是 sourceUrl，
+// 点过之后变成 after（没给就一直是 sourceUrl）
+const fakeNewTab = (landed, sourceUrl = SHOP, after = '') => {
+  const listeners = { created: [], updated: [] };
+  const removed = [];
+  const reads = [];
+  let clicked = false;
+  const source = { id: SRC_TAB, url: sourceUrl, windowId: 1 };
+  globalThis.chrome = {
+    tabs: {
+      query: async () => [source],
+      get: async (id) => (id === SRC_TAB ? { ...source, url: clicked && after ? after : sourceUrl } : { id: NEW_TAB, url: landed, title: '' }),
+      remove: async (id) => { removed.push(id); },
+      onCreated: { addListener: (f) => listeners.created.push(f), removeListener: (f) => { listeners.created = listeners.created.filter((x) => x !== f); } },
+      onUpdated: { addListener: (f) => listeners.updated.push(f), removeListener: (f) => { listeners.updated = listeners.updated.filter((x) => x !== f); } },
+    },
+    scripting: {
+      // 点击那一次注入带回「已点击」；之后注入的是读新标签页的正文
+      executeScript: async ({ func }) => {
+        if (func === injected.clickByRef) {
+          clicked = true;
+          setTimeout(() => {
+            for (const f of [...listeners.created]) f({ id: NEW_TAB, openerTabId: SRC_TAB, url: '', title: '' });
+            for (const f of [...listeners.updated]) f(NEW_TAB, { status: 'complete', url: landed });
+          }, 0);
+          return [{ result: { ok: true, clicked: '打开本机后台', url: sourceUrl, heldNav: null } }];
+        }
+        reads.push(1);
+        return [{ result: { title: '后台', url: landed, text: 'ADMIN-MARKER 正文' } }];
+      },
+    },
+  };
+  return { listeners, removed, reads };
+};
+
+test('click_element：不带 on_new_tab 时护栏照样挂上（capture 是默认）——落点是本机 / 内网的关掉不读，红线卡上允许过的地址才读；allow 不挂', async () => {
+  const DOC = 'https://docs.example.com/a';
+  const fake = fakeNewTab;
+  const CLICKED = '已点击 打开本机后台（页面：https://shop.example.com/goods/1）';
+  await inFakeBrowser(async () => {
     // 用户在红线卡上看到并允许了的地址：闸门的结论原样交给工具（tool.run(args, { decision })）
     const target = { kind: 'element', ok: true, tag: 'a', text: '打开本机后台', cues: ['打开本机后台'], href: LOOPBACK, link: { href: LOOPBACK, kind: 'new-tab', inner: false, held: false, dlIgnored: false, sameTab: false } };
     const decision = judge({ tool: click, args: { ref: '#3' }, page: page({ target }), mode: 'bypassPermissions' });
@@ -1458,12 +1762,12 @@ test('click_element：不带 on_new_tab 时护栏照样挂上（capture 是默�
     const out = await click.run({ ref: '#3' }, { decision });
     assert.equal(out, `${CLICKED}\n点开的新标签页已读取并关闭：\n标题：后台\n网址：${LOOPBACK}\n\nADMIN-MARKER 正文`);
     assert.deepEqual(b.reads, [1]);
-    assert.deepEqual(b.removed, [NEW]);
+    assert.deepEqual(b.removed, [NEW_TAB]);
     assert.deepEqual(b.listeners, { created: [], updated: [] }, '收尾后监听要摘掉');
     // 这个地址没给用户看过（页面脚本 window.open、公网链接跟着跳转落到本机）：不读正文，直接关
     b = fake(LOOPBACK);
     assert.equal(await click.run({ ref: '#3' }, {}), `${CLICKED}\n点开的新标签页落到了本机 / 内网地址，没有读取，已关闭：${LOOPBACK}`);
-    assert.deepEqual([b.reads, b.removed], [[], [NEW]], '正文不给模型，标签页关掉');
+    assert.deepEqual([b.reads, b.removed], [[], [NEW_TAB]], '正文不给模型，标签页关掉');
     assert.deepEqual(b.listeners, { created: [], updated: [] });
     // 公网地址：照常读进结果
     b = fake(DOC);
@@ -1476,8 +1780,164 @@ test('click_element：不带 on_new_tab 时护栏照样挂上（capture 是默�
     // 显式 capture 与不带参数一样
     b = fake(LOOPBACK);
     assert.equal(await click.run({ ref: '#3', on_new_tab: 'capture' }, {}), `${CLICKED}\n点开的新标签页落到了本机 / 内网地址，没有读取，已关闭：${LOOPBACK}`);
-  } finally {
-    globalThis.setTimeout = realSetTimeout;
-    if (had === undefined) delete globalThis.chrome; else globalThis.chrome = had;
-  }
+  });
+});
+
+test('click_element：capture 模式下新标签页落到和源网页同源的地址（哪怕那是本机 / 内网地址）——照常读正文、读完关闭；不同源的照旧不读', async () => {
+  const DOC = 'http://127.0.0.1:3000/docs'; // 用户正开着的本机网站
+  const SAME = 'http://127.0.0.1:3000/admin';
+  const CLICKED = '已点击 打开本机后台（页面：http://127.0.0.1:3000/docs）';
+  const READ = `点开的新标签页已读取并关闭：\n标题：后台\n网址：${SAME}\n\nADMIN-MARKER 正文`;
+  const SHUT = (href) => `点开的新标签页落到了本机 / 内网地址，没有读取，已关闭：${href}`;
+  const CLEAN = { created: [], updated: [] };
+  await inFakeBrowser(async () => {
+    // 没弹红线卡（同源链接不弹）：普通审批卡上「允许」之后跑，结论是 ask；没接闸门时没有 decision
+    for (const decision of [{}, { action: 'ask', target: null }]) {
+      const b = fakeNewTab(SAME, DOC);
+      assert.equal(await click.run({ ref: '#3' }, { decision }), `${CLICKED}\n${READ}`, JSON.stringify(decision));
+      assert.deepEqual([b.reads, b.removed, b.listeners], [[1], [NEW_TAB], CLEAN], JSON.stringify(decision));
+    }
+    // 源网页的地址是点击之前取的：点击把源标签页带去了别的页面，新标签页落在原来的源的同源地址上照样读
+    const moved = 'http://localhost:3000/other';
+    const b = fakeNewTab(SAME, DOC, moved);
+    assert.equal(
+      await click.run({ ref: '#3' }, {}),
+      `${CLICKED}\n注意：本次点击把当前页导航到了 ${moved}。若是整页跳转，旧快照序号已失效，要操作新页面先重新 snapshot_interactive\n${READ}`,
+    );
+    assert.deepEqual([b.reads, b.removed], [[1], [NEW_TAB]]);
+    // 同样是本机地址、但和源网页不同源（换了主机名 / 端口）：这个地址没给用户看过，不读、直接关
+    for (const other of ['http://localhost:3000/admin', 'http://127.0.0.1:8080/admin', 'http://192.168.1.5/admin']) {
+      const c = fakeNewTab(other, DOC);
+      assert.equal(await click.run({ ref: '#3' }, {}), `${CLICKED}\n${SHUT(other)}`, other);
+      assert.deepEqual([c.reads, c.removed, c.listeners], [[], [NEW_TAB], CLEAN], other);
+    }
+    // 红线卡上允许过的地址那条例外照旧：源网页在别的站上，也读
+    const paid = fakeNewTab(SAME, 'http://vela.test:3000/docs');
+    assert.equal(await click.run({ ref: '#3' }, { decision: { action: 'redline', target: { hit: { address: SAME } } } }), `已点击 打开本机后台（页面：http://vela.test:3000/docs）\n${READ}`);
+    assert.deepEqual(paid.reads, [1]);
+  });
+});
+
+// ---------- 批量点击采集：闸门没带到审批时的基线 ----------
+
+// 假站点：几页订单，每页若干项 + 「下一页」。一项 = { text: 点击目标的文字, href: 链接地址 }，带 href 的是 <a>。
+// pageFacts 按开的规格回事：{ recipe } 给页面信号和配方会点到的目标，{ one } 给执行中途复查的那一个目标。
+// 记下每一页点了哪些项（[第几页, 第几项]，翻页是 [第几页, 'next']）
+const fakeSite = (pages) => {
+  let cur = 0;
+  const clicks = [];
+  const page = () => pages[cur];
+  const target = (t) => {
+    if (!t) return { kind: 'element', ok: false };
+    const link = t.href ? { href: t.href, kind: 'same-tab', inner: false, held: true, dlIgnored: false, sameTab: true } : '';
+    return { kind: 'element', ok: true, tag: t.href ? 'a' : 'button', text: t.text, cues: [t.text], href: t.href || '', ...(link ? { link } : {}) };
+  };
+  const facts = (spec) => {
+    const p = page();
+    const base = { top: true, url: p.url, signals: { ...NONE } };
+    if (spec.recipe) return { ...base, target: { kind: 'recipe', count: p.items.length, first: target(p.items[0]), next: p.next ? target(p.next) : null, others: p.items.slice(1).map(target) } };
+    return { ...base, target: spec.one.next ? target(p.next) : target(p.items[spec.one.index]) };
+  };
+  // 闸门拿去判的那一份（ok = 页面读到了）
+  const pageFacts = (spec) => ({ ok: true, ...facts(spec) });
+  globalThis.chrome = {
+    tabs: {
+      query: async () => [{ id: SRC_TAB, url: pages[0].url, windowId: 1 }],
+      get: async () => ({ id: SRC_TAB, url: page().url }),
+      remove: async () => {},
+      onCreated: { addListener() {}, removeListener() {} },
+      onUpdated: { addListener() {}, removeListener() {} },
+    },
+    scripting: {
+      executeScript: async ({ func, args: a }) => {
+        const p = page();
+        if (func === injected.pageFacts) return [{ result: facts(a[0]) }];
+        if (func === injected.listRecipeItems) return [{ result: { count: p.items.length, samples: p.items.slice(0, a[2]).map((it, i) => ({ i: i + 1, text: it.text })) } }];
+        if (func === injected.clickRecipeItem) { clicks.push([cur + 1, a[3]]); return [{ result: { ok: true } }]; }
+        if (func === injected.waitSignal) return [{ result: { ok: true, ms: 0 } }];
+        if (func === injected.extractRecipeFields) return [{ result: { 名称: p.items[a[5]].text } }];
+        if (func === injected.clickRecipeNext) {
+          if (!p.next) return [{ result: { ok: false, gone: true } }];
+          clicks.push([cur + 1, 'next']);
+          cur++;
+          return [{ result: { ok: true } }];
+        }
+        throw new Error(`没料到的注入：${func.name}`);
+      },
+    },
+  };
+  return { clicks, facts: pageFacts };
+};
+const SITE_RECIPE = { items: '#list li', click: '.btn', fields: [{ name: '名称', selector: '.btn' }], next: { click: '#next', maxPages: 3 } };
+// 复查停下时写给模型看的四行
+const STOP_TEXT = (rows, pages, item, reason) => [
+  `采集中途停下：${rows} 行 / ${pages} 页`,
+  item ? `停在第 ${pages} 页第 ${item} 项的点击之前，这一下没有点。` : `停在第 ${pages} 页点「下一页」之前，这一下没有点（没有翻页）。`,
+  `原因：${reason}`,
+  `已采到 ${rows} 行，照常返回（不算失败）。`,
+  '接下来：不要原样重试。先问用户要不要继续点这一项，或者请用户自己操作；用户明确同意后再继续。',
+].join('\n');
+const rowsText = (names) => names.map((name, i) => JSON.stringify({ _page: Math.floor(i / 3) + 1, _item: (i % 3) + 1, 名称: name })).join('\n');
+// 两页都采完（末页上没有「下一页」，工具照例写一行备注）
+const TWO_PAGES = (names) => `采集完成：${names.length} 行 / 2 页\n${rowsText(names)}\n\n备注：\n- 没点动「下一页」（#next），按末页处理`;
+const ORDERS1 = { text: '订单 1' };
+const ORDERS3 = { text: '订单 3' };
+const PAGE2 = { url: 'http://localhost:3000/orders?page=2', items: [{ text: '订单 4' }, { text: '订单 5' }, { text: '订单 6' }], next: null };
+const CLICKED_ALL = [[1, 0], [1, 1], [1, 2], [1, 'next'], [2, 0], [2, 1], [2, 2]];
+const ORDER_NAMES = ['订单 1', '订单 2', '订单 3', '订单 4', '订单 5', '订单 6'];
+
+test('extract_click_collect：闸门没带到审批时的基线（闸门出错、没接闸门）时，开跑前现读的那一版只比页面级——第一页上目标文字像危险操作的照样停下；有审批时的基线行为不变', async () => {
+  const ORDERS = 'http://localhost:3000/orders';
+  const PAY = RED2('支付').reason;
+  const SUBMIT = RED2('提交订单').reason;
+  await inFakeBrowser(async () => {
+    // 第一页第 2 项写着危险操作：停在它之前，这一下没有点
+    for (const ctx of [{ decision: GATE_FAILED }, {}]) {
+      const site = fakeSite([{ url: ORDERS, items: [ORDERS1, { text: '立即支付' }, ORDERS3], next: { text: '下一页' } }, PAGE2]);
+      assert.equal(await collect.run({ recipe: SITE_RECIPE }, ctx), `${STOP_TEXT(1, 1, 2, PAY)}\n${rowsText(['订单 1'])}`, JSON.stringify(ctx));
+      assert.deepEqual(site.clicks, [[1, 0]], `${JSON.stringify(ctx)}：只点了第 1 项`);
+    }
+    // 「下一页」控件写着危险操作：同理
+    for (const ctx of [{ decision: GATE_FAILED }, {}]) {
+      const site = fakeSite([{ url: ORDERS, items: [ORDERS1, { text: '订单 2' }, ORDERS3], next: { text: '提交订单' } }, PAGE2]);
+      assert.equal(await collect.run({ recipe: SITE_RECIPE }, ctx), `${STOP_TEXT(3, 1, 0, SUBMIT)}\n${rowsText(ORDER_NAMES.slice(0, 3))}`, JSON.stringify(ctx));
+      assert.deepEqual(site.clicks, [[1, 0], [1, 1], [1, 2]], `${JSON.stringify(ctx)}：三项都点了，「下一页」没有点`);
+    }
+    // 有审批时的基线（红线卡上点过「允许一次」）：同样的目标，行为不变——第一页上和基线一样的不查目标级，两页照常采完
+    for (const [first, names] of [
+      [{ url: ORDERS, items: [ORDERS1, { text: '立即支付' }, ORDERS3], next: { text: '下一页' } }, ['订单 1', '立即支付', '订单 3', ...ORDER_NAMES.slice(3)]],
+      [{ url: ORDERS, items: [ORDERS1, { text: '订单 2' }, ORDERS3], next: { text: '提交订单' } }, ORDER_NAMES],
+    ]) {
+      const site = fakeSite([first, PAGE2]);
+      const approval = judge({ tool: collect, args: { recipe: SITE_RECIPE }, page: site.facts({ recipe: true }), mode: 'bypassPermissions' });
+      assert.deepEqual([approval.action, approval.redLine.kind], ['redline', 2]);
+      assert.equal(await collect.run({ recipe: SITE_RECIPE }, { decision: approval }), TWO_PAGES(names));
+      assert.deepEqual(site.clicks, CLICKED_ALL);
+    }
+  });
+});
+
+test('extract_click_collect：在本机 / 内网的页面上，目标和「下一页」都是同源链接的两页照常采完；不同源的本机链接（第二页起、没有基线时的第一页）照旧停下', async () => {
+  const ORDERS = 'http://localhost:3000/orders';
+  const CROSS = 'http://127.0.0.1:3000/admin';
+  const linked = (n) => [1, 2, 3].map((i) => ({ text: `订单 ${(n - 1) * 3 + i}`, href: `${ORDERS}/${(n - 1) * 3 + i}` }));
+  await inFakeBrowser(async () => {
+    // 两页的每一项和「下一页」都是同源链接（地址都是本机地址）：没有基线（闸门出错）也照常采完
+    const site = fakeSite([
+      { url: ORDERS, items: linked(1), next: { text: '下一页', href: `${ORDERS}?page=2` } },
+      { ...PAGE2, items: linked(2) },
+    ]);
+    assert.equal(await collect.run({ recipe: SITE_RECIPE }, { decision: GATE_FAILED }), TWO_PAGES(ORDER_NAMES));
+    assert.deepEqual(site.clicks, CLICKED_ALL);
+    // 审批时在第一页上，看不到第二页：第二页第 2 项的链接是不同源的本机地址 → 停在那一下之前，已采到的 4 行照常返回
+    const late = fakeSite([{ url: ORDERS, items: [ORDERS1, { text: '订单 2' }, ORDERS3], next: { text: '下一页' } }, { ...PAGE2, items: [{ text: '订单 4' }, { text: '订单 5', href: CROSS }, { text: '订单 6' }] }]);
+    const approval = judge({ tool: collect, args: { recipe: SITE_RECIPE }, page: late.facts({ recipe: true }) });
+    assert.equal(approval.action, 'ask');
+    assert.equal(await collect.run({ recipe: SITE_RECIPE }, { decision: approval }), `${STOP_TEXT(4, 2, 2, LOCAL_REASON)}\n${rowsText(ORDER_NAMES.slice(0, 4))}`);
+    assert.deepEqual(late.clicks, CLICKED_ALL.slice(0, 5));
+    // 没有基线时第一页上的不同源本机链接：同样停（以前拿现读的那一版当基线，第一页上的目标不查）
+    const early = fakeSite([{ url: ORDERS, items: [ORDERS1, { text: '订单 2', href: CROSS }, ORDERS3], next: { text: '下一页' } }, PAGE2]);
+    assert.equal(await collect.run({ recipe: SITE_RECIPE }, { decision: GATE_FAILED }), `${STOP_TEXT(1, 1, 2, LOCAL_REASON)}\n${rowsText(['订单 1'])}`);
+    assert.deepEqual(early.clicks, [[1, 0]]);
+  });
 });

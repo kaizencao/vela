@@ -10,14 +10,18 @@
 // judge 是纯函数（scripts/test-perm-runtime-unit.mjs）；createPermGate 把它包成交给 runToolLoop 的
 // gate 回调，负责读页面事实（工具自带的 facts(args)）和网站规则。
 //
-// 有三点是接线时定的，不是判定规则的一部分：
+// 有四点是接线时定的，不是判定规则的一部分：
 //   · 页面信号拿不到（注入超时、不可注入的页面）不等于「页面上没有密码框」：只按网址判，
 //     并且本来会自动执行的改成问一次；
 //   · 网站规则读不出来：有副作用的操作照常问一次，只读工具照常执行，不让存储故障打断这一轮；
-//   · 闸门自己出错（结论不成形）：按「问」收口——每个工具都问，只读工具也问。宁可多问，不猜。
+//   · 闸门自己出错（结论不成形）：按「问」收口——每个工具都问，只读工具也问。宁可多问，不猜；
+//   · 点击目标带着的链接地址和工具作用的那个网页同源的，不查「地址是本机 / 内网」那一类（sameOrigin）：
+//     用户正开着这个网站，同源链接没有跨到新的服务上去。判定规则自己不知道页面地址；联网读取、
+//     打开标签页没有所在网页可比，一律查。
 //
 // 批量点击采集执行中途的复查也在这里：recipeBaseline 把闸门审批时读到的页面事实收成基线，
-// recheckRecipe 判点某一个目标之前要不要停（两个都是纯函数；读页面在 src/llm/browser-tools.js）
+// recheckRecipe 判点某一个目标之前要不要停（两个都是纯函数；读页面在 src/llm/browser-tools.js）。
+// 闸门没带到基线时开跑前现读的那一版只用来比页面级（pageOnlyBaseline）
 
 import { decide, siteKey } from './decide.js';
 import { detectRedLine, pageTypeName, riskyWord, sensitivePage } from './redline.js';
@@ -27,8 +31,8 @@ import { GATE_FAILED } from '../llm/tool-loop.js';
 // tier  read 只读 / write 有副作用
 // site  按哪个网站算：page = 工具作用的那个网页；url = 参数里的地址。不写 = 不按网站算（文件、下载）
 // red   查哪几类红线：click = 敏感页面上点击 + 点击目标的文字 + 它带着的链接地址（同页的、开新标签页的、
-//       下载的、外层是链接的都算）；recipe = 同 click，目标换成配方会点到的每一个；open = 地址是本机 / 内网。
-//       不写 = 没有红线
+//       下载的、外层是链接的都算；和工具作用的那个网页同源的链接不算）；recipe = 同 click，目标换成配方
+//       会点到的每一个；open = 地址是本机 / 内网（不看同源）。不写 = 没有红线
 // fileEdit  写文件 / 改文件（「自动接受编辑」只放行这一类）
 // 注意：联网读取、打开标签页不是只读工具——它们会把请求发出去、把页面打开
 const TOOL_POLICY = Object.freeze({
@@ -72,6 +76,26 @@ export const NOTE_TEXT = Object.freeze({
 
 export const BLOCK_NOTE = '已按网站规则跳过';
 export const BLOCK_MESSAGE = '用户禁止在这个网站使用 Vela，请换用其他方式或直接告诉用户。';
+
+/**
+ * 两个地址是不是同源：协议、主机名、端口都一样。纯函数。
+ * 各用 new URL() 解析后比 protocol / hostname / port（解析时就归一了：主机名小写、默认端口为空），对 http / https
+ * 与比 origin 等价。不直接比 origin：file: 地址的 origin 在 Chrome 里是 file://主机名、在 Node 里是 'null'，
+ * 比 origin 会让同一条规则在浏览器和单测里结论不同
+ * 任何一个解析不了都算不同源——调用方照旧查红线，宁可多问
+ * @param {string} a
+ * @param {string} b
+ * @returns {boolean}
+ */
+export function sameOrigin(a, b) {
+  try {
+    const x = new URL(String(a || ''));
+    const y = new URL(String(b || ''));
+    return x.protocol === y.protocol && x.hostname === y.hostname && x.port === y.port;
+  } catch {
+    return false;
+  }
+}
 
 // 红线卡原因行的后半句：红线每次都问，勾了「本对话不再询问」也不放过
 const REDLINE_TAIL = '付款、删除、登录这类操作每次都会问你，建议你自己操作。';
@@ -133,13 +157,12 @@ export function judge(o) {
     const hit = clickRedLine(url, signals, target ? [target] : []);
     if (hit) ({ redLine, cue, word } = hit);
     // 点击目标带着的链接地址过第三类：同页的、开新标签页的、下载的、外层是链接的都算，不看 on_same_tab
-    // 模式——拦下就地读取与真跳转都是去访问那个地址
+    // 模式——拦下就地读取与真跳转都是去访问那个地址。和工具作用的这个网页同源的链接不算（linkRedLine）
     if (!redLine) {
-      const link = linkOf(target);
-      const byLink = link ? detectRedLine({ kind: 'open', url: link }) : null;
+      const byLink = linkRedLine(target, url);
       if (byLink) {
         redLine = byLink;
-        address = link;
+        address = linkOf(target);
         cue = cuesOf(target)[0] || '';
       }
     }
@@ -157,22 +180,22 @@ export function judge(o) {
         ...others.map((t, i) => ({ part: 'item', index: i + 2, t })),
         ...(paging ? [{ part: 'next', index: 0, t: list.next }] : []),
       ];
+      // 第 1、2 类和链接地址各查各的：链接地址不被前面的命中短路——开跑后第一页上和基线一样的目标不再
+      // 查目标级，这里跳过去的链接地址就等于从头到尾没人查过。卡上显示的原因还是第 1、2 类优先
       const hit = clickRedLine(url, signals, parts.map((p) => p.t));
+      const byLink = parts.find((p) => linkRedLine(p.t, url)) || null;
+      // 卡上显示的原因：第 1、2 类优先，都没有命中才轮到链接地址（第 3 类）
       if (hit) ({ redLine, cue, word } = hit);
-      hitPart = hit ? parts.find((p) => p.t === hit.target) || null : null;
-      if (!redLine) {
-        for (const p of parts) {
-          const link = linkOf(p.t);
-          const byLink = link ? detectRedLine({ kind: 'open', url: link }) : null;
-          if (byLink) {
-            redLine = byLink;
-            address = link;
-            cue = cuesOf(p.t)[0] || '';
-            hitPart = p;
-            break;
-          }
-        }
+      else if (byLink) {
+        redLine = detectRedLine({ kind: 'open', url: linkOf(byLink.t) });
+        cue = cuesOf(byLink.t)[0] || '';
       }
+      // 「目标」一栏点出哪一个。有不同源的本机 / 内网链接时点出带链接的那一个：这个地址只在这里给用户看，
+      // 而开跑后第一页上和基线一样的目标不再复查——不在卡上点出来，它就等于没人查过。文字上的危险词
+      //（第 2 类）标题里引着，页面敏感（第 1 类）的原因说的是整个页面，换了「目标」也不会看不到。
+      // 没有这样的链接：点出文字命中的那个目标（第 2 类）
+      hitPart = byLink || (hit && hit.target && parts.find((p) => p.t === hit.target)) || null;
+      if (hitPart && hitPart === byLink) address = linkOf(byLink.t);
     }
   } else if (policy.red === 'open') {
     const hit = detectRedLine({ kind: 'open', url });
@@ -200,7 +223,7 @@ export function judge(o) {
 
   // 4. 翻成工具循环认得的结论
   const passed = page.target === undefined ? undefined : target;
-  // 闸门读到了页面才有基线；没读到让工具开跑前自己现读一次
+  // 闸门读到了页面才有基线；没读到让工具开跑前自己现读一次（那一版只用来比页面级，见 pageOnlyBaseline）
   const withBase = (v) => (policy.red === 'recipe' && page.ok === true ? { ...v, baseline: recipeBaseline(page) } : v);
   if (verdict.action === 'run') {
     return withBase({ action: 'run', reason: verdict.reason, note: NOTE_TEXT[verdict.reason] || '' });
@@ -246,6 +269,16 @@ function cuesOf(t) {
 
 // 一个目标带着的链接地址（injected.pageFacts 的 target.link.href），没有是空串
 const linkOf = (t) => (t && typeof t === 'object' && t.link && typeof t.link === 'object' && typeof t.link.href === 'string' ? t.link.href : '');
+
+// 点击目标带着的链接地址是不是第 3 类红线（地址是本机 / 内网）：和工具作用的那个网页（pageUrl）同源的
+// 链接不算——用户正开着这个网站，同源链接没有跨到新的服务上去，连 href="#" 都解析成本机地址，弹卡只会
+// 让人习惯性地点「允许一次」。不同源的本机 / 内网地址照旧查；pageUrl 为空、解析不了都算不同源。
+// 只对点击目标带着的链接地址生效：联网读取、打开标签页走 policy.red === 'open'，不经这里
+const linkRedLine = (t, pageUrl) => {
+  const link = linkOf(t);
+  if (!link || sameOrigin(link, pageUrl)) return null;
+  return detectRedLine({ kind: 'open', url: link });
+};
 
 // 红线卡上的三段文字：标题（引用页面原话）、「网站」一行、原因一行
 function cardText({ tool, args, policy, redLine, site, url, address, signals, cue, word }) {
@@ -315,6 +348,17 @@ export function recipeBaseline(page) {
 
 const linkKindOf = (t) => (t && typeof t === 'object' && t.link && typeof t.link === 'object' ? String(t.link.kind || '') : '');
 
+/**
+ * 闸门没带到审批时的基线（没接闸门、闸门出错、审批时页面没读到）用的那一版：开跑前现读的页面事实，
+ * 只用来比页面级。第一页的每个目标和「下一页」控件在基线里都是「没有」——这一版用户没有看过，
+ * 不算「批准时已经看到了它」，复查照样查目标级。纯函数；形状与 recipeBaseline 相同
+ * @param {Parameters<typeof recipeBaseline>[0]} page 开跑前现读的页面事实
+ * @returns {{ sensitive: boolean, items: [], next: null }}
+ */
+export function pageOnlyBaseline(page) {
+  return { ...recipeBaseline(page), items: [], next: null };
+}
+
 // 基线里的那个目标与现在读到的是不是同一个：文字线索、链接地址、链接点了会怎样都一样
 function sameTarget(known, t) {
   return JSON.stringify(known.cues) === JSON.stringify(cuesOf(t)) && known.link === linkOf(t) && known.linkKind === linkKindOf(t);
@@ -324,9 +368,11 @@ function sameTarget(known, t) {
  * 点配方里的某一个目标之前判一次要不要停（纯函数）。停的条件只有三条：
  *   页面级  现在是敏感页面（第 1 类）而基线里不是；
  *   目标级  这一个目标的文字像危险操作（第 2 类）；
- *   目标级  这一个目标的链接地址是本机 / 内网（第 3 类）。
+ *   目标级  这一个目标的链接地址是本机 / 内网（第 3 类）——和现在这个网页（now.url）同源的链接不算，
+ *           与审批时同一条规则；now.url 读不到时照旧查。
  * 第一页上基线里有的目标（文字、地址和基线里一样）不再查目标级：用户批准时已经看到了它，
  * 对红线点过「允许一次」的，开跑不能立刻又停。「在本机 / 内网的页面上点击」不是红线。
+ * 基线只能是审批时的那一版（recipeBaseline）——闸门没带到时用 pageOnlyBaseline，第一页的目标照样查。
  * 页面读不到（注入超时、不可注入的页面）时只按网址判第 1 类，查不出红线就继续。
  * @param {{
  *   page: number,                  // 现在是第几页（从 1 起）
@@ -353,7 +399,7 @@ export function recheckRecipe({ page, part, index, now, base } = {}) {
     const hit = detectRedLine({ kind: 'click', url: '', signals: null, targetText: text });
     if (hit) return hit;
   }
-  return detectRedLine({ kind: 'open', url: linkOf(t) }) || null;
+  return linkRedLine(t, String(cur.url || ''));
 }
 
 /**

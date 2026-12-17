@@ -10,7 +10,7 @@ import * as injected from '../content/injected.js';
 import { parseFetchedHtml } from '../common/html.js';
 import { detectRedLine } from '../perm/redline.js';
 import { isPrivateAddress } from '../perm/private-address.js';
-import { allowedLocalAddress, recipeBaseline, recheckStep } from '../perm/runtime.js';
+import { allowedLocalAddress, pageOnlyBaseline, recheckStep, sameOrigin } from '../perm/runtime.js';
 
 // 可读取的网页：白名单判定。没有 tabs 权限时扩展页/浏览器内置页的 tab.url 是 null，
 // 黑名单正则对空串不命中，会把独立聊天页自己当成「当前网页」去注入
@@ -319,7 +319,10 @@ const tabUrlNow = async (tabId, fallback) => {
 // 返回给模型看的说明（无新标签页时是空串）。必须在点击前挂上，否则 onCreated 已错过。
 // allowedLocal = 用户在红线卡上看到并允许了的那个链接地址（src/perm/runtime.js 的 allowedLocalAddress）：
 // capture 模式下新标签页落到的正是它，才照常读正文
-function guardNewTabs(sourceTabId, mode, allowedLocal = '') {
+// sourceUrl = 源网页点击时的地址：capture 模式下新标签页落到和它同源的地址（哪怕那是本机 / 内网地址），
+// 照常读正文——与权限闸门对点击目标的同源链接不查第三类是同一条规则。调用方在点击之前取，
+// 不要在 finish() 里现取（那时源标签页可能已经跳走）
+function guardNewTabs(sourceTabId, mode, allowedLocal = '', sourceUrl = '') {
   if (!NEW_TAB_MODES.includes(mode) || mode === 'allow') return null;
   const seen = []; // {id, url, title, loaded?}
   const byId = new Map();
@@ -362,11 +365,12 @@ function guardNewTabs(sourceTabId, mode, allowedLocal = '') {
         for (const t of seen) {
           if (mode === 'capture') {
             // 新标签页的最终地址（跟着跳转落定的那个）是本机 / 内网，而且不是用户在红线卡上看到并
-            // 允许的那个地址：不读正文，直接关。点击前的闸门只看得到点击目标带回来的链接地址——
-            // 页面脚本自己 window.open 开的、公网链接跟着跳转落到内网的，这个地址没给用户看过。
+            // 允许的那个地址、不和源网页同源：不读正文，直接关。点击前的闸门只看得到点击目标带回来的
+            // 链接地址——页面脚本自己 window.open 开的、公网链接跟着跳转落到内网的，这个地址没给用户看过。
+            // 和源网页同源的照常读（用户正开着这个网站，没有跨到新的服务上去）。
             // 判定用 redline.js 的 detectRedLine，与闸门同一套地址规则
             const finalUrl = await tabUrlNow(t.id, t.url);
-            if (finalUrl && detectRedLine({ kind: 'open', url: finalUrl }) && finalUrl !== allowedLocal) {
+            if (finalUrl && detectRedLine({ kind: 'open', url: finalUrl }) && finalUrl !== allowedLocal && !sameOrigin(finalUrl, sourceUrl)) {
               notes.push(`点开的新标签页落到了本机 / 内网地址，没有读取，已关闭：${finalUrl}`);
             } else {
               try {
@@ -732,8 +736,9 @@ export const BROWSER_TOOLS = [
       // 护栏必须在点击前挂上，否则 onCreated 已错过；finish 里统一摘监听并处置。
       // 模型不带 on_new_tab（系统提示里写的就是「默认 capture，不用传参」）时按 capture 挂——
       // 此前缺省直接不挂护栏，文档和工具说明里写的默认处置从来没有生效过，新标签页一律留着不读不关。
-      // 用户在红线卡上看到并允许的那个链接地址一并交给护栏：新标签页落在它上面才读正文
-      const guard = guardNewTabs(tab.id, args.on_new_tab || 'capture', allowedLocalAddress(ctx.decision));
+      // 用户在红线卡上看到并允许的那个链接地址一并交给护栏：新标签页落在它上面才读正文。
+      // 源网页现在的地址（点击之前取）也交给护栏：新标签页落到和它同源的地址照常读正文
+      const guard = guardNewTabs(tab.id, args.on_new_tab || 'capture', allowedLocalAddress(ctx.decision), String(tab.url || ''));
       let note = '';
       try {
         // 同页链接默认拦截跳转（fetch）：原页面保持不动、链接内容就地读取——聊天卡里的
@@ -855,10 +860,11 @@ export const BROWSER_TOOLS = [
       let stopNote = ''; // 复查停下时写给模型看的说明（那一下没有点，已采到的行照常返回）
 
       // 执行中途的复查：每次点击之前现读一次页面，判还要不要点（规则在 src/perm/runtime.js 的
-      // recheckRecipe）。基线 = 用户审批时看到的那一版页面，闸门经 decision 带来；闸门没带到
-      // （没接闸门、审批时页面没读到）就开跑前现读一次当基线
+      // recheckRecipe）。基线 = 用户审批时看到的那一版页面，闸门经 decision 带来。闸门没带到
+      // （没接闸门、闸门出错、审批时页面没读到）：开跑前现读一版，只用来比页面级——这一版用户
+      // 没有看过，第一页的每个目标和「下一页」控件照样查目标级（pageOnlyBaseline）
       let base = ctx.decision?.baseline;
-      if (!base || typeof base !== 'object') base = recipeBaseline(await pageFactsOf(tab, { signals: true, recipe: recipeSpec(args) }));
+      if (!base || typeof base !== 'object') base = pageOnlyBaseline(await pageFactsOf(tab, { signals: true, recipe: recipeSpec(args) }));
       // 返回 null = 这一下可以点；不是 null 就是要停的原因。页面读不到不算停（只按网址判）
       const recheck = (part, index, page) => {
         const one = part === 'next' ? { next: p.next.click } : { items: p.items, scope: p.scope, click: p.click, index };
@@ -899,8 +905,8 @@ export const BROWSER_TOOLS = [
         for (let i = 0; i < listing.count && rows.length < p.itemLimit && !stopped; i++) {
           if (checkAbort()) break;
           if (p.click) {
-            // 点之前复查一次：页面变成敏感页面、这个目标的文字像危险操作、它的链接地址是本机 / 内网，
-            // 命中一条就停在这一点之前
+            // 点之前复查一次：页面变成敏感页面、这个目标的文字像危险操作、它的链接地址是本机 / 内网
+            //（和这个网页同源的链接不算），命中一条就停在这一点之前
             const hit = await recheck('item', i, page);
             if (hit) { stopNote = stopText(hit, page, i + 1); stopped = true; break; }
             // 复查也要等一小会儿：等的时候用户按了停止，这一下不点

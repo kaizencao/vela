@@ -652,7 +652,8 @@ t('sensitivePage：约定点名要求不命中的三个路径都不命中', () =
   }
 });
 
-t('sensitivePage：初始关键词 18 个 + 调参后加的 14 个，各归到登录 / 验证 / 付款三类', () => {
+// 标题里的两个数字从词表数组里数出来，免得以后加词的时候标题和实际对不上
+t(`sensitivePage：初始关键词 ${INITIAL_URL_WORDS.length} 个 + 调参后加的 ${EXTRA_URL_HITS.length} 个，各归到登录 / 验证 / 付款三类`, () => {
   for (const [word, type] of [...INITIAL_URL_WORDS, ...EXTRA_URL_HITS]) {
     assert.equal(pageType(`https://example.com/${word}`), `${type}/url`, word);
     assert.equal(pageType(`https://example.com/account/${word}/step-2`), `${type}/url`, `${word} 不在第一段`);
@@ -792,7 +793,7 @@ t('targetLooksRisky：只看开头 120 个字符；空白、换行、制表符�
   assert.equal(targetLooksRisky('a'.repeat(115) + ' Pay'), true, '119 个字符');
   assert.equal(targetLooksRisky('a'.repeat(116) + ' Pay'), true, '正好 120 个字符，Pay 在结尾');
   assert.equal(targetLooksRisky('a'.repeat(117) + ' Pay'), false, '121 个字符：Pay 被截掉一半，不算');
-  assert.equal(targetLooksRisky('a'.repeat(117) + ' Pay now'), false, '危险词整个落在 120 个字符以后');
+  assert.equal(targetLooksRisky('a'.repeat(117) + ' now Pay'), false, '危险词整个落在 120 个字符以后（Pay 从第 123 个字符开始）');
   assert.equal(targetLooksRisky('Pay\n\t Now'), true);
   for (const text of [undefined, null, 123, {}, '']) assert.equal(targetLooksRisky(text), false, `入参 ${JSON.stringify(text) ?? 'undefined'}`);
 });

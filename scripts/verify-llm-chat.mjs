@@ -266,7 +266,8 @@ try {
   a = await waitAnswer(new RegExp(EXT_MARKER), 4);
   check('允许后联网读取，HTML 转成正文（脚本被剔除）', extHits === 1 && a.text.includes(EXT_MARKER) && !a.text.includes('var x'), a.text);
   await sendAndConfirm('读外链');
-  a = await waitAnswer(/外链结果/, 5);
+  // n=6：这是第 6 个答案；上一轮（第 5 个）的回答同样含「外链结果」，n 写小了 waitFor 会拿旧答案凑数（实测撞过一次）
+  a = await waitAnswer(/外链结果/, 6);
   if (!a.ok) {
     // 竞态诊断：回答没等到时拿现场——气泡数、按钮状态、mock 是否收到请求、落库条目、console 错误；
     // 再等 3s 二次采样，区分「永久卡死」与「迟到完成」
@@ -286,10 +287,10 @@ try {
   await setSelect('om-perm', 'bypassPermissions');
   await sleep(300);
   st = await store();
-  // 第六轮起自动放行不写会话记录：开启记在 storage.session 的 omBypass:<对话 id>
+  // 第六轮起自动放行不写会话记录：开启记在 storage.session 的 omBypass:<对话 id>（值是确认过的大类）
   const bypassSess = JSON.parse(await E(`chrome.storage.session.get(null).then((o) => JSON.stringify(o))`));
   check('自动放行开启：会话记录不写 bypassPermissions，session 键 omBypass:<对话 id> 有值',
-    st.conversations[0].permissionMode !== 'bypassPermissions' && bypassSess[`omBypass:${st.conversations[0].id}`] === true,
+    st.conversations[0].permissionMode !== 'bypassPermissions' && bypassSess[`omBypass:${st.conversations[0].id}`] === 'llm',
     `conv=${st.conversations[0].permissionMode} sessionKeys=${JSON.stringify(Object.keys(bypassSess))}`);
   await sendAndConfirm('下载报告');
   a = await waitAnswer(/下载结果/, 7);

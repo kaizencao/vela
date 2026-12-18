@@ -1,5 +1,6 @@
 // 自动放行（第六轮）的单元测试（node:test，不开浏览器、不联网）。
-//   src/perm/perm-mode.js  生效档位唯一算法（effectivePermMode）、session 键名、
+//   src/perm/perm-mode.js  生效档位唯一算法（effectivePermMode，按确认过的引擎大类生效）、
+//                          session 键名、引擎大类 / 键值归一（engineKind / normalizeBypassEngine）、
 //                          确认框 / 提示 / 标记文案（逐字钉住）、设置默认档位归一
 //   src/llm/store.js       loadSettings 读时归一（往 globalThis.chrome 装假存储）
 // 用法：node scripts/test-perm-mode-unit.mjs
@@ -7,39 +8,73 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   BYPASS_PREFIX, bypassKey, isBypassKey, effectivePermMode, normalizeConvMode, normalizeDefaultMode,
+  engineKind, normalizeBypassEngine,
   bypassConfirmLines, bypassEnabledToast, bypassOffToast,
-  BYPASS_CONFIRM_TITLE, BYPASS_BANNER_TEXT, BYPASS_ERROR_TOAST,
+  BYPASS_CONFIRM_TITLE, BYPASS_BANNER_TEXT, BYPASS_ERROR_TOAST, BYPASS_OFF_ERROR_TOAST,
 } from '../src/perm/perm-mode.js';
 import { loadSettings } from '../src/llm/store.js';
 
 // ---------- 生效档位：唯一算法 ----------
 
-test('effectivePermMode：自动放行开着就是 bypassPermissions，其余字段再乱也不看', () => {
-  assert.equal(effectivePermMode({ bypassOn: true, convMode: 'default', defaultMode: 'default' }), 'bypassPermissions');
-  assert.equal(effectivePermMode({ bypassOn: true, convMode: 'acceptEdits', defaultMode: 'acceptEdits' }), 'bypassPermissions');
-  assert.equal(effectivePermMode({ bypassOn: true, convMode: 'bypassPermissions', defaultMode: '' }), 'bypassPermissions');
-  assert.equal(effectivePermMode({ bypassOn: true, convMode: 'junk', defaultMode: undefined }), 'bypassPermissions');
-  assert.equal(effectivePermMode({ bypassOn: true }), 'bypassPermissions');
+test('effectivePermMode：确认过的大类与本轮引擎大类对上才是 bypassPermissions，其余字段再乱也不看', () => {
+  assert.equal(effectivePermMode({ bypassEngine: 'llm', engine: 'llm', convMode: 'default', defaultMode: 'default' }), 'bypassPermissions');
+  assert.equal(effectivePermMode({ bypassEngine: 'llm', engine: 'llm', convMode: 'acceptEdits', defaultMode: 'acceptEdits' }), 'bypassPermissions');
+  assert.equal(effectivePermMode({ bypassEngine: 'llm', engine: 'llm', convMode: 'bypassPermissions', defaultMode: '' }), 'bypassPermissions');
+  assert.equal(effectivePermMode({ bypassEngine: 'llm', engine: 'llm', convMode: 'junk', defaultMode: undefined }), 'bypassPermissions');
+  assert.equal(effectivePermMode({ bypassEngine: 'llm' }), 'bypassPermissions'); // engine 缺省按 llm 算
+  assert.equal(effectivePermMode({ bypassEngine: 'agent', engine: 'agent', convMode: 'junk', defaultMode: 'default' }), 'bypassPermissions');
 });
 
-test('effectivePermMode：没开时对话档位优先（只认两种）', () => {
-  assert.equal(effectivePermMode({ bypassOn: false, convMode: 'default', defaultMode: 'acceptEdits' }), 'default');
-  assert.equal(effectivePermMode({ bypassOn: false, convMode: 'acceptEdits', defaultMode: 'default' }), 'acceptEdits');
+test('effectivePermMode：大类对不上按没开算——同一份确认不跟着引擎换过去', () => {
+  // LLM 对话里确认过，对话换到 Agent：落会话档位
+  assert.equal(effectivePermMode({ bypassEngine: 'llm', engine: 'agent', convMode: 'default', defaultMode: 'default' }), 'default');
+  assert.equal(effectivePermMode({ bypassEngine: 'llm', engine: 'agent', convMode: 'junk', defaultMode: 'acceptEdits' }), 'acceptEdits');
+  // Agent 对话里确认过，对话换到 LLM：同样不跟
+  assert.equal(effectivePermMode({ bypassEngine: 'agent', engine: 'llm', convMode: 'junk', defaultMode: 'default' }), 'default');
+  assert.equal(effectivePermMode({ bypassEngine: 'agent', engine: 'llm', convMode: 'acceptEdits', defaultMode: 'default' }), 'acceptEdits');
+});
+
+test('effectivePermMode：没开 / 值无效（旧版 true、垃圾）按没开算，对话档位优先（只认两种）', () => {
+  assert.equal(effectivePermMode({ bypassEngine: '', engine: 'llm', convMode: 'default', defaultMode: 'acceptEdits' }), 'default');
+  assert.equal(effectivePermMode({ bypassEngine: '', engine: 'llm', convMode: 'acceptEdits', defaultMode: 'default' }), 'acceptEdits');
+  assert.equal(effectivePermMode({ bypassEngine: true, engine: 'llm', convMode: 'junk', defaultMode: 'default' }), 'default'); // 旧版布尔 true
+  assert.equal(effectivePermMode({ bypassEngine: 'junk', engine: 'llm', convMode: '', defaultMode: 'acceptEdits' }), 'acceptEdits');
+  // engine 乱值按大类 llm 算（engineKind('junk')='llm'），与存下的 'llm' 对得上 → 放行照常生效
+  assert.equal(effectivePermMode({ bypassEngine: 'llm', engine: 'junk', convMode: 'junk', defaultMode: 'acceptEdits' }), 'bypassPermissions');
   // 旧对话记录里存过的 bypassPermissions 与乱值 / 缺失：按不存在处理
-  assert.equal(effectivePermMode({ bypassOn: false, convMode: 'bypassPermissions', defaultMode: 'acceptEdits' }), 'acceptEdits');
-  assert.equal(effectivePermMode({ bypassOn: false, convMode: 'junk', defaultMode: 'default' }), 'default');
-  assert.equal(effectivePermMode({ bypassOn: false, convMode: '', defaultMode: 'default' }), 'default');
-  assert.equal(effectivePermMode({ bypassOn: false, convMode: undefined, defaultMode: 'default' }), 'default');
+  assert.equal(effectivePermMode({ bypassEngine: '', convMode: 'bypassPermissions', defaultMode: 'acceptEdits' }), 'acceptEdits');
+  assert.equal(effectivePermMode({ bypassEngine: '', convMode: 'junk', defaultMode: 'default' }), 'default');
+  assert.equal(effectivePermMode({ bypassEngine: '', convMode: '', defaultMode: 'default' }), 'default');
+  assert.equal(effectivePermMode({ bypassEngine: '', convMode: undefined, defaultMode: 'default' }), 'default');
 });
 
 test('effectivePermMode：对话没存档位时落设置默认（同样只认两种），再不行 default', () => {
-  assert.equal(effectivePermMode({ bypassOn: false, convMode: '', defaultMode: 'default' }), 'default');
-  assert.equal(effectivePermMode({ bypassOn: false, convMode: '', defaultMode: 'acceptEdits' }), 'acceptEdits');
+  assert.equal(effectivePermMode({ bypassEngine: '', convMode: '', defaultMode: 'default' }), 'default');
+  assert.equal(effectivePermMode({ bypassEngine: '', convMode: '', defaultMode: 'acceptEdits' }), 'acceptEdits');
   // 设置里存过的 bypassPermissions 归一成每步审批
-  assert.equal(effectivePermMode({ bypassOn: false, convMode: '', defaultMode: 'bypassPermissions' }), 'default');
-  assert.equal(effectivePermMode({ bypassOn: false, convMode: '', defaultMode: 'junk' }), 'default');
-  assert.equal(effectivePermMode({ bypassOn: false, convMode: '', defaultMode: undefined }), 'default');
+  assert.equal(effectivePermMode({ bypassEngine: '', convMode: '', defaultMode: 'bypassPermissions' }), 'default');
+  assert.equal(effectivePermMode({ bypassEngine: '', convMode: '', defaultMode: 'junk' }), 'default');
+  assert.equal(effectivePermMode({ bypassEngine: '', convMode: '', defaultMode: undefined }), 'default');
   assert.equal(effectivePermMode({}), 'default');
+});
+
+test('engineKind：agent | llm 两类，其他一律按 llm 算', () => {
+  assert.equal(engineKind('agent'), 'agent');
+  assert.equal(engineKind('llm'), 'llm');
+  assert.equal(engineKind(undefined), 'llm');
+  assert.equal(engineKind('junk'), 'llm');
+  assert.equal(engineKind(''), 'llm');
+});
+
+test('normalizeBypassEngine：只认两个大类，旧版布尔 true / 别的垃圾一律当没开', () => {
+  assert.equal(normalizeBypassEngine('agent'), 'agent');
+  assert.equal(normalizeBypassEngine('llm'), 'llm');
+  assert.equal(normalizeBypassEngine(true), ''); // 旧版 session 键存过布尔 true
+  assert.equal(normalizeBypassEngine(false), '');
+  assert.equal(normalizeBypassEngine('true'), '');
+  assert.equal(normalizeBypassEngine(''), '');
+  assert.equal(normalizeBypassEngine(undefined), '');
+  assert.equal(normalizeBypassEngine(1), '');
 });
 
 test('normalizeConvMode / normalizeDefaultMode：只认两种，其余当不存在 / 回每步审批', () => {
@@ -82,6 +117,7 @@ test('确认框标题 / 标记 / 失败提示', () => {
   assert.equal(BYPASS_BANNER_TEXT, '自动放行已开启 · 点这里切回');
   assert.ok(BYPASS_BANNER_TEXT.startsWith('自动放行已开启')); // 与步骤行备注 bypass-mode 开头一致
   assert.equal(BYPASS_ERROR_TOAST, '没能开启自动放行，请重试');
+  assert.equal(BYPASS_OFF_ERROR_TOAST, '没能关掉自动放行，请重试');
 });
 
 test('确认框：LLM 任务版四句逐字', () => {

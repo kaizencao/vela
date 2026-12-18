@@ -26,6 +26,19 @@
 //      bridge 的 permissionMode 是 bypassPermissions、切回后是原档位、设置存 bypassPermissions 时发 default
 //  13. 400 宽与聊天卡尺寸：确认框 / 标记不横向溢出、内容都在视口；截图（浅色 / 深色 / 400 宽 /
 //      标记 / 聊天卡）
+// 返工 1 新增（14–25；审稿意见 A / B / C / E 的用例，编号 T1–T10、S1–S3）：
+//  14. T1 轮正等审批卡时点「开启」：消息区不重画（同一张卡还在）、轮正常收尾
+//  15. T2 轮等卡时点标记切回：卡还在、这一轮不停（不是放行下开始的）、提示不带「本轮已停止」
+//  16. T5 同大类内互换（LLM 任务 ↔ 问答）：键还在、标记跟着回来
+//  17. T8 放行下 #慢答 在跑、下拉换「自动接受编辑」：立刻生效、停轮、提示带「本轮已停止」
+//  18. T10 session 键删不掉：提示「没能关掉自动放行，请重试」、标记还在
+//  19. T3 Agent 轮等审批卡时点「开启」：.om-agent-live 与卡都还在、拒绝照常送达、轮正常收尾
+//  20. T4 换引擎大类：Agent 轮不带 bypass；换回原大类确认还有效；反方向同样
+//  21. T6 session 键值不是本对话的大类（'llm' / true）：一律当没开
+//  22. T7 Agent 轮起跑窗口里点标记：prompt 没发出去、「…本轮已停止」恰好一次
+//  23. S1 Agent 轮在跑（mock 挂住）点「停止」：cancel 送达、「已停止」、停止钮藏起、发送恢复
+//  24. S2 起跑窗口里点「停止」：prompt 没发出去、就地「已停止」
+//  25. S3 放行下 Agent 轮在跑点标记：cancel 送达、「…本轮已停止」恰好一次
 // 用法：node scripts/verify-perm-bypass.mjs  （环境变量 VELA_PERM_BYPASS_SECTIONS=2,9 只跑指定小节）
 import { createServer } from 'node:http';
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
@@ -122,13 +135,26 @@ const mock = await startMockLlm({
   },
 });
 
-// ---------- mock bridge（第 12 节 Agent 引擎用）：记下 session.new / resume 的 permissionMode ----------
+// ---------- mock bridge（第 12 节与新增 Agent 用例用）：记录 + 延迟 / 挂住 / 审批流 ----------
 const sessionNews = []; // { op, agentId, permissionMode }
+const prompts = []; // session.prompt 的文本（T7 / S2 断言「没收到 prompt」用）
+const cancels = []; // session.cancel 到达次数（S1 / S3 断言）
+const permOutcomes = []; // permission.respond 的 { requestId, outcome }（T3 断言）
+const conns = []; // 每次 WS 连接的时间戳（诊断：页面是不是开了第二条连接）
+const ops = []; // 收到的 op 序列（诊断链路断在哪一环用）
+let delayNewMs = 0; // session.new / session.resume 的延迟回复毫秒数（起跑窗口用例调）
 const makeBridge = () => {
   const s = new WebSocketServer({ port: BRIDGE_MOCK_PORT });
   s.on('connection', (ws) => {
+    conns.push(Date.now());
+    const seqs = {}; // sessionId → 已发事件数（cancel / respond 的补发事件接着计数）
+    const sendEvent = (sid, event) => {
+      seqs[sid] = (seqs[sid] || 0) + 1;
+      ws.send(JSON.stringify({ type: 'event', sessionId: sid, seq: seqs[sid], event }));
+    };
     ws.on('message', (raw) => {
       const m = JSON.parse(raw.toString());
+      ops.push(String(m.op || m.type || '?'));
       const reply = (result) => ws.send(JSON.stringify({ id: m.id, ok: true, result }));
       switch (m.op) {
         case 'hello':
@@ -144,20 +170,41 @@ const makeBridge = () => {
           reply({ models: [] });
           break;
         case 'session.new':
-        case 'session.resume':
+        case 'session.resume': {
           sessionNews.push({ op: m.op, agentId: m.params?.agentId || '', permissionMode: m.params?.permissionMode });
-          reply({ sessionId: 's-mock-r6', workspacePath: 'C:/tmp/w-r6' });
-          break;
-        case 'session.prompt': {
-          reply({});
-          const sid = m.params?.sessionId || 's-mock-r6';
-          let seq = 0;
-          const send = (event) => ws.send(JSON.stringify({ type: 'event', sessionId: sid, seq: ++seq, event }));
-          send({ kind: 'session_info', agentSessionId: 'sdk-mock-r6' });
-          send({ kind: 'message_chunk', text: 'agent mock 回答。' });
-          send({ kind: 'turn_end', stopReason: 'end' });
+          const replyNew = () => reply({ sessionId: 's-mock-r6', workspacePath: 'C:/tmp/w-r6' });
+          if (delayNewMs > 0) setTimeout(replyNew, delayNewMs); else replyNew();
           break;
         }
+        case 'session.prompt': {
+          prompts.push(String(m.params?.text || ''));
+          reply({});
+          const sid = m.params?.sessionId || 's-mock-r6';
+          sendEvent(sid, { kind: 'session_info', agentSessionId: 'sdk-mock-r6' });
+          sendEvent(sid, { kind: 'message_chunk', text: 'agent mock 回答。' });
+          const text = prompts.at(-1);
+          if (text.includes('#挂住')) return; // 挂住：不发 turn_end，等 session.cancel 来收场（S1 / S3）
+          if (text.includes('#等审批')) { // 挂起等审批：permission_request 后不发任何事件（T3）
+            sendEvent(sid, { kind: 'permission_request', requestId: 'p1', title: '读取网页正文', detail: '读取 https://vela.test/goods/detail 的正文' });
+            return;
+          }
+          sendEvent(sid, { kind: 'turn_end', stopReason: 'end' });
+          break;
+        }
+        case 'permission.respond': {
+          permOutcomes.push({ requestId: String(m.params?.requestId || ''), outcome: String(m.params?.outcome || '') });
+          reply({});
+          const sid = m.params?.sessionId || 's-mock-r6';
+          sendEvent(sid, { kind: 'permission_settled', requestId: m.params?.requestId || 'p1' });
+          sendEvent(sid, { kind: 'message_chunk', text: 'agent mock 回答。' });
+          sendEvent(sid, { kind: 'turn_end', stopReason: 'end' });
+          break;
+        }
+        case 'session.cancel':
+          cancels.push(String(m.params?.sessionId || ''));
+          reply({});
+          sendEvent(m.params?.sessionId || 's-mock-r6', { kind: 'turn_end', stopReason: 'cancelled' });
+          break;
         default:
           reply({});
       }
@@ -348,6 +395,36 @@ function ui(s) {
         if (!(await U.idle())) { await E(`document.getElementById('om-send').click()`); await waitFor(() => U.idle(), { timeout: 8000 }); }
       } catch { /* 界面已经不在了 */ }
     },
+    // agent 轮的审批卡（.om-agent-live 里的 .om-perm，按钮「允许 / 拒绝」；与 LLM 的 .om-llm-perm 区分开）
+    agentCard: () => E(`(() => { const c = [...document.querySelectorAll('.om-agent-live .om-perm')].at(-1); if (!c) return null;
+      return JSON.stringify({ title: c.querySelector('.om-perm-title')?.textContent || '',
+        buttons: [...c.querySelectorAll('button')].map((b) => b.textContent) }); })()`).then((v) => (v ? JSON.parse(v) : null)),
+    pressAgentCard: async (label) => {
+      const r = await E(`(() => { const c = [...document.querySelectorAll('.om-agent-live .om-perm')].at(-1); if (!c) return '卡不在了'; const b = [...c.querySelectorAll('button')].find((x) => x.textContent === ${JSON.stringify(label)}); if (!b) return '卡上没有这个按钮'; b.click(); return 'ok'; })()`);
+      if (r !== 'ok') throw new Error(`点「${label}」失败：${r}`);
+    },
+    // 把要盯的节点存进页面变量（T1–T3：操作后断言同一个节点还在文档里）
+    stashNodes: (expr) => E(`(() => { ${expr}; return 'ok'; })()`),
+    nodeInDoc: (name) => E(`!!window[${JSON.stringify(name)}] && document.contains(window[${JSON.stringify(name)}])`),
+    // 提示计数：showToast 每次都整块替换 textContent（childList 记录恰好一条 / 次，同文字
+    // 连发也各算一次）。数 childList，不数 attributes——attributes 记录上读不到新值，
+    // class 移除（3 秒收起）也会产生一条，分不清
+    toastCountStart: async () => {
+      await E(`(() => {
+        const t = document.getElementById('om-toast');
+        window.__t_toasts = [];
+        if (window.__t_obs) window.__t_obs.disconnect();
+        window.__t_obs = new MutationObserver((records) => {
+          for (const r of records) {
+            if (r.type !== 'childList') continue;
+            window.__t_toasts.push(t.textContent || '');
+          }
+        });
+        window.__t_obs.observe(t, { childList: true });
+        return 'ok';
+      })()`);
+    },
+    toastsSeen: async () => JSON.parse(await E(`JSON.stringify(window.__t_toasts || [])`)),
   };
   return U;
 }
@@ -407,6 +484,17 @@ const reloadChat = async () => {
 };
 // 把当前对话的 omBypass session 键读出来（键名带对话 id，逐字比对）
 const bypassKeyOf = (id) => `omBypass:${id}`;
+// 新增 Agent 用例用的 mock bridge 切换（第 12 节同款做法；每节自己切、自己切回，ONLY 过滤也成立）
+const useMockBridge = async () => {
+  await U.E(`chrome.storage.local.get('llmSettings').then((o) => { const s = o.llmSettings; s.agentBridge.url = 'ws://127.0.0.1:${BRIDGE_MOCK_PORT}'; return chrome.storage.local.set({ llmSettings: s }); })`);
+  await reloadChat();
+  await waitFor(() => U.E(`document.querySelectorAll('#om-agent option').length >= 2 && document.getElementById('om-agent').value === 'claude-code'`), { timeout: 15000, interval: 200 });
+};
+const useDeadBridge = async () => {
+  await U.E(`chrome.storage.local.get('llmSettings').then((o) => { const s = o.llmSettings; s.agentBridge.url = 'ws://127.0.0.1:39299'; return chrome.storage.local.set({ llmSettings: s }); })`);
+  await reloadChat();
+  await waitFor(() => U.E(`!!document.getElementById('om-engine')`), { timeout: 10000, interval: 200 });
+};
 
 try {
   // ---------- 种子（开任何扩展页面之前）：bridge 地址指到没人听的端口、供应商配好 mock ----------
@@ -500,9 +588,9 @@ try {
     await U.okConfirm();
     const st = await U.snap();
     const sess = await U.sessJson();
-    check('开启后：标记出现（按钮、文字逐字）、下拉显示自动放行、session 键 omBypass:<对话 id>=true',
+    check("开启后：标记出现（按钮、文字逐字）、下拉显示自动放行、session 键 omBypass:<对话 id>='llm'（确认过的大类）",
       st.bannerShown && st.bannerText === BANNER_TEXT && st.bannerTag === 'BUTTON' && st.select === 'bypassPermissions'
-      && sess[bypassKeyOf(id)] === true, { st, key: sess[bypassKeyOf(id)] });
+      && sess[bypassKeyOf(id)] === 'llm', { st, key: sess[bypassKeyOf(id)] });
     await waitToast(U, TOAST_ON_LLM, 'info');
     await shot(chat, 'bypass-banner.png');
     // 普通点击：不弹卡直接执行，步骤行备注「自动放行已开启」
@@ -557,7 +645,7 @@ try {
     const sess = await U.sessJson();
     check('换档即关：标记消失、下拉停在自动接受编辑、session 键删掉',
       !st.bannerShown && st.select === 'acceptEdits' && sess[bypassKeyOf(id)] === undefined, st);
-    await waitToast(U, '权限模式：自动接受编辑（下一轮生效）', 'info');
+    await waitToast(U, '已切回「自动接受编辑」', 'info');
   });
 
   // ---------- 6. 旧记录里的 bypassPermissions 当每步审批 ----------
@@ -593,9 +681,9 @@ try {
     const st = await U.snap();
     const idB = await U.activeConvId();
     const sess = await U.sessJson();
-    check('新对话：无标记、下拉默认档、session 键只挂在原对话上',
+    check("新对话：无标记、下拉默认档、session 键只挂在原对话上（值是确认过的大类 'llm'）",
       !st.bannerShown && st.select === 'default' && idB !== idA
-      && sess[bypassKeyOf(idA)] === true && sess[bypassKeyOf(idB)] === undefined, { st, idA, idB });
+      && sess[bypassKeyOf(idA)] === 'llm' && sess[bypassKeyOf(idB)] === undefined, { st, idA, idB });
     // 切回原对话（侧栏列表）
     await U.E(`(() => { const it = document.querySelector('.om-conv-item[data-conv-id="${idA}"]'); if (!it) return 'no-item'; it.click(); return 'ok'; })()`);
     await waitFor(() => U.E(`!!document.getElementById('om-bypass-banner') && !document.getElementById('om-bypass-banner').hidden`), { timeout: 5000, interval: 120 });
@@ -834,6 +922,360 @@ try {
     }
   });
 
+  // ---------- 14 (T1) 轮等审批卡时点「开启」 ----------
+  await section('14', 'T1：LLM 任务轮正等审批卡时点「开启」——消息区不重画（同一张卡还在）、轮正常收尾', async () => {
+    await goto(`${PUB}/goods/detail`);
+    await U.newConv();
+    const before = await pageHits();
+    const n = await U.start('#点编号|1');
+    await U.waitCard((x) => !x.redline && /加入购物车/.test(x.detail || ''));
+    await U.stashNodes(`window.__t_card = [...document.querySelectorAll('.om-perm.om-llm-perm')].at(-1)`);
+    await U.enableBypass();
+    const st = await U.snap();
+    check('同一张审批卡还在文档里（消息区没被重画）', await U.nodeInDoc('__t_card'), {});
+    check('标记出现、下拉显示自动放行、提示是 LLM 那条', st.bannerShown && st.select === 'bypassPermissions', st);
+    await waitToast(U, TOAST_ON_LLM, 'info');
+    await U.pressCard('允许一次');
+    const end = await U.done(n);
+    const stoppedNow = await U.E(`[...document.querySelectorAll('#om-messages .om-stopped')].length`);
+    check('轮正常收尾：点击执行了、没有「已停止」', end.ok && (await pageHits()) === before + 1 && Number(stoppedNow) === 0, { hits: [before, await pageHits()], stopped: stoppedNow, text: end.text.slice(0, 120) });
+    await U.bannerOff(); // 收尾
+  });
+
+  // ---------- 15 (T2) 轮等卡时点标记切回 ----------
+  await section('15', 'T2：LLM 任务轮正等审批卡时点标记切回——卡还在、这一轮不停、提示不带「本轮已停止」', async () => {
+    await goto(`${PUB}/goods/detail`);
+    await U.newConv();
+    const before = await pageHits();
+    const n = await U.start('#点编号|1');
+    await U.waitCard((x) => !x.redline && /加入购物车/.test(x.detail || ''));
+    await U.stashNodes(`window.__t_card = [...document.querySelectorAll('.om-perm.om-llm-perm')].at(-1)`);
+    await U.enableBypass(); // 这一轮是每步审批下开始的（切回不该停它）
+    await U.toastCountStart();
+    await U.bannerOff();
+    check('同一张审批卡还在文档里', await U.nodeInDoc('__t_card'), {});
+    const toasts = await U.toastsSeen();
+    check('提示是「已切回「每步审批」」，不带「本轮已停止」', toasts.some((x) => x === TOAST_OFF) && !toasts.some((x) => x.includes('正在运行的本轮已停止')), toasts);
+    await U.pressCard('允许一次');
+    const end = await U.done(n);
+    const stoppedNow = await U.E(`[...document.querySelectorAll('#om-messages .om-stopped')].length`);
+    check('这一轮没被停：点击执行、没有「已停止」', end.ok && (await pageHits()) === before + 1 && Number(stoppedNow) === 0, { hits: [before, await pageHits()], stopped: stoppedNow });
+  });
+
+  // ---------- 16 (T5) 同大类内互换 ----------
+  await section('16', 'T5：LLM 任务 ↔ LLM 问答互换——同一大类，确认照常生效（键还在、标记跟着回来）', async () => {
+    await U.newConv(); // llm-tools
+    const id = await U.activeConvId();
+    await U.enableBypass();
+    let sess = await U.sessJson();
+    check("LLM 任务开启：键值是 'llm'", sess[bypassKeyOf(id)] === 'llm', sess[bypassKeyOf(id)]);
+    await U.setSelect('om-engine', 'llm');
+    await sleep(400);
+    let st = await U.snap();
+    sess = await U.sessJson();
+    check('切到 LLM 问答（同一大类）：标记照常显示、键还在', st.bannerShown && sess[bypassKeyOf(id)] === 'llm', { st, key: sess[bypassKeyOf(id)] });
+    await U.setSelect('om-engine', 'llm-tools');
+    await sleep(400);
+    st = await U.snap();
+    check('切回 LLM 任务：标记和自动放行还在', st.bannerShown && st.select === 'bypassPermissions', st);
+    await U.bannerOff(); // 收尾
+  });
+
+  // ---------- 17 (T8) 放行下在跑、下拉换档 ----------
+  await section('17', 'T8：放行下 #慢答 在跑、下拉换「自动接受编辑」——立刻生效、停轮、提示带「本轮已停止」', async () => {
+    await U.newConv();
+    const id = await U.activeConvId();
+    await U.enableBypass();
+    await U.E(`(() => { const i = document.getElementById('om-input'); i.value = '#慢答'; document.getElementById('om-send').click(); return 1; })()`);
+    await waitFor(() => U.E(`document.getElementById('om-send').classList.contains('om-streaming')`), { timeout: 10000, interval: 150 });
+    await U.setSelect('om-perm', 'acceptEdits');
+    // change 处理器是异步链（先落档位再停轮删键），setSelect 派发完 change 就返回：
+    // 轮询等链路走完再断言，不在半路读存储；断言拆成四条，谁没落定一眼可见
+    let last = null;
+    await waitFor(async () => {
+      const stx = await U.snap();
+      const sessx = await U.sessJson();
+      // E 表达式里 JSON.stringify 过一层（返回值带引号），parse 回来再比
+      const storedRaw = await U.E(`chrome.storage.local.get('conversations').then((o) => JSON.stringify((o.conversations || []).find((c) => c.id === ${JSON.stringify(id)})?.permissionMode || ''))`);
+      let storedx = '';
+      try { storedx = JSON.parse(storedRaw) || ''; } catch { storedx = storedRaw; }
+      last = { select: stx.select, banner: stx.bannerShown, stored: storedx, key: sessx[bypassKeyOf(id)] };
+      return stx.select === 'acceptEdits' && !stx.bannerShown && storedx === 'acceptEdits' && sessx[bypassKeyOf(id)] === undefined ? 'ok' : null;
+    }, { timeout: 8000, interval: 200 }).catch(() => null);
+    check('换档生效：下拉停在自动接受编辑', last?.select === 'acceptEdits', last);
+    check('换档生效：标记消失', last?.banner === false, last?.banner);
+    check('换档生效：会话记录 permissionMode=acceptEdits', last?.stored === 'acceptEdits', last?.stored);
+    check('换档生效：session 键删掉', last?.key === undefined, last?.key);
+    await waitToast(U, '已切回「自动接受编辑」，正在运行的本轮已停止', 'info');
+    const stopped = await waitFor(async () => (await U.E(`[...document.querySelectorAll('#om-messages .om-stopped')].at(-1)?.textContent || ''`)) === '已停止' ? '已停止' : null, { timeout: 10000, interval: 200 });
+    const idle = await U.idle();
+    check('轮停了：回答带「已停止」、界面回空闲', stopped === '已停止' && idle, { stopped, idle });
+    await U.done(await U.answerCount()); // 等收尾链彻底走完
+  });
+
+  // ---------- 18 (T10) 关失败 ----------
+  await section('18', 'T10：session 键删不掉——点标记提示「没能关掉自动放行，请重试」、标记还在；还原后正常切回', async () => {
+    await U.newConv();
+    const id = await U.activeConvId();
+    await U.enableBypass();
+    const patched = await U.E(`(() => {
+      try {
+        window.__t_origRemove = chrome.storage.session.remove.bind(chrome.storage.session);
+        chrome.storage.session.remove = async () => { throw new Error('mock：remove 失败'); };
+        return 'ok';
+      } catch (e) { return '替换失败：' + e.message; }
+    })()`);
+    if (patched !== 'ok') { console.log(`T10 跳过：页面里替换 chrome.storage.session.remove 不生效（${patched}）`); await U.bannerOff(); return; }
+    try {
+      await U.E(`document.getElementById('om-bypass-banner').click()`);
+      await waitToast(U, '没能关掉自动放行，请重试', 'error');
+      const st = await U.snap();
+      const sess = await U.sessJson();
+      check('删键失败：标记还在、键还在（界面与存储一致）', st.bannerShown && st.select === 'bypassPermissions' && sess[bypassKeyOf(id)] === 'llm', st);
+    } finally {
+      await U.E(`(() => { chrome.storage.session.remove = window.__t_origRemove; return 'ok'; })()`);
+    }
+    await U.bannerOff(); // 还原后再点：正常切回
+    const st2 = await U.snap();
+    check('还原后再点标记：正常切回', !st2.bannerShown && st2.select === 'default', st2);
+  });
+
+  // ---------- 19 (T3) Agent 轮等审批卡时点「开启」 ----------
+  await section('19', 'T3：Agent 轮正等审批卡时点「开启」——实时区与卡都还在、拒绝照常送达 mock、轮正常收尾', async () => {
+    await useMockBridge();
+    try {
+      await U.newConv();
+      const id = await U.activeConvId();
+      await U.setSelect('om-engine', 'agent');
+      // rAF 不跑（窗口被盖 / 标签页在后台）会让 agent 实时区永远不 flush：先把标签页与窗口捞回前台
+      await chat.send('Page.bringToFront').catch(() => {});
+      await chat.send('Browser.getWindowForTarget').then(async (w) => {
+        if (w?.windowId != null) await chat.send('Browser.setWindowBounds', { windowId: w.windowId, bounds: { windowState: 'normal' } });
+      }).catch(() => {});
+      const promptsBefore = prompts.length;
+      const n = await U.start('#等审批');
+      const card = await waitFor(async () => {
+        const c = await U.agentCard();
+        return c && c.buttons.join(',') === '允许,拒绝' ? c : null;
+      }, { timeout: 15000, interval: 150 });
+      if (!card) {
+        // 诊断：卡片没长出来时把链路每一环的状态打满（整行进日志不截断，throw 里只带短版）。
+        // rafAlive：rAF 死没死；stored：落盘的回答内容（有 mock 文本 = applyEvent 跑过，只是没渲染）
+        const rafAlive = await U.E(`new Promise((r) => { const t = setTimeout(() => r(0), 800); requestAnimationFrame(() => { clearTimeout(t); r(1); }); })`).catch(() => 'eval失败');
+        const storedRaw = await U.E(`chrome.storage.local.get('conversations').then((o) => { const c = (o.conversations || []).find((c) => c.id === ${JSON.stringify(id)}) || {}; const answers = (c.items || []).filter((i) => i.role === 'assistant'); return JSON.stringify((answers.at(-1) || {}).content || ''); })`).catch(() => '');
+        let stored = ''; try { stored = String(JSON.parse(storedRaw) || ''); } catch { stored = String(storedRaw || ''); }
+        const dbg = await U.E(`JSON.stringify({ liveText: (document.querySelector('.om-agent-live')?.textContent || '').slice(0, 80), bodyText: (document.querySelector('.om-body')?.textContent || '').slice(0, 60), stop: !document.getElementById('om-stop').hidden, engine: document.getElementById('om-engine').value, vis: document.visibilityState })`).catch((e) => 'eval失败: ' + e.message);
+        console.log('[19-diag] ' + JSON.stringify({
+          promptsNew: prompts.slice(promptsBefore).map((t) => t.slice(0, 60)),
+          news: sessionNews, conns: conns.length, opsTail: ops.slice(-10), rafAlive, stored: stored.slice(0, 60), page: dbg,
+        }));
+        throw new Error(`等不到 agent 审批卡（新 prompts=${prompts.length - promptsBefore}, conns=${conns.length}, raf=${rafAlive}, stored=${stored ? '有' : '空'}, 页面=${dbg}）`);
+      }
+      await U.stashNodes(`window.__t_live = document.querySelector('.om-agent-live'); window.__t_card = [...document.querySelectorAll('.om-agent-live .om-perm')].at(-1)`);
+      await U.enableBypass();
+      check('.om-agent-live 还在文档里（agent 实时区没被摘走）', await U.nodeInDoc('__t_live'));
+      check('审批卡还在文档里', await U.nodeInDoc('__t_card'));
+      const st = await U.snap();
+      check('标记出现、下拉显示自动放行、提示是 Agent 那条', st.bannerShown && st.select === 'bypassPermissions', st);
+      await waitToast(U, TOAST_ON_AGENT, 'info');
+      await shot(chat, 'bypass-agent-turn-on.png');
+      await U.pressAgentCard('拒绝');
+      const end = await U.done(n);
+      const stoppedNow = await U.E(`[...document.querySelectorAll('#om-messages .om-stopped')].length`);
+      check('拒绝送达 mock（outcome=deny）、轮正常收尾、没有「已停止」',
+        end.ok && permOutcomes.some((p) => p.requestId === 'p1' && p.outcome === 'deny') && Number(stoppedNow) === 0,
+        { outcomes: permOutcomes, stopped: stoppedNow, text: end.text.slice(0, 100) });
+    } finally {
+      await useDeadBridge();
+    }
+  });
+
+  // ---------- 20 (T4) 换引擎大类 ----------
+  await section('20', 'T4：换引擎大类——同一份确认不跟过去（Agent 轮不带 bypass），换回原大类确认还有效；反方向同样', async () => {
+    await useMockBridge();
+    try {
+      await U.newConv(); // llm-tools
+      const id = await U.activeConvId();
+      await U.enableBypass();
+      let sess = await U.sessJson();
+      check("LLM 任务开启：键值是 'llm'", sess[bypassKeyOf(id)] === 'llm', sess[bypassKeyOf(id)]);
+      await U.setSelect('om-engine', 'agent');
+      await sleep(400);
+      let st = await U.snap();
+      check('切到 Agent：标记消失、下拉显示对话自己的档位（每步审批）', !st.bannerShown && st.select === 'default', st);
+      const n1 = await U.start('#agent T4 一');
+      const end1 = await U.done(n1);
+      check('Agent 轮发 bridge 的 permissionMode 是 default（确认没跟过去）',
+        end1.ok && sessionNews.at(-1).permissionMode === 'default', sessionNews.at(-1));
+      await U.setSelect('om-engine', 'llm-tools');
+      await sleep(400);
+      st = await U.snap();
+      sess = await U.sessJson();
+      check('切回 LLM 任务：标记回来、下拉自动放行、键没动', st.bannerShown && st.select === 'bypassPermissions' && sess[bypassKeyOf(id)] === 'llm', st);
+      await U.setSelect('om-engine', 'agent');
+      await sleep(400);
+      const n2 = await U.start('#agent T4 二');
+      const end2 = await U.done(n2);
+      check('再发一轮 Agent：仍不是 bypass', end2.ok && sessionNews.at(-1).permissionMode === 'default', sessionNews.at(-1));
+      // 反方向：Agent 对话开启，切到 LLM 任务，普通操作弹卡
+      await goto(`${PUB}/goods/detail`);
+      await U.newConv();
+      await U.setSelect('om-engine', 'agent');
+      const idB = await U.activeConvId();
+      await U.enableBypass();
+      sess = await U.sessJson();
+      check("Agent 对话开启：键值是 'agent'", sess[bypassKeyOf(idB)] === 'agent', sess[bypassKeyOf(idB)]);
+      await U.setSelect('om-engine', 'llm-tools');
+      await sleep(400);
+      st = await U.snap();
+      check('切到 LLM 任务：标记消失（大类对不上）', !st.bannerShown && st.select === 'default', st);
+      const before = await pageHits();
+      const n3 = await U.start('#点编号|1');
+      const card = await U.waitCard((x) => !x.redline && /加入购物车/.test(x.detail || ''));
+      await U.pressCard('拒绝');
+      const end3 = await U.done(n3);
+      check('LLM 任务轮弹卡（不是直接放行）', !!card && !card.redline && end3.ok && (await pageHits()) === before, card);
+    } finally {
+      await useDeadBridge();
+    }
+  });
+
+  // ---------- 21 (T6) session 键值不是本对话的大类 ----------
+  await section('21', 'T6：session 键值不是本对话的大类（直接写 llm / 旧版 true）——一律当没开', async () => {
+    await useMockBridge();
+    try {
+      await U.newConv();
+      await U.setSelect('om-engine', 'agent');
+      const id = await U.activeConvId();
+      await U.E(`chrome.storage.session.set({ ${JSON.stringify(bypassKeyOf(id))}: 'llm' })`);
+      await sleep(500); // 存储事件 → 缓存归一 → syncBypassUi
+      let st = await U.snap();
+      check("Agent 对话上键值 'llm'：标记不出现、下拉每步审批", !st.bannerShown && st.select === 'default', st);
+      const n1 = await U.start('#agent T6 一');
+      const end1 = await U.done(n1);
+      check('Agent 轮发 bridge 的 permissionMode 不是 bypass', end1.ok && sessionNews.at(-1).permissionMode === 'default', sessionNews.at(-1));
+      await U.E(`chrome.storage.session.set({ ${JSON.stringify(bypassKeyOf(id))}: true })`);
+      await sleep(500);
+      st = await U.snap();
+      check('键值 true（旧版写法）：同样当没开', !st.bannerShown && st.select === 'default', st);
+      const n2 = await U.start('#agent T6 二');
+      const end2 = await U.done(n2);
+      check('键值 true 时再发一轮：仍不是 bypass', end2.ok && sessionNews.at(-1).permissionMode === 'default', sessionNews.at(-1));
+      const sess = await U.sessJson();
+      check('true 原样留在存储里（界面当没开，不替用户删）', sess[bypassKeyOf(id)] === true, sess[bypassKeyOf(id)]);
+    } finally {
+      await useDeadBridge();
+    }
+  });
+
+  // ---------- 22 (T7) Agent 轮起跑窗口里关自动放行 ----------
+  await section('22', 'T7：Agent 轮起跑窗口里点标记切回——prompt 没发出去、「…本轮已停止」恰好一次', async () => {
+    await useMockBridge();
+    try {
+      await U.newConv();
+      await U.setSelect('om-engine', 'agent');
+      await U.enableBypass();
+      delayNewMs = 1500;
+      const promptCount0 = prompts.length;
+      await U.E(`(() => { const i = document.getElementById('om-input'); i.value = '#agent T7'; document.getElementById('om-send').click(); return 1; })()`);
+      // agent 轮没有 om-streaming 类（那只给 LLM 轮的发送钮）；起跑信号是停止钮出现——
+      // setStreamingUi(true) 在 session.new 之前，此刻正处 1500ms 窗口内
+      await waitFor(() => U.E(`!document.getElementById('om-stop').hidden`), { timeout: 10000, interval: 150 });
+      await U.toastCountStart();
+      await U.bannerOff();
+      const stopped = await waitFor(async () => (await U.E(`[...document.querySelectorAll('#om-messages .om-stopped')].at(-1)?.textContent || ''`)) === '已停止' ? '已停止' : null, { timeout: 12000, interval: 200 });
+      const idle = await U.idle();
+      const toasts = await U.toastsSeen();
+      check('提示「…本轮已停止」恰好出现一次', toasts.filter((x) => x.includes('正在运行的本轮已停止')).length === 1, toasts);
+      check('mock 没收到 session.prompt（prompt 没发出去）', prompts.length === promptCount0, { prompts: prompts.length, base: promptCount0 });
+      check('轮就地按「已停止」收场、界面回空闲', stopped === '已停止' && idle, { stopped, idle });
+      await shot(chat, 'bypass-agent-startup-stop.png');
+      delayNewMs = 0;
+      const n2 = await U.start('#agent T7b');
+      const end2 = await U.done(n2);
+      check('延迟恢复后再发一轮：正常收尾', end2.ok, end2.text.slice(0, 80));
+      check('再发的轮发 bridge 的档位是 default', sessionNews.at(-1).permissionMode === 'default', sessionNews.at(-1));
+    } finally {
+      delayNewMs = 0;
+      await useDeadBridge();
+    }
+  });
+
+  // ---------- 23 (S1) Agent 轮在跑，点「停止」 ----------
+  await section('23', 'S1：Agent 轮在跑（mock 挂住），点「停止」——cancel 送达、「已停止」、停止钮藏起、发送恢复', async () => {
+    await useMockBridge();
+    try {
+      await U.newConv();
+      await U.setSelect('om-engine', 'agent');
+      await U.E(`(() => { const i = document.getElementById('om-input'); i.value = '#挂住'; document.getElementById('om-send').click(); return 1; })()`);
+      // agent 轮的起跑信号是停止钮出现（om-streaming 类只给 LLM 轮）
+      await waitFor(() => U.E(`!document.getElementById('om-stop').hidden`), { timeout: 10000, interval: 150 });
+      const cancels0 = cancels.length;
+      await U.E(`document.getElementById('om-stop').click()`);
+      const stopped = await waitFor(async () => (await U.E(`[...document.querySelectorAll('#om-messages .om-stopped')].at(-1)?.textContent || ''`)) === '已停止' ? '已停止' : null, { timeout: 10000, interval: 200 });
+      const stopHidden = await U.E(`document.getElementById('om-stop').hidden`);
+      const sendEnabled = await U.E(`!document.getElementById('om-send').disabled`);
+      check('cancel 送达 mock、回答「已停止」、停止钮藏起、发送恢复可点',
+        cancels.length === cancels0 + 1 && stopped === '已停止' && stopHidden === true && sendEnabled === true, { cancels: cancels.length, stopped, stopHidden, sendEnabled });
+      const n2 = await U.start('#agent S1b');
+      const end2 = await U.done(n2);
+      check('再发一轮：正常收尾', end2.ok, end2.text.slice(0, 80));
+    } finally {
+      await useDeadBridge();
+    }
+  });
+
+  // ---------- 24 (S2) 起跑窗口里点「停止」 ----------
+  await section('24', 'S2：起跑窗口里点「停止」（session.new 延迟 1500ms）——prompt 没发出去、就地「已停止」', async () => {
+    await useMockBridge();
+    try {
+      await U.newConv();
+      await U.setSelect('om-engine', 'agent');
+      delayNewMs = 1500;
+      const promptCount0 = prompts.length;
+      await U.E(`(() => { const i = document.getElementById('om-input'); i.value = '#agent S2'; document.getElementById('om-send').click(); return 1; })()`);
+      // agent 轮的起跑信号是停止钮出现（om-streaming 类只给 LLM 轮）；出现时还在 1500ms 窗口内
+      await waitFor(() => U.E(`!document.getElementById('om-stop').hidden`), { timeout: 10000, interval: 150 });
+      await U.E(`document.getElementById('om-stop').click()`);
+      const stopped = await waitFor(async () => (await U.E(`[...document.querySelectorAll('#om-messages .om-stopped')].at(-1)?.textContent || ''`)) === '已停止' ? '已停止' : null, { timeout: 12000, interval: 200 });
+      const idle = await U.idle();
+      check('mock 没收到 session.prompt、回答「已停止」、界面回空闲',
+        prompts.length === promptCount0 && stopped === '已停止' && idle, { prompts: prompts.length, base: promptCount0, stopped, idle });
+      delayNewMs = 0;
+      const n2 = await U.start('#agent S2b');
+      const end2 = await U.done(n2);
+      check('延迟恢复后再发一轮：正常收尾', end2.ok, end2.text.slice(0, 80));
+    } finally {
+      delayNewMs = 0;
+      await useDeadBridge();
+    }
+  });
+
+  // ---------- 25 (S3) 放行下 Agent 轮在跑，点标记 ----------
+  await section('25', 'S3：放行下 Agent 轮在跑（mock 挂住），点标记——停轮、cancel 送达、「…本轮已停止」恰好一次', async () => {
+    await useMockBridge();
+    try {
+      await U.newConv();
+      await U.setSelect('om-engine', 'agent');
+      await U.enableBypass();
+      await U.E(`(() => { const i = document.getElementById('om-input'); i.value = '#挂住'; document.getElementById('om-send').click(); return 1; })()`);
+      // agent 轮的起跑信号是停止钮出现（om-streaming 类只给 LLM 轮）
+      await waitFor(() => U.E(`!document.getElementById('om-stop').hidden`), { timeout: 10000, interval: 150 });
+      const cancels0 = cancels.length;
+      await U.toastCountStart();
+      await U.bannerOff();
+      const stopped = await waitFor(async () => (await U.E(`[...document.querySelectorAll('#om-messages .om-stopped')].at(-1)?.textContent || ''`)) === '已停止' ? '已停止' : null, { timeout: 10000, interval: 200 });
+      const idle = await U.idle();
+      const toasts = await U.toastsSeen();
+      check('停了：cancel 送达 mock、「已停止」、提示恰好出现一次',
+        cancels.length === cancels0 + 1 && stopped === '已停止' && idle
+        && toasts.filter((x) => x.includes('正在运行的本轮已停止')).length === 1, { cancels: cancels.length, stopped, idle, toasts });
+      await shot(chat, 'bypass-agent-banner-stop.png');
+    } finally {
+      await useDeadBridge();
+    }
+  });
+
   check('全程无未捕获异常', true);
 } catch (e) {
   check('执行异常', false, e.stack || e.message);
@@ -850,7 +1292,12 @@ try {
   });
   web.close();
   await sleep(400);
-  try { rmSync(PROFILE, { recursive: true, force: true, maxRetries: 10, retryDelay: 300 }); } catch { /* Windows 句柄未释放时放弃：临时目录留给系统清 */ }
+  // profile 清理做稳（返工 1 / F）：close() 里已 killTree + 等 800ms，这里再给浏览器进程留出
+  // 真正退出的时间，然后删不掉就隔一会儿重试几轮；还不行留给系统清临时目录（记一笔，不算失败）
+  for (let i = 0; i < 8; i++) {
+    try { rmSync(PROFILE, { recursive: true, force: true, maxRetries: 3, retryDelay: 250 }); break; }
+    catch { if (i === 7) console.log(`注意：测试 profile 目录没能删掉（留给了系统清理）：${PROFILE}`); else await sleep(600); }
+  }
   // 前后必须一样：不一样 = 碰到了用户的 bridge（端口被占 / 被停、协议处理器被换），测试算失败
   const envAfter = await envSnapshot();
   check('39217 监听与 vela-bridge 注册表前后一致（没碰用户的 bridge）', envAfter === envBefore, { before: envBefore, after: envAfter });

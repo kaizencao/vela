@@ -9,7 +9,9 @@
 
 export const BYPASS_PREFIX = 'omBypass:';
 
-// session 存储键：omBypass:<对话 id>，值恒为 true；关掉即删键
+// session 存储键：omBypass:<对话 id>，值是用户确认过的引擎大类（'agent' | 'llm'）；关掉即删键。
+// 确认框的文字和后果按大类写，确认只对「这个对话 + 这个大类」有效：对话换了大类，同一份
+// 确认不跟过去（值也不是布尔 true——旧值、别的垃圾一律当没开）
 export function bypassKey(convId) {
   return BYPASS_PREFIX + String(convId || '');
 }
@@ -29,11 +31,19 @@ export function normalizeDefaultMode(v) {
   return v === 'acceptEdits' ? 'acceptEdits' : 'default';
 }
 
-// 生效档位唯一算法：自动放行开着 → bypassPermissions；否则对话记录档位（只认两种）
+// 引擎大类：agent | llm（LLM 的问答和任务同属一个大类）。确认框文案和放行范围都按大类算
+export function engineKind(engine) { return engine === 'agent' ? 'agent' : 'llm'; }
+
+// session 键的值：只认两个大类；true、旧值、别的垃圾一律当没开
+export function normalizeBypassEngine(v) { return v === 'agent' || v === 'llm' ? v : ''; }
+
+// 生效档位唯一算法：自动放行只在「用户确认过的那个大类」上生效——对话换了引擎大类，
+// 同一份确认不跟过去（bypassEngine 与 engine 对不上按没开算）；然后对话记录档位（只认两种）
 // → 设置页默认档位（同样只认两种）→ default。LLM 任务每轮读档位、Agent 轮组装参数、
 // 界面下拉显示值都走这里。
-export function effectivePermMode({ bypassOn = false, convMode = '', defaultMode = 'default' } = {}) {
-  if (bypassOn) return 'bypassPermissions';
+export function effectivePermMode({ bypassEngine = '', engine = 'llm', convMode = '', defaultMode = 'default' } = {}) {
+  const bypass = normalizeBypassEngine(bypassEngine);
+  if (bypass && bypass === engineKind(engine)) return 'bypassPermissions';
   const conv = normalizeConvMode(convMode);
   if (conv) return conv;
   return normalizeDefaultMode(defaultMode);
@@ -84,3 +94,6 @@ export const BYPASS_BANNER_TEXT = '自动放行已开启 · 点这里切回';
 
 // session 存储写不进去时的提示
 export const BYPASS_ERROR_TOAST = '没能开启自动放行，请重试';
+
+// 切回时删 session 键失败：界面与存储一致仍显示开着，但要让用户知道这一下没生效
+export const BYPASS_OFF_ERROR_TOAST = '没能关掉自动放行，请重试';

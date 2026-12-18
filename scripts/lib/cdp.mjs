@@ -26,18 +26,28 @@ export async function connect(wsUrl) {
   const ws = new WebSocket(wsUrl);
   await new Promise((res, rej) => { ws.onopen = res; ws.onerror = () => rej(new Error('WS 连接失败 ' + wsUrl)); });
   let msgId = 0;
-  const pending = new Map();
+  const pending = new Map(); // id -> { res, timer }
   const listeners = [];
   ws.onmessage = (ev) => {
     const m = JSON.parse(ev.data);
-    if (m.id && pending.has(m.id)) { pending.get(m.id)(m); pending.delete(m.id); return; }
+    if (m.id && pending.has(m.id)) { const p = pending.get(m.id); pending.delete(m.id); clearTimeout(p.timer); p.res(m.result ?? { error: m.error }); return; }
     if (m.method) for (const l of listeners) l(m);
   };
-  const send = (method, params = {}) => new Promise((res) => {
+  ws.onclose = () => {
+    // 连接没了（目标销毁 / 浏览器重启 / 主动 close 的握手收尾）：挂着的调用立刻全部拒绝。
+    // 只清计时器不拒绝会把调用方永远挂在 pending 上（verify-site-rules 的 bailAll 就这样挂过）。
+    for (const [, p] of pending) { clearTimeout(p.timer); p.rej(new Error('WebSocket 已关闭')); }
+    pending.clear();
+  };
+  const send = (method, params = {}) => {
     const id = ++msgId;
-    pending.set(id, (m) => res(m.result ?? { error: m.error }));
-    ws.send(JSON.stringify({ id, method, params }));
-  });
+    return new Promise((res, rej) => {
+      const timer = setTimeout(() => { pending.delete(id); rej(new Error(`CDP ${method} 30 秒没有响应（目标可能已经不在了）`)); }, 30000);
+      timer.unref?.();
+      pending.set(id, { res, rej, timer });
+      try { ws.send(JSON.stringify({ id, method, params })); } catch (e) { clearTimeout(timer); pending.delete(id); rej(e instanceof Error ? e : new Error(String(e))); }
+    });
+  };
   const evaluate = async (expr, { contextId } = {}) => {
     const r = await send('Runtime.evaluate', { expression: expr, returnByValue: true, awaitPromise: true, ...(contextId ? { contextId } : {}) });
     if (r?.exceptionDetails) throw new Error('页面求值异常: ' + (r.exceptionDetails.exception?.description || r.exceptionDetails.text).slice(0, 600));
@@ -64,9 +74,10 @@ export async function waitFor(fn, { timeout = 10000, interval = 200 } = {}) {
 
 /**
  * 拉起 Chromium：加载 extDir（默认仓库根）的扩展，返回 { port, extId, targets(), openTab(url), sw(), close() }
+ * profileDir 传临时目录路径 = 复用已有 profile（重启类测试）：此时 close() 不删目录，留给调用方清理
  */
-export async function launch({ port, extDir = EXT_ROOT, url = 'about:blank', args = [] } = {}) {
-  const profile = mkdtempSync(join(tmpdir(), 'vela-e2e-'));
+export async function launch({ port, extDir = EXT_ROOT, url = 'about:blank', args = [], profileDir = '' } = {}) {
+  const profile = profileDir || mkdtempSync(join(tmpdir(), 'vela-e2e-'));
   const chrome = spawn(findChrome(), [
     `--user-data-dir=${profile}`, `--load-extension=${extDir}`, `--disable-extensions-except=${extDir}`,
     `--remote-debugging-port=${port}`, '--no-first-run', '--no-default-browser-check', '--disable-sync',
@@ -74,7 +85,7 @@ export async function launch({ port, extDir = EXT_ROOT, url = 'about:blank', arg
     '--window-size=1280,900', ...args, url,
   ], { stdio: 'ignore' });
   const base = `http://127.0.0.1:${port}`;
-  const targets = async () => (await fetch(`${base}/json`)).json();
+  const targets = async () => (await fetch(`${base}/json`, { signal: AbortSignal.timeout(15000) })).json();
   const swTarget = await waitFor(async () => (await targets()).find((t) => t.type === 'service_worker' && t.url.endsWith('/src/background/service-worker.js')), { timeout: 20000, interval: 500 });
   if (!swTarget) { await killTree(chrome); throw new Error('CDP 未就绪或扩展 SW 未注册'); }
   const extId = new URL(swTarget.url).host;
@@ -86,7 +97,7 @@ export async function launch({ port, extDir = EXT_ROOT, url = 'about:blank', arg
   };
   // 新开标签并连上（等 load 事件或超时）
   const openTab = async (u, { wait = 1500 } = {}) => {
-    const t = await (await fetch(`${base}/json/new?${u}`, { method: 'PUT' })).json();
+    const t = await (await fetch(`${base}/json/new?${u}`, { method: 'PUT', signal: AbortSignal.timeout(15000) })).json();
     const s = await connect(t.webSocketDebuggerUrl);
     await s.send('Runtime.enable');
     await s.send('Page.enable');
@@ -98,6 +109,7 @@ export async function launch({ port, extDir = EXT_ROOT, url = 'about:blank', arg
   const close = async () => {
     await killTree(chrome);
     await sleep(800);
+    if (profileDir) return; // 外部给的 profile：不删，重启测试还要再用
     try { rmSync(profile, { recursive: true, force: true, maxRetries: 10, retryDelay: 250 }); } catch { /* Windows 句柄未释放时忽略 */ }
   };
   return { port, extId, base, targets, sw, openTab, activate, close, profile };

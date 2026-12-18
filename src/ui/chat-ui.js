@@ -537,9 +537,12 @@ export async function createChatView() {
   }
 
   // ---- 设置页（顶栏齿轮 + 侧栏底部，双入口） ----
-  // hash 可省略：审批卡「管理网站规则」传 #site=<网站>，设置页定位到那一行；不传行为不变
-  const openSettings = (hash = '') => {
-    const suffix = hash ? (hash.startsWith('#') ? hash : `#${hash}`) : '';
+  // hash 可省略：审批卡「管理网站规则」传 #site=<网站>，设置页定位到那一行；不传行为不变。
+  // 这个函数同时被直挂成 click 监听器（下面两处 + 两张空状态卡）：浏览器传进来的是 MouseEvent，
+  // 不是字符串——非字符串一律当「没传 hash」，否则四个入口全在 hash.startsWith 上抛 TypeError
+  const openSettings = (hash) => {
+    const h = typeof hash === 'string' ? hash.trim() : '';
+    const suffix = h ? (h.startsWith('#') ? h : `#${h}`) : '';
     chrome.tabs.create({ url: chrome.runtime.getURL('src/options/options.html') + suffix });
   };
   R.topSettingsBtn.addEventListener('click', openSettings);

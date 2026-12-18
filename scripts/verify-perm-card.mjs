@@ -9,6 +9,8 @@
 // 碰到了用户的 bridge，测试算失败）。
 //
 // 覆盖（每节一个新对话，一节挂了不拖垮后面的）：
+//   0. 设置页入口回归（openSettings 修 non-string hash）：没配供应商的新 profile 里点 agent 空状态卡
+//      的「打开设置」（LLM 空状态卡探针：按代码路径不渲染，如实记录）；设置页地址不带 #
 //   1. 有网站的卡的样子：子元素顺序、「网站 vela.test」、「做了会怎样」非空、三个按钮、勾选框、
 //      「管理网站规则」；卡上没有红线卡那行 `.om-perm-site`
 //   2. 不按网站算的卡（改文件 / 写文件）：没有网站行 / 网站按钮 / 管理入口；有「做了会怎样」和改动对比
@@ -24,6 +26,7 @@
 //   9. 400 宽不横向溢出：卡 / 按钮行 / 页面三处 scrollWidth−clientWidth ≤1；再来一个 66 字符长主机名
 //  10. 等存储时停止（set 打桩成挂住不返回）：三个按钮 disabled、卡还在；点「停止」轮取消、工具没执行、
 //      卡没了；让 set 回来以后也不会执行、不弹提示
+//  11. 设置页入口回归：顶栏齿轮 / 侧栏「设置」都直接打开设置页（地址不带 #）
 // 用法：node scripts/verify-perm-card.mjs    （环境变量 VELA_PERM_SECTIONS=1,3 只跑指定小节，调试用）
 import { createServer } from 'node:http';
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
@@ -392,12 +395,13 @@ const overflow = async () => JSON.parse(await U.E(`(() => {
 const closeTabs = async (list) => { for (const t of list) await fetch(`${browser.base}/json/close/${t.targetId || t.id}`).catch(() => {}); };
 
 try {
-  // ---------- 种子：bridge 地址指到没人听的端口，必须在开任何扩展页面之前写好 ----------
+  // ---------- 种子（第一阶段）：bridge 地址指到没人听的端口、不配任何供应商，必须在开任何扩展页面之前写好 ----------
+  // 空供应商是给第 0 节用的：空状态卡只会在没配供应商的新 profile 里出现
   const sw0 = await browser.sw();
   await seedStorage(sw0, {
     llmSettings: {
-      providers: [{ id: 'p-a', name: '供应商A', kind: 'openai', baseUrl: mock.url('a') + '/v1', apiKey: 'ka', models: ['card-mock'] }],
-      activeProviderId: 'p-a',
+      providers: [],
+      activeProviderId: '',
       chat: { defaultEngine: 'llm-tools', toolMaxSteps: 12 },
       agentBridge: { url: 'ws://127.0.0.1:39299', token: '', defaultAgentId: '', baseDir: '~/.vela-bridge/workspaces', permissionMode: 'default', model: '' },
     },
@@ -412,6 +416,48 @@ try {
   srcId = t0.id;
   chat = await browser.openTab(`chrome-extension://${browser.extId}/src/chatpage/chat.html`, { wait: 1800 });
   U = ui(chat);
+  await waitFor(() => U.E(`!!document.getElementById('om-engine')`));
+
+  // ---------- 0. 设置页入口回归：空状态卡的「打开设置」（没配供应商的新 profile） ----------
+  // openSettings 带上可选 hash 参数后被直挂成 click 监听器，浏览器传进来的是 MouseEvent，
+  // 曾经在 hash.startsWith 上抛 TypeError、设置页四个入口全打不开——本节和第 11 节钉住这条回归
+  await section('0', '空状态卡「打开设置」回归：没配供应商的新 profile 里点它，设置页照常打开（地址不带 #）', async () => {
+    // agent 引擎的空状态卡：新会话默认 agent；bridge 指到死端口，refreshAgents 失败后出现
+    const hasAgentCard = await waitFor(() => U.E(`!!document.getElementById('om-empty-agent-settings')`), { timeout: 12000, interval: 200 });
+    check('没配供应商的新 profile：agent 空状态卡在（bridge 连不上）', hasAgentCard === true);
+    if (hasAgentCard) {
+      await U.E(`document.getElementById('om-empty-agent-settings').click()`);
+      const t = await waitFor(async () => (await browser.targets()).find((x) => x.type === 'page' && (x.url || '').endsWith('/src/options/options.html')), { timeout: 10000, interval: 150 });
+      check('agent 空状态卡「打开设置」：设置页打开、地址不带 #', !!t && !(t.url || '').includes('#'), t?.url);
+      await closeTabs(t ? [t] : []);
+    }
+    // LLM 引擎的空状态卡：providersEmpty 时 currentEngine 把 'llm' 强制成 'agent'，按代码路径这张卡
+    // 不渲染（存量行为，与本轮改动无关）——实测确认；若哪天渲染了，同样点一遍验证
+    const hasLlmCard = await U.E(`!!document.getElementById('om-empty-settings')`);
+    if (hasLlmCard) {
+      await U.E(`document.getElementById('om-empty-settings').click()`);
+      const t = await waitFor(async () => (await browser.targets()).find((x) => x.type === 'page' && (x.url || '').endsWith('/src/options/options.html')), { timeout: 10000, interval: 150 });
+      check('LLM 空状态卡「打开设置」：设置页打开、地址不带 #', !!t && !(t.url || '').includes('#'), t?.url);
+      await closeTabs(t ? [t] : []);
+    }
+    check('LLM 空状态卡（#om-empty-settings）没有渲染——这个入口只靠同一个 openSettings 函数的修复覆盖，没有单独点过',
+      hasLlmCard === false, { llmEmptyCardRendered: hasLlmCard });
+  });
+
+  // ---------- 种子（第二阶段）：写进供应商配置，整页重载聊天页再进入正式小节 ----------
+  // providersEmpty 只在页面 init 算一次，改完存储必须重载才生效
+  const sw1 = await browser.sw();
+  await seedStorage(sw1, {
+    llmSettings: {
+      providers: [{ id: 'p-a', name: '供应商A', kind: 'openai', baseUrl: mock.url('a') + '/v1', apiKey: 'ka', models: ['card-mock'] }],
+      activeProviderId: 'p-a',
+      chat: { defaultEngine: 'llm-tools', toolMaxSteps: 12 },
+      agentBridge: { url: 'ws://127.0.0.1:39299', token: '', defaultAgentId: '', baseDir: '~/.vela-bridge/workspaces', permissionMode: 'default', model: '' },
+    },
+    conversations: [],
+  });
+  sw1.close();
+  await chat.send('Page.navigate', { url: `chrome-extension://${browser.extId}/src/chatpage/chat.html` });
   await waitFor(() => U.E(`!!document.getElementById('om-engine')`));
 
   // ---------- 1. 有网站的卡的样子 ----------
@@ -724,6 +770,19 @@ try {
     } finally {
       await restoreSet();
     }
+  });
+
+  // ---------- 11. 设置页入口回归：齿轮 / 侧栏「设置」直开设置页 ----------
+  await section('11', '设置页入口回归：顶栏齿轮 / 侧栏「设置」都直接打开设置页（地址不带 #）；管理链接带 #site= 的已在第 7 节', async () => {
+    const entry = async (sel, name) => {
+      const known = new Set((await browser.targets()).filter((t) => t.type === 'page').map((t) => t.id));
+      await U.E(`document.getElementById('${sel}').click()`);
+      const t = await waitFor(async () => (await browser.targets()).find((x) => x.type === 'page' && !known.has(x.id) && (x.url || '').endsWith('/src/options/options.html')), { timeout: 10000, interval: 150 });
+      check(`${name}：设置页打开、地址不带 #`, !!t && !(t.url || '').includes('#'), t?.url);
+      await closeTabs(t ? [t] : []);
+    };
+    await entry('om-topbar-settings', '顶栏齿轮');
+    await entry('om-settings', '侧栏「设置」');
   });
 
   check('全程无未捕获异常', true);

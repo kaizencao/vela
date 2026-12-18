@@ -78,7 +78,12 @@ export function isPrivateAddress(input) {
 //          协议不是网页的（chrome://、mailto:）不受影响
 function addressKind(s) {
   if (/^[\\/]{2}/.test(s)) return 'share';
-  const m = looksLikeIpv6(s) ? null : SCHEME_RE.exec(s);
+  // 这里不必像 manualHost / platformHost 那样先挡裸 IPv6：长得像裸 IPv6 的串，冒号前只可能是
+  // 十六进制字母（fe80、::ffff 这类），就算被 SCHEME_RE 当成协议名拆出来，也拆不出 file 或
+  // http / https / ws / wss / ftp（都带非十六进制的字母）——两路最后都落到 bare，结果一样
+  // （差分核实过：有挡没挡，13 万条网址全同）。那边必须挡：裸 IPv6 会被当成「fe80 协议、没有
+  // 主机」而拆不出主机，裸 IPv6 直连就漏判了。
+  const m = SCHEME_RE.exec(s);
   if (!m || /^\d/.test(s.slice(m[0].length))) return 'bare'; // 冒号后面是数字的是「主机名:端口」，不是协议头
   const scheme = m[0].slice(0, -1).toLowerCase();
   if (scheme === 'file') {

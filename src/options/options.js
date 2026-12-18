@@ -403,3 +403,11 @@ $('#om-tx-batchblocks').value = settings.translation.batchBlocks;
 $('#om-chat-engine').value = settings.chat.defaultEngine;
 $('#om-chat-maxsteps').value = settings.chat.toolMaxSteps;
 for (const qa of settings.quickActions) qaList.appendChild(qaRow(structuredClone(qa)));
+
+// 权限与网站面板（立即生效，不走「保存全部」）。挂载失败只影响这一块，设置页其余部分照常
+try {
+  const { mountSiteRulesPanel } = await import('./site-rules-panel.js');
+  await mountSiteRulesPanel($('#om-site-card'));
+} catch (e) {
+  console.error('网站规则面板挂载失败', e);
+}

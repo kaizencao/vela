@@ -127,6 +127,8 @@ const TITLE_CHARS = 40; // 标题里引用的页面原话最多这么长
  *   { action:'block', reason, note, message }    不执行；message 是给模型的工具结果
  *   baseline 只批量点击采集有（闸门读到了页面时）：审批时读到的那一版页面事实收成的基线，工具循环
  *   经 decision 交给工具，执行中途的复查拿它当对照
+ *   四种结论都带 site：这次操作落在的网站（siteKey 归一后的值）。不按网站算的工具（写文件、下载、
+ *   list_tabs）、或者网址认不出网站的，没有这个字段——界面用它画步骤行上的「撤销」「解除禁止」
  */
 export function judge(o) {
   const input = o && typeof o === 'object' ? o : {};
@@ -226,22 +228,24 @@ export function judge(o) {
   // 闸门读到了页面才有基线；没读到让工具开跑前自己现读一次（那一版只用来比页面级，见 pageOnlyBaseline）
   const withBase = (v) => (policy.red === 'recipe' && page.ok === true ? { ...v, baseline: recipeBaseline(page) } : v);
   if (verdict.action === 'run') {
-    return withBase({ action: 'run', reason: verdict.reason, note: NOTE_TEXT[verdict.reason] || '' });
+    return withBase({ action: 'run', reason: verdict.reason, note: NOTE_TEXT[verdict.reason] || '', ...(site ? { site } : {}) });
   }
   if (verdict.action === 'block') {
-    return { action: 'block', reason: 'site-blocked', note: BLOCK_NOTE, message: BLOCK_MESSAGE };
+    // block 只会因网站规则（decide 的第一个判断），一定带网站
+    return { action: 'block', reason: 'site-blocked', note: BLOCK_NOTE, message: BLOCK_MESSAGE, ...(site ? { site } : {}) };
   }
   if (verdict.action === 'redline') {
     return withBase({
       action: 'redline',
       reason: 'redline',
+      ...(site ? { site } : {}),
       redLine: verdict.redLine,
       card: cardText({ tool, args, policy, redLine: verdict.redLine, site, url, address, signals, cue, word }),
       // 配方里命中在第 2 项起（或是「下一页」）时把那一个点出来：审批卡原来的预览只列首个目标和翻页控件
       target: hitPart && passed ? { ...passed, hit: { part: hitPart.part, index: hitPart.index, address } } : passed,
     });
   }
-  return withBase({ action: 'ask', target: passed });
+  return withBase({ action: 'ask', target: passed, ...(site ? { site } : {}) });
 }
 
 // 点击红线：先判页面（敏感页面上点什么都算），再把每个目标的每条文字线索单独过一遍——
@@ -443,9 +447,14 @@ export function allowedLocalAddress(decision) {
  *   isAllowed: (toolName: string) => boolean, // 这个对话里勾过「本对话不再询问此类操作」的工具
  *   getSiteState: (url: string) => Promise<string>,
  *   touchSiteRule?: (url: string) => Promise,
+ *   userSite?: string,                     // 用户亲手发起的这一轮所在的网站（siteKey 归一过；没有传空）
  * }} o
+ *   userSite：用户从某个网页上亲手发起的任务（划词提问、总结此页、页面追问），这一轮里只读工具可以读
+ *   那个网页本身——哪怕它的网站被禁止了：人自己就在这个页面上，替他读一眼他正看着的内容不算越权。
+ *   只对「读」类工具、只对正好是这个网站、只对「禁止」这一条规则生效；有副作用的操作照常受规则约束，
+ *   别的禁止网站也不放行
  */
-export function createPermGate({ getMode, isAllowed, getSiteState, touchSiteRule } = {}) {
+export function createPermGate({ getMode, isAllowed, getSiteState, touchSiteRule, userSite } = {}) {
   return async ({ tool, args }) => {
     try {
       const name = String(tool?.name || '');
@@ -460,6 +469,10 @@ export function createPermGate({ getMode, isAllowed, getSiteState, touchSiteRule
       let rulesOk = true;
       if (siteKey(url)) {
         try { siteState = await getSiteState(url); } catch { rulesOk = false; }
+      }
+      // 用户亲手发起的这一轮：只读工具读被禁止的那个网页本身，按「没设规则」判
+      if (siteState === 'block' && policy.tier === 'read' && userSite && siteKey(url) === siteKey(userSite)) {
+        siteState = 'none';
       }
       let allowed = false;
       try { allowed = isAllowed(name) === true; } catch { /* 当没勾过 */ }

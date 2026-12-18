@@ -10,6 +10,8 @@ import * as injected from '../content/injected.js';
 import { parseFetchedHtml } from '../common/html.js';
 import { detectRedLine } from '../perm/redline.js';
 import { isPrivateAddress } from '../perm/private-address.js';
+import { siteKey } from '../perm/decide.js';
+import { loadSiteRules } from '../perm/site-rules.js';
 import { allowedLocalAddress, pageOnlyBaseline, recheckStep, sameOrigin } from '../perm/runtime.js';
 
 // 可读取的网页：白名单判定。没有 tabs 权限时扩展页/浏览器内置页的 tab.url 是 null，
@@ -578,15 +580,32 @@ export const BROWSER_TOOLS = [
   },
   {
     name: 'list_tabs',
-    description: '列出浏览器里打开的网页标签页（tab_id、标题、网址、是否当前标签）。需要读其他标签页时先调用它拿 tab_id。',
+    description: '列出浏览器里打开的网页标签页（tab_id、标题、网址、是否当前标签）。被禁止网站上的标签页不在列表里。需要读其他标签页时先调用它拿 tab_id。',
     parameters: { type: 'object', properties: {} },
     summarize: () => '标签页列表',
     run: async () => {
       const tabs = await chrome.tabs.query({});
-      const rows = tabs
-        .filter((t) => /^https?:/i.test(t.url || ''))
+      const http = tabs.filter((t) => /^https?:/i.test(t.url || ''));
+      // 禁止的网站连列表都不进：模型看不见它，也就不会想着去读它。
+      // 规则读不出来（存储故障）就不筛，照常列全——不让存储故障让工具整个失败
+      let blocked = null;
+      try {
+        const rules = await loadSiteRules();
+        blocked = new Set(
+          Object.entries(rules)
+            .filter(([, r]) => r && r.mode === 'block')
+            .map(([site]) => site),
+        );
+      } catch {
+        blocked = null;
+      }
+      const kept = blocked && blocked.size ? http.filter((t) => !blocked.has(siteKey(t.url || ''))) : http;
+      const hidden = http.length - kept.length;
+      // 100 条上限在筛完以后才数：被禁止的网站不占模型能看到的额度
+      const rows = kept
         .slice(0, 100)
         .map((t) => `- tab_id=${t.id}${t.active ? '（当前）' : ''} | ${t.title || '（无标题）'} | ${t.url}`);
+      if (hidden > 0) rows.push(`（另有 ${hidden} 个标签页在禁止的网站上，没有列出）`);
       return rows.length ? rows.join('\n') : '没有打开的网页标签页';
     },
   },

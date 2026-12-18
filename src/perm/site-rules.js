@@ -221,4 +221,33 @@ function invalidate() {
   gen++;
   cache = null;
   loading = null;
+  notify();
+}
+
+// ---------- 变化通知 ----------
+
+// 订阅者：invalidate() 被调（存储里的规则被别处改了）时挨个通知。本页自己的写入走 commit()、
+// 不经过 invalidate——订阅者关心的「别人改了」不会和自己写的回声混在一起（chrome.storage.onChanged
+// 在本页也会收到，但那时缓存已被 commit 换成新值，下一次读取就是新的）。
+const subscribers = new Set();
+
+/**
+ * 订阅规则变化：别的界面改了规则（cache 失效）时回调。回调里应该重新 loadSiteRules() 拿最新值。
+ * @param {() => void} fn
+ * @returns {() => boolean} 取消订阅
+ */
+export function onSiteRulesChanged(fn) {
+  if (typeof fn === 'function') subscribers.add(fn);
+  return () => subscribers.delete(fn);
+}
+
+// 通知订阅者；某一个回调出错不影响别的
+function notify() {
+  for (const fn of [...subscribers]) {
+    try {
+      fn();
+    } catch {
+      /* 订阅者的错不外抛 */
+    }
+  }
 }

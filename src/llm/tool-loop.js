@@ -91,6 +91,9 @@ function validVerdict(v) {
  * @param {Function} [o.gate] 权限闸门（界面侧提供）：每次工具调用在参数校验之后、审批之前问一次，返回
  *   { action:'run', note? } 直接执行（note 写进步骤行）| { action:'ask' } 普通审批卡 |
  *   { action:'redline', redLine, card, target } 红线卡 | { action:'block', message, note? } 不执行。
+ *   结论带 site 且是「网站规则自动放行」（run + site-allowed）或「网站禁止」（block + site-blocked）时，
+ *   循环随 note 一起发 rowAction { kind: 'site-allowed' | 'site-blocked', site }，界面据此在步骤行上放
+ *   「撤销」/「解除禁止」按钮；结论没带 site 就没有 rowAction。
  *   只读工具也要过一遍（闸门对它应当立刻返回）。交了闸门而它这一次抛错、没有返回、返回的不是对象、
  *   action 不认识：按「问」收口（GATE_FAILED）——每个工具都问，只读工具也问，宁可多问。
  *   完全没交闸门才是接线以前的行为：按工具自己的 needsApproval。
@@ -187,7 +190,15 @@ export async function runToolLoop({ messages, tools, callModel, approve, gate, o
       }
       const act = verdict?.action;
       if (act === 'run' || act === 'block') {
-        if (verdict.note) emit({ kind: 'tool_call_update', id, note: verdict.note });
+        // 步骤行按钮的数据：网站禁止 →「解除禁止」，网站规则自动放行 →「撤销」。
+        // 和备注搭同一帧 tool_call_update 发（实践中两者总是同时有）；结论没带 site 就没有 rowAction
+        const rowAction =
+          verdict.site && ((act === 'block' && verdict.reason === 'site-blocked') || (act === 'run' && verdict.reason === 'site-allowed'))
+            ? { kind: act === 'block' ? 'site-blocked' : 'site-allowed', site: verdict.site }
+            : null;
+        if (verdict.note || rowAction) {
+          emit({ kind: 'tool_call_update', id, ...(verdict.note ? { note: verdict.note } : {}), ...(rowAction ? { rowAction } : {}) });
+        }
         if (act === 'block') { finish('failed', verdict.message || '用户不允许执行这个操作。', true); continue; }
       }
       if (act !== 'run' && (tool.needsApproval || act === 'ask' || act === 'redline')) {

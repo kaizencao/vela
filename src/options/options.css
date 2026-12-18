@@ -83,3 +83,53 @@ button:disabled { opacity: 0.5; cursor: default; }
 }
 .qa-del { padding: 6px 10px; }
 details summary { cursor: pointer; margin: 6px 0; }
+
+/* 权限与网站面板 */
+.om-site-table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 4px 0 12px;
+  font-size: 13px;
+}
+.om-site-table th {
+  text-align: left;
+  font-weight: 600;
+  color: var(--muted);
+  padding: 4px 8px;
+  border-bottom: 1px solid var(--border);
+}
+.om-site-table td {
+  padding: 5px 8px;
+  border-bottom: 1px solid var(--border);
+  vertical-align: middle;
+}
+.om-site-table td.om-site-used { white-space: nowrap; color: var(--muted); font-variant-numeric: tabular-nums; }
+.om-site-table td:last-child { width: 40px; text-align: right; }
+.om-site-table select { width: auto; }
+.om-site-del {
+  padding: 2px 9px;
+  font-size: 13px;
+  background: none;
+  border: 1px solid var(--border);
+  color: var(--muted);
+}
+.om-site-del:hover { border-color: var(--danger); color: var(--danger); }
+.om-site-empty { color: var(--muted); }
+/* 新加 / #site= 定位的那一行：短暂高亮 */
+.om-site-hl td { background: var(--om-brand-weak); }
+.om-site-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  margin: 4px 0;
+}
+.om-site-toolbar .om-site-search { flex: 1 1 180px; }
+.om-site-toolbar .om-site-count { flex: none; white-space: nowrap; color: var(--muted); font-size: 13px; }
+.om-site-toolbar .om-site-add { flex: 1 1 220px; }
+.om-site-toolbar .om-site-add-mode { flex: none; width: auto; }
+.om-site-toolbar .om-site-add-btn { flex: none; }
+.om-site-error { color: var(--danger); margin: 6px 0; }
+.om-site-clear-row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin: 8px 0 2px; }
+.om-site-confirm-text { color: var(--danger); font-size: 13px; }
+.om-site-clear-yes, .om-site-clear-no { padding: 5px 12px; }

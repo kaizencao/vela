@@ -78,6 +78,10 @@
     <p class="hint">每个对话自动在基础目录下建独立子目录（<code>&lt;基础目录&gt;/&lt;对话 id&gt;</code>）作为 agent 工作区，知识库与附件也存放在该子目录内。支持 <code>~</code>。权限模式是 agent 工具调用的审批策略：每步审批对每个工具弹卡等待允许；自动接受编辑放行文件编辑、其余仍审批；自动放行不再弹卡（agent 可直接执行任意命令，仅限可信环境）。聊天页输入框下方可按会话覆盖权限模式与模型。先启动 bridge：<code>cd bridge && npm i && node index.js</code>；token 无需手动设置——扩展与 bridge 首次握手自动配对。检测列出本机已装的 agent 及登录态；未登录时按提示的命令先完成登录。只用 Agent 引擎聊天时，无需配置上方的模型供应商。</p>
   </div>
 
+  <h2>权限与网站</h2>
+  <p class="hint">AI 操作网页前会先问你，你可以按网站放开或禁止。</p>
+  <div class="card" id="om-site-card"></div>
+
   <h2>网页翻译</h2>
   <p class="hint">翻译使用上方「默认」供应商。翻译的模型 / 语言 / 模式也可将鼠标悬停在页面浮窗的「翻译此页」按钮上就地切换。</p>
   <div class="card">

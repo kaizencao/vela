@@ -72,6 +72,10 @@ const AUTO_RUN = [
  *   tier               read 只读 / write 有副作用（缺省当有副作用）
  *   site               工具作用的网站（siteKey 的结果），'' 表示不按网站算（写文件、下载这类）
  *   siteState          该网站的规则：none 未设置 / allow 总是允许 / block 禁止（缺省当未设置）
+ *   sitePrivate        该网站是本机 / 内网（接线层用完整网址过 isPrivateAddress 算的；缺省当不是）。
+ *                      这类网站不吃「总是允许」——存量规则也当没设规则算；「禁止」照常生效。
+ *                      只认这里的事实：decide 拿不到完整网址，也不能拿 site 判（siteKey 去掉了
+ *                      协议和端口，http://wiki/ 归一后只剩裸名 wiki，按它判会漏掉裸名内网）
  *   mode               权限档位（缺省当 default，每一步都问）
  *   conversationAllowed 用户在审批卡上勾过「本对话不再询问此类操作」
  *   fileEdit           是写文件 / 改文件（acceptEdits 只放行这一类）
@@ -90,7 +94,10 @@ const AUTO_RUN = [
 export function decide(facts) {
   const f = facts && typeof facts === 'object' ? facts : {};
   const tier = f.tier === 'read' ? 'read' : 'write';
-  const siteState = SITE_STATES.includes(f.siteState) ? f.siteState : 'none';
+  let siteState = SITE_STATES.includes(f.siteState) ? f.siteState : 'none';
+  // 本机 / 内网的网站不吃「总是允许」（PS-4）：用户一句话就跨过了「不得访问本机」的边界，
+  // 而且存量规则也可能是在没意识到的地方存下的。这里只动 allow——「禁止」是收紧，照常生效。
+  if (f.sitePrivate === true && siteState === 'allow') siteState = 'none';
   const mode = MODES.includes(f.mode) ? f.mode : 'default';
 
   // 1. 网站被禁止：什么档位都不做

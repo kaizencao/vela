@@ -28,6 +28,9 @@
 //  10. 等存储时停止（set 打桩成挂住不返回）：三个按钮 disabled、卡还在；点「停止」轮取消、工具没执行、
 //      卡没了；让 set 回来以后也不会执行、不弹提示
 //  11. 设置页入口回归：顶栏齿轮 / 侧栏「设置」都直接打开设置页（地址不带 #）
+//  12. 本机 / 内网的网站不吃「在本网站总是允许」（第八轮 PS-4）：127.0.0.1 的页面上普通卡只有
+//      「允许一次」「拒绝」两个按钮（网站行、管理入口照旧）；允许一次不落规则、每步照弹；
+//      存量 allow 规则也不生效（照样每步弹卡）；对照 vela.test 照旧三按钮、照旧落规则
 // 用法：node scripts/verify-perm-card.mjs    （环境变量 VELA_PERM_SECTIONS=1,3 只跑指定小节，调试用）
 import { createServer } from 'node:http';
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
@@ -784,6 +787,83 @@ try {
     };
     await entry('om-topbar-settings', '顶栏齿轮');
     await entry('om-settings', '侧栏「设置」');
+  });
+
+  // ---------- 12. 本机 / 内网的网站不吃「在本网站总是允许」（第八轮 PS-4） ----------
+  await section('12', '本机网站（127.0.0.1）不吃「在本网站总是允许」：卡上没有这个按钮；允许一次不落规则、每步照弹；存量 allow 规则也不生效；vela.test 照旧', async () => {
+    const LOCAL = `http://127.0.0.1:${PORT}`;
+    await clearRules();
+
+    // (a) 本机页面上的普通审批卡：有网站行（网站 127.0.0.1）和管理入口，但没有「在本网站总是允许」
+    await goto(`${LOCAL}/goods/detail`);
+    await U.newConv();
+    let before = await pageHits();
+    let n = await U.start('#点编号|1');
+    const c = await U.waitCard((x) => /加入购物车/.test(x.detail || ''));
+    check('本机网站的卡：网站行、做了会怎样、管理入口、勾选框都在，按钮只有「允许一次」「拒绝」',
+      !!c && c.redline === false
+      && /^请求执行：点击/.test(c.title || '') && c.siteLine === '网站 127.0.0.1'
+      && c.manage === '管理网站规则' && c.checkboxes === 1 && typeof c.effect === 'string' && c.effect.length > 0
+      && JSON.stringify(c.buttons.map((b) => b.text)) === JSON.stringify(['允许一次', '拒绝'])
+      && c.buttons.every((b) => b.disabled === false), c);
+    await shotCard(chat, 'round8-private-card-no-site-allow.png');
+    await U.press('允许一次');
+    const end = await U.done(n);
+    check('允许一次照常执行；存储里没有任何规则（本机网站没有「总是允许」可落）',
+      end.ok && (await pageHits()) === before + 1 && Object.keys(await rules()).length === 0,
+      { hits: [before, await pageHits()], rules: await rules() });
+
+    // (b) 允许一次不产生任何规则：同一轮点两下，两下都弹卡
+    before = await pageHits();
+    n = await U.start('#点两次');
+    await U.waitCard((x) => /加入购物车/.test(x.detail || ''));
+    await U.press('允许一次');
+    await waitFor(async () => (await U.cardCount()) === 0, { timeout: 8000, interval: 100 });
+    const cb = await U.waitCard((x) => /加入购物车/.test(x.detail || ''));
+    check('同一轮第二次点击照样弹卡（按钮还是只有「允许一次」「拒绝」）',
+      JSON.stringify(cb.buttons.map((b) => b.text)) === JSON.stringify(['允许一次', '拒绝']), cb);
+    await U.press('允许一次');
+    const end2 = await U.done(n);
+    check('两下都执行；全程两张卡；规则一条没存',
+      end2.ok && (await pageHits()) === before + 2 && (await U.cards()).length === 2 && Object.keys(await rules()).length === 0,
+      { hits: [before, await pageHits()], cards: (await U.cards()).length, rules: await rules() });
+
+    // (c) 存量规则也不生效：预置「在 127.0.0.1 总是允许」，还是每一步都弹卡
+    await setRule({ '127.0.0.1': { mode: 'allow', updatedAt: Date.now() } });
+    await U.newConv();
+    before = await pageHits();
+    n = await U.start('#点两次');
+    const s1 = await U.waitCard((x) => /加入购物车/.test(x.detail || ''));
+    check('存量 allow 规则下第一下照样弹卡（没有「在本网站总是允许」按钮）',
+      s1.siteLine === '网站 127.0.0.1' && JSON.stringify(s1.buttons.map((b) => b.text)) === JSON.stringify(['允许一次', '拒绝']), s1);
+    await shotCard(chat, 'round8-private-seeded-allow-still-asks.png');
+    await U.press('允许一次');
+    await waitFor(async () => (await U.cardCount()) === 0, { timeout: 8000, interval: 100 });
+    await U.waitCard((x) => /加入购物车/.test(x.detail || ''));
+    check('第二下也弹卡：存量规则没有自动放行', (await U.cards()).length === 2, { cards: (await U.cards()).length });
+    await U.press('允许一次');
+    const end3 = await U.done(n);
+    const st = await rules();
+    check('两下都执行；存量规则原样还在（允许一次不写规则）',
+      end3.ok && (await pageHits()) === before + 2 && st['127.0.0.1']?.mode === 'allow' && Object.keys(st).length === 1,
+      { hits: [before, await pageHits()], rules: st });
+
+    // (d) 对照：外部网站照旧三按钮、照旧能落规则
+    await clearRules();
+    await goto(`${PUB}/goods/detail`);
+    await U.newConv();
+    before = await pageHits();
+    n = await U.start('#点编号|1');
+    const pub = await U.waitCard((x) => /加入购物车/.test(x.detail || ''));
+    check('vela.test 的卡照旧：三按钮、网站行、管理入口',
+      expectNormal(pub, pub.title.replace('请求执行：', ''), 'vela.test'), pub);
+    await shotCard(chat, 'round8-public-vela-test-still-has-site-allow.png');
+    await U.press('在本网站总是允许');
+    await waitToast(TOAST_STORED('vela.test'), 'info');
+    const end4 = await U.done(n);
+    const st4 = await rules();
+    check('vela.test 照旧落规则：存储里 vela.test 是总是允许',
+      end4.ok && st4['vela.test']?.mode === 'allow' && Object.keys(st4).length === 1, st4);
   });
 
   check('全程无未捕获异常', true);

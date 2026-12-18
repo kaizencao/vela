@@ -12,6 +12,15 @@ export function shouldShowSite(decision) {
     && decision.reason !== 'gate-failed';
 }
 
+// 这张卡该不该画「在本网站总是允许」：画了网站行、并且这个网站不是本机 / 内网（PS-4）。
+// sitePrivate 由权限闸门按完整网址过 isPrivateAddress 判好放在结论上——不能拿归一过的 site 判：
+// siteKey 去掉了协议和端口，http://wiki/ 归一后只剩裸名 wiki，按它判会漏掉裸名内网。
+// 「禁止」的解除禁止钮走步骤行，跟这张卡无关；网站行和「管理网站规则」仍跟 shouldShowSite 走
+// （本机 / 内网的网站上留着，用户还能进去加「禁止」或删掉不再生效的存量规则）
+export function shouldShowSiteAllow(decision) {
+  return shouldShowSite(decision) && decision?.sitePrivate !== true;
+}
+
 // 「管理网站规则」打开设置页用的地址片段：设置页按 #site=<网站> 定位并高亮那一行，
 // 没有规则的网站把名字填进添加框。网站名按 URL 片段转义。
 export function settingsSiteHash(site) {

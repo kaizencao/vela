@@ -416,18 +416,20 @@ const expectRedline = (c, { title, site, reason, target }) => !!c
   && (!target || (c.targetShown === true && JSON.stringify(c.targetLines) === JSON.stringify(target)))
   && JSON.stringify(c.children) === JSON.stringify(['om-perm-redline-head', 'om-perm-site', 'om-perm-target', 'om-perm-reason', 'om-perm-actions']);
 // 断言：普通审批卡。「允许」已改叫「允许一次」；每张卡都有「做了会怎样」（om-perm-effect）。
-// site 传网站的值 = 钉全：网站行文字、三个按钮、「管理网站规则」、完整子元素顺序；
+// site 传网站的值 = 钉全：网站行文字、按钮、「管理网站规则」、完整子元素顺序；
 // site 传 null = 钉「没有网站相关的东西」（写文件 / 改文件 / 闸门出错）；不传 = 只钉公共部分
+// siteAllow 传 false（第八轮 PS-4）= 网站行照画但按钮只有「允许一次 · 拒绝」——本机 / 内网的网站上
+// 没有「在本网站总是允许」这一项（judge 结论带 sitePrivate: true，卡片按它收起第三个按钮）。
 const NORMAL_CHILDREN = ['om-perm-title', 'om-perm-effect', 'om-perm-detail', 'om-perm-always', 'om-perm-actions'];
 const NORMAL_CHILDREN_SITE = ['om-perm-title', 'om-perm-site-line', 'om-perm-effect', 'om-perm-detail', 'om-perm-always', 'om-perm-actions', 'om-perm-manage'];
 const NORMAL_CHILDREN_NOTE = ['om-perm-title', 'om-perm-note', 'om-perm-effect', 'om-perm-detail', 'om-perm-always', 'om-perm-actions'];
-const expectNormal = (c, title, gateNote = false, site = undefined) => !!c
+const expectNormal = (c, title, gateNote = false, site = undefined, siteAllow = true) => !!c
   && c.redline === false && c.role === null && c.warn === null && c.reason === null
   && c.title === `请求执行：${title}` && typeof c.detail === 'string' && c.detail.length > 0
   && c.checkboxes === 1 && c.always === '本对话不再询问此类操作'
   && typeof c.effect === 'string' && c.effect.length > 0
   && (gateNote ? c.note === NOTE_GONE : c.note === null)
-  && JSON.stringify(c.buttons) === JSON.stringify(site ? ['允许一次', '在本网站总是允许', '拒绝'] : ['允许一次', '拒绝'])
+  && JSON.stringify(c.buttons) === JSON.stringify(site && siteAllow ? ['允许一次', '在本网站总是允许', '拒绝'] : ['允许一次', '拒绝'])
   && (site === undefined || (
     site === null
       ? c.siteLine === null && c.manage === null && c.children.includes('om-perm-site-line') === false && c.children.includes('om-perm-manage') === false
@@ -1487,7 +1489,8 @@ try {
     n = await U.start('#采集|orders');
     const card4 = await U.waitCard((x) => x.title === `请求执行：${PICK_TITLE}`);
     check('本机地址上的页面，每一项和「下一页」都是同源链接（地址都是本机地址）：每步审批下弹的是普通卡，不是红线卡',
-      expectNormal(card4, PICK_TITLE, false, '127.0.0.1') && JSON.stringify(card4.detailLines) === JSON.stringify([
+      // 同源豁免照旧（不弹红线卡）；PS-4 起本机网站的卡不画「在本网站总是允许」——按钮只有「允许一次 · 拒绝」
+      expectNormal(card4, PICK_TITLE, false, '127.0.0.1', false) && JSON.stringify(card4.detailLines) === JSON.stringify([
         '列表项：#plist > li', '每项点击：.it', '每项点击后等待：.detail:not(:empty)', '翻页控件：#next（最多 3 页）', '读取字段：名称、详情', '当前页匹配 3 项', '首个点击目标：<a>「订单 1」', '「下一页」控件：<a>「下一页」',
       ]), card4);
     await U.press('允许一次');
@@ -1649,7 +1652,8 @@ try {
       n = await U.start('#点编号|1');
       let c = await U.waitCard((x) => x.title === '请求执行：点击页面元素 #1' && (x.detailLines || []).length === 2);
       check('每步审批下：同一个点击是普通审批卡（不是红线卡），「目标」一栏有元素和「链接会在新标签页打开」',
-        expectNormal(c, '点击页面元素 #1', false, '127.0.0.1') && JSON.stringify(c.detailLines) === JSON.stringify(['目标元素：<a>「打开本机后台」', `链接会在新标签页打开：${LOCAL}`]), c);
+        // PS-4：本机网站的卡没有「在本网站总是允许」（网站行与「管理网站规则」照旧）
+        expectNormal(c, '点击页面元素 #1', false, '127.0.0.1', false) && JSON.stringify(c.detailLines) === JSON.stringify(['目标元素：<a>「打开本机后台」', `链接会在新标签页打开：${LOCAL}`]), c);
       await U.press('拒绝');
       end = await U.done(n);
       after = await pageState();
@@ -1701,7 +1705,8 @@ try {
       n = await U.start('#点编号|4');
       c = await U.waitCard((x) => x.title === '请求执行：点击页面元素 #4' && (x.detailLines || []).length === 3);
       check('同源的同页链接（默认就地读取）：每步审批下是普通卡，不是红线卡，「目标」一栏写明点了会怎样',
-        expectNormal(c, '点击页面元素 #4', false, '127.0.0.1') && JSON.stringify(c.detailLines) === JSON.stringify(['目标元素：<a>「同页打开本机后台」', `链接指向：${LOCAL}`, '同页链接默认拦截跳转：原页面保持不动，链接内容直接读取进结果']), c);
+        // PS-4：本机网站的卡没有「在本网站总是允许」
+        expectNormal(c, '点击页面元素 #4', false, '127.0.0.1', false) && JSON.stringify(c.detailLines) === JSON.stringify(['目标元素：<a>「同页打开本机后台」', `链接指向：${LOCAL}`, '同页链接默认拦截跳转：原页面保持不动，链接内容直接读取进结果']), c);
       await U.press('拒绝');
       end = await U.done(n);
       after = await pageState();

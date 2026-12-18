@@ -7,7 +7,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import {
-  shouldShowSite, settingsSiteHash, toastSiteStored, toastSiteFull, toastSiteSaveFailed, siteAllowNote,
+  shouldShowSite, shouldShowSiteAllow, settingsSiteHash, toastSiteStored, toastSiteFull, toastSiteSaveFailed, siteAllowNote,
 } from '../src/ui/perm-card-logic.js';
 import { BROWSER_TOOLS } from '../src/llm/browser-tools.js';
 import { createFsTools } from '../src/llm/fs-tools.js';
@@ -47,6 +47,41 @@ test('shouldShowSite：结论不是对象不画', () => {
   assert.equal(shouldShowSite(null), false);
   assert.equal(shouldShowSite(undefined), false);
   assert.equal(shouldShowSite('ask'), false);
+});
+
+// ---------- 该不该画「在本网站总是允许」（第八轮 PS-4） ----------
+
+test('shouldShowSiteAllow：本机 / 内网的网站（sitePrivate: true）不画，网站行照旧画', () => {
+  // sitePrivate 是闸门按完整网址过 isPrivateAddress 判好放在 ask 结论上的
+  assert.equal(shouldShowSiteAllow({ action: 'ask', site: '127.0.0.1', sitePrivate: true }), false);
+  assert.equal(shouldShowSiteAllow({ action: 'ask', site: '192.168.1.5', sitePrivate: true }), false);
+  assert.equal(shouldShowSiteAllow({ action: 'ask', site: 'wiki', sitePrivate: true }), false, '裸名内网 http://wiki/ 归一后是 wiki');
+  // 三样里的另外两样跟 shouldShowSite 走：本机 / 内网的网站上网站行、「管理网站规则」照旧画
+  // （用户还能进去加「禁止」、清理不再生效的存量 allow 规则）
+  assert.equal(shouldShowSite({ action: 'ask', site: '127.0.0.1', sitePrivate: true }), true);
+});
+
+test('shouldShowSiteAllow：外部网站照旧画', () => {
+  assert.equal(shouldShowSiteAllow({ action: 'ask', site: 'vela.test' }), true);
+  assert.equal(shouldShowSiteAllow({ action: 'ask', site: 'vela.test', sitePrivate: false }), true);
+});
+
+test('shouldShowSiteAllow：sitePrivate 缺省当外部网站（老结论照旧画按钮）', () => {
+  assert.equal(shouldShowSiteAllow({ action: 'ask', site: 'vela.test', reason: 'ask' }), true);
+});
+
+test('shouldShowSiteAllow：跟着 shouldShowSite 的前提走——没网站、gate-failed、不是对象都不画', () => {
+  assert.equal(shouldShowSiteAllow({ action: 'ask', sitePrivate: true }), false, '没有网站行就没有按钮');
+  assert.equal(shouldShowSiteAllow({ action: 'ask', site: '' }), false);
+  assert.equal(shouldShowSiteAllow({ action: 'ask', site: 'vela.test', reason: 'gate-failed' }), false);
+  assert.equal(shouldShowSiteAllow(null), false);
+  assert.equal(shouldShowSiteAllow(undefined), false);
+  assert.equal(shouldShowSiteAllow('ask'), false);
+});
+
+test('shouldShowSiteAllow：sitePrivate 不是 true 的写法（字符串、数字）都当外部网站——判定层只认 true', () => {
+  assert.equal(shouldShowSiteAllow({ action: 'ask', site: '127.0.0.1', sitePrivate: 'yes' }), true);
+  assert.equal(shouldShowSiteAllow({ action: 'ask', site: '127.0.0.1', sitePrivate: 1 }), true);
 });
 
 // ---------- 三种提示与步骤行备注（逐字钉住） ----------

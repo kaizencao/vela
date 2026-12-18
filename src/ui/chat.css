@@ -1127,3 +1127,69 @@ details.om-agent-step { display: block; }
 }
 .om-empty-btn:hover { background: var(--om-brand-hover); }
 .om-kb-hint { margin-top: 6px; color: var(--om-text-3); font-size: var(--om-fs-xs); line-height: 1.5; }
+
+/* ===================== 自动放行：常驻标记 + 确认框（第六轮） ===================== */
+/* 常驻标记：顶栏与消息区之间一行，警示底色但不刺眼；文字可折行，400 宽不溢出 */
+.om-bypass-banner {
+  flex: none;
+  width: 100%;
+  border: none;
+  border-bottom: 1px solid var(--om-border);
+  background: var(--om-err-bg);
+  color: var(--om-err-fg);
+  font: 600 var(--om-fs-xs)/1.5 var(--om-font);
+  padding: 7px var(--om-sp-4);
+  text-align: left;
+  cursor: pointer;
+  white-space: normal;
+  word-break: break-word;
+}
+.om-bypass-banner:hover { text-decoration: underline; }
+
+/* 确认框：整层遮罩 + 居中卡片。层级在抽屉 / 知识库弹层之上、toast(99) 之下——
+   开启成功 / 写入失败的提示要能盖在框上 */
+.om-bypass-mask {
+  position: fixed;
+  inset: 0;
+  z-index: 40;
+  background: rgba(0, 0, 0, 0.32);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: var(--om-sp-4);
+}
+.om-bypass-mask[hidden] { display: none; }
+.om-bypass-box {
+  background: var(--om-bg);
+  color: var(--om-text);
+  border: 1px solid var(--om-border);
+  border-radius: var(--om-radius-md);
+  box-shadow: var(--om-shadow-pop);
+  width: 100%;
+  max-width: 420px;
+  max-height: min(80vh, 480px);
+  overflow: auto;
+  padding: var(--om-sp-4) var(--om-sp-5);
+}
+.om-bypass-title { margin: 0 0 var(--om-sp-3); font: 600 var(--om-fs-md) var(--om-font); color: var(--om-text); }
+.om-bypass-lines { margin: 0 0 var(--om-sp-4); }
+.om-bypass-line { margin: 0 0 var(--om-sp-2); font: var(--om-fs-sm)/1.6 var(--om-font); color: var(--om-text-2); }
+.om-bypass-line:last-child { margin-bottom: 0; }
+.om-bypass-actions { display: flex; justify-content: flex-end; gap: var(--om-sp-2); }
+.om-bypass-actions button {
+  font: var(--om-fs-sm) var(--om-font);
+  border-radius: var(--om-radius-sm);
+  padding: 7px 16px;
+  cursor: pointer;
+  border: 1px solid var(--om-border);
+  background: var(--om-bg);
+  color: var(--om-text);
+}
+.om-bypass-actions button:hover { background: var(--om-hover); }
+.om-bypass-actions .om-bypass-ok {
+  background: var(--om-err-fg);
+  color: var(--om-on-brand);
+  border-color: transparent;
+  font-weight: 600;
+}
+.om-bypass-actions .om-bypass-ok:hover { background: var(--om-err-fg); filter: brightness(0.94); }

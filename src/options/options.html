@@ -53,7 +53,6 @@
         <select id="om-agent-perm">
           <option value="default">每步审批（默认）</option>
           <option value="acceptEdits">自动接受编辑</option>
-          <option value="bypassPermissions">自动放行（不推荐）</option>
         </select>
       </label>
       <label>模型
@@ -75,7 +74,7 @@
     <div class="row">
       <label class="grow">工作基础目录 <input id="om-agent-basedir" type="text" placeholder="~/.vela-bridge/workspaces" /></label>
     </div>
-    <p class="hint">每个对话自动在基础目录下建独立子目录（<code>&lt;基础目录&gt;/&lt;对话 id&gt;</code>）作为 agent 工作区，知识库与附件也存放在该子目录内。支持 <code>~</code>。权限模式是 agent 工具调用的审批策略：每步审批对每个工具弹卡等待允许；自动接受编辑放行文件编辑、其余仍审批；自动放行不再弹卡（agent 可直接执行任意命令，仅限可信环境）。聊天页输入框下方可按会话覆盖权限模式与模型。先启动 bridge：<code>cd bridge && npm i && node index.js</code>；token 无需手动设置——扩展与 bridge 首次握手自动配对。检测列出本机已装的 agent 及登录态；未登录时按提示的命令先完成登录。只用 Agent 引擎聊天时，无需配置上方的模型供应商。</p>
+    <p class="hint">每个对话自动在基础目录下建独立子目录（<code>&lt;基础目录&gt;/&lt;对话 id&gt;</code>）作为 agent 工作区，知识库与附件也存放在该子目录内。支持 <code>~</code>。权限模式是 agent 工具调用的审批策略：每步审批对每个工具弹卡等待允许；自动接受编辑放行文件编辑、其余仍审批。自动放行不能设为默认，可以在对话里临时开启（聊天输入框下方的权限下拉）。聊天页输入框下方可按会话覆盖权限模式与模型。先启动 bridge：<code>cd bridge && npm i && node index.js</code>；token 无需手动设置——扩展与 bridge 首次握手自动配对。检测列出本机已装的 agent 及登录态；未登录时按提示的命令先完成登录。只用 Agent 引擎聊天时，无需配置上方的模型供应商。</p>
   </div>
 
   <h2>权限与网站</h2>

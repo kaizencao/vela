@@ -19,6 +19,10 @@ import { createTurnState, applyEvent, markRendered, turnStateToMeta, stateFromMe
 import { runToolLoop, repairToolTrail } from '../llm/tool-loop.js';
 import { BROWSER_TOOLS, TOOLS_SYSTEM_PROMPT } from '../llm/browser-tools.js';
 import { createPermGate } from '../perm/runtime.js';
+import {
+  BYPASS_PREFIX, bypassKey, isBypassKey, effectivePermMode, normalizeDefaultMode,
+  bypassConfirmLines, bypassEnabledToast, bypassOffToast, BYPASS_ERROR_TOAST,
+} from '../perm/perm-mode.js';
 import { getSiteState, touchSiteRule, loadSiteRules, setSiteRule, removeSiteRule, onSiteRulesChanged } from '../perm/site-rules.js';
 import { siteKey } from '../perm/decide.js';
 import { shouldShowSite, settingsSiteHash, toastSiteStored, toastSiteFull, toastSiteSaveFailed, siteAllowNote } from './perm-card-logic.js';
@@ -314,6 +318,57 @@ export async function createChatView() {
   let permDefault = 'default'; // 设置页全局默认；renderModelOptions 时刷新
   let modelDefault = ''; // 设置页默认模型；留空=用 SDK/CLI 默认
   const PERM_LABELS = { default: '每步审批', acceptEdits: '自动接受编辑', bypassPermissions: '自动放行' };
+
+  // ---- 自动放行（第六轮）：不再写进对话记录，「开着」记 chrome.storage.session 的
+  // omBypass:<对话 id>。bypassSet 是内存缓存（界面显示只看它，同步不闪），启动读一遍、
+  // 之后靠 session 存储变化事件维护；每轮开始另用 readBypassFresh 现读，以存储为准 ----
+  let bypassSet = new Set();
+  let bypassConfirmConvId = ''; // 确认框是给哪个对话开的；落定时已不在那个对话上按取消处理
+  let bypassConfirmEngine = ''; // 开确认框时的引擎；期间换了引擎同样按取消收场
+
+  const bypassOn = (convId) => bypassSet.has(convId);
+
+  // 界面（下拉显示值 / 标记 / 提示里的档位）用的生效档位：走唯一算法，看缓存
+  function displayPermMode(conv) {
+    return effectivePermMode({ bypassOn: bypassOn(conv?.id), convMode: conv?.permissionMode, defaultMode: permDefault });
+  }
+
+  // 每轮开始现读 session 键：存储为准（别的界面刚关掉、缓存事件还没到的窗口也兜住）
+  async function readBypassFresh(convId) {
+    try {
+      const o = await chrome.storage.session.get(bypassKey(convId));
+      const on = o?.[bypassKey(convId)] === true;
+      if (on) bypassSet.add(convId); else bypassSet.delete(convId);
+      return on;
+    } catch {
+      return bypassOn(convId); // session 存储不可用：退回缓存
+    }
+  }
+
+  // 写 session 存储（开 = 设键 / 关 = 删键）。失败返回 false：开失败要退回下拉并提示；
+  // 关失败尽力即可（本地缓存已删，下一轮现读会以存储为准）
+  async function writeBypass(convId, on) {
+    try {
+      if (on) await chrome.storage.session.set({ [bypassKey(convId)]: true });
+      else await chrome.storage.session.remove(bypassKey(convId));
+    } catch {
+      return false;
+    }
+    if (on) bypassSet.add(convId); else bypassSet.delete(convId);
+    return true;
+  }
+
+  // 只刷标记与下拉（不重渲染消息区）：session 存储的旁路事件不值得一次全量重画。
+  // 常驻标记只跟当前对话的自动放行；确认框是给某个对话开的——现在不在那个对话上
+  // （换对话 / 删对话）或引擎换了，按取消收场，哪个对话都不开
+  function syncBypassUi() {
+    const conv = conversations.find((c) => c.id === currentId);
+    R.bypassBanner.hidden = !bypassOn(conv?.id);
+    R.permSelect.value = displayPermMode(conv);
+    if (!R.bypassConfirm.hidden && (bypassConfirmConvId !== currentId || bypassConfirmEngine !== currentEngine())) {
+      closeBypassConfirm();
+    }
+  }
   // 模型下拉选项经 bridge 的 models.list 动态拉取（agent 背后的 LLM 网关 /v1/models，
   // 与 Orca 同思路）；拉不到时回退别名。别名按 agent 家族区分：claude 系 CLI 认
   // opus/sonnet/haiku；codex 系模型名随版本迭代快，离线时不硬编码错误名字，只留默认项
@@ -380,7 +435,10 @@ export async function createChatView() {
     // 权限档对两引擎生效：agent 每轮传 bridge，LLM 任务在工具审批闸门里判；
     // LLM 问答不调工具，下拉隐藏
     R.permSelect.style.display = (engine === 'agent' || (engine === 'llm' && conv?.llmMode === 'tools')) ? '' : 'none';
-    R.permSelect.value = conv?.permissionMode || permDefault;
+    // 下拉显示生效档位（唯一算法）：自动放行开着显示自动放行；旧对话记录里存过的
+    // bypassPermissions 按不存在处理，不再显示出来。标记与确认框归 syncBypassUi
+    R.permSelect.value = displayPermMode(conv);
+    syncBypassUi();
     if (engine === 'agent') {
       R.agentModel.style.display = '';
       syncAgentModelOptions(conv);
@@ -437,17 +495,118 @@ export async function createChatView() {
     await patchConversation(conv, (c) => { c.llmProviderId = sel.providerId; c.llmModel = sel.model; });
   });
 
-  // 会话级权限模式：写回会话记录，session.new/resume 每轮带上，无需新会话
+  // 会话级权限模式：只有 default / acceptEdits 写回会话记录（session.new/resume 每轮带上）。
+  // 选「自动放行」不再直接生效：下拉先退回原档位，弹应用内确认框，点「开启」才记 session 键。
+  // 从自动放行切到别的档位：先关掉（含停掉在放行下开始的这一轮），再换档
   R.permSelect.addEventListener('change', async () => {
     const conv = conversations.find((c) => c.id === currentId);
     if (!conv) return;
     const v = R.permSelect.value;
+    if (v === 'bypassPermissions') {
+      R.permSelect.value = displayPermMode(conv); // 确认框开着时下拉显示原来的值
+      openBypassConfirm(conv.id);
+      return;
+    }
+    const wasBypass = bypassOn(conv.id);
+    const stopped = wasBypass ? await turnBypassOff(conv.id) : false;
     await patchConversation(conv, (c) => { c.permissionMode = v; });
-    // 自动放行免掉的只是普通审批卡：红线（敏感页面上点击 / 危险操作 / 本机内网地址）任何档位都停下来问
-    showToast(R.toast, v === 'bypassPermissions'
-      ? `权限模式：${PERM_LABELS[v] || v}（后续工具调用不再弹普通审批，红线操作仍会问你）`
-      : `权限模式：${PERM_LABELS[v] || v}（下一轮生效）`);
+    // 关掉并停了轮时 turnBypassOff 已提示「已切回…本轮已停止」，这里不再盖掉
+    if (!stopped) showToast(R.toast, `权限模式：${PERM_LABELS[v] || v}（下一轮生效）`);
   });
+
+  // ---- 自动放行：确认框 / 常驻标记 / 切回停轮 ----
+
+  // 确认框文字按引擎逐字填（textContent，不拼 HTML）；Claude Code 与 Codex 现为同一段
+  function openBypassConfirm(convId) {
+    const conv = conversations.find((c) => c.id === convId);
+    if (!conv) return;
+    bypassConfirmConvId = convId;
+    bypassConfirmEngine = currentEngine();
+    const engine = bypassConfirmEngine === 'agent' ? 'agent' : 'llm';
+    R.bypassTitle.textContent = '开启「自动放行」？';
+    R.bypassLines.textContent = '';
+    for (const line of bypassConfirmLines({ engine, agentId: R.agentSelect.value || '' })) {
+      const p = document.createElement('p');
+      p.className = 'om-bypass-line';
+      p.textContent = line;
+      R.bypassLines.appendChild(p);
+    }
+    R.bypassConfirm.hidden = false;
+    R.bypassCancel.focus(); // 焦点落在「取消」，不默认落在「开启」
+  }
+
+  // 收起确认框（取消 / Esc / 点框外 / 换对话兜底）。焦点回权限下拉；不在这里同步
+  // 界面——调用方（syncEngineUi / change 处理器）各自已把下拉与标记摆到位
+  function closeBypassConfirm() {
+    if (R.bypassConfirm.hidden) return;
+    R.bypassConfirm.hidden = true;
+    bypassConfirmConvId = '';
+    bypassConfirmEngine = '';
+    try { R.permSelect.focus(); } catch { /* 下拉隐藏时 focus 无效，忽略 */ }
+  }
+
+  // 点「开启」：落定时已不在当初那个对话上按取消；存储写不进去就不开，下拉退回原值
+  R.bypassOk.addEventListener('click', async () => {
+    const convId = bypassConfirmConvId;
+    closeBypassConfirm();
+    if (!convId || convId !== currentId) return;
+    const ok = await writeBypass(convId, true);
+    if (!ok) {
+      syncEngineUi();
+      showToast(R.toast, BYPASS_ERROR_TOAST, 'error');
+      return;
+    }
+    const engine = currentEngine() === 'agent' ? 'agent' : 'llm';
+    showToast(R.toast, bypassEnabledToast({ engine, agentId: R.agentSelect.value || '' }));
+    syncEngineUi();
+  });
+  R.bypassCancel.addEventListener('click', () => closeBypassConfirm());
+  // 点遮罩空白 = 取消；Esc = 取消；Tab / Shift+Tab 只在两个按钮之间转（模态期间接管）
+  R.bypassConfirm.addEventListener('mousedown', (e) => {
+    if (e.target === R.bypassConfirm) closeBypassConfirm();
+  });
+  document.addEventListener('keydown', (e) => {
+    if (R.bypassConfirm.hidden) return;
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      closeBypassConfirm();
+    } else if (e.key === 'Tab') {
+      e.preventDefault();
+      (document.activeElement === R.bypassOk ? R.bypassCancel : R.bypassOk).focus();
+    }
+  });
+
+  // 常驻标记：点按切回该对话原来的档位（文字在 buildShell 里已放好）
+  R.bypassBanner.addEventListener('click', async () => {
+    const conv = conversations.find((c) => c.id === currentId);
+    if (!conv || !bypassOn(conv.id)) return;
+    const stopped = await turnBypassOff(conv.id);
+    // 没有轮在跑：也告诉一声切回来了；停了轮的提示 turnBypassOff 已经出过（带「本轮已停止」，不盖掉）
+    if (!stopped) showToast(R.toast, bypassOffToast(PERM_LABELS[displayPermMode(conv)] || '每步审批', false));
+  });
+
+  // 关掉当前对话的自动放行（点标记 / 下拉换档）。在放行下开始、还在跑的那轮按各自
+  // 引擎的现有停止路径停掉；提示只在真停了轮时出（带「正在运行的本轮已停止」）。
+  // 返回是否停了轮
+  async function turnBypassOff(convId) {
+    const stopped = await stopRunningTurnFor(convId);
+    await writeBypass(convId, false);
+    if (stopped && convId === currentId) {
+      const conv = conversations.find((c) => c.id === convId);
+      showToast(R.toast, bypassOffToast(PERM_LABELS[displayPermMode(conv)] || '每步审批', true));
+    }
+    syncEngineUi();
+    return stopped;
+  }
+
+  // 停掉「在这个对话上、于自动放行下开始、还在跑」的那一轮。不是那个对话 / 那一轮不是
+  // 在放行下开始的（含连读、翻译等其他占用 streaming 的任务，没带 bypass 标记）→ 不动
+  async function stopRunningTurnFor(convId) {
+    if (!streaming || streaming.convId !== convId || !streaming.bypass) return false;
+    if (streaming.kind === 'agent') stopAgentTurn();
+    else await stopLlmTurn();
+    return true;
+  }
 
   // 会话级 agent 模型：空=用设置页默认；写回会话记录，下一轮生效
   R.agentModel.addEventListener('change', async () => {
@@ -649,6 +808,7 @@ export async function createChatView() {
     if (streaming) return;
     if (!confirm('删除该对话？')) return;
     await deleteConversation(id);
+    writeBypass(id, false); // 自动放行标记跟着对话删（session 键；尽力清，失败无妨）
     // 同步删掉 baseDir/<会话 id> 工作区（bridge 不在也不阻塞删除；幂等，失败静默）
     loadSettings()
       .then((settings) => agentClient.removeWorkspace({
@@ -675,7 +835,8 @@ export async function createChatView() {
   async function renderModelOptions() {
     const settings = await loadSettings();
     providersEmpty = !settings.providers.length;
-    permDefault = settings.agentBridge.permissionMode || 'default';
+    // 设置默认档位归一：存过的 bypassPermissions 读作每步审批（自动放行不能设为默认）
+    permDefault = normalizeDefaultMode(settings.agentBridge.permissionMode);
     modelDefault = settings.agentBridge.model || '';
     defaultEngine = ENGINE_LABELS[settings.chat.defaultEngine] ? settings.chat.defaultEngine : 'agent';
     toolMaxSteps = Number(settings.chat.toolMaxSteps) || 12;
@@ -1288,6 +1449,8 @@ export async function createChatView() {
   // 会话 llmMode='tools' 时走任务模式：工具循环（tool-loop.js）+ 浏览器工具，步骤与 agent 同款渲染。
   async function runAssistantTurn(conv, userItem, sel, opts = {}) {
     const toolsMode = conv.llmMode === 'tools';
+    // 本轮是否在自动放行下开始（session 键现读，存储为准）：生效档位与切回停轮都用它
+    const turnBypass = await readBypassFresh(conv.id);
     let permMode = 'default'; // 任务轮生效权限档：toolsMode 分支里每轮读（bypass/acceptEdits 贯通工具审批）
     // 用户亲手发起的这一轮所在的网站（siteKey 归一；空 = 不是从网页上发起的）：闸门据此放行
     // 本轮只读工具读这个被禁止的网页本身。声明在函数层——闸门的构造在另一个 toolsMode 块里
@@ -1321,9 +1484,10 @@ export async function createChatView() {
       // 已开着的聊天窗仍会按 12 中止任务（storage.onChanged 不监听 llmSettings）
       const settings = await loadSettings();
       toolMaxSteps = Number(settings.chat?.toolMaxSteps) || 12;
-      // 生效权限档与 agent 引擎同公式（会话覆盖 > 设置页默认），approve 闸门里判；
+      // 生效权限档走唯一算法（perm-mode.js）：自动放行按 session 键现读；会话档位只认
+      // default / acceptEdits；设置页默认归一（存过的 bypassPermissions 读作每步审批）。
       // 每轮读当前值，设置页改默认档对已开会话的下一轮生效
-      permMode = conv.permissionMode || settings.agentBridge?.permissionMode || 'default';
+      permMode = effectivePermMode({ bypassOn: turnBypass, convMode: conv.permissionMode, defaultMode: settings.agentBridge?.permissionMode });
       // 用户亲手发起的这一轮（划词提问、总结此页、页面追问，userItem.meta.url 带着所在网页）：
       // 这一轮里只读工具可以读这个被禁止的网页本身——人自己就在页面上；有副作用的操作照常受
       // 规则约束。只这一轮、只这一个网站有效
@@ -1424,7 +1588,11 @@ export async function createChatView() {
     };
 
     const abort = new AbortController();
+    // kind:'llm' + convId/bypass：pagehide 按它中止；关自动放行按 convId+bypass 决定停不停这轮
     streaming = {
+      kind: 'llm',
+      convId: conv.id,
+      bypass: turnBypass,
       abort,
       flushNow: flush,
       persistStopped: async () => {
@@ -1937,7 +2105,9 @@ export async function createChatView() {
       }
     };
 
-    streaming = { kind: 'agent' };
+    // 本轮是否在自动放行下开始（session 键现读，存储为准）：发 bridge 的档位与切回停轮都用它
+    const turnBypass = await readBypassFresh(conv.id);
+    streaming = { kind: 'agent', convId: conv.id, bypass: turnBypass };
     notifyHostTask('running');
     setStreamingUi(true);
     const answerWrap = R.column.querySelector(`[data-item-id='${answer.id}']`);
@@ -1976,7 +2146,9 @@ export async function createChatView() {
         cwdBase: settings.agentBridge.baseDir || '',
         workspaceId: conv.id,
         contextDirs: knowledgeLocalDirs(conv),
-        permissionMode: conv.permissionMode || settings.agentBridge.permissionMode || 'default',
+        // 生效权限档走唯一算法（perm-mode.js）：自动放行按 session 键现读（不进对话记录），
+        // 会话档位只认 default / acceptEdits，设置页默认归一
+        permissionMode: effectivePermMode({ bypassOn: turnBypass, convMode: conv.permissionMode, defaultMode: settings.agentBridge.permissionMode }),
         projectDir: conv.projectDir || '',
         model: conv.model || settings.agentBridge.model || '',
       };
@@ -2154,16 +2326,24 @@ export async function createChatView() {
     return ensureEngine();
   }
 
+  // LLM 轮的停止（发送按钮在流式中切停 / 关自动放行时复用）：中止请求 + 按「已停止」落盘
+  // + 重载渲染。重复调用安全（streaming 已清空时直接返回）
+  async function stopLlmTurn() {
+    if (!streaming || streaming.kind === 'agent') return false;
+    const s = streaming;
+    streaming = null;
+    notifyHostTask('done'); // 手动停止也是轮收尾，角标状态一致
+    setStreamingUi(false);
+    await s.persistStopped();
+    conversations = await loadConversations();
+    renderConvList();
+    renderMessages();
+    return true;
+  }
+
   async function send() {
     if (streaming && streaming.kind !== 'agent') {
-      const s = streaming;
-      streaming = null;
-      notifyHostTask('done'); // 手动停止也是轮收尾，角标状态一致
-      setStreamingUi(false);
-      await s.persistStopped();
-      conversations = await loadConversations();
-      renderConvList();
-      renderMessages();
+      await stopLlmTurn();
       return;
     }
     const text = R.input.value.trim();
@@ -2225,17 +2405,20 @@ export async function createChatView() {
     }
   }
 
-  // 停止按钮：仅 agent 轮（LLM 轮的停止仍是发送按钮切换）。发送按钮在 agent 轮走正常发送 → 入队
-  R.stop.addEventListener('click', () => {
-    if (!agentTurn) return;
+  // agent 轮的停止（停止按钮 / 关自动放行时复用）：撤排队 + bridge cancel + 本地兜底收尾。
+  // 幂等（turn.stopHit）：点标记与停止按钮连着来、或 session 存储事件与本地点击先后到达，
+  // 都不会重复撤队列 / 重复发取消
+  function stopAgentTurn() {
+    const turn = agentTurn;
+    if (!turn || turn.stopHit) return;
+    turn.stopHit = true;
     // 停止同时撤掉本会话的排队消息：排队消息已作为 user 消息落盘（留在会话记录里），
     // 撤的只是自动发送——否则本轮收尾后 drainAgentQueue 立刻开下一轮，看起来像停不掉
     let dropped = 0;
     for (let i = agentQueue.length - 1; i >= 0; i--) {
-      if (agentQueue[i].convId === agentTurn.conv.id) { agentQueue.splice(i, 1); dropped++; }
+      if (agentQueue[i].convId === turn.conv.id) { agentQueue.splice(i, 1); dropped++; }
     }
     if (dropped) showToast(R.toast, `已停止本轮，并取消 ${dropped} 条排队消息的自动发送（消息仍在会话中）`);
-    const turn = agentTurn;
     // 正常路径：bridge 送达取消，turn_end(cancelled) 事件驱动收尾；
     // bridge 不在线时 cancel 发不出去（30s 超时或当场 reject），turn_end 不会来——本地按「已停止」收尾
     agentClient.cancel(turn.sessionId).catch(() => {
@@ -2254,6 +2437,11 @@ export async function createChatView() {
         showToast(R.toast, 'SDK 未响应取消，已本地停止本轮；bridge 进程可能仍在跑，可在设置页重启 bridge 兜底', 'error', true);
       }
     }, 8000);
+  }
+
+  // 停止按钮：仅 agent 轮（LLM 轮的停止仍是发送按钮切换）。发送按钮在 agent 轮走正常发送 → 入队
+  R.stop.addEventListener('click', () => {
+    stopAgentTurn();
   });
 
   async function regenerate() {
@@ -3807,6 +3995,14 @@ export async function createChatView() {
     }
     if (migrated) await saveConversations(conversations);
   }
+  // 自动放行标记缓存：启动从 storage.session 读一遍（键 omBypass:<对话 id>，浏览器重启即清，
+  // 新对话自然没有），之后靠 session 存储变化事件增量维护；界面显示只看缓存
+  try {
+    const omSessKeys = await chrome.storage.session.get(null);
+    for (const k of Object.keys(omSessKeys || {})) {
+      if (isBypassKey(k)) bypassSet.add(k.slice(BYPASS_PREFIX.length));
+    }
+  } catch { /* session 存储不可用：当没有开着的 */ }
   // 聊天卡按页新建（cardNew 来自 init 顶部的 ?page 标记）：先于「空列表兜底」，
   // 建出来就置为当前——B 页开卡永远看到自己页的会话，不串全局最近活跃
   if (cardNew) {
@@ -3841,6 +4037,30 @@ export async function createChatView() {
   // 任务会被后台标签页的卡片抢走，用那个页面的上下文回答（再也不是用户当前在看的网页）
   chrome.storage.session?.onChanged?.addListener((changes) => {
     if (changes.pendingTask?.newValue && document.visibilityState === 'visible') consumePendingTask();
+  });
+
+  // 自动放行的多界面同步：别的界面（聊天页 / 卡 / 侧边栏）开了或关了 omBypass:<对话 id>，
+  // 缓存跟上，标记与下拉刷新（syncBypassUi，不重渲染消息区）。当前对话被关掉时，
+  // 在放行下开始、还在跑的轮同样停掉并提示——本界面自己写关也会触发本事件，但那时
+  // 轮已被 turnBypassOff 停掉（streaming 已清 / stopHit 已置），不会停第二遍、不会重复提示
+  chrome.storage.session?.onChanged?.addListener((changes) => {
+    const ids = [];
+    for (const [k, ch] of Object.entries(changes)) {
+      if (!isBypassKey(k)) continue;
+      const id = k.slice(BYPASS_PREFIX.length);
+      if (ch.newValue === true) bypassSet.add(id); else bypassSet.delete(id);
+      ids.push(id);
+    }
+    if (!ids.length || !ids.includes(currentId)) return; // 别的对话：缓存已同步，界面等自然刷新
+    if (bypassSet.has(currentId)) { syncBypassUi(); return; } // 别处开了：标记与下拉跟上
+    (async () => {
+      const stopped = await stopRunningTurnFor(currentId);
+      if (stopped) {
+        const conv = conversations.find((c) => c.id === currentId);
+        showToast(R.toast, bypassOffToast(PERM_LABELS[displayPermMode(conv)] || '每步审批', true));
+      }
+      syncBypassUi();
+    })();
   });
 
   // 网站规则：启动读一次（步骤行的「撤销」/「解除禁止」按钮要用）；别的界面（设置页、别的聊天窗）

@@ -3,6 +3,7 @@
 // 与流式渲染类名（om-msg/om-body/om-error）保持不变，E2E 与 smoke-test 兼容。
 
 import { LOGO_SVG } from './brand.js';
+import { BYPASS_BANNER_TEXT, BYPASS_CONFIRM_TITLE } from '../perm/perm-mode.js';
 
 const I = (inner, size = 20) => {
   const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
@@ -191,18 +192,47 @@ export function buildShell({ variant = 'panel' }) {
   ]);
   composer.id = 'om-composer';
 
+  // ---- 自动放行常驻标记（第六轮）：顶栏与消息区之间一行，点按切回原档位 ----
+  const bypassBanner = el('button', 'om-bypass-banner', [document.createTextNode(BYPASS_BANNER_TEXT)]);
+  bypassBanner.id = 'om-bypass-banner';
+  bypassBanner.type = 'button';
+  bypassBanner.hidden = true;
+
+  // ---- 自动放行确认框：整层遮罩 + 居中卡片。说明文字由 chat-ui 按引擎经
+  // textContent 逐句填进 .om-bypass-lines（不拼 HTML）；「开启」实心警示色，「取消」普通 ----
+  const bypassTitle = el('h2', 'om-bypass-title', [document.createTextNode(BYPASS_CONFIRM_TITLE)]);
+  bypassTitle.id = 'om-bypass-title';
+  const bypassLines = el('div', 'om-bypass-lines');
+  const bypassCancel = el('button', 'om-bypass-cancel', [document.createTextNode('取消')]);
+  bypassCancel.id = 'om-bypass-cancel';
+  bypassCancel.type = 'button';
+  const bypassOk = el('button', 'om-bypass-ok', [document.createTextNode('开启')]);
+  bypassOk.id = 'om-bypass-ok';
+  bypassOk.type = 'button';
+  const bypassBox = el('div', 'om-bypass-box', [
+    bypassTitle,
+    bypassLines,
+    el('div', 'om-bypass-actions', [bypassCancel, bypassOk]),
+  ]);
+  bypassBox.setAttribute('role', 'dialog');
+  bypassBox.setAttribute('aria-modal', 'true');
+  bypassBox.setAttribute('aria-labelledby', 'om-bypass-title');
+  const bypassConfirm = el('div', 'om-bypass-mask', [bypassBox]);
+  bypassConfirm.id = 'om-bypass-confirm';
+  bypassConfirm.hidden = true;
+
   // 跳到最新：流式期间用户上滚翻历史时浮现，点按回到底部并恢复自动跟随
   const jump = el('button', 'om-jump', [I(ICONS.arrowDown, 13), el('span', '', [document.createTextNode('最新')])]);
   jump.id = 'om-jump';
   jump.title = '跳到最新消息';
   jump.hidden = true;
 
-  const main = el('main', 'om-main', [topbar, messages, composer, jump]);
+  const main = el('main', 'om-main', [topbar, bypassBanner, messages, composer, jump]);
 
   const toast = el('div', 'om-toast');
   toast.id = 'om-toast';
 
-  document.body.append(sidebar, scrim, main, toast);
+  document.body.append(sidebar, scrim, main, bypassConfirm, toast);
 
   return {
     sidebar, scrim, convList, filter,
@@ -211,6 +241,7 @@ export function buildShell({ variant = 'panel' }) {
     composer, input, send, stop: stopBtn, jump,
     attachBtn, kbBtn, attachRow,
     model, engine, agentSelect, permSelect, agentModel,
+    bypassBanner, bypassConfirm, bypassTitle, bypassLines, bypassCancel, bypassOk,
     newBtn, settingsBtn, delBtn, regenBtn, exportBtn,
     toast,
   };

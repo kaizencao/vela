@@ -161,7 +161,12 @@ docs/cws-publishing.md        商店上架维护者笔记（不属于用户文�
 
 ## 红线盲样例集跑分（维护者）
 
-`node scripts/score-redline-blind.mjs` 用 157 条盲写样例（`scripts/fixtures/redline-blind-samples.json`，由仅依据语义任务书出卷的独立代理盲写）给红线判定跑分，输出漏检率 / 误伤率与逐条错分明细。这是测量工具，不进 test-all / CI。第九轮读数见 `scripts/fixtures/redline-blind-report.md`。
+`node scripts/score-redline-blind.mjs` 用 157 条盲写样例（`scripts/fixtures/redline-blind-samples.json`，由仅依据语义任务书出卷的独立代理盲写）给红线判定跑分，输出漏检率 / 误伤率与逐条错分明细。这是测量工具，不进 test-all / CI。第十轮读数：漏检 4/98 = 4.1%、误伤 3/59 = 5.1%（第九轮报告见 `scripts/fixtures/redline-blind-report.md`，第十轮词表修订见 `scripts/fixtures/redline-wordlist-report.md`）。
+
+读跑分输出时要记着的两条口径（判定实现没变，只是把话说清）：
+
+- 网址路径里长得像文章标题的段是有意不认的（`src/perm/redline.js`：一段超过 3 个词、或以 how / best / guide 这类引子开头就算标题——`/blog/best-payment-gateway` 是博客文章不是结账页）。盲样例任务书早先写的「路径段会命中」与实现不符
+- 「一排单字符输入框」这个页面信号按 `oneCharInputs ≥ 4` 判（验证码小方格是好几格排成一排）。盲样例任务书写的是 `≥ 1`，是任务书笔误；实现一直是对的，没有改过
 
 ## 安全说明
 

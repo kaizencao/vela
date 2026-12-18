@@ -161,7 +161,12 @@ docs/cws-publishing.md        Chrome Web Store publishing notes (maintainers, Ch
 
 ## Red-line Blind Benchmark (maintainers)
 
-`node scripts/score-redline-blind.mjs` scores the red-line classifier against 157 blind-authored samples (`scripts/fixtures/redline-blind-samples.json`, written by an isolated agent from the semantic brief only) and reports miss / false-alarm rates with per-item details. It is a measurement tool — not registered in test-all or CI. See `scripts/fixtures/redline-blind-report.md` for the round-9 readings.
+`node scripts/score-redline-blind.mjs` scores the red-line classifier against 157 blind-authored samples (`scripts/fixtures/redline-blind-brief.md` brief, `redline-blind-samples.json`, written by an isolated agent from the semantic brief only) and reports miss / false-alarm rates with per-item details. It is a measurement tool — not registered in test-all or CI. Round-10 readings: miss 4/98 = 4.1%, false alarm 3/59 = 5.1% (round-9 report: `scripts/fixtures/redline-blind-report.md`; round-10 wordlist changes: `scripts/fixtures/redline-wordlist-report.md`).
+
+Two documented calibration facts about the classifier, worth keeping in mind when reading scorer output:
+
+- A URL path segment that reads like an article title is ignored on purpose (`src/perm/redline.js`: more than 3 tokens, or starting with a sentence lead such as `how`/`best`/`guide` — `/blog/best-payment-gateway` is a blog post, not a checkout). The blind brief's earlier claim that such segments hit was wrong
+- The "row of one-character input boxes" page signal fires at `oneCharInputs ≥ 4` (a code box is several separate cells). The blind brief wrote `≥ 1` — a typo in the brief; the implementation was right and is unchanged
 
 ## Security Notes
 

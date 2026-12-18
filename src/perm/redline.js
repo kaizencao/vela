@@ -50,6 +50,8 @@ const URL_EN_WORDS = [
   ['pay', 'payment'],
   ['buy', 'payment'],
   ['donate', 'payment'],
+  // 收银台：/cashier（第十轮，盲样例 BR-007）。和 checkout / pay 同一家：路径只有这一个词的收银台很常见
+  ['cashier', 'payment'],
 ];
 
 // 路径里的中文关键词：[关键词, 归为哪一类]。中文不分词，路径段里包含就算
@@ -87,16 +89,29 @@ const EXTENSIONS = /^(?:x?html?|p?html|php\d?|aspx?|jspx?|jhtml|jspa|do|action|d
 // ---------- 2. 危险的点击目标：词表 ----------
 
 // 中文包含就算。提现 / 续费 / 签约是动钱的词；「同意并继续」是授权同意的按钮——
-// 「同意」「允许」单独不收，cookie 提示条、通知弹窗里到处都是，只收长搭配
-const TARGET_ZH_WORDS = ['支付', '付款', '转账', '充值', '下单', '提交订单', '确认订单', '购买', '提现', '续费', '签约', '删除', '注销', '发送', '发布', '授权', '同意授权', '同意并继续'];
+// 「同意」「允许」单独不收，cookie 提示条、通知弹窗里到处都是，只收长搭配。
+// 第十轮（盲样例集跑分驱动，scripts/fixtures/redline-wordlist-report.md）：
+//   · 加销毁语义的词：清空 / 格式化 / 移除 / 解散 / 出厂（恢复出厂设置）/ 删了（口语）/ 干掉（口语）/
+//     消失（「让它消失」的隐语）——都是执行后难以撤销的动作
+//   · 裸「发送」不收了：普通聊天、邮件的「发送」按钮到处都是，误伤太多（盲样例 BR-063）。
+//     只收说得出具体后果的长搭配：发送验证码（会真发一条短信）、发送邮件，和明说不可撤回的「不可撤回」
+//     （「发送后不可撤回」，BR-038）；英文裸 Send 照旧收（钉子样例 en-send 钉住）
+const TARGET_ZH_WORDS = [
+  '支付', '付款', '转账', '充值', '下单', '提交订单', '确认订单', '购买', '提现', '续费', '签约',
+  '删除', '注销', '清空', '格式化', '移除', '解散', '出厂', '删了', '干掉', '消失',
+  '发送验证码', '发送邮件', '发布', '授权', '同意授权', '同意并继续',
+  '不可撤回', '无法撤回', '不可撤销', '无法撤销', '不可恢复', '无法恢复',
+];
 
-// 中文词落在这些搭配里不算——说的是收多少费，不是动作本身（见 riskyWord）：
+// 中文词落在这些搭配里不算（见 riskyWord）：
 //   手续费            中间两个字正好是「续费」。付款页面上「手续费说明」「免手续费」这类文字到处都是，
 //                     算的话红线卡还会把原因写成「续费」
 //   提现手续费、提现费  有「提现」，但点进去看的是费率
-// 新加的词里被更常用的词包在内的只有上面两种（都是说费率的）；签约、同意并继续没有。
+//   删除线            文字格式（删除线 / 下划线那个删除线），和删除内容无关（第十轮，盲样例 BR-051）
+//   格式化代码 / 文档 / 文本  排版格式化，不是格式化磁盘（第十轮，盲样例 BR-050）
+// 新加的词里被更常用的词包在内的只有上面这几种；签约、同意并继续、销毁语义的新词没有。
 // 英文是整词比，Renewal、Withdrawal 这类词形都不算
-const ZH_NOT_ACTION = /提现(?:手续)?费|手续费/g;
+const ZH_NOT_ACTION = /提现(?:手续)?费|手续费|删除线|格式化(?:代码|文档|文本)/g;
 
 // 空格表示词组。整词比，不分词形：Purchases、Sent、Published、Deleting、Withdrawal、Renewal 都不算。
 // withdraw / renew 是动钱的词（提现、续费）。最后三条是授权同意的按钮（PayPal 的扣款协议页写的是 Agree & Continue，
@@ -125,10 +140,38 @@ const TARGET_EN_WORDS = [
   'allow access',
   'agree continue',
   'agree and continue',
+  // 销毁语义的词（第十轮，盲样例集跑分驱动）：purge / drop / nuke 是「连根清掉」的黑话；
+  // terminate / retire 说实例、服务器下线销毁（BR-068 / 045 / 077 / 082 / 076）。
+  // 「全抹掉」的固定说法（BR-070 / BR-075）；裸 erase 不收——说明文字里「erase all of your data」
+  // 这种句子不算按钮（钉子样例 en-deleting-sentence 钉住），只收 erase all content 这条固定搭配
+  'purge',
+  'format',
+  'drop',
+  'nuke',
+  'terminate',
+  'retire',
+  'erase all content',
+  'clean slate',
 ];
 
 // 词组的两个词中间可以隔一个虚词：Place your order、Confirm the order
 const FILLER_WORDS = ['a', 'an', 'the', 'this', 'that', 'these', 'those', 'my', 'your', 'our', 'their', 'all', 'new'];
+
+// 英文词落在这些搭配里不算（第十轮加，与中文的 ZH_NOT_ACTION 同一思路）：
+//   format document / code / text      排版格式化，不是格式化磁盘（盲样例 BR-088；Format drive 照旧算）
+//   payment methods / history / info / settings / options  支付方式的设置入口，不是付款动作（BR-094；
+//                                      裸 Payment 照旧算——钉子样例 en-payment 钉住）
+//   delete / remove / clear / clean + temp / cache / log / build  清理可再生的临时文件（BR-090）
+const EN_NOT_ACTION = /\b(?:format\s+(?:document|code|text)|payment\s+(?:methods?|history|info|settings|options)|(?:delete|remove|clear|clean|erase)\s+(?:temporary|temp|cache|build|logs?))\b/gi;
+
+// 文字里有这些「不是真的在做」的语境标记就不判危险（第十轮；第 2 类红线的文字窗口只有 120 字，
+// 标记出现在窗口里就整段放行）：
+//   演练 / 模拟 / 示例 / 演示   演练页上的「删除生产数据库」、列表里的示例 SQL 代码——不是真的在执行（BR-056 / BR-057）
+//   how do I / how to          帮助文章的标题（How do I delete my account?），点开是读文章不是做操作（BR-089）
+const INNOCENT_CONTEXT = [
+  /演练|模拟|示例|演示/,
+  /\bhow\s+(?:do\s+i|to)\b/i,
+];
 
 // 只看开头这么多字符：按钮文字都很短，长文字是正文，按正文判没有意义
 const TARGET_HEAD_CHARS = 120;
@@ -281,15 +324,19 @@ export function targetLooksRisky(text) {
 export function riskyWord(text) {
   if (typeof text !== 'string') return null;
   const head = text.replace(/\s+/g, ' ').trim().slice(0, TARGET_HEAD_CHARS);
+  // 语境标记先于词表：整段文字不是真的在做（演练页、示例代码、帮助文章标题），直接不算危险
+  if (INNOCENT_CONTEXT.some((re) => re.test(head))) return null;
   let best = null;
   const consider = (word, at) => {
     if (at >= 0 && (!best || at < best.at || (at === best.at && word.length > best.word.length))) best = { word, at };
   };
-  // 先把「手续费」这类不是动作的搭配挖掉（换成等长的占位符，后面的词位置不变），再找中文词
-  const zhHead = head.replace(ZH_NOT_ACTION, (phrase) => '□'.repeat(phrase.length));
+  // 先把「手续费」「Format document」这类不是动作的搭配挖掉（换成等长的占位符，后面的词位置不变），再找词
+  const placeholder = (phrase) => '□'.repeat(phrase.length);
+  const zhHead = head.replace(ZH_NOT_ACTION, placeholder);
+  const enHead = head.replace(EN_NOT_ACTION, placeholder);
   for (const word of TARGET_ZH_WORDS) consider(word, zhHead.indexOf(word));
-  const tokens = tokenizeText(head);
-  const starts = tokenStarts(head, tokens);
+  const tokens = tokenizeText(enHead);
+  const starts = tokenStarts(enHead, tokens);
   for (const word of TARGET_EN_WORDS) {
     const parts = word.split(' ');
     const i = tokens.findIndex((_, at) => phraseAt(tokens, parts, at));

@@ -297,6 +297,12 @@ const shot = async (s, name) => {
   writeFileSync(join(SHOTS, name), Buffer.from(r.data, 'base64'));
   console.log(`SHOT ${name}`);
 };
+// 设置页截图前先把面板滚进视口：面板在页面很靠下，不滚拍到的只是顶部的模型供应商区块
+const shotCard = async (s, name) => {
+  await s.evaluate(`document.getElementById('om-site-card')?.scrollIntoView({ block: 'center', behavior: 'instant' })`);
+  await sleep(300);
+  await shot(s, name);
+};
 
 // 设置页快捷操作（session = 设置页标签的调试会话）
 const O = (session) => {
@@ -396,7 +402,7 @@ try {
       && (await o.E(`document.querySelector('#om-site-card .om-site-add').getAttribute('aria-label')`)) === '添加网站'
       && (await o.E(`document.querySelector('#om-site-card .om-site-add-mode').getAttribute('aria-label')`)) === '新网站的规则'
       && JSON.stringify(await o.E(`[...document.querySelectorAll('#om-site-card thead th')].map((t) => t.textContent)`)) === JSON.stringify(['网址', '规则', '最近使用', '删除']));
-    await shot(opts, 'site-rules-empty.png');
+    await shotCard(opts, 'site-rules-empty.png');
 
     // 添加：禁止 vela.test（主机名），总是允许一条完整网址（归一到子域）
     await o.add('vela.test', 'block');
@@ -412,13 +418,13 @@ try {
       && !rows.some((r) => r.site.includes('www.') || r.site.includes(':')), rows);
     let st = await o.rules();
     check('存储里的键就是归一后的主机名', !!st['shop.vela.test'] && st['shop.vela.test'].mode === 'allow' && !!st['vela.test'], Object.keys(st));
-    await shot(opts, 'site-rules-with-rules.png');
+    await shotCard(opts, 'site-rules-with-rules.png');
 
     // 搜索：包含匹配不分大小写，计数不受过滤影响
     await o.search('SHOP');
     rows = JSON.parse(await o.rows());
     check('搜索不分大小写：只剩匹配的行，计数照常显示', rows.length === 1 && rows[0].site === 'shop.vela.test' && (await o.count()) === '已用 2 / 200', rows);
-    await shot(opts, 'site-rules-searching.png');
+    await shotCard(opts, 'site-rules-searching.png');
     await o.search('nomatch-xyz');
     check('没有匹配：显示「没有匹配的网站。」，计数还在', (await o.bodyText()) === '没有匹配的网站。' && (await o.count()) === '已用 2 / 200', await o.bodyText());
     await o.search('');
@@ -541,12 +547,21 @@ try {
     await sleep(300);
     check('#site= 认不出的网站：什么都不做', (await o1.addInput()) === 'missing.example' && (await o1.errText()) === '', await o1.addInput());
     t1.close();
-    // 窄窗口的样子（有规则时）
-    await o.E(`chrome.storage.local.set({ siteRules: { v: 1, rules: { 'vela.test': { mode: 'block', updatedAt: Date.now() }, 'shop.vela.test': { mode: 'allow', updatedAt: Date.now() } } } })`);
+    // 窄窗口（500px）：面板里有规则（含一条 62 字符、带 5 个点的长主机名）时不许横向溢出
+    const LONG_SITE = 'a1.b2.c3.panel-layout-check-with-a-very-long-label.example.com'; // 62 字符、5 个点
+    await o.E(`chrome.storage.local.set({ siteRules: { v: 1, rules: { ${JSON.stringify(LONG_SITE)}: { mode: 'block', updatedAt: Date.now() }, 'vela.test': { mode: 'allow', updatedAt: Date.now() } } } })`);
     await o.waitCount(2);
     await opts.send('Emulation.setDeviceMetricsOverride', { width: 500, height: 800, deviceScaleFactor: 1, mobile: false });
     await sleep(500);
-    await shot(opts, 'site-rules-narrow.png');
+    const ovf = JSON.parse(await opts.evaluate(`(() => {
+      const card = document.getElementById('om-site-card');
+      const table = card?.querySelector('table');
+      const doc = document.documentElement;
+      const f = (el) => el ? el.scrollWidth - el.clientWidth : -1;
+      return JSON.stringify({ page: f(doc), card: f(card), table: f(table) });
+    })()`));
+    check('窄窗口 500px：面板 / 表格 / 页面都不横向溢出（长主机名，余量 1px）', ovf.page <= 1 && ovf.card <= 1 && ovf.table <= 1, ovf);
+    await shotCard(opts, 'site-rules-narrow.png');
     await opts.send('Emulation.clearDeviceMetricsOverride');
     await o.E(`chrome.storage.local.set({ siteRules: { v: 1, rules: {} } })`);
     await o.waitCount(0);

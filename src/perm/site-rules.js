@@ -232,7 +232,7 @@ function invalidate() {
 const subscribers = new Set();
 
 /**
- * 订阅规则变化：别的界面改了规则（cache 失效）时回调。回调里应该重新 loadSiteRules() 拿最新值。
+ * 订阅规则变化：存储里的规则变了（cache 失效）时回调，本页自己写的也算。回调里应该重新 loadSiteRules() 拿最新值。
  * @param {() => void} fn
  * @returns {() => boolean} 取消订阅
  */

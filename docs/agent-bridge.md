@@ -188,7 +188,7 @@ transcript 照旧全量存 `conversations`：agent 模式下助手项 `content` 
 
 1. bridge 只绑 `127.0.0.1`；token 首启生成（`crypto.randomBytes(32)` hex），写 `%USERPROFILE%/.vela-bridge/token.json`。扩展与 bridge 首次握手时自动获取 token 存 `storage.local`，用户无需手动粘贴。防的是任意网页打进 localhost（Origin 校验挡在前面）；本地恶意进程本就能直接读该文件。
 2. Origin 校验：只放行本扩展 id 的 `chrome-extension://` Origin，防 DNS rebinding 与仿冒页。
-3. 权限默认最小：`permissionMode` 默认 'default'（每次审批）；'bypassPermissions' 在设置页显式开启并标警告文案。
+3. 权限默认最小：`permissionMode` 默认 'default'（每次审批）；'bypassPermissions' 不再出现在设置页默认档位里——只能在对话里经应用内确认框临时开启（记扩展侧 storage.session，不跨浏览器重启），bridge 不持久化，每轮由 session.new/resume 传入。
 4. 目录白名单：`session.new` 的 cwd/contextDirs 先过 `fs.check`（存在且为目录）才 spawn；不引入静默越权。
 5. 上传落盘约束在工作区内：`upload.begin` 的 `relPath` 经 `sanitizeRelPath` 清洗——拒绝绝对路径、盘符（`C:`）、`..` 段、反斜杠与空字节（报 `bad-path`），段内 Windows 保留字符替换 `_`；扩展侧先做一遍同规则清洗。workspaceId 校验拒绝 `/`、`..` 等路径段注入（报 `bad-workspace`）。单文件 200MB、单次 200 个文件、闲置 10 分钟清理，全部在 bridge 侧强制。
 

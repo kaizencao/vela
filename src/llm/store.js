@@ -3,6 +3,7 @@
 
 import { openAiAdapter } from './openai.js';
 import { anthropicAdapter } from './anthropic.js';
+import { normalizeDefaultMode } from '../perm/perm-mode.js';
 
 const KEY = 'llmSettings';
 
@@ -69,7 +70,9 @@ export async function loadSettings() {
     ...structuredClone(DEFAULT_SETTINGS),
     ...saved,
     defaults: { ...DEFAULT_SETTINGS.defaults, ...(saved.defaults ?? {}) },
-    agentBridge: { ...DEFAULT_SETTINGS.agentBridge, ...(saved.agentBridge ?? {}) },
+    // 权限默认档位读时归一（照上面翻译参数的写法，不回写）：设置里存过 bypassPermissions
+    // 的当「每步审批」——自动放行不能设为默认，只能在对话里临时开启（session 键）
+    agentBridge: { ...DEFAULT_SETTINGS.agentBridge, ...(saved.agentBridge ?? {}), permissionMode: normalizeDefaultMode(saved.agentBridge?.permissionMode) },
     chat: { ...DEFAULT_SETTINGS.chat, ...(saved.chat ?? {}) },
     translation,
     quickActions: Array.isArray(saved.quickActions) && saved.quickActions.length

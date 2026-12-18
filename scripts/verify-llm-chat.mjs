@@ -145,7 +145,16 @@ try {
   let chat = await openChat();
   const E = (expr) => chat.evaluate(expr);
   const store = async () => JSON.parse(await E(`chrome.storage.local.get(['conversations','llmSettings']).then((o) => JSON.stringify(o))`));
-  const setSelect = (id, value) => E(`(() => { const s = document.getElementById('${id}'); s.value = ${JSON.stringify(value)}; s.dispatchEvent(new Event('change')); return s.value; })()`);
+  const setSelect = async (id, value) => {
+    await E(`(() => { const s = document.getElementById('${id}'); s.value = ${JSON.stringify(value)}; s.dispatchEvent(new Event('change')); return true; })()`);
+    if (id === 'om-perm' && value === 'bypassPermissions') {
+      // 第六轮起切自动放行要过确认框：点「开启」，等标记出现再往下走
+      await waitFor(() => E(`!document.getElementById('om-bypass-confirm').hidden`), { timeout: 5000 });
+      await E(`document.getElementById('om-bypass-ok').click()`);
+      await waitFor(() => E(`!document.getElementById('om-bypass-banner').hidden`), { timeout: 5000 });
+    }
+    return E(`document.getElementById('${id}').value`);
+  };
   const sendMsg = (text) => E(`(() => { const i = document.getElementById('om-input'); i.value = ${JSON.stringify(text)}; document.getElementById('om-send').click(); return true; })()`);
   // 发送落地确认：点击后 3s 内用户气泡没涨说明 send 被收尾竞态吞掉，补发一次（先采样现场供诊断）。
   // 每次调用独立取 before 基线，换会话（气泡数清零重来）不受影响；两次都没落地就让 waitAnswer 带现场失败
@@ -257,7 +266,8 @@ try {
   a = await waitAnswer(new RegExp(EXT_MARKER), 4);
   check('允许后联网读取，HTML 转成正文（脚本被剔除）', extHits === 1 && a.text.includes(EXT_MARKER) && !a.text.includes('var x'), a.text);
   await sendAndConfirm('读外链');
-  a = await waitAnswer(/外链结果/, 5);
+  // n=6：这是第 6 个答案；上一轮（第 5 个）的回答同样含「外链结果」，n 写小了 waitFor 会拿旧答案凑数（实测撞过一次）
+  a = await waitAnswer(/外链结果/, 6);
   if (!a.ok) {
     // 竞态诊断：回答没等到时拿现场——气泡数、按钮状态、mock 是否收到请求、落库条目、console 错误；
     // 再等 3s 二次采样，区分「永久卡死」与「迟到完成」
@@ -277,7 +287,11 @@ try {
   await setSelect('om-perm', 'bypassPermissions');
   await sleep(300);
   st = await store();
-  check('权限档写回会话（bypassPermissions）', st.conversations[0].permissionMode === 'bypassPermissions', st.conversations[0].permissionMode);
+  // 第六轮起自动放行不写会话记录：开启记在 storage.session 的 omBypass:<对话 id>（值是确认过的大类）
+  const bypassSess = JSON.parse(await E(`chrome.storage.session.get(null).then((o) => JSON.stringify(o))`));
+  check('自动放行开启：会话记录不写 bypassPermissions，session 键 omBypass:<对话 id> 有值',
+    st.conversations[0].permissionMode !== 'bypassPermissions' && bypassSess[`omBypass:${st.conversations[0].id}`] === 'llm',
+    `conv=${st.conversations[0].permissionMode} sessionKeys=${JSON.stringify(Object.keys(bypassSess))}`);
   await sendAndConfirm('下载报告');
   a = await waitAnswer(/下载结果/, 7);
   check('自动放行：下载文件不再弹审批卡、直接执行', a.ok && !await E(`!!document.querySelector('.om-llm-perm')`), a.text);

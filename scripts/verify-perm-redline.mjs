@@ -342,6 +342,12 @@ function ui(s) {
     setSelect: async (id, value) => {
       if ((await E(`document.getElementById('${id}').value`)) !== value) {
         await E(`(() => { const s = document.getElementById('${id}'); s.value = ${JSON.stringify(value)}; s.dispatchEvent(new Event('change', { bubbles: true })); return true; })()`);
+        if (id === 'om-perm' && value === 'bypassPermissions') {
+          // 第六轮起切自动放行不再一次 change 就生效：确认框点「开启」，等标记出现再往下走
+          await waitFor(() => E(`!document.getElementById('om-bypass-confirm').hidden`), { timeout: 5000 });
+          await E(`document.getElementById('om-bypass-ok').click()`);
+          await waitFor(() => E(`!document.getElementById('om-bypass-banner').hidden`), { timeout: 5000 });
+        }
         await sleep(500);
       }
       return E(`document.getElementById('${id}').value`);

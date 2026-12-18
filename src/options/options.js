@@ -6,6 +6,7 @@ import {
   loadSettings, saveSettings, getAdapter, normalizeBaseUrl, originPattern, DEFAULT_QUICK_ACTIONS,
 } from '../llm/store.js';
 import { ProviderHttpError, httpErrorMessage } from '../llm/sse.js';
+import { normalizeDefaultMode } from '../perm/perm-mode.js';
 
 const $ = (sel) => document.querySelector(sel);
 const tpl = $('#om-provider-tpl');
@@ -386,7 +387,8 @@ $('#om-maxtok').value = settings.defaults.maxTokens || '';
 $('#om-system').value = settings.defaults.systemPrompt || '';
 $('#om-agent-url').value = settings.agentBridge.url;
 $('#om-agent-basedir').value = settings.agentBridge.baseDir;
-$('#om-agent-perm').value = settings.agentBridge.permissionMode || 'default';
+// 默认档位归一：loadSettings 已归一过，这里再过一道（存过的 bypassPermissions 读作每步审批）
+$('#om-agent-perm').value = normalizeDefaultMode(settings.agentBridge.permissionMode);
 $('#om-agent-model').value = settings.agentBridge.model || '';
 if (settings.agentBridge.defaultAgentId) {
   const opt = document.createElement('option');

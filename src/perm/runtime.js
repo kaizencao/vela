@@ -10,7 +10,7 @@
 // judge 是纯函数（scripts/test-perm-runtime-unit.mjs）；createPermGate 把它包成交给 runToolLoop 的
 // gate 回调，负责读页面事实（工具自带的 facts(args)）和网站规则。
 //
-// 有四点是接线时定的，不是判定规则的一部分：
+// 有五点是接线时定的，不是判定规则的一部分：
 //   · 页面信号拿不到（注入超时、不可注入的页面）不等于「页面上没有密码框」：只按网址判，
 //     并且本来会自动执行的改成问一次；
 //   · 网站规则读不出来：有副作用的操作照常问一次，只读工具照常执行，不让存储故障打断这一轮；
@@ -18,6 +18,11 @@
 //   · 点击目标带着的链接地址和工具作用的那个网页同源的，不查「地址是本机 / 内网」那一类（sameOrigin）：
 //     用户正开着这个网站，同源链接没有跨到新的服务上去。判定规则自己不知道页面地址；联网读取、
 //     打开标签页没有所在网页可比，一律查。
+//   · 本机 / 内网的网站不吃网站规则「总是允许」（PS-4）：judge 用完整网址过 isPrivateAddress 算出
+//     sitePrivate 交给 decide（「总是允许」当没设规则算），并把它带在 ask 结论上给审批卡用——
+//     这类网站的卡上不画「在本网站总是允许」。判定必须用完整网址：siteKey 去掉了协议和端口，
+//     http://wiki/ 归一后只剩裸名 wiki，拿 site 判会漏掉裸名内网；裸名不点名的（site === ''）
+//     界面上也没有网站行，谈不上总是允许。「禁止」照常生效，档位开关和「本对话不再询问」不在本轮范围。
 //
 // 批量点击采集执行中途的复查也在这里：recipeBaseline 把闸门审批时读到的页面事实收成基线，
 // recheckRecipe 判点某一个目标之前要不要停（两个都是纯函数；读页面在 src/llm/browser-tools.js）。
@@ -25,6 +30,7 @@
 
 import { decide, siteKey } from './decide.js';
 import { detectRedLine, pageTypeName, riskyWord, sensitivePage } from './redline.js';
+import { isPrivateAddress } from './private-address.js';
 import { GATE_FAILED } from '../llm/tool-loop.js';
 
 // ---------- 工具分类 ----------
@@ -129,6 +135,8 @@ const TITLE_CHARS = 40; // 标题里引用的页面原话最多这么长
  *   经 decision 交给工具，执行中途的复查拿它当对照
  *   四种结论都带 site：这次操作落在的网站（siteKey 归一后的值）。不按网站算的工具（写文件、下载、
  *   list_tabs）、或者网址认不出网站的，没有这个字段——界面用它画步骤行上的「撤销」「解除禁止」
+ *   ask 结论在本机 / 内网的网站上另带 sitePrivate: true（完整网址过 isPrivateAddress 判的）——
+ *   审批卡据此不画「在本网站总是允许」
  */
 export function judge(o) {
   const input = o && typeof o === 'object' ? o : {};
@@ -143,6 +151,10 @@ export function judge(o) {
   // 1. 作用在哪个网站：按参数里的地址，或者按工具作用的那个网页。地址要带协议头，siteKey 才认得出
   const url = policy.site === 'url' ? String(args.url || '') : policy.site === 'page' ? String(page.url || '') : '';
   const site = siteKey(url);
+  // 这个网站是不是本机 / 内网：必须用完整网址判——siteKey 归一后没有协议和端口，http://wiki/
+  // 剩下的裸名 wiki 不是私有网段写法，按 site 判会漏掉裸名内网。是私密地址的，「总是允许」不生效（decide），
+  // 审批卡上也不画「在本网站总是允许」（sitePrivate 带在 ask 结论上）
+  const sitePrivate = url ? isPrivateAddress(url) : false;
 
   // 2. 红线。点击类工具的次序固定：先第 1、2 类（页面、目标的文字），再查目标带着的链接地址（第 3 类）
   // 页面信号拿不到：只按网址判（网址上的关键词还算数），下面再决定要不要自动执行
@@ -213,6 +225,7 @@ export function judge(o) {
   let verdict = decide({
     tier: policy.tier,
     site,
+    sitePrivate,
     siteState: rulesOk && site ? input.siteState : 'none',
     mode: rulesOk ? input.mode : 'default',
     conversationAllowed: rulesOk && input.conversationAllowed === true,
@@ -245,7 +258,9 @@ export function judge(o) {
       target: hitPart && passed ? { ...passed, hit: { part: hitPart.part, index: hitPart.index, address } } : passed,
     });
   }
-  return withBase({ action: 'ask', target: passed, ...(site ? { site } : {}) });
+  // ask 结论带上 sitePrivate（只在这一种结论上带）：审批卡据此不画「在本网站总是允许」。
+  // run 结论不带——站点规则自动允许本来就不会在私密网站上发生；block、redline 的卡上也没有这个按钮
+  return withBase({ action: 'ask', target: passed, ...(site ? { site } : {}), ...(sitePrivate ? { sitePrivate: true } : {}) });
 }
 
 // 点击红线：先判页面（敏感页面上点什么都算），再把每个目标的每条文字线索单独过一遍——

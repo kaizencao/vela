@@ -20,6 +20,7 @@ import {
   allowedLocalAddress, sameOrigin,
 } from '../src/perm/runtime.js';
 import { detectRedLine } from '../src/perm/redline.js';
+import { isPrivateAddress } from '../src/perm/private-address.js';
 import { isSensitiveInput } from '../src/perm/sensitive-input.js';
 import * as siteRules from '../src/perm/site-rules.js';
 import { GATE_FAILED, runToolLoop } from '../src/llm/tool-loop.js';
@@ -441,7 +442,7 @@ test('本机 / 内网的页面上点同源链接（绝对地址、相对地址�
   const auto = [
     [{ mode: 'bypassPermissions' }, 'bypass-mode', '自动放行已开启'],
     [{ conversationAllowed: true }, 'conversation-allowed', '本对话已允许'],
-    [{ siteState: 'allow' }, 'site-allowed', '已按网站规则自动允许'],
+    // 第八轮（PS-4）起，本机页面不吃网站规则「总是允许」——这一条从这里挪去了下面的 PS-4 测试
   ];
   for (const [label, node, href, wantLines] of cases) {
     const how = `${label} ${href}`;
@@ -449,8 +450,9 @@ test('本机 / 内网的页面上点同源链接（绝对地址、相对地址�
     assert.equal(target.link.href, href, `${how}：pageFacts 带回来的已经是绝对地址`);
     // 单看这个地址，它是本机地址
     assert.equal(detectRedLine({ kind: 'open', url: href }).kind, 3, how);
-    // 默认档：普通审批卡，卡上照旧写明链接点了会怎样
-    assert.deepEqual(judge({ tool: click, args, page: page({ url: LOCAL_DOC, target }) }), { action: 'ask', target, site: 'localhost' }, how);
+    // 默认档：普通审批卡，卡上照旧写明链接点了会怎样（结论带 sitePrivate: true——本机页面，
+    // 审批卡据此不画「在本网站总是允许」）
+    assert.deepEqual(judge({ tool: click, args, page: page({ url: LOCAL_DOC, target }) }), { action: 'ask', target, site: 'localhost', sitePrivate: true }, how);
     const d = await click.approvalDetail(args, target);
     assert.equal(d.title, '点击页面元素 #2', how);
     assert.deepEqual(d.detail.split('\n').slice(0, 1 + wantLines.length), ['目标元素：<a>「查看后台」', ...wantLines], how);
@@ -461,6 +463,58 @@ test('本机 / 内网的页面上点同源链接（绝对地址、相对地址�
   // 同一个目标放在别的网站上（链接对这个网站来说是本机地址）：照旧弹——豁免跟着页面地址走
   const away = linkTarget(linkOf(fakeNode('A', { href: 'http://localhost:3000/admin' })));
   assert.equal(judge({ tool: click, args, page: page({ url: SHOP, target: away }), mode: 'bypassPermissions' }).redLine.kind, 3);
+});
+
+// ---------- 本机 / 内网的网站不吃网站规则「总是允许」（第八轮，PS-4 收口） ----------
+
+test('PS-4：本机 / 内网的网站存了「总是允许」也照问（判定用完整网址，裸名内网 http://wiki/ 也算）；「禁止」照常生效；外部网站照旧自动放行', () => {
+  const args = { ref: '#2' };
+  const target = el(['下一页']);
+  // [完整网址, 归一后的 site, 备注]——site 都不含协议和端口，只按 site 判会漏（裸名 wiki、带端口的 127.0.0.1）
+  const PRIVATE = [
+    ['http://127.0.0.1:8080/admin', '127.0.0.1', '本机回环带端口'],
+    ['http://192.168.1.5/console', '192.168.1.5', '内网段地址'],
+    ['http://wiki/list', 'wiki', '裸名内网主机（主机名没有点，只有完整网址才判得出）'],
+  ];
+  for (const [url, site, note] of PRIVATE) {
+    // 总是允许 + 有副作用的点击：不再自动放行，改问一次；结论带 sitePrivate: true，审批卡据此不画「在本网站总是允许」
+    assert.deepEqual(
+      judge({ tool: click, args, siteState: 'allow', page: page({ url, target }) }),
+      { action: 'ask', target, site, sitePrivate: true }, note);
+    // 禁止照常生效：更严的规则不放松（四种结论里 block 不带 sitePrivate）
+    assert.deepEqual(
+      judge({ tool: click, args, siteState: 'block', page: page({ url, target }) }),
+      { action: 'block', reason: 'site-blocked', note: BLOCK_NOTE, message: BLOCK_MESSAGE, site }, note);
+    // 只读照常直接做（判定次序不变：只读排在网站规则前面）
+    assert.deepEqual(
+      judge({ tool: byName('snapshot_interactive'), args: {}, siteState: 'allow', page: page({ url }) }),
+      { action: 'run', reason: 'read-only', note: '', site }, note);
+  }
+  // 对照：裸名内网的 site（wiki）单看不是私网写法——这类网站能拦住，是因为判定用了完整网址而不是归一的 site
+  assert.equal(isPrivateAddress('wiki'), false, "site 'wiki' 单看判不出私网：必须用完整网址");
+  // 存量规则也一样：判定只看当前事实，规则是本对话开始前就存下的还是刚点的没有区别
+  assert.equal(judge({ tool: click, args, siteState: 'allow', page: page({ url: 'http://127.0.0.1:8080/admin', target }) }).action, 'ask', '存量 allow 规则不豁免');
+  // 点击目标带着的链接指向本机另一端口（和所在网页不同源）：类 3 红线照弹，总是允许绕不过红线（次序在先）
+  const cross = linkTarget(linkOfOn('http://127.0.0.1:8080/admin')(fakeNode('A', { href: 'http://127.0.0.1:9999/x' })));
+  const red = judge({ tool: click, args, siteState: 'allow', page: page({ url: 'http://127.0.0.1:8080/admin', target: cross }) });
+  assert.deepEqual([red.action, red.redLine.kind, red.site], ['redline', 3, '127.0.0.1'], '总是允许绕不过类 3 红线');
+  // 档位开关和「本对话不再询问」不是网站规则，不在本轮范围：本机网站上照旧放行
+  assert.deepEqual(
+    judge({ tool: click, args, siteState: 'allow', mode: 'bypassPermissions', page: page({ url: 'http://127.0.0.1:8080/admin', target }) }),
+    { action: 'run', reason: 'bypass-mode', note: '自动放行已开启', site: '127.0.0.1' }, '自动放行档位不受影响');
+  assert.deepEqual(
+    judge({ tool: click, args, siteState: 'allow', conversationAllowed: true, page: page({ url: 'http://127.0.0.1:8080/admin', target }) }),
+    { action: 'run', reason: 'conversation-allowed', note: '本对话已允许', site: '127.0.0.1' }, '本对话不再询问不受影响');
+  // 对照：外部网站存了总是允许照旧直接放行——ask 结论之外不带 sitePrivate，外网站点的 ask 也没有这个字段
+  assert.deepEqual(
+    judge({ tool: click, args, siteState: 'allow', page: page({ url: SHOP, target }) }),
+    { action: 'run', reason: 'site-allowed', note: '已按网站规则自动允许', site: 'shop.example.com' }, '外部网站照旧自动放行');
+  assert.equal('sitePrivate' in judge({ tool: click, args, page: page({ url: SHOP, target }) }), false, '外部网站的 ask 结论不带 sitePrivate');
+  // 没有网站可比的工具（写文件）也不受影响：本对话勾过的照旧放行，问的照旧问
+  assert.deepEqual(
+    judge({ tool: byName('write_file'), args: { path: 'a.txt', content: 'x' }, siteState: 'allow', conversationAllowed: true }),
+    { action: 'run', reason: 'conversation-allowed', note: '本对话已允许' }, '不按网站算的工具不受影响');
+  assert.deepEqual(judge({ tool: byName('write_file'), args: { path: 'a.txt', content: 'x' }, siteState: 'allow' }), { action: 'ask', target: undefined }, '不按网站算的工具照旧问');
 });
 
 test('本机的页面上点不同源的本机链接（换端口、内网地址、换成 127.0.0.1）：照样弹红线卡，原因和卡片文字不变', async () => {
@@ -571,7 +625,7 @@ test('批量点击采集在本机 / 内网的页面上：目标链接都和页�
   const run = (o, extra = {}) => judge({ tool: collect, args: { recipe: RECIPE }, page: page({ url: ORDERS, target: recipeTarget(o) }), ...extra });
   const pg = page({ url: ORDERS, target: recipeTarget(all) });
   // 都和页面同源：默认档是普通卡，自动放行下直接执行
-  assert.deepEqual(run(all), { action: 'ask', target: recipeTarget(all), baseline: recipeBaseline(pg), site: 'localhost' });
+  assert.deepEqual(run(all), { action: 'ask', target: recipeTarget(all), baseline: recipeBaseline(pg), site: 'localhost', sitePrivate: true });
   assert.deepEqual(run(all, { mode: 'bypassPermissions' }), { action: 'run', reason: 'bypass-mode', note: '自动放行已开启', baseline: recipeBaseline(pg), site: 'localhost' });
   assert.doesNotMatch((await collect.approvalDetail({ recipe: RECIPE }, recipeTarget(all))).detail, /链接指向|的点击目标：<a>/);
   // [配方目标, 标题, 卡上「网站」一行, 命中, 审批详情里命中的两行]

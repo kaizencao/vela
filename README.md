@@ -65,7 +65,7 @@ The engine is a per-conversation property, switched from the header (your choice
 
 - **Agent (default for new conversations)**: drives local Claude Code (Agent SDK) or Codex (`codex app-server`) through the bridge. Prerequisites: bridge running + the CLI installed and logged in on this machine. Streaming text + thinking, tool-call step cards (expandable inputs/results with timing), permission approval cards, cost stats, sub-agent grouping.
 - **LLM Chat**: direct SSE streaming chat with your provider; conversations remember the exact "provider / model" routing. Image attachments get vision understanding (OpenAI `image_url` / Anthropic `image` blocks).
-- **LLM Tasks**: a model-driven tool loop — 7 browser tools (read current page / selection / tabs, fetch URL, open tab, download) + knowledge-base file tools (list / search / read / write / edit / load_skill). Fetch / open / download require an approval card first, file writes require a diff approval; the step limit (default 12) pauses the run automatically — reply "continue" to resume.
+- **LLM Tasks**: a model-driven tool loop — 7 browser tools (read current page / selection / tabs, fetch URL, open tab, download) + knowledge-base file tools (list / search / read / write / edit / load_skill). Fetch / open / download require an approval card first, file writes require a diff approval; approval cards can remember a site via "Always allow on this site" (the option doesn't exist on local / intranet sites, and pre-existing allow rules don't take effect there either); the step limit (default 12) pauses the run automatically — reply "continue" to resume.
 
 ## Chat
 

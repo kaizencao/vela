@@ -300,6 +300,39 @@ t('decide：判定的先后——网站被禁 > 只读 > 红线 > 自动放行 >
   for (const [note, facts, want] of steps) assert.deepEqual(decide(facts), want, note);
 });
 
+t('decide：本机 / 内网的网站不吃网站规则「总是允许」（PS-4，存量规则当没设规则算）；「禁止」照常生效', () => {
+  // sitePrivate 是接线层用完整网址过 isPrivateAddress 算出来的（runtime.judge）。decide 自己不判私网：
+  // siteKey 归一后没有协议和端口，http://wiki/ 剩下裸名 wiki，按 site 判会漏——所以这里三种代表都按
+  // sitePrivate: true 走，与真实网址形态的对应关系在 test-perm-runtime-unit.mjs 里钉
+  const PRIVATE = [
+    ['127.0.0.1 带端口（http://127.0.0.1:8080/）', '127.0.0.1'],
+    ['192.168.x 内网段（http://192.168.1.5/）', '192.168.1.5'],
+    ['裸名内网（http://wiki/，siteKey 只剩 wiki）', 'wiki'],
+  ];
+  for (const [note, site] of PRIVATE) {
+    const base = { site, sitePrivate: true, mode: 'default' };
+    // 总是允许 + 有副作用的操作：当没设规则算，问（存量规则也一样——判定层只看当前事实）
+    assert.deepEqual(decide({ ...base, tier: 'write', siteState: 'allow' }), { action: 'ask' }, `总是允许失效：${note}`);
+    // 禁止照常生效：更严的规则不放松
+    assert.deepEqual(decide({ ...base, tier: 'write', siteState: 'block' }), { action: 'block', reason: 'site-blocked' }, `禁止照常：${note}`);
+    // 只读照常直接做（判定次序不变：只读排在一切自动放行前面）
+    assert.deepEqual(decide({ ...base, tier: 'read', siteState: 'allow' }), { action: 'run', reason: 'read-only' }, `只读不受影响：${note}`);
+    // 红线照常拦：类 3（目标链接指向本机另一端口）排在一切自动放行前面，总是允许绕不过
+    assert.deepEqual(decide({ ...base, tier: 'write', siteState: 'allow', redLine: RED_LINES[2][1] }),
+      { action: 'redline', reason: 'redline', redLine: RED_LINES[2][1] }, `红线照常：${note}`);
+    // 档位开关和「本对话不再询问」不是网站规则，不在本轮范围：照旧生效
+    assert.deepEqual(decide({ ...base, tier: 'write', siteState: 'allow', conversationAllowed: true }),
+      { action: 'run', reason: 'conversation-allowed' }, `本对话不再询问不受影响：${note}`);
+    assert.deepEqual(decide({ ...base, tier: 'write', siteState: 'allow', mode: 'bypassPermissions' }),
+      { action: 'run', reason: 'bypass-mode' }, `自动放行档位不受影响：${note}`);
+  }
+  // 外部网站不受影响：总是允许照旧直接放行（带不带 sitePrivate: false 都一样）
+  assert.deepEqual(decide({ site: 'vela.test', siteState: 'allow', mode: 'default', tier: 'write' }), { action: 'run', reason: 'site-allowed' });
+  assert.deepEqual(decide({ site: 'vela.test', siteState: 'allow', sitePrivate: false, mode: 'default', tier: 'write' }), { action: 'run', reason: 'site-allowed' });
+  // sitePrivate 缺省 / 不是 true：不生效——decide 不从 site 猜私网，判错了老实调用方会跟着错
+  assert.deepEqual(decide({ site: '127.0.0.1', siteState: 'allow', mode: 'default', tier: 'write' }), { action: 'run', reason: 'site-allowed' });
+});
+
 // ======================================================================
 // private-address.js：本机 / 内网地址
 // ======================================================================

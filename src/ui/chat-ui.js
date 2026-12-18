@@ -25,7 +25,7 @@ import {
 } from '../perm/perm-mode.js';
 import { getSiteState, touchSiteRule, loadSiteRules, setSiteRule, removeSiteRule, onSiteRulesChanged } from '../perm/site-rules.js';
 import { siteKey } from '../perm/decide.js';
-import { shouldShowSite, settingsSiteHash, toastSiteStored, toastSiteFull, toastSiteSaveFailed, siteAllowNote } from './perm-card-logic.js';
+import { shouldShowSite, shouldShowSiteAllow, settingsSiteHash, toastSiteStored, toastSiteFull, toastSiteSaveFailed, siteAllowNote } from './perm-card-logic.js';
 import { plainDetailEl, redlineCardEl } from './perm-card.js';
 import { createFsTools, discoverSkills, fsSystemPrompt } from '../llm/fs-tools.js';
 import { putHandle, putSnapshot, deleteHandle, loadRoots, ensurePermission } from '../kb/store.js';
@@ -2002,7 +2002,10 @@ export async function createChatView() {
       manage.className = 'om-perm-manage';
       manage.textContent = '管理网站规则';
       manage.addEventListener('click', () => openSettings(settingsSiteHash(site)));
-      if (site) actions.append(allow, siteAllow, deny); else actions.append(allow, deny);
+      // 本机 / 内网的网站上不画「在本网站总是允许」（PS-4）：这一项一句话就能跨过「不得访问本机」
+      // 的边界，这类网站的存量 allow 规则在判定层也当没设规则算。网站行和「管理网站规则」照旧画——
+      // 用户还能进去加「禁止」或清理不再生效的存量规则
+      if (shouldShowSiteAllow(decision)) actions.append(allow, siteAllow, deny); else actions.append(allow, deny);
       card.append(
         title,
         ...(gateFailed ? [note] : []),

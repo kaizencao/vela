@@ -20,7 +20,8 @@
 //  7b. 敏感输入框只靠关联标签认出来的页面
 //   8. 跨域框架里的卡号框
 //  8b. 批量点击采集：配方会点到的目标也要过闸门
-//   9. 网站规则（存储里预置；界面第四轮才做）：禁止 → 跳过；总是允许 → 自动执行、绕不过红线
+//   9. 网站规则（存储里预置）：禁止 → 跳过，步骤行带「解除禁止」；总是允许 → 自动执行（步骤行带「撤销」）、绕不过红线；
+//      其余备注（自动放行已开启、已自动接受编辑、本对话已允许）的步骤行上没有按钮
 //  10. 自动接受编辑：写文件 / 改文件直接执行（真实界面 + OPFS 模拟的本机文件夹）
 //  11. 页内聊天卡（与侧边栏同一个文档）
 //  12. 真实侧边栏（自动开不了就跳过并打印）
@@ -320,6 +321,7 @@ const STEPS = `JSON.stringify([...([...document.querySelectorAll('.om-msg-answer
       note: head?.querySelector('.om-agent-step-note')?.textContent || '',
       status: (r.className.match(/is-(\\w+)/) || [])[1] || '',
       buttons: head ? head.querySelectorAll('button').length : -1,
+      btnTexts: head ? [...head.querySelectorAll('button')].map((b) => b.textContent) : [],
     };
   }))`;
 
@@ -416,6 +418,10 @@ const expectNormal = (c, title, gateNote = false) => !!c
     : c.note === null);
 const CLICK_ROW = /^click_element: 点击 #\d+$/;
 const noted = (steps, titleRe, noteText, status = 'completed') => steps.some((r) => titleRe.test(r.title) && r.note === noteText && r.status === status && r.buttons === 0);
+// 网站规则的两种备注带一个操作按钮：「已按网站规则自动允许」→「撤销」、「已按网站规则跳过」→「解除禁止」
+// （有且只有这一个按钮；其余备注不带按钮，仍走 noted()）
+const notedBtn = (steps, titleRe, noteText, btnText, status = 'completed') => steps.some((r) => titleRe.test(r.title) && r.note === noteText && r.status === status
+  && r.buttons === 1 && r.btnTexts?.[0] === btnText);
 
 const section = async (num, name, fn) => {
   if (ONLY.length && !ONLY.includes(num)) return;
@@ -765,14 +771,15 @@ try {
   });
 
   // ---------- 9. 网站规则（存储里预置） ----------
-  await section('9', '网站规则：禁止 → 跳过；总是允许 → 自动执行，但绕不过红线', async () => {
+  await section('9', '网站规则：禁止 → 跳过（步骤行带「解除禁止」）；总是允许 → 自动执行（步骤行带「撤销」），但绕不过红线', async () => {
     const site = 'vela.test';
     const siteStateOf = () => E(`import('/src/perm/site-rules.js').then((m) => m.getSiteState(${JSON.stringify(PUB + '/goods/detail')}))`);
     const setRule = async (rule) => {
       await E(`chrome.storage.local.set({ siteRules: { v: 1, rules: ${JSON.stringify(rule ? { [site]: { mode: rule, updatedAt: Date.now() } } : {})} } })`);
       await waitFor(async () => (await siteStateOf()) === (rule || 'none'), { timeout: 8000, interval: 150 });
+      await sleep(400); // 变化事件也要走到聊天页：步骤行上的按钮按「现在还是这种规则」显隐
     };
-    const blockRow = (steps) => steps.filter((r) => r.note === BLOCK_NOTE && r.status === 'failed' && r.buttons === 0).length;
+    const blockRow = (steps) => steps.filter((r) => r.note === BLOCK_NOTE && r.status === 'failed' && r.buttons === 1 && r.btnTexts?.[0] === '解除禁止').length;
 
     await goto('/goods/detail');
     await tag('pay', 'omx-1'); // 网站被禁止后连快照都不执行，序号先手工打好
@@ -782,13 +789,13 @@ try {
     let n = await U.start('#快照');
     let end = await U.done(n);
     let steps = await U.steps();
-    check('网站被禁止 + 自动放行：只读工具也不执行，步骤行写「已按网站规则跳过」，模型收到说明',
+    check('网站被禁止 + 自动放行：只读工具也不执行，步骤行写「已按网站规则跳过」加「解除禁止」，模型收到说明',
       end.ok && (await U.cards()).length === 0 && end.text.includes(BLOCK_MSG) && blockRow(steps) === 1 && steps[0]?.title.startsWith('snapshot_interactive'), { steps, text: end.text.slice(0, 160) });
     n = await U.start('#点编号|1');
     end = await U.done(n);
     steps = await U.steps();
     const after = await pageState();
-    check('网站被禁止 + 自动放行：点击同样跳过（不弹卡、不执行）',
+    check('网站被禁止 + 自动放行：点击同样跳过（不弹卡、不执行），步骤行带「解除禁止」',
       end.ok && (await U.cards()).length === 0 && end.text.includes(BLOCK_MSG) && after.hits === before.hits && blockRow(steps) === 1 && CLICK_ROW.test(steps[0]?.title || ''), { steps, text: end.text.slice(0, 160), hits: [before.hits, after.hits] });
 
     await setRule('allow');
@@ -798,8 +805,8 @@ try {
     end = await U.done(n);
     steps = await U.steps();
     const after2 = await pageState();
-    check('网站「总是允许」+ 每步审批：非红线操作不弹卡直接执行，步骤行写「已按网站规则自动允许」',
-      end.ok && (await U.cards()).length === 0 && /已点击 加入购物车/.test(end.text) && after2.hits === before.hits + 1 && noted(steps, CLICK_ROW, '已按网站规则自动允许'), { steps, hits: [before.hits, after2.hits] });
+    check('网站「总是允许」+ 每步审批：非红线操作不弹卡直接执行，步骤行写「已按网站规则自动允许」加「撤销」',
+      end.ok && (await U.cards()).length === 0 && /已点击 加入购物车/.test(end.text) && after2.hits === before.hits + 1 && notedBtn(steps, CLICK_ROW, '已按网站规则自动允许', '撤销'), { steps, hits: [before.hits, after2.hits] });
     const used = await E(`chrome.storage.local.get('siteRules').then((o) => (o.siteRules?.rules?.['${site}'] || {}).lastUsedAt)`);
     check('自动放行后记了「最近使用」', typeof used === 'number' && used > Date.now() - 60000, used);
 

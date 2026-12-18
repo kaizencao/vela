@@ -450,12 +450,12 @@ test('本机 / 内网的页面上点同源链接（绝对地址、相对地址�
     // 单看这个地址，它是本机地址
     assert.equal(detectRedLine({ kind: 'open', url: href }).kind, 3, how);
     // 默认档：普通审批卡，卡上照旧写明链接点了会怎样
-    assert.deepEqual(judge({ tool: click, args, page: page({ url: LOCAL_DOC, target }) }), { action: 'ask', target }, how);
+    assert.deepEqual(judge({ tool: click, args, page: page({ url: LOCAL_DOC, target }) }), { action: 'ask', target, site: 'localhost' }, how);
     const d = await click.approvalDetail(args, target);
     assert.equal(d.title, '点击页面元素 #2', how);
     assert.deepEqual(d.detail.split('\n').slice(0, 1 + wantLines.length), ['目标元素：<a>「查看后台」', ...wantLines], how);
     for (const [extra, reason, note] of auto) {
-      assert.deepEqual(judge({ tool: click, args, page: page({ url: LOCAL_DOC, target }), ...extra }), { action: 'run', reason, note }, `${how} ${JSON.stringify(extra)}`);
+      assert.deepEqual(judge({ tool: click, args, page: page({ url: LOCAL_DOC, target }), ...extra }), { action: 'run', reason, note, site: 'localhost' }, `${how} ${JSON.stringify(extra)}`);
     }
   }
   // 同一个目标放在别的网站上（链接对这个网站来说是本机地址）：照旧弹——豁免跟着页面地址走
@@ -571,8 +571,8 @@ test('批量点击采集在本机 / 内网的页面上：目标链接都和页�
   const run = (o, extra = {}) => judge({ tool: collect, args: { recipe: RECIPE }, page: page({ url: ORDERS, target: recipeTarget(o) }), ...extra });
   const pg = page({ url: ORDERS, target: recipeTarget(all) });
   // 都和页面同源：默认档是普通卡，自动放行下直接执行
-  assert.deepEqual(run(all), { action: 'ask', target: recipeTarget(all), baseline: recipeBaseline(pg) });
-  assert.deepEqual(run(all, { mode: 'bypassPermissions' }), { action: 'run', reason: 'bypass-mode', note: '自动放行已开启', baseline: recipeBaseline(pg) });
+  assert.deepEqual(run(all), { action: 'ask', target: recipeTarget(all), baseline: recipeBaseline(pg), site: 'localhost' });
+  assert.deepEqual(run(all, { mode: 'bypassPermissions' }), { action: 'run', reason: 'bypass-mode', note: '自动放行已开启', baseline: recipeBaseline(pg), site: 'localhost' });
   assert.doesNotMatch((await collect.approvalDetail({ recipe: RECIPE }, recipeTarget(all))).detail, /链接指向|的点击目标：<a>/);
   // [配方目标, 标题, 卡上「网站」一行, 命中, 审批详情里命中的两行]
   const CROSS = 'http://127.0.0.1:3000/admin';
@@ -660,7 +660,7 @@ test('红线优先于一切：三类红线 × 三种档位 × 本对话不再询
 test('没有红线：该问的问一次，自动执行的结论写明是哪条规则放行的', () => {
   const target = el(['下一页']);
   for (const mode of ['default', 'acceptEdits']) {
-    assert.deepEqual(judge({ tool: click, args: { ref: '#9' }, mode, page: page({ target }) }), { action: 'ask', target }, mode);
+    assert.deepEqual(judge({ tool: click, args: { ref: '#9' }, mode, page: page({ target }) }), { action: 'ask', target, site: 'shop.example.com' }, mode);
   }
   const auto = [
     ['bypassPermissions', false, 'none', 'bypass-mode'],
@@ -670,7 +670,7 @@ test('没有红线：该问的问一次，自动执行的结论写明是哪条�
   ];
   for (const [mode, conversationAllowed, siteState, reason] of auto) {
     const v = judge({ tool: click, args: { ref: '#9' }, mode, conversationAllowed, siteState, page: page({ target }) });
-    assert.deepEqual(v, { action: 'run', reason, note: NOTE_TEXT[reason] }, `${mode} ${conversationAllowed} ${siteState}`);
+    assert.deepEqual(v, { action: 'run', reason, note: NOTE_TEXT[reason], site: 'shop.example.com' }, `${mode} ${conversationAllowed} ${siteState}`);
   }
   assert.deepEqual(NOTE_TEXT, {
     'bypass-mode': '自动放行已开启',
@@ -681,7 +681,7 @@ test('没有红线：该问的问一次，自动执行的结论写明是哪条�
   });
   // 公网地址的联网读取同理（它没有页面事实可看）
   const fetch = byName('fetch_url');
-  assert.deepEqual(judge({ tool: fetch, args: { url: 'https://example.com/' } }), { action: 'ask', target: undefined });
+  assert.deepEqual(judge({ tool: fetch, args: { url: 'https://example.com/' } }), { action: 'ask', target: undefined, site: 'example.com' });
   assert.equal(judge({ tool: fetch, args: { url: 'https://example.com/' }, mode: 'acceptEdits' }).action, 'ask');
   assert.equal(judge({ tool: fetch, args: { url: 'https://example.com/' }, conversationAllowed: true }).reason, 'conversation-allowed');
 });
@@ -690,7 +690,8 @@ test('只读工具：直接执行、不带备注；页面敏感、地址是内�
   for (const name of ['get_current_page', 'get_selection', 'read_tab', 'snapshot_interactive', 'wait_for', 'list_tabs']) {
     for (const mode of MODES) {
       const v = judge({ tool: byName(name), args: { tab_id: 3 }, mode, page: page({ url: LOOPBACK, signals: { ...NONE, password: true } }) });
-      assert.deepEqual(v, { action: 'run', reason: 'read-only', note: '' }, `${name} ${mode}`);
+      // 结论带 site（这次操作落在的网站）；list_tabs 不按网站算，没有这个字段
+      assert.deepEqual(v, name === 'list_tabs' ? { action: 'run', reason: 'read-only', note: '' } : { action: 'run', reason: 'read-only', note: '', site: '127.0.0.1' }, `${name} ${mode}`);
     }
   }
 });
@@ -718,18 +719,46 @@ test('网站被禁止：什么档位都不执行；不按网站算的工具不�
   assert.equal(BLOCK_MESSAGE, '用户禁止在这个网站使用 Vela，请换用其他方式或直接告诉用户。');
   for (const mode of MODES) {
     const v = judge({ tool: click, args: { ref: '#1' }, mode, siteState: 'block', page: page({ target: el(['立即支付']) }) });
-    assert.deepEqual(v, { action: 'block', reason: 'site-blocked', note: BLOCK_NOTE, message: BLOCK_MESSAGE }, mode);
+    assert.deepEqual(v, { action: 'block', reason: 'site-blocked', note: BLOCK_NOTE, message: BLOCK_MESSAGE, site: 'shop.example.com' }, mode);
   }
   // 按参数里的地址算的工具：地址那个网站被禁止
   assert.equal(judge({ tool: byName('open_tab'), args: { url: 'https://blocked.example/x' }, mode: 'bypassPermissions', siteState: 'block' }).action, 'block');
   // 只读工具在禁止的网站上也不执行
   const v = judge({ tool: byName('read_tab'), args: { tab_id: 3 }, siteState: 'block', page: page({ url: 'https://blocked.example/x' }) });
-  assert.deepEqual(v, { action: 'block', reason: 'site-blocked', note: BLOCK_NOTE, message: BLOCK_MESSAGE });
+  assert.deepEqual(v, { action: 'block', reason: 'site-blocked', note: BLOCK_NOTE, message: BLOCK_MESSAGE, site: 'blocked.example' });
   // 写文件、下载不按网站算：传进来网站规则也不算
   for (const [tool, args] of [[byName('download_file'), WRITE_ARGS], [fsTools().find((t) => t.name === 'write_file'), FILE_ARGS]]) {
     assert.equal(judge({ tool, args, siteState: 'block' }).action, 'ask', tool.name);
     assert.equal(judge({ tool, args, siteState: 'allow', mode: 'bypassPermissions' }).reason, 'bypass-mode', tool.name);
   }
+});
+
+test('四种结论都带 site（这次操作落在的网站）：界面据此画「撤销 / 解除禁止」；不按网站算的工具没有这个字段', () => {
+  // run（自动放行）
+  assert.deepEqual(judge({ tool: click, args: { ref: '#1' }, mode: 'bypassPermissions', page: page({ target: el(['下一页']) }) }), {
+    action: 'run', reason: 'bypass-mode', note: '自动放行已开启', site: 'shop.example.com',
+  });
+  // block
+  assert.deepEqual(judge({ tool: click, args: { ref: '#1' }, siteState: 'block', page: page() }), {
+    action: 'block', reason: 'site-blocked', note: BLOCK_NOTE, message: BLOCK_MESSAGE, site: 'shop.example.com',
+  });
+  // redline
+  const red = judge({ tool: click, args: { ref: '#1' }, page: page({ target: el(['立即支付']) }) });
+  assert.equal(red.action, 'redline');
+  assert.equal(red.site, 'shop.example.com');
+  // ask
+  assert.deepEqual(judge({ tool: click, args: { ref: '#1' }, page: page({ target: el(['下一页']) }) }), {
+    action: 'ask', target: el(['下一页']), site: 'shop.example.com',
+  });
+  // 网站名是归一后的：大写、www.、端口都不带
+  assert.equal(judge({ tool: byName('fetch_url'), args: { url: 'https://WWW.Example.com:8443/a' } }).site, 'example.com');
+  // 不按网站算的工具（下载、写文件）与网址认不出网站的：没有 site 字段
+  for (const [tool, args] of [[byName('download_file'), WRITE_ARGS], [fsTools().find((t) => t.name === 'write_file'), FILE_ARGS]]) {
+    const v = judge({ tool, args, mode: 'bypassPermissions' });
+    assert.equal(v.action, 'run', tool.name);
+    assert.equal('site' in v, false, `${tool.name} 不带 site`);
+  }
+  assert.equal('site' in judge({ tool: byName('fetch_url'), args: { url: 'chrome://version' }, mode: 'bypassPermissions' }), false, '非网页地址不带 site');
 });
 
 test('页面信号拿不到或不全：红线照判，本来会自动执行的改成问一次', () => {
@@ -803,12 +832,12 @@ test('createPermGate：事实从哪几处读、读的次序、结论怎么出', 
   const args = { ref: '#2' };
   const tool = { name: 'click_element', facts: async (a) => { calls.push(`facts:${a.ref}`); return page({ target }); } };
   const v = await createPermGate(hooks())({ tool, args });
-  assert.deepEqual(v, { action: 'ask', target });
+  assert.deepEqual(v, { action: 'ask', target, site: 'shop.example.com' });
   assert.deepEqual(calls, ['facts:#2', `site:${SHOP}`, 'allowed:click_element', 'mode']);
   // 档位、本对话不再询问、网站规则各自起作用
-  assert.deepEqual(await createPermGate(hooks({ getMode: () => 'bypassPermissions' }))({ tool, args }), { action: 'run', reason: 'bypass-mode', note: '自动放行已开启' });
-  assert.deepEqual(await createPermGate(hooks({ isAllowed: () => true }))({ tool, args }), { action: 'run', reason: 'conversation-allowed', note: '本对话已允许' });
-  assert.deepEqual(await createPermGate(hooks({ getSiteState: async () => 'allow' }))({ tool, args }), { action: 'run', reason: 'site-allowed', note: '已按网站规则自动允许' });
+  assert.deepEqual(await createPermGate(hooks({ getMode: () => 'bypassPermissions' }))({ tool, args }), { action: 'run', reason: 'bypass-mode', note: '自动放行已开启', site: 'shop.example.com' });
+  assert.deepEqual(await createPermGate(hooks({ isAllowed: () => true }))({ tool, args }), { action: 'run', reason: 'conversation-allowed', note: '本对话已允许', site: 'shop.example.com' });
+  assert.deepEqual(await createPermGate(hooks({ getSiteState: async () => 'allow' }))({ tool, args }), { action: 'run', reason: 'site-allowed', note: '已按网站规则自动允许', site: 'shop.example.com' });
   // 红线压过上面三样
   const risky = { ...tool, facts: async () => page({ target: el(['立即支付']) }) };
   const red = await createPermGate(hooks({ getMode: () => 'bypassPermissions', isAllowed: () => true, getSiteState: async () => 'allow' }))({ tool: risky, args });
@@ -896,7 +925,7 @@ test('createPermGate 接真实的网站规则：存储里预置的规则生效�
   try {
     globalThis.chrome = { storage: store({ 'shop.example.com': { mode: 'block', updatedAt: 1 } }) };
     const v = await createPermGate(hooks)({ tool, args: { ref: '#1' } });
-    assert.deepEqual(v, { action: 'block', reason: 'site-blocked', note: BLOCK_NOTE, message: BLOCK_MESSAGE });
+    assert.deepEqual(v, { action: 'block', reason: 'site-blocked', note: BLOCK_NOTE, message: BLOCK_MESSAGE, site: 'shop.example.com' });
     globalThis.chrome = { storage: store({ 'shop.example.com': { mode: 'allow', updatedAt: 1 } }) };
     // 自动放行排在网站规则前面：换回每步审批才看得出是网站规则放行的
     assert.equal((await createPermGate({ ...hooks, getMode: () => 'default' })({ tool, args: { ref: '#1' } })).reason, 'site-allowed');
@@ -905,7 +934,39 @@ test('createPermGate 接真实的网站规则：存储里预置的规则生效�
     else globalThis.chrome = had;
   }
   const gone = await createPermGate({ ...hooks, isAllowed: () => true })({ tool, args: { ref: '#1' } });
-  assert.deepEqual(gone, { action: 'ask', target: el(['下一页']) });
+  assert.deepEqual(gone, { action: 'ask', target: el(['下一页']), site: 'shop.example.com' });
+});
+
+test('createPermGate 的 userSite：用户亲手发起的这一轮，只读工具可以读被禁止的那个网页本身；有副作用的照旧拦', async () => {
+  const readTool = { ...byName('get_current_page'), facts: async () => page({ target: el(['下一页']) }) };
+  const clickTool2 = { ...click, facts: async () => page({ target: el(['下一页']) }) };
+  const hooks = (userSite) => ({
+    getMode: () => 'default',
+    isAllowed: () => false,
+    getSiteState: async () => 'block',
+    ...(userSite ? { userSite } : {}),
+  });
+  // 被禁止的网站上：只读工具读这个网页本身 → 直接执行（只读不带备注）
+  const v = await createPermGate(hooks('shop.example.com'))({ tool: readTool, args: {} });
+  assert.deepEqual(v, { action: 'run', reason: 'read-only', note: '', site: 'shop.example.com' });
+  // 同一轮里，有副作用的操作照常拦（豁免只给「读」）
+  const w = await createPermGate(hooks('shop.example.com'))({ tool: clickTool2, args: { ref: '#1' } });
+  assert.deepEqual(w, { action: 'block', reason: 'site-blocked', note: BLOCK_NOTE, message: BLOCK_MESSAGE, site: 'shop.example.com' });
+  // 联网读取是有副作用的：地址就算落在同一个网站也拦
+  const f = await createPermGate(hooks('example.com'))({ tool: byName('fetch_url'), args: { url: 'https://example.com/page' } });
+  assert.deepEqual(f, { action: 'block', reason: 'site-blocked', note: BLOCK_NOTE, message: BLOCK_MESSAGE, site: 'example.com' });
+  // 别的禁止网站不放行（只豁免用户所在的那个网站）
+  const x = await createPermGate(hooks('other.example'))({ tool: readTool, args: {} });
+  assert.equal(x.action, 'block');
+  // 豁免只对「禁止」这条规则：网站是「总是允许」时照常按网站规则放行（备注不变）
+  const y = await createPermGate({ getMode: () => 'default', isAllowed: () => false, getSiteState: async () => 'allow', userSite: 'shop.example.com' })({ tool: clickTool2, args: { ref: '#1' } });
+  assert.deepEqual(y, { action: 'run', reason: 'site-allowed', note: '已按网站规则自动允许', site: 'shop.example.com' });
+  // 传进来的是完整网址也行（接线层归一一次，防手滑）
+  const u = await createPermGate({ getMode: () => 'default', isAllowed: () => false, getSiteState: async () => 'block', userSite: 'https://shop.example.com/goods' })({ tool: readTool, args: {} });
+  assert.equal(u.action, 'run');
+  // 没带 userSite（普通轮次）：行为不变
+  const n = await createPermGate(hooks())({ tool: readTool, args: {} });
+  assert.equal(n.action, 'block');
 });
 
 // ---------- 工具循环 + 闸门 ----------
@@ -1125,6 +1186,88 @@ test('工具循环 + 闸门：一次调用问一次，各自的参数各自的�
   assert.deepEqual(r.updates, [['a', 't#1', undefined], ['a', undefined, 'completed'], ['b', 'u#2', undefined], ['b', undefined, 'completed'], ['c', 't#3', undefined], ['c', undefined, 'completed']]);
 });
 
+test('工具循环 + 闸门：网站规则的结论随备注发 rowAction（步骤行「解除禁止 / 撤销」的数据）；结论没带 site 就没有', async () => {
+  const { mk } = toolFactory();
+  const rowActions = (r) => r.events.filter((e) => e.kind === 'tool_call_update').map((e) => e.rowAction);
+  // block + site-blocked：rowAction { kind: 'site-blocked', site }，跟备注搭同一帧
+  const blocked = await loop({
+    tools: [mk('t')],
+    steps: DONE([call('b', 't')]),
+    gate: async () => ({ action: 'block', reason: 'site-blocked', note: BLOCK_NOTE, message: BLOCK_MESSAGE, site: 'shop.example.com' }),
+  });
+  assert.equal(blocked.results[0].isError, true);
+  assert.deepEqual(rowActions(blocked), [{ kind: 'site-blocked', site: 'shop.example.com' }, undefined]);
+  // run + site-allowed：rowAction { kind: 'site-allowed', site }（结论带 site 能过闸门结论检查，照常直接执行）
+  const allowed = await loop({
+    tools: [mk('t')],
+    steps: DONE([call('a', 't')]),
+    gate: async () => ({ action: 'run', reason: 'site-allowed', note: '已按网站规则自动允许', site: 'shop.example.com' }),
+  });
+  assert.deepEqual(allowed.updates, [['a', '已按网站规则自动允许', undefined], ['a', undefined, 'completed']]);
+  assert.deepEqual(rowActions(allowed), [{ kind: 'site-allowed', site: 'shop.example.com' }, undefined]);
+  // 结论没带 site：没有 rowAction。自动放行的 run 有备注帧 + 完成帧；ask 只有完成帧（没有备注帧）
+  {
+    const r = await loop({ tools: [mk('t')], steps: DONE([call('p', 't')]), gate: async () => ({ action: 'run', reason: 'bypass-mode', note: '自动放行已开启' }), approve: async () => true });
+    assert.deepEqual(rowActions(r), [undefined, undefined]);
+  }
+  {
+    const r = await loop({ tools: [mk('t')], steps: DONE([call('p', 't')]), gate: async () => ({ action: 'ask' }), approve: async () => true });
+    assert.deepEqual(rowActions(r), [undefined]);
+  }
+});
+
+// ---------- list_tabs：禁止网站上的标签页不列 ----------
+
+test('list_tabs：禁止网站上的标签页连列表都不进，末尾注明几条；规则读不出来就不筛；100 条上限筛完才数', async () => {
+  const tabs = [
+    { id: 1, title: '商店', url: 'https://shop.example.com/goods', active: true },
+    { id: 2, title: '文档', url: 'https://docs.example.com/x' },
+    { id: 3, title: '商店2', url: 'https://shop.example.com/y' },
+    { id: 4, title: '商店带端口', url: 'https://shop.example.com:8443/z' },
+    { id: 5, title: '子域名不算同一个', url: 'https://shop.example.net/a' },
+    { id: 6, title: '非网页', url: 'chrome://version' },
+    { id: 7, title: null, url: null },
+  ];
+  const store = (rules, failGet = false) => ({
+    storage: {
+      local: {
+        get: async () => { if (failGet) throw new Error('存储坏了'); return { siteRules: { v: 1, rules } }; },
+        set: async () => {},
+        remove: async () => {},
+      },
+    },
+    tabs: { query: async () => tabs },
+  });
+  const had = globalThis.chrome;
+  try {
+    // 1. 禁止的网站按 siteKey 归一筛掉（带端口的算同一个），非网页标签不计入「另有 N 个」
+    globalThis.chrome = store({ 'shop.example.com': { mode: 'block', updatedAt: 1 } });
+    const out = String(await byName('list_tabs').run({}));
+    assert.ok(out.includes('tab_id=2'), '没被禁止的照常列');
+    assert.ok(out.includes('tab_id=5'), '子域名不是同一个网站');
+    assert.ok(!out.includes('tab_id=1') && !out.includes('tab_id=3') && !out.includes('tab_id=4'), '禁止网站的不列');
+    assert.ok(out.includes('（另有 3 个标签页在禁止的网站上，没有列出）'), '末尾注明');
+    assert.ok(!out.includes('tab_id=6') && !out.includes('tab_id=7'), '非网页标签照旧不列，也不算进没列出的');
+    // 2. 规则读不出来：不筛，照常列全，没有末尾注明
+    globalThis.chrome = store({}, true);
+    const out2 = String(await byName('list_tabs').run({}));
+    assert.ok(out2.includes('tab_id=1') && out2.includes('tab_id=3'));
+    assert.ok(!out2.includes('没有列出'), '读不出来不筛也不注明');
+    // 3. 100 条上限在筛完以后才数：被禁止的不占模型能看到的额度
+    const many = [
+      ...Array.from({ length: 30 }, (_, i) => ({ id: i + 1, title: `b${i}`, url: 'https://blockme.example/a' })),
+      ...Array.from({ length: 120 }, (_, i) => ({ id: 100 + i, title: `k${i}`, url: `https://site${i}.example/x` })),
+    ];
+    globalThis.chrome = { ...store({ 'blockme.example': { mode: 'block', updatedAt: 1 } }), tabs: { query: async () => many } };
+    const out3 = String(await byName('list_tabs').run({}));
+    assert.equal(out3.split('\n').filter((l) => l.startsWith('- tab_id=')).length, 100, '只列 100 条');
+    assert.ok(out3.includes('（另有 30 个标签页在禁止的网站上，没有列出）'), '被禁止的 30 条不占额度，单独注明');
+  } finally {
+    if (had === undefined) delete globalThis.chrome;
+    else globalThis.chrome = had;
+  }
+});
+
 test('工具循环 + 闸门：等闸门的途中停止本轮 → 取消，工具不执行、不弹卡', async () => {
   const ac = new AbortController();
   const { runs, mk } = toolFactory();
@@ -1220,8 +1363,8 @@ test('真闸门 + 工具循环：红线在自动放行、勾过「本对话不�
   const cases = [
     ['bypassPermissions', false, { action: 'run', reason: 'bypass-mode', note: '自动放行已开启' }],
     ['default', true, { action: 'run', reason: 'conversation-allowed', note: '本对话已允许' }],
-    ['default', false, { action: 'ask', target: el(['下一页']) }],
-    ['acceptEdits', false, { action: 'ask', target: el(['下一页']) }],
+    ['default', false, { action: 'ask', target: el(['下一页']), site: 'shop.example.com' }],
+    ['acceptEdits', false, { action: 'ask', target: el(['下一页']), site: 'shop.example.com' }],
   ];
   for (const [mode, conversationAllowed, want] of cases) {
     const seen = [];

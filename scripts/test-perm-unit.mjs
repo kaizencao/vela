@@ -4,6 +4,7 @@
 //   redline.js           红线识别：敏感页面、危险的点击目标、一次操作有没有踩红线
 //   sensitive-input.js   敏感输入框识别（第三批要把源码原样嵌进页面脚本，所以另测它自包含）
 //   site-rules.js        网站规则的存取（唯一碰 chrome.storage 的：测试往 globalThis.chrome 上装假存储）
+//   site-rules-panel.js  设置页面板的纯函数（输入解析 / 最近使用格式化 / 过滤排序，src/options/）
 // 样例集在 scripts/fixtures/redline-samples.mjs。标「敏感 / 危险」的必须命中，漏检必须是零；
 // 标「普通 / 不危险」的逐条和 PINS 比对——以后改了词表或匹配方法、哪一条结果变了，这里就红。
 //
@@ -19,6 +20,7 @@ import { siteKey, decide } from '../src/perm/decide.js';
 import { sensitivePage, targetLooksRisky, detectRedLine } from '../src/perm/redline.js';
 import { isSensitiveInput } from '../src/perm/sensitive-input.js';
 import * as siteRules from '../src/perm/site-rules.js';
+import * as sitePanel from '../src/options/site-rules-panel.js';
 import {
   URL_SAMPLES, TEXT_SAMPLES, SIGNAL_SAMPLES, UNDETECTABLE_PAGES, NONE_SIGNALS, PINS,
 } from './fixtures/redline-samples.mjs';
@@ -1547,6 +1549,101 @@ t('site-rules：chrome.storage 在调用的时候才取——换了存储对象�
   } finally {
     delete globalThis.chrome;
   }
+});
+
+t('site-rules：onSiteRulesChanged——存储事件通知订阅者；本页自己写不走通知（缓存直接是新的）；订阅者的错不外传，取消订阅后不再通知', () => withStorage({}, async (fake) => {
+  const hits = [];
+  const unsub = siteRules.onSiteRulesChanged(() => hits.push('a'));
+  siteRules.onSiteRulesChanged('不是函数'); // 非函数：忽略，不订阅
+  await siteRules.setSiteRule('example.com', 'allow');
+  assert.deepEqual(hits, [], '自己写：commit 直接换缓存，不经过 invalidate，订阅者不收通知');
+  assert.equal(await siteRules.getSiteState('example.com'), 'allow', '自己写完缓存直接是新的');
+  // 别的界面改了存储 → 变化事件 → 订阅者收到通知；回调里重新读，读到的是新值
+  fake.data.siteRules = { v: 1, rules: { 'example.com': { mode: 'block', updatedAt: 7 } } };
+  fake.emit({ siteRules: { oldValue: {}, newValue: fake.data.siteRules } }, 'local');
+  assert.deepEqual(hits, ['a'], '存储事件来了：订阅者被通知');
+  assert.equal(await siteRules.getSiteState('example.com'), 'block');
+  // 订阅者出错：错误吞掉，别的订阅者照常收、读取照常
+  const errs = [];
+  siteRules.onSiteRulesChanged(() => {
+    errs.push(1);
+    throw new Error('订阅者炸了');
+  });
+  fake.emit({ siteRules: { newValue: fake.data.siteRules } }, 'local');
+  assert.deepEqual(hits, ['a', 'a'], '第一个订阅者照常收到');
+  assert.deepEqual(errs, [1], '出错的订阅者被调了，但错误不外抛');
+  assert.equal(await siteRules.getSiteState('example.com'), 'block');
+  // 取消订阅
+  assert.equal(unsub(), true, '返回取消函数');
+  fake.emit({ siteRules: { newValue: fake.data.siteRules } }, 'local');
+  assert.deepEqual(hits, ['a', 'a'], '取消以后不再通知');
+  assert.deepEqual(errs, [1, 1], '没取消的还在收');
+}));
+
+// ======================================================================
+// 设置页面板的纯函数（src/options/site-rules-panel.js）
+// ======================================================================
+
+t('面板纯函数：parseSiteInput——完整网址 / 带路径 / 主机名 / www. / 端口 / IP / 前后空格；认不出的返回空串', () => {
+  assert.equal(sitePanel.parseSiteInput('https://docs.example.com/page?x=1'), 'docs.example.com', '完整网址取主机名');
+  assert.equal(sitePanel.parseSiteInput('example.com/a/b'), 'example.com', '带路径的主机名');
+  assert.equal(sitePanel.parseSiteInput('Docs.Example.com'), 'docs.example.com', '主机名转小写');
+  assert.equal(sitePanel.parseSiteInput('www.docs.example.com'), 'docs.example.com', '去 www.');
+  assert.equal(sitePanel.parseSiteInput('example.com:8080'), 'example.com', '去端口');
+  assert.equal(sitePanel.parseSiteInput('127.0.0.1:3000/admin'), '127.0.0.1', 'IP 也算网站');
+  assert.equal(sitePanel.parseSiteInput('  https://WWW.Example.COM/  '), 'example.com', '前后空格去掉');
+  assert.equal(sitePanel.parseSiteInput(null), '', '非字符串按空串算');
+  for (const bad of ['', '   ', 'javascript:alert(1)', 'chrome://extensions/', 'not a url', 'mailto:a@b.c']) {
+    assert.equal(sitePanel.parseSiteInput(bad), '', `认不出：${JSON.stringify(bad) ?? 'undefined'}`);
+  }
+});
+
+t('面板纯函数：formatLastUsed——今天 / 昨天 / N 天前（7 天以内含第 7 天）/ 更早的日期 / 从来没有，now 固定', () => {
+  const now = 1700000000000;
+  const DAY = 86400000;
+  const hmOf = (t) => {
+    const d = new Date(t);
+    return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+  };
+  const ymdOf = (t) => {
+    const d = new Date(t);
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  };
+  assert.equal(sitePanel.formatLastUsed(now, now), `今天 ${hmOf(now)}`);
+  assert.equal(sitePanel.formatLastUsed(now - DAY, now), `昨天 ${hmOf(now - DAY)}`);
+  assert.equal(sitePanel.formatLastUsed(now - 2 * DAY, now), '2 天前');
+  assert.equal(sitePanel.formatLastUsed(now - 7 * DAY, now), '7 天前', '7 天以内（含第 7 天）→ N 天前');
+  assert.equal(sitePanel.formatLastUsed(now - 8 * DAY, now), ymdOf(now - 8 * DAY), '更早 → YYYY-MM-DD');
+  assert.equal(sitePanel.formatLastUsed(now - 30 * DAY, now), ymdOf(now - 30 * DAY));
+  for (const ts of [undefined, null, 0, -5, NaN, 'x']) {
+    assert.equal(sitePanel.formatLastUsed(ts, now), '—', `从来没有：${JSON.stringify(ts) ?? 'undefined'}`);
+  }
+  assert.equal(sitePanel.formatLastUsed(now, undefined), '—', 'now 不对也按「从来没有」显示');
+});
+
+t('面板纯函数：visibleRules——搜索包含匹配不分大小写、按 updatedAt 从新到旧、返回的是副本', () => {
+  const rules = {
+    'a.example': { mode: 'allow', updatedAt: 5 },
+    'b.example': { mode: 'block', updatedAt: 9, lastUsedAt: 3 },
+    'mail.a.example': { mode: 'block', updatedAt: 1 },
+    'docs.example.com': { mode: 'allow', updatedAt: 7 },
+  };
+  assert.deepEqual(sitePanel.visibleRules(rules, ''), [
+    { site: 'b.example', mode: 'block', updatedAt: 9, lastUsedAt: 3 },
+    { site: 'docs.example.com', mode: 'allow', updatedAt: 7 },
+    { site: 'a.example', mode: 'allow', updatedAt: 5 },
+    { site: 'mail.a.example', mode: 'block', updatedAt: 1 },
+  ], '不搜：全部，updatedAt 从新到旧');
+  assert.deepEqual(sitePanel.visibleRules(rules, 'A.EXAMPLE').map((r) => r.site), ['a.example', 'mail.a.example'], '包含匹配、不分大小写，也还是从新到旧');
+  assert.deepEqual(sitePanel.visibleRules(rules, '  docs  ').map((r) => r.site), ['docs.example.com'], '搜索词去空格');
+  assert.deepEqual(sitePanel.visibleRules(rules, 'none.example'), [], '没有匹配：空清单');
+  assert.equal(sitePanel.visibleRules(rules).length, 4, '不传搜索词：不过滤');
+  assert.deepEqual(sitePanel.visibleRules(null, ''), [], '规则不是对象：空清单');
+  const got = sitePanel.visibleRules(rules, '');
+  got[0].mode = 'allow';
+  got.pop();
+  assert.equal(rules['b.example'].mode, 'block', '改返回值不影响传入的规则');
+  assert.equal(Object.keys(rules).length, 4);
 });
 
 // ======================================================================

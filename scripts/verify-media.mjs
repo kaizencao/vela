@@ -220,7 +220,7 @@ try {
   // ✕ 收起弹层：遮罩移除后 Blink 会重发 mouseover，指针仍压在媒体上时钮按设计重新长出，
   // 所以收完必须把指针挪到空白处再断言「弹层与钮都收起」
   const closeHoverPop = async (sess) => {
-    sess.evaluate(`document.querySelector('.om-media-close').click()`);
+    await sess.evaluate(`document.querySelector('.om-media-close').click()`);
     await waitFor(() => page.evaluate(`!document.getElementById('om-media-pop')`), { timeout: 4000 });
     await page.mouse('mouseMoved', 640, 60); // 正文标题附近的空白（非媒体）
     return !!(await waitFor(() => page.evaluate(`!document.getElementById('om-media-pop') && !document.getElementById('om-media-hover')`), { timeout: 4000 }));
@@ -277,7 +277,7 @@ try {
   check('悬停弹层：宿主带过页标题（进导图素材用）', hov.title.includes('媒体测试页'), hov.title);
 
   // ---- 弹层内就地分析（悬停路径的视觉附件管线） ----
-  pop.evaluate(`document.querySelector('.om-media-card button[data-act="analyze"]').click()`);
+  await pop.evaluate(`document.querySelector('.om-media-card button[data-act="analyze"]').click()`);
   check('悬停弹层：就地分析出结果',
     !!(await waitFor(() => pop.evaluate(`document.querySelector('.om-media-card .om-media-res').textContent.includes('IMG-ANALYSIS-OK')`), { timeout: 10000 })));
   {
@@ -294,7 +294,7 @@ try {
   // ---- 进导图（热路径：已分析过的图直接复用分析结果，零额外调用） ----
   // 素材库 / 下载登记都在扩展上下文里查（弹层 iframe 是扩展页，宿主页没有 chrome.*）
   const inboxOf = (sess) => sess.evaluate(`chrome.storage.local.get('omMindmapInbox').then((o) => JSON.stringify(o.omMindmapInbox?.[${JSON.stringify(PAGE_URL)}] || null))`);
-  pop.evaluate(`document.querySelector('.om-media-card button[data-act="mindmap"]').click()`);
+  await pop.evaluate(`document.querySelector('.om-media-card button[data-act="mindmap"]').click()`);
   check('进导图（热）：复用分析结果入库提示',
     !!(await waitFor(() => pop.evaluate(`document.querySelector('.om-media-card .om-media-res').textContent.includes('已记入本页导图素材')`), { timeout: 12000 })));
   const inbox1 = JSON.parse(await inboxOf(pop));
@@ -303,7 +303,7 @@ try {
   check('进导图（热）：零 describe 调用', mock.requests.filter((r) => /一两句话概括/.test(r.messages.at(-1)?.text || '')).length === 0);
 
   // ---- 图片下载 ----
-  pop.evaluate(`document.querySelector('.om-media-card button[data-act="download"]').click()`);
+  await pop.evaluate(`document.querySelector('.om-media-card button[data-act="download"]').click()`);
   check('图片下载：提示已开始',
     !!(await waitFor(() => pop.evaluate(`document.querySelector('.om-media-card .om-media-res').textContent.includes('已开始下载')`), { timeout: 8000 })));
   await waitFor(() => pop.evaluate(`chrome.downloads.search({}).then((ds) => ds.some((d) => d.filename.replace(/\\\\/g, '/').endsWith('/a.png')))`), { timeout: 8000 });
@@ -340,7 +340,7 @@ try {
   check('悬停弹层：单视频卡（流式禁下载）', vcard.tag === '流式' && vcard.dlDisabled === true, vcard);
   check('悬停弹层：视频卡上方不漏「没有识别到足够大的图片」空态（[hidden] 生效）',
     vcard.imgPaneHidden && vcard.embedPaneHidden, vcard);
-  pop2.evaluate(`document.querySelector('.om-media-vcard button[data-act="analyze"]').click()`);
+  await pop2.evaluate(`document.querySelector('.om-media-vcard button[data-act="analyze"]').click()`);
   const vidOk = await waitFor(() => pop2.evaluate(`document.querySelector('.om-media-vcard .om-media-res').textContent.includes('VID-FRAMES-OK')`), { timeout: 25000 });
   check('悬停弹层：视频按 src 定位截帧分析（不依赖面板列表下标）', !!vidOk,
     vidOk ? '' : String(await pop2.evaluate(`document.querySelector('.om-media-vcard .om-media-res').textContent`)));
@@ -380,7 +380,7 @@ try {
   await pop3.send('Runtime.enable');
   trackEx(pop3);
   check('悬停弹层：data URL 图单卡打开', !!(await waitFor(() => pop3.evaluate(`document.querySelectorAll('.om-media-card').length === 1`), { timeout: 8000 })));
-  pop3.evaluate(`document.querySelector('.om-media-card button[data-act="mindmap"]').click()`);
+  await pop3.evaluate(`document.querySelector('.om-media-card button[data-act="mindmap"]').click()`);
   check('进导图（冷）：先跑一句话概括再入库提示',
     !!(await waitFor(() => pop3.evaluate(`document.querySelector('.om-media-card .om-media-res').textContent.includes('已记入本页导图素材')`), { timeout: 12000 })));
   const inbox2 = JSON.parse(await inboxOf(pop3));
@@ -388,7 +388,7 @@ try {
     inbox2?.items?.length === 2 && inbox2.items[1].text.startsWith('【图片】DESC-COLD'),
     (inbox2?.items || []).map((i) => i.text.slice(0, 30)));
   check('进导图（冷）：恰一次 describe 调用', mock.requests.filter((r) => /一两句话概括/.test(r.messages.at(-1)?.text || '')).length === 1);
-  pop3.evaluate(`document.querySelector('.om-media-card button[data-act="extract"]').click()`);
+  await pop3.evaluate(`document.querySelector('.om-media-card button[data-act="extract"]').click()`);
   check('图片提取：data URL 图走视觉提取',
     !!(await waitFor(() => pop3.evaluate(`document.querySelector('.om-media-card .om-media-res').textContent.includes('IMG-EXTRACT-OK')`), { timeout: 10000 })));
   check('图片提取：请求带 image_url 视觉附件',
@@ -423,7 +423,7 @@ try {
     dlDisabled: document.querySelector('.om-media-vcard button[data-act="download"]')?.disabled,
   }))()`);
   check('悬停弹层：直连视频可下载', vcard2.tag === '直连文件' && vcard2.dlDisabled === false, vcard2);
-  pop4.evaluate(`document.querySelector('.om-media-vcard button[data-act="download"]').click()`);
+  await pop4.evaluate(`document.querySelector('.om-media-vcard button[data-act="download"]').click()`);
   await waitFor(() => pop4.evaluate(`chrome.downloads.search({}).then((ds) => ds.some((d) => d.filename.replace(/\\\\/g, '/').endsWith('/v.mp4')))`), { timeout: 8000 });
   check('视频下载：直连文件落盘 v.mp4', await waitOnDisk('v.mp4'), readdirSync(downloadDir));
   check('悬停弹层：✕ 收起直连视频弹层', await closeHoverPop(pop4));
@@ -432,7 +432,7 @@ try {
   await waitFor(() => page.evaluate(`window.__omMseReady === true && document.getElementById('v3').videoWidth > 0`), { timeout: 15000 });
   check('fixture：v3 的 MSE 流有画面', await page.evaluate(`window.__omMseReady === true && document.getElementById('v3').videoWidth > 0`));
   // 先撤走 v1：页面只剩解不出画面的 v2（假 mp4）与 v3——分析若成功，只可能精确命中 v3
-  page.evaluate(`document.getElementById('v1').remove()`);
+  await page.evaluate(`document.getElementById('v1').remove()`);
   const rectV3 = await page.evaluate(`(() => { const v = document.getElementById('v3'); v.scrollIntoView({ block: 'center' }); const r = v.getBoundingClientRect(); return { x: r.x, y: r.y, width: r.width, height: r.height }; })()`);
   await page.mouse('mouseMoved', rectV3.x + rectV3.width / 2, rectV3.y + rectV3.height / 2);
   await waitFor(() => page.evaluate(`!!document.getElementById('om-media-hover')`), { timeout: 4000 });
@@ -458,7 +458,7 @@ try {
     imgPaneHidden: getComputedStyle(document.getElementById('om-media-images')).display === 'none',
   }))()`);
   check('悬停弹层：MSE 视频卡（流式禁下载）', vcard3.tag === '流式' && vcard3.dlDisabled === true && vcard3.imgPaneHidden, vcard3);
-  pop5.evaluate(`document.querySelector('.om-media-vcard button[data-act="analyze"]').click()`);
+  await pop5.evaluate(`document.querySelector('.om-media-vcard button[data-act="analyze"]').click()`);
   const mseOk = await waitFor(() => pop5.evaluate(`document.querySelector('.om-media-vcard .om-media-res').textContent.includes('VID-FRAMES-OK')`), { timeout: 25000 });
   check('悬停弹层：MSE 流按 src 精确命中截帧分析（等新帧上屏）', !!mseOk,
     mseOk ? '' : String(await pop5.evaluate(`document.querySelector('.om-media-vcard .om-media-res').textContent`)));

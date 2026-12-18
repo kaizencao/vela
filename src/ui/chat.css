@@ -368,7 +368,7 @@ details.om-agent-step { display: block; }
   font-variant-numeric: tabular-nums;
 }
 /* 步骤行上的放行说明：权限规则让这个操作直接执行（自动放行已开启 …）或跳过（已按网站规则跳过）。
-   只是说明，不是按钮——管理入口第四批做 */
+   只是说明；网站规则那条（已按网站规则自动允许 / 已按网站规则跳过）旁边跟着管理按钮 */
 .om-agent-step-note {
   flex: none;
   max-width: 55%;
@@ -384,6 +384,28 @@ details.om-agent-step { display: block; }
   text-overflow: ellipsis;
 }
 .om-agent-step.is-failed .om-agent-step-note { color: var(--om-err-fg); }
+/* 步骤行上的网站规则按钮（「撤销」/「解除禁止」）：点了删掉那条规则，按钮随重画消失 */
+.om-agent-step-action {
+  flex: none;
+  padding: 1px 8px;
+  border-radius: var(--om-radius-full);
+  border: 1px solid var(--om-brand-weak-2);
+  background: var(--om-brand-weak);
+  color: var(--om-brand);
+  font-size: 10px;
+  line-height: 1.5;
+  cursor: pointer;
+}
+.om-agent-step-action:hover { background: var(--om-brand-weak-2); }
+.om-agent-step-action:disabled { opacity: 0.5; cursor: default; }
+/* 删规则失败的临时提示（几秒后摘除） */
+.om-agent-step-tip {
+  flex: none;
+  font-size: 10px;
+  line-height: 1.5;
+  color: var(--om-err-fg);
+  white-space: nowrap;
+}
 .om-agent-step-count { color: var(--om-text-2); margin-right: 10px; }
 /* 子智能体汇总行（对齐 Claude Code 的「Ran N 子智能体」） */
 .om-agent-subagents {

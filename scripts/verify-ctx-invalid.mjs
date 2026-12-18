@@ -35,7 +35,7 @@ try {
   // 旧卡先连上 bridge（之后 bridge 一掉就会触发它的重连定时器）
   const connected = await waitFor(() => card.evaluate(`import('/src/agent/client.js').then((m) => m.getAgentClient({}).status)`).then((s) => s === 'ready'), { timeout: 10000 });
   check('重载前：卡片已连上 bridge', !!connected);
-  card.evaluate(`window.__oldDoc = 1`);
+  await card.evaluate(`window.__oldDoc = 1`); // await：cdp 调用超时 / 断连会拒绝，没人接的拒绝会直接杀进程
 
   // ---- 重新加载扩展（chrome://extensions 的「重新加载」同款接口） ----
   const ext = await b.openTab('chrome://extensions/', { wait: 1500 });

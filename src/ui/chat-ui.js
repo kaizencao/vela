@@ -19,7 +19,8 @@ import { createTurnState, applyEvent, markRendered, turnStateToMeta, stateFromMe
 import { runToolLoop, repairToolTrail } from '../llm/tool-loop.js';
 import { BROWSER_TOOLS, TOOLS_SYSTEM_PROMPT } from '../llm/browser-tools.js';
 import { createPermGate } from '../perm/runtime.js';
-import { getSiteState, touchSiteRule } from '../perm/site-rules.js';
+import { getSiteState, touchSiteRule, loadSiteRules, removeSiteRule, onSiteRulesChanged } from '../perm/site-rules.js';
+import { siteKey } from '../perm/decide.js';
 import { plainDetailEl, redlineCardEl } from './perm-card.js';
 import { createFsTools, discoverSkills, fsSystemPrompt } from '../llm/fs-tools.js';
 import { putHandle, putSnapshot, deleteHandle, loadRoots, ensurePermission } from '../kb/store.js';
@@ -139,6 +140,37 @@ export async function createChatView() {
   let translating = false;
   let exporting = false; // LLM 引擎一次性总结导出进行中（agent 引擎直接写盘，瞬时完成）
   let providersEmpty = false;
+
+  // 网站规则 → 步骤行按钮（「撤销」/「解除禁止」）：site → mode 对照表。null = 还没读到（不放按钮，
+  // 宁缺勿错）。启动时读一次；存储里的规则一变（包括本页自己写的）经订阅重读替换。读失败保持旧值
+  let siteRuleModes = null;
+  let refreshingSiteRules = false;
+  let siteRulesRefreshQueued = false;
+  async function refreshSiteRuleModes() {
+    // 读的过程中又来一次通知：直接丢的话，正在进行的这次读可能发起于改动之前、带回旧值，
+    // 步骤行按钮要等下一次规则变化才对得上——记个标记，这次读完立刻再读一次
+    if (refreshingSiteRules) { siteRulesRefreshQueued = true; return; }
+    refreshingSiteRules = true;
+    try {
+      do {
+        siteRulesRefreshQueued = false;
+        const rules = await loadSiteRules();
+        const modes = {};
+        for (const [site, rule] of Object.entries(rules)) {
+          if (rule && (rule.mode === 'allow' || rule.mode === 'block')) modes[site] = rule.mode;
+        }
+        const changed = JSON.stringify(modes) !== JSON.stringify(siteRuleModes);
+        siteRuleModes = modes;
+        // 空闲才立刻重画；流式期间不整列重画（会打断滚动位置），等这轮收尾的 renderMessages
+        //（任务模式里步骤区随 flush 也会用上新值）自然带上
+        if (changed && !streaming) renderMessages();
+      } while (siteRulesRefreshQueued);
+    } catch {
+      /* 读不出来保持旧值；没读过就一直不放按钮 */
+    } finally {
+      refreshingSiteRules = false;
+    }
+  }
 
   // ---- agent 引擎：bridge 客户端（每页单例） + 当前 turn + 探测缓存 ----
   let agentTurn = null; // {sessionId, state, answer, conv, done, lastSeq, liveEl, interrupt}
@@ -909,6 +941,37 @@ export async function createChatView() {
     return b;
   }
 
+  // 步骤行上的网站规则按钮文字：这条步骤记了 rowAction、且那条规则现在还是同一个方向，才放
+  //（规则删掉 / 改成另一档后，旧步骤不再有按钮）。没读到规则表时不放
+  function stepRowActionText(step) {
+    const ra = step && step.rowAction;
+    if (!ra || !siteRuleModes) return '';
+    const mode = siteRuleModes[ra.site];
+    if (ra.kind === 'site-blocked' && mode === 'block') return '解除禁止';
+    if (ra.kind === 'site-allowed' && mode === 'allow') return '撤销';
+    return '';
+  }
+
+  // 点「撤销 / 解除禁止」：删掉这条规则，重读 + 重画（按钮随之消失，备注行留着）。
+  // 删失败不弹对话框，在按钮旁边提示一句，几秒后消失
+  async function undoStepRule(ra, btn) {
+    if (!ra || btn.disabled) return;
+    btn.disabled = true;
+    try {
+      const r = await removeSiteRule(ra.site);
+      if (!r || r.ok !== true) throw new Error('remove failed');
+    } catch {
+      const tip = document.createElement('span');
+      tip.className = 'om-agent-step-tip';
+      tip.textContent = '没删掉，请到设置页里删';
+      btn.after(tip);
+      setTimeout(() => tip.remove(), 4000);
+      btn.disabled = false;
+      return;
+    }
+    await refreshSiteRuleModes();
+  }
+
   // 步骤行：无详情时单行；有输入/结果时包 <details> 可展开（textContent 赋值，防注入）
   function agentStepEl(step) {
     const hasDetail = !!(step.detail || step.result);
@@ -927,6 +990,17 @@ export async function createChatView() {
       note.className = 'om-agent-step-note';
       note.textContent = step.note;
       head.appendChild(note);
+    }
+    // 网站规则的步骤行按钮（「撤销」/「解除禁止」）：备注之后、耗时徽标之前。
+    // 只有这条步骤带 rowAction、且那条规则现在还是同一个方向才有
+    const actionText = stepRowActionText(step);
+    if (actionText) {
+      const actBtn = document.createElement('button');
+      actBtn.type = 'button';
+      actBtn.className = 'om-agent-step-action';
+      actBtn.textContent = actionText;
+      actBtn.addEventListener('click', () => undoStepRule(step.rowAction, actBtn));
+      head.appendChild(actBtn);
     }
     if (step.durationMs != null) head.appendChild(durBadgeEl(step.durationMs));
     head.appendChild(statusMarkEl(step.status));
@@ -1209,6 +1283,9 @@ export async function createChatView() {
   async function runAssistantTurn(conv, userItem, sel, opts = {}) {
     const toolsMode = conv.llmMode === 'tools';
     let permMode = 'default'; // 任务轮生效权限档：toolsMode 分支里每轮读（bypass/acceptEdits 贯通工具审批）
+    // 用户亲手发起的这一轮所在的网站（siteKey 归一；空 = 不是从网页上发起的）：闸门据此放行
+    // 本轮只读工具读这个被禁止的网页本身。声明在函数层——闸门的构造在另一个 toolsMode 块里
+    let userSite = '';
     // 任务轮的正文只是展示层（各段文本拼起来的渲染稿）：真实上下文是持久化的消息轨迹
     // （工具调用 + 工具结果 + 各段正文）。回传轨迹而不是纯文本，「继续」与追问才能带着
     // 已做过的工具结果接着做——否则模型看不到自己做过什么，整个任务从零重来，步数永远不够
@@ -1241,6 +1318,10 @@ export async function createChatView() {
       // 生效权限档与 agent 引擎同公式（会话覆盖 > 设置页默认），approve 闸门里判；
       // 每轮读当前值，设置页改默认档对已开会话的下一轮生效
       permMode = conv.permissionMode || settings.agentBridge?.permissionMode || 'default';
+      // 用户亲手发起的这一轮（划词提问、总结此页、页面追问，userItem.meta.url 带着所在网页）：
+      // 这一轮里只读工具可以读这个被禁止的网页本身——人自己就在页面上；有副作用的操作照常受
+      // 规则约束。只这一轮、只这一个网站有效
+      userSite = siteKey(String(userItem.meta?.url || ''));
       history.unshift({ role: 'system', content: [TOOLS_SYSTEM_PROMPT, fsSystemPrompt(roots, skills), settings.defaults?.systemPrompt].filter(Boolean).join('\n\n') });
     } else {
       // 问答模式不调工具：知识库文本读成 system 上下文；PDF 转附件挂在最近一条 user 消息上
@@ -1383,16 +1464,21 @@ export async function createChatView() {
             isAllowed: (name) => toolAllow.get(conv.id)?.has(name) === true,
             getSiteState,
             touchSiteRule,
+            ...(userSite ? { userSite } : {}),
           }),
           // 走到这里的都是闸门要问的（含闸门自己出错时按「问」收口的）：自动放行 / 自动接受编辑的放行
           // 在闸门里判，这里不再按档位拦一道
           approve: (req) => askToolApproval(conv.id, answer.id, req, abort.signal),
           onEvent: (e) => {
             applyEvent(toolState, e);
-            // 闸门的放行说明挂在步骤上（render.js 只认它自己那几个字段，note 得这里补）
-            if (e.kind === 'tool_call_update' && e.note) {
+            // 闸门的放行说明与网站规则的步骤行按钮数据挂在步骤上（render.js 只认它自己那几个
+            // 字段，note / rowAction 得这里补；随 localSteps 一起持久化，离线回放还在）
+            if (e.kind === 'tool_call_update' && (e.note || e.rowAction)) {
               const step = toolState.steps.get(e.id);
-              if (step) step.note = e.note;
+              if (step) {
+                if (e.note) step.note = e.note;
+                if (e.rowAction) step.rowAction = e.rowAction;
+              }
             }
             localContent = toolState.content;
             if (toolState.changed.steps) {
@@ -3691,6 +3777,11 @@ export async function createChatView() {
   chrome.storage.session?.onChanged?.addListener((changes) => {
     if (changes.pendingTask?.newValue && document.visibilityState === 'visible') consumePendingTask();
   });
+
+  // 网站规则：启动读一次（步骤行的「撤销」/「解除禁止」按钮要用）；别的界面（设置页、别的聊天窗）
+  // 改了规则经订阅重读。回调里不做别的——refreshSiteRuleModes 读到新值后自己决定要不要重画
+  onSiteRulesChanged(() => refreshSiteRuleModes());
+  refreshSiteRuleModes();
 
   // 多视图同步：侧边栏/聊天页/聊天卡各自持有内存 conversations，任一视图
   // 写 storage 后其余视图重载。流式中跳过（turn 收尾本就 loadConversations 兜底），

@@ -771,6 +771,22 @@ t(`sensitivePage：初始关键词 ${INITIAL_URL_WORDS.length} 个 + 调参后�
   for (const [path, type, note] of URL_FORMS) assert.equal(pageType(`https://example.com${path}`), `${type}/url`, `${path}${note ? `（${note}）` : ''}`);
 });
 
+t('sensitivePage：EXTENSIONS 只用于剥扩展名，不影响命中——带不带已知扩展名同判，不在清单里的伪扩展也照常命中', () => {
+  // 清单里的名字都不是关键词：剥掉再比，同一个词带不带扩展名同判（扩展名在不在清单里不影响任何判定）
+  for (const [word, type] of [['pay', 'payment'], ['login', 'login']]) {
+    for (const ext of ['', '.html', '.htm', '.xhtml', '.php', '.php5', '.asp', '.aspx', '.jsp', '.jspx', '.do', '.action', '.dll', '.go', '.cgi', '.cfm']) {
+      assert.equal(pageType(`https://example.com/${word}${ext}`), `${type}/url`, `/${word}${ext}`);
+    }
+  }
+  // 不在清单里的伪扩展：不去掉，留作一个不数进词数的词（segmentHit 的 dotted）——关键词照常命中，
+  // /pay.foo 与 /pay 同判；伪扩展只在它本身正好是关键词时才有区别（/security.login，上面的 URL_FORMS 钉过）
+  assert.equal(pageType('https://example.com/pay.foo'), 'payment/url');
+  assert.equal(pageType('https://example.com/checkout.foo'), 'payment/url');
+  // 多词段同理：已知扩展名剥掉、伪扩展留着不数，都还是三个词，都命中
+  assert.equal(pageType('https://example.com/two-factor-auth.html'), 'login/url');
+  assert.equal(pageType('https://example.com/two-factor-auth.foo'), 'login/url');
+});
+
 t('sensitivePage：容易误伤的路径不命中（前缀相同的词、标题式的长路径、复数和词形变化）', () => {
   for (const [path, note] of URL_MISSES) {
     assert.equal(sensitivePage({ url: `https://example.com${path}`, signals: NO_INPUTS }), null, `${path}${note ? `（${note}）` : ''}`);
@@ -994,6 +1010,18 @@ t('targetLooksRisky：第十轮的搭配豁免与语境标记——排版格式�
 t('targetLooksRisky：英文词组中间隔一个虚词也算（Place your order），词序反了、隔了实词不算', () => {
   for (const text of ['Place your order', 'Confirm the order', 'Place this order', 'Place my order now', 'Place an order', 'top  up', 'Top Up Now']) assert.equal(targetLooksRisky(text), true, text);
   for (const text of ['Order place', 'Place many order', 'Place some items', 'place 2 orders', 'Place two orders']) assert.equal(targetLooksRisky(text), false, text);
+});
+
+t('targetLooksRisky：and 有意不在 FILLER_WORDS 里——隔 and 的词组不算；中文没有这套虚词机制', () => {
+  // FILLER_WORDS 有意不收「and」：它是并列连词不是虚词，隔它的两个词是两件并列的事（Agree and
+  // continue），拼成一个动作误伤面太大。这类按钮要收就整个词组单独进 TARGET_EN_WORDS
+  // （「agree and continue」就是这么进的，不走虚词豁免）
+  for (const text of ['Place and order', 'Confirm and order', 'PLACE AND ORDER']) assert.equal(targetLooksRisky(text), false, text);
+  // 对照：隔虚词的照常算（与上一条测试对齐读）
+  for (const text of ['Place your order', 'Place an order']) assert.equal(targetLooksRisky(text), true, text);
+  // 中文对照：中文按连续包含算，没有「隔一个虚词也算」的机制——中间插进一个字，词组就断了
+  assert.equal(targetLooksRisky('提交订单'), true);
+  assert.equal(targetLooksRisky('提交了订单'), false, '中文没有虚词豁免：插进一个字就不含「提交订单」了');
 });
 
 t('targetLooksRisky：驼峰连写、字母和数字的边界切开再比', () => {

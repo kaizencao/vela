@@ -83,7 +83,12 @@ const SENTENCE_LEADS = [
   'best', 'top', 'introduction', 'intro', 'guide', 'tips', 'tutorial', 'explained', 'beginner',
 ];
 
-// 路径段末尾的文件扩展名：去掉再比（login.php、login.aspx、index.jhtml 是 login、login、index）
+// 路径段末尾的文件扩展名：去掉再比（login.php、login.aspx、index.jhtml 是 login、login、index）。
+// 此清单只用于剥扩展名，不影响命中：清单里的名字都不是关键词，剥不剥同判（/pay.html、/pay.php 与
+// /pay、/login.aspx 与 /login 同判，单测钉住；差分核实过这些名字一概不剥、当未知扩展名留着也逐条同判）。
+// 不在清单里的伪扩展（/pay.foo）不去掉，留作一个不数进词数的词（segmentHit 的 dotted），关键词照常
+// 命中——只有伪扩展本身正好是关键词时才有区别（/security.login，URL_FORMS 钉过）。
+// 新增扩展名需同步评估：确认要加的不是词表关键词，加进来会把「关键词.它」这样的路径剥没。
 const EXTENSIONS = /^(?:x?html?|p?html|php\d?|aspx?|jspx?|jhtml|jspa|do|action|dll|go|cgi|srf|ashx|axd|cfm?)$/i;
 
 // ---------- 2. 危险的点击目标：词表 ----------

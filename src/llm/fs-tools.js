@@ -72,6 +72,7 @@ export function createFsTools(roots, skills = []) {
         },
       },
       summarize: (a) => a.path || '知识库',
+      approvalEffect: () => 'AI 会列出知识库里的文件清单',
       run: async (args) => {
         const depth = Math.min(6, Math.max(1, Number.isInteger(args.depth) ? args.depth : 2));
         const targets = args.path ? [await locate(roots, args.path)] : roots.map((r) => ({ root: r, handle: r.handle, kind: r.kind, rel: r.name }));
@@ -113,6 +114,7 @@ export function createFsTools(roots, skills = []) {
         required: ['query'],
       },
       summarize: (a) => `${a.query}${a.glob ? `（${a.glob}）` : ''}`,
+      approvalEffect: () => 'AI 会在知识库文件里搜索关键词',
       run: async (args, { signal }) => {
         const max = Math.min(300, Math.max(1, Number.isInteger(args.max_results) ? args.max_results : 80));
         let re;
@@ -199,6 +201,7 @@ export function createFsTools(roots, skills = []) {
         required: ['path'],
       },
       summarize: (a) => `${a.path}${a.start_line ? `:${a.start_line}-${a.end_line ?? ''}` : ''}`,
+      approvalEffect: () => 'AI 会读取知识库文件的内容',
       run: async (args) => {
         const t = await locate(roots, args.path, { kind: 'file' });
         return readFileHandle(t.handle, t.rel, { startLine: args.start_line, endLine: args.end_line, sheet: args.sheet, maxRows: args.max_rows });
@@ -218,6 +221,7 @@ export function createFsTools(roots, skills = []) {
       needsApproval: true,
       summarize: (a) => a.path,
       approvalText: (a) => `写入文件 ${a.path}`,
+      approvalEffect: () => 'AI 会在知识库里新建或覆盖这个文件',
       approvalDetail: async (a) => {
         const old = await locate(roots, a.path, { kind: 'file' }).then((t) => readRawText(t.handle)).catch(() => null);
         const d = formatDiff(lineDiff(old ?? '', a.content));
@@ -249,6 +253,7 @@ export function createFsTools(roots, skills = []) {
       needsApproval: true,
       summarize: (a) => a.path,
       approvalText: (a) => `编辑文件 ${a.path}`,
+      approvalEffect: () => 'AI 会在知识库文件里替换这段文字',
       approvalDetail: async (a) => {
         const t = await locate(roots, a.path, { kind: 'file' });
         const old = await readRawText(t.handle);
@@ -278,6 +283,7 @@ export function createFsTools(roots, skills = []) {
         required: ['name'],
       },
       summarize: (a) => a.name,
+      approvalEffect: () => 'AI 会读取知识库里这个技能的说明',
       run: async (args) => {
         const s = skills.find((x) => x.name === args.name);
         const dir = await locate(roots, s.dir, { kind: 'dir' });

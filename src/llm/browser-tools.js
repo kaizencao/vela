@@ -562,6 +562,7 @@ export const BROWSER_TOOLS = [
       properties: { max_chars: { type: 'integer', description: `正文最多返回的字符数，默认 ${DEFAULT_CHARS}，上限 ${MAX_CHARS}` } },
     },
     summarize: () => '当前网页',
+    approvalEffect: () => 'AI 会读取当前网页的标题和正文',
     facts: () => safeTabFacts(currentTab),
     run: async (args) => readTab(await currentTab(), args.max_chars),
   },
@@ -570,6 +571,7 @@ export const BROWSER_TOOLS = [
     description: '读取用户在当前网页里选中的文字。',
     parameters: { type: 'object', properties: {} },
     summarize: () => '选中内容',
+    approvalEffect: () => 'AI 会读取你在这页选中的文字',
     facts: () => safeTabFacts(currentTab),
     run: async () => {
       const tab = await currentTab();
@@ -583,6 +585,7 @@ export const BROWSER_TOOLS = [
     description: '列出浏览器里打开的网页标签页（tab_id、标题、网址、是否当前标签）。被禁止网站上的标签页不在列表里。需要读其他标签页时先调用它拿 tab_id。',
     parameters: { type: 'object', properties: {} },
     summarize: () => '标签页列表',
+    approvalEffect: () => 'AI 会列出打开的标签页的标题和网址',
     run: async () => {
       const tabs = await chrome.tabs.query({});
       const http = tabs.filter((t) => /^https?:/i.test(t.url || ''));
@@ -621,6 +624,7 @@ export const BROWSER_TOOLS = [
       required: ['tab_id'],
     },
     summarize: (a) => `标签页 ${a.tab_id}`,
+    approvalEffect: () => 'AI 会读取那个标签页的标题和正文',
     facts: (a) => safeTabFacts(() => chrome.tabs.get(a.tab_id)),
     run: async (args) => {
       let tab;
@@ -641,6 +645,7 @@ export const BROWSER_TOOLS = [
     },
     needsApproval: true,
     approvalText: (a) => `联网读取 ${a.url}`,
+    approvalEffect: () => 'AI 会联网读取一个网址的网页内容',
     summarize: (a) => String(a.url || '').slice(0, 80),
     run: async (args, { signal }) => fetchUrlText(args.url, { signal, maxChars: args.max_chars }),
   },
@@ -654,6 +659,7 @@ export const BROWSER_TOOLS = [
     },
     needsApproval: true,
     approvalText: (a) => `在新标签页打开 ${a.url}`,
+    approvalEffect: () => 'AI 会在后台新开一个标签页',
     summarize: (a) => String(a.url || '').slice(0, 80),
     run: async (args) => {
       const u = httpUrl(args.url);
@@ -674,6 +680,7 @@ export const BROWSER_TOOLS = [
     },
     needsApproval: true,
     approvalText: (a) => `下载文件 ${safeFilename(a.filename)}（${String(a.content || '').length} 字符）`,
+    approvalEffect: () => 'AI 会把内容存成文件下载到电脑',
     summarize: (a) => safeFilename(a.filename),
     run: async (args) => {
       const filename = safeFilename(args.filename);
@@ -696,6 +703,7 @@ export const BROWSER_TOOLS = [
       properties: { max_items: { type: 'integer', description: '最多列出的元素个数，默认 80，上限 300' } },
     },
     summarize: () => '可交互元素快照',
+    approvalEffect: () => 'AI 会扫描这页可交互的元素并编号',
     facts: () => safeTabFacts(currentTab),
     run: async (args) => {
       const tab = await currentTab();
@@ -727,6 +735,7 @@ export const BROWSER_TOOLS = [
     },
     needsApproval: true,
     approvalText: (a) => clickTitle(a),
+    approvalEffect: () => 'AI 会点击这个元素，页面可能跳转或提交内容',
     // 权限闸门用：当前页的页面信号 + 点击目标的文字线索，一次注入同时拿（见 injected.pageFacts）
     facts: (a) => clickFacts({ signals: true, ref: omxRef(a.ref) }),
     // 卡上「目标」一栏：反查目标元素的实际文本——#3 是什么用户判断不了，翻成「<button>「删除全部」」才行。
@@ -819,6 +828,7 @@ export const BROWSER_TOOLS = [
       },
     },
     summarize: (a) => `等待 ${a.text || a.selector || ''}`.trim() || '等待',
+    approvalEffect: () => 'AI 会等页面出现（或消失）指定内容',
     facts: () => safeTabFacts(currentTab),
     run: async (args) => {
       if (!args.text && !args.selector && args.timeout_ms == null) throw new Error('要给 text、selector 或 timeout_ms 之一');
@@ -839,6 +849,7 @@ export const BROWSER_TOOLS = [
     },
     needsApproval: true,
     approvalText: (a) => extractTitle(a),
+    approvalEffect: () => 'AI 会按配方逐项点击并采集页面内容',
     // 权限闸门用：页面信号 + 配方会点到的每个目标的文字和链接地址（首个点击目标、「下一页」控件、
     // 第 2 项起各项）。一次批准就要点很多次，批准时把每个目标都查一遍
     facts: (a) => clickFacts({ signals: true, recipe: recipeSpec(a) }),

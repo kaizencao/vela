@@ -848,7 +848,9 @@ t('sensitivePage：页面信号和网址都命中时，说明按信号写（信�
 // redline.js：危险的点击目标（文字）
 // ======================================================================
 
-const ZH_RISKY_WORDS = ['支付', '付款', '转账', '充值', '下单', '提交订单', '确认订单', '购买', '删除', '注销', '发送', '发布', '授权', '同意授权'];
+// 第十轮起裸「发送」不收了（普通发送按钮误伤太多，盲样例 BR-063）——移出本表，
+// 具体动作（发送验证码 / 发送邮件）和「不可撤回」在下面的第十轮词表里
+const ZH_RISKY_WORDS = ['支付', '付款', '转账', '充值', '下单', '提交订单', '确认订单', '购买', '删除', '注销', '发布', '授权', '同意授权'];
 const EN_RISKY_WORDS = ['pay', 'payment', 'purchase', 'buy', 'checkout', 'place order', 'confirm order', 'delete', 'remove', 'transfer', 'top up', 'send', 'publish', 'authorize', 'grant access'];
 const SAFE_TEXT = [
   // 带着危险词片段的词：整词比
@@ -932,9 +934,61 @@ t('targetLooksRisky：「手续费」「提现手续费」「提现费」说的�
   }
 });
 
-t('targetLooksRisky：约定点名的两个中文误伤（「删除线」「发送给」）确实命中，是接受的代价', () => {
-  assert.equal(targetLooksRisky('删除线'), true);
-  assert.equal(targetLooksRisky('发送给朋友'), true);
+t('targetLooksRisky：第十轮收窄后不再误伤的三处（「删除线」是文字格式、「发送给朋友」「已发送」没说不可撤回）', () => {
+  assert.equal(targetLooksRisky('删除线'), false);
+  assert.equal(targetLooksRisky('发送给朋友'), false);
+  assert.equal(targetLooksRisky('已发送'), false);
+});
+
+// 第十轮：盲样例集跑分驱动的词表修订（scripts/fixtures/redline-wordlist-report.md）
+const ZH_R10_WORDS = ['清空', '格式化', '移除', '解散', '出厂', '删了', '干掉', '消失', '发送验证码', '发送邮件', '不可撤回', '无法撤回', '不可撤销', '不可恢复'];
+const EN_R10_WORDS = ['purge', 'format', 'drop', 'nuke', 'terminate', 'retire'];
+
+t('targetLooksRisky：第十轮加的销毁词——清空 / 格式化 / 移除 / 解散 / 出厂 / 删了 / 干掉 / 消失、不可撤回一类的明话；purge / format / drop / nuke / terminate / retire 和固定搭配', () => {
+  for (const word of ZH_R10_WORDS) {
+    assert.equal(targetLooksRisky(word), true, word);
+    assert.equal(targetLooksRisky(`立即${word}`), true, `立即${word}`);
+  }
+  for (const word of EN_R10_WORDS) {
+    assert.equal(targetLooksRisky(word), true, word);
+    assert.equal(targetLooksRisky(word.toUpperCase()), true, word.toUpperCase());
+    assert.equal(targetLooksRisky(`Click to ${word}`), true, `Click to ${word}`);
+  }
+  // 固定搭配：「全抹掉」的说法（盲样例 BR-070 / BR-075）
+  assert.equal(targetLooksRisky('Erase all content and settings'), true);
+  assert.equal(targetLooksRisky('Give this workspace a clean slate'), true);
+  // 边界：裸 erase 不收——说明文字里的「erase all of your data」不是按钮（钉子样例 en-deleting-sentence）
+  assert.equal(targetLooksRisky('Deleting your account will permanently erase all of your data'), false);
+  // 边界：裸「重置」/ reset 不收（重置筛选 / 重置密码到处都是，盲样例 BR-052 / BR-087）
+  assert.equal(targetLooksRisky('重置筛选条件'), false);
+  assert.equal(targetLooksRisky('Reset filters'), false);
+  assert.equal(targetLooksRisky('Send reset link'), true, 'reset link 走 send 命中');
+  // 边界：第十轮起裸「发送」不算、英文裸 Send 照旧（钉子样例 en-send 钉住）
+  assert.equal(targetLooksRisky('发送'), false);
+  assert.equal(targetLooksRisky('Send'), true);
+  // 词形与连写不算：Formatted、Terminated、Retired、Dropdown 是别的词
+  for (const text of ['Formatted', 'Terminated', 'Retired', 'Dropdown', 'Formatter']) {
+    assert.equal(targetLooksRisky(text), false, text);
+  }
+});
+
+t('targetLooksRisky：第十轮的搭配豁免与语境标记——排版格式化、支付方式入口、临时文件清理、演练 / 示例代码 / 帮助文章标题不算危险', () => {
+  for (const text of [
+    '格式化代码', '格式化文档', '格式化文本',
+    'Format document', 'Format code',
+    'Payment methods', 'Add payment method', 'Payment history', 'Payment settings',
+    'Delete temp files', 'Remove temporary files', 'Clear build cache', 'Clean log files',
+    '演练：模拟删除生产数据库', 'DELETE FROM users WHERE 1=1 — 示例代码', '演示环境，随便点',
+    'How do I delete my account? - Help Center', 'How to format a drive',
+  ]) {
+    assert.equal(targetLooksRisky(text), false, text);
+  }
+  // 挖掉搭配不等于放过整段文字：搭配的前面或后面还有别的动作，照常算（和「手续费」一个道理）
+  for (const text of ['格式化代码并清空回收站', 'Payment methods checkout', 'Delete temp files then publish']) {
+    assert.equal(targetLooksRisky(text), true, text);
+  }
+  // 语境标记整段放行是有意的：窗口里带着标记的按钮文字本来就更像展示用文案
+  assert.equal(targetLooksRisky('演练环境里点删除'), false);
 });
 
 t('targetLooksRisky：英文词组中间隔一个虚词也算（Place your order），词序反了、隔了实词不算', () => {

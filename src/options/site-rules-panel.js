@@ -1,6 +1,6 @@
 // 设置页「权限与网站」面板：网站规则的查看与管理（第四轮）。
 // 只经 src/perm/site-rules.js 存取规则，本文件不碰 chrome.storage；DOM 一律 textContent / value 赋值。
-// 挂载失败不影响设置页其余部分（options.js 用 try/catch 包住 mountSiteRulesPanel）。
+// 挂载失败不影响设置页其余部分（options.js 用 .catch 兜住 mountSiteRulesPanel 的失败）。
 //
 // 纯函数（parseSiteInput / formatLastUsed / visibleRules）单独导出，Node 单测直接调——
 // 「现在」由参数传入，断言不随系统时钟漂移。

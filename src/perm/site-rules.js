@@ -226,9 +226,9 @@ function invalidate() {
 
 // ---------- 变化通知 ----------
 
-// 订阅者：invalidate() 被调（存储里的规则被别处改了）时挨个通知。本页自己的写入走 commit()、
-// 不经过 invalidate——订阅者关心的「别人改了」不会和自己写的回声混在一起（chrome.storage.onChanged
-// 在本页也会收到，但那时缓存已被 commit 换成新值，下一次读取就是新的）。
+// 订阅者：存储里的规则一变（invalidate() 被调）就挨个通知。chrome.storage.onChanged 在写入的
+// 这一页同样触发，所以本页自己的写入也会通知到订阅者——订阅者收到后重新读一次、自己比对，
+// 再决定要不要重画（本页刚写完缓存里就是新值，读回来比对通常不变，画不画都无害）。
 const subscribers = new Set();
 
 /**

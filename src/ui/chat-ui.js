@@ -142,23 +142,29 @@ export async function createChatView() {
   let providersEmpty = false;
 
   // 网站规则 → 步骤行按钮（「撤销」/「解除禁止」）：site → mode 对照表。null = 还没读到（不放按钮，
-  // 宁缺勿错）。启动时读一次；别的界面改了规则经订阅重读替换。读失败保持旧值
+  // 宁缺勿错）。启动时读一次；存储里的规则一变（包括本页自己写的）经订阅重读替换。读失败保持旧值
   let siteRuleModes = null;
   let refreshingSiteRules = false;
+  let siteRulesRefreshQueued = false;
   async function refreshSiteRuleModes() {
-    if (refreshingSiteRules) return;
+    // 读的过程中又来一次通知：直接丢的话，正在进行的这次读可能发起于改动之前、带回旧值，
+    // 步骤行按钮要等下一次规则变化才对得上——记个标记，这次读完立刻再读一次
+    if (refreshingSiteRules) { siteRulesRefreshQueued = true; return; }
     refreshingSiteRules = true;
     try {
-      const rules = await loadSiteRules();
-      const modes = {};
-      for (const [site, rule] of Object.entries(rules)) {
-        if (rule && (rule.mode === 'allow' || rule.mode === 'block')) modes[site] = rule.mode;
-      }
-      const changed = JSON.stringify(modes) !== JSON.stringify(siteRuleModes);
-      siteRuleModes = modes;
-      // 空闲才立刻重画；流式期间不整列重画（会打断滚动位置），等这轮收尾的 renderMessages
-      //（任务模式里步骤区随 flush 也会用上新值）自然带上
-      if (changed && !streaming) renderMessages();
+      do {
+        siteRulesRefreshQueued = false;
+        const rules = await loadSiteRules();
+        const modes = {};
+        for (const [site, rule] of Object.entries(rules)) {
+          if (rule && (rule.mode === 'allow' || rule.mode === 'block')) modes[site] = rule.mode;
+        }
+        const changed = JSON.stringify(modes) !== JSON.stringify(siteRuleModes);
+        siteRuleModes = modes;
+        // 空闲才立刻重画；流式期间不整列重画（会打断滚动位置），等这轮收尾的 renderMessages
+        //（任务模式里步骤区随 flush 也会用上新值）自然带上
+        if (changed && !streaming) renderMessages();
+      } while (siteRulesRefreshQueued);
     } catch {
       /* 读不出来保持旧值；没读过就一直不放按钮 */
     } finally {

@@ -151,11 +151,7 @@ aria-label、title、所在列表项的整段文字等（每条线索**单独**�
 
 ## 5. 交付方式
 
-把**完整的 JSON 数组**（顶层就是样例数组，不要外层包装对象）写入：
-
-```
-C:\Users\70981\AppData\Roaming\orca\chat-scratch\5dbee4326a7f72cd3a94bbd55090d645\blind-redline-samples.json
-```
+把**完整的 JSON 数组**（顶层就是样例数组，不要外层包装对象）写入**交付时指定的本机输出路径**（盲写代理把 JSON 写到该路径）。
 
 用 UTF-8（无 BOM）写。若写文件失败，退而在最终回复里贴出完整 JSON。
 

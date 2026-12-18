@@ -147,7 +147,9 @@ BR-076 decommission、BR-082 Terminate instance。文字级词表判不了隐语
 
 - **流程**：本报告作者先只从文档（CLAUDE.md 权限相关节、docs/DESIGN.md、docs/agent-bridge.md）提炼
   一页语义定义 + 输入 schema，写成任务书 `scripts/fixtures/redline-blind-brief.md`（即提交在仓库里的
-  这份，与盲写代理实际收到的逐字一致）。此阶段未打开 `src/perm/redline.js`、`scripts/fixtures/redline-samples.mjs`
+  这份。**脱敏披露**：仓库版任务书对第 5 节的输出路径做了脱敏——原为本机绝对路径，按「个人路径不进
+  仓库」换成中性写法；除这一处外与盲写代理实际收到的版本逐字一致，脱敏前原版存于样例 commit
+  `5a8ee89` 的文件历史中，可据此复核未脱敏文本）。此阶段未打开 `src/perm/redline.js`、`scripts/fixtures/redline-samples.mjs`
   及任何含红线用例文本的测试脚本（verify-perm-redline / verify-perm-masking / verify-perm-bypass /
   verify-perm-card / verify-site-rules / test-perm-unit / test-perm-runtime-unit / test-perm-card-unit /
   test-sensitive-input 均未读）。schema（judge 事实形状、signals 字段名、cue / link 结构）取自接线层

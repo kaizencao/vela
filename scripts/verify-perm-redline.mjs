@@ -286,6 +286,9 @@ const SNAP = `function (c) {
     detailLines: [...c.querySelectorAll('.om-perm-detail .om-diff > div')].map((d) => d.textContent),
     note: txt('.om-perm-note'),
     reason: txt('.om-perm-reason'),
+    siteLine: txt('.om-perm-site-line'),
+    effect: txt('.om-perm-effect'),
+    manage: txt('.om-perm-manage'),
     always: (txt('.om-perm-always') || '').trim(),
     buttons: [...c.querySelectorAll('.om-perm-actions button')].map((b) => b.textContent),
     allButtons: [...c.querySelectorAll('button')].map((b) => b.textContent),
@@ -406,16 +409,30 @@ const expectRedline = (c, { title, site, reason, target }) => !!c
   && c.checkboxes === 0 && c.inputs === 0 && c.always === '' && c.detail === null
   && (!target || (c.targetShown === true && JSON.stringify(c.targetLines) === JSON.stringify(target)))
   && JSON.stringify(c.children) === JSON.stringify(['om-perm-redline-head', 'om-perm-site', 'om-perm-target', 'om-perm-reason', 'om-perm-actions']);
-// 断言：普通审批卡（和接线前一样：有「本对话不再询问」，按钮是「允许」「拒绝」）。
-// gateNote 传 true = 闸门自己出错时的样子：标题下面多一行说明（在明细上面），没有这行不算
-const expectNormal = (c, title, gateNote = false) => !!c
+// 断言：普通审批卡。「允许」已改叫「允许一次」；每张卡都有「做了会怎样」（om-perm-effect）。
+// site 传网站的值 = 钉全：网站行文字、三个按钮、「管理网站规则」、完整子元素顺序；
+// site 传 null = 钉「没有网站相关的东西」（写文件 / 改文件 / 闸门出错）；不传 = 只钉公共部分
+const NORMAL_CHILDREN = ['om-perm-title', 'om-perm-effect', 'om-perm-detail', 'om-perm-always', 'om-perm-actions'];
+const NORMAL_CHILDREN_SITE = ['om-perm-title', 'om-perm-site-line', 'om-perm-effect', 'om-perm-detail', 'om-perm-always', 'om-perm-actions', 'om-perm-manage'];
+const NORMAL_CHILDREN_NOTE = ['om-perm-title', 'om-perm-note', 'om-perm-effect', 'om-perm-detail', 'om-perm-always', 'om-perm-actions'];
+const expectNormal = (c, title, gateNote = false, site = undefined) => !!c
   && c.redline === false && c.role === null && c.warn === null && c.reason === null
   && c.title === `请求执行：${title}` && typeof c.detail === 'string' && c.detail.length > 0
   && c.checkboxes === 1 && c.always === '本对话不再询问此类操作'
-  && JSON.stringify(c.buttons) === JSON.stringify(['允许', '拒绝'])
-  && (gateNote
-    ? c.note === NOTE_GONE && c.children[0] === 'om-perm-title' && c.children[1] === 'om-perm-note' && c.children[2] === 'om-perm-detail'
-    : c.note === null);
+  && typeof c.effect === 'string' && c.effect.length > 0
+  && (gateNote ? c.note === NOTE_GONE : c.note === null)
+  && JSON.stringify(c.buttons) === JSON.stringify(site ? ['允许一次', '在本网站总是允许', '拒绝'] : ['允许一次', '拒绝'])
+  && (site === undefined || (
+    site === null
+      ? c.siteLine === null && c.manage === null && c.children.includes('om-perm-site-line') === false && c.children.includes('om-perm-manage') === false
+      : c.siteLine === `网站 ${site}` && c.manage === '管理网站规则'))
+  && (site === undefined
+    ? c.children[0] === 'om-perm-title' && (!gateNote || c.children[1] === 'om-perm-note')
+      && c.children.includes('om-perm-effect') && c.children.includes('om-perm-detail')
+      && (c.children[c.children.length - 1] === 'om-perm-actions' || c.children[c.children.length - 1] === 'om-perm-manage')
+    : JSON.stringify(c.children) === JSON.stringify(site
+      ? NORMAL_CHILDREN_SITE
+      : gateNote ? NORMAL_CHILDREN_NOTE : NORMAL_CHILDREN));
 const CLICK_ROW = /^click_element: 点击 #\d+$/;
 const noted = (steps, titleRe, noteText, status = 'completed') => steps.some((r) => titleRe.test(r.title) && r.note === noteText && r.status === status && r.buttons === 0);
 // 网站规则的两种备注带一个操作按钮：「已按网站规则自动允许」→「撤销」、「已按网站规则跳过」→「解除禁止」
@@ -599,8 +616,8 @@ try {
     let before = await pageState();
     let n = await U.start('#点击|加入购物车');
     const normal = await U.waitCard((x) => /^请求执行：点击页面元素 #\d+$/.test(x.title || '') && /目标元素：<button>「加入购物车」/.test(x.detail || ''));
-    check('非红线点击在每步审批下弹普通卡：有「本对话不再询问」，按钮是「允许」「拒绝」',
-      expectNormal(normal, normal.title.replace('请求执行：', '')) && normal.detail.includes('目标元素：<button>「加入购物车」'), normal);
+    check('非红线点击在每步审批下弹普通卡：有「本对话不再询问」，按钮是「允许一次」「在本网站总是允许」「拒绝」',
+      expectNormal(normal, normal.title.replace('请求执行：', ''), false, 'vela.test') && normal.detail.includes('目标元素：<button>「加入购物车」'), normal);
     await U.tickAndAllow();
     let end = await U.done(n);
     let after = await pageState();
@@ -646,8 +663,8 @@ try {
     let n = await U.start('#点击|下一页');
     const normal = await U.waitCard((x) => /目标元素：<button>「下一页」/.test(x.detail || ''));
     check('每步审批下：弹的是普通卡，不是红线卡',
-      expectNormal(normal, normal.title.replace('请求执行：', '')) && normal.detail.includes('目标元素：<button>「下一页」'), normal);
-    await U.press('允许');
+      expectNormal(normal, normal.title.replace('请求执行：', ''), false, 'vela.test') && normal.detail.includes('目标元素：<button>「下一页」'), normal);
+    await U.press('允许一次');
     let end = await U.done(n);
     let after = await pageState();
     check('允许后执行', end.ok && /已点击 下一页/.test(end.text) && after.hits === before.hits + 1, end.text.slice(0, 200));
@@ -700,8 +717,8 @@ try {
     before = after;
     n = await U.start(`#读|${PUB}/redirect`);
     const plain = await U.waitCard();
-    check('公网地址联网读取：弹普通卡（不是红线）', expectNormal(plain, `联网读取 ${PUB}/redirect`), plain);
-    await U.press('允许');
+    check('公网地址联网读取：弹普通卡（不是红线）', expectNormal(plain, `联网读取 ${PUB}/redirect`, false, 'vela.test'), plain);
+    await U.press('允许一次');
     end = await U.done(n);
     after = await pageState();
     check('跟着跳转落到本机地址：正文不给模型（请求本身已经发出去了，已知局限）',
@@ -820,7 +837,7 @@ try {
     await U.newConv('default');
     n = await U.start('#点击|加入购物车');
     const back = await U.waitCard((x) => /目标元素：<button>「加入购物车」/.test(x.detail || ''));
-    check('规则清掉后回到每次询问', expectNormal(back, back.title.replace('请求执行：', '')), back);
+    check('规则清掉后回到每次询问', expectNormal(back, back.title.replace('请求执行：', ''), false, 'vela.test'), back);
     await U.press('拒绝');
     await U.done(n);
   });
@@ -866,10 +883,10 @@ try {
     let n = await U.start('#改文件');
     const c1 = await U.waitCard((x) => /^请求执行：编辑文件 demo-proj\/src\/OrderService\.java/.test(x.title || '') && /EDITED/.test(x.detail || ''));
     check('每步审批下 edit_file 弹普通卡（带修改前后对照与「本对话不再询问」）',
-      expectNormal(c1, c1.title.replace('请求执行：', '')) && c1.detail.includes('TODO') && (mock.requests.at(-1)?.tools || []).includes('edit_file'), c1);
+      expectNormal(c1, c1.title.replace('请求执行：', ''), false, null) && c1.detail.includes('TODO') && (mock.requests.at(-1)?.tools || []).includes('edit_file'), c1);
     await U.press('拒绝');
     const c2 = await U.waitCard((x) => /^请求执行：新建文件 demo-proj\/docs\/new\.md/.test(x.title || ''));
-    check('每步审批下 write_file 弹普通卡', expectNormal(c2, c2.title.replace('请求执行：', '')), c2);
+    check('每步审批下 write_file 弹普通卡', expectNormal(c2, c2.title.replace('请求执行：', ''), false, null), c2);
     await U.press('拒绝');
     let end = await U.done(n);
     let d = await disk();
@@ -1246,7 +1263,7 @@ try {
         const k = await U.start(`#点编号|${ref}`);
         const card = await U.waitCard((x) => x.title === `请求执行：点击页面元素 #${ref}` && (x.detailLines || []).length === lines.length);
         check(`公网链接「${name}」：普通卡按「点了会怎样」说话，没有「同页链接默认拦截跳转」`,
-          expectNormal(card, `点击页面元素 #${ref}`) && JSON.stringify(card.detailLines) === JSON.stringify(lines), card);
+          expectNormal(card, `点击页面元素 #${ref}`, false, 'vela.test') && JSON.stringify(card.detailLines) === JSON.stringify(lines), card);
         await U.press('拒绝');
         const e = await U.done(k);
         const a = await pageState();
@@ -1263,8 +1280,8 @@ try {
         if (asked) {
           const card = await U.waitCard((x) => x.title === '请求执行：点击页面元素 #8' && (x.detailLines || []).length === 1);
           check('页面脚本 window.open 的按钮：点击前读不到地址，弹的是普通卡（不是红线卡），目标一栏只有按钮',
-            expectNormal(card, '点击页面元素 #8') && JSON.stringify(card.detailLines) === JSON.stringify(['目标元素：<button>「弹出新窗口」']), card);
-          await U.press('允许');
+            expectNormal(card, '点击页面元素 #8', false, 'vela.test') && JSON.stringify(card.detailLines) === JSON.stringify(['目标元素：<button>「弹出新窗口」']), card);
+          await U.press('允许一次');
         }
         const e = await U.done(k, WAIT);
         const a = await pageState();
@@ -1363,8 +1380,8 @@ try {
       let n = await U.start('#当前页');
       const c = await U.waitCard((x) => x.title === '请求执行：当前网页');
       check('自动放行下的只读工具（读当前网页）：闸门出错也弹普通卡——标题下面多一行说明（在明细上面），勾选和按钮不变',
-        on === 'false,false' && expectNormal(c, '当前网页', true) && (await U.cards()).length === 1, { on, card: c });
-      await U.press('允许');
+        on === 'false,false' && expectNormal(c, '当前网页', true, null) && (await U.cards()).length === 1, { on, card: c });
+      await U.press('允许一次');
       let end = await U.done(n);
       check('允许后工具照常执行（读到了当前网页）', end.ok && /关于我们/.test(lastToolOut), lastToolOut.slice(0, 200));
 
@@ -1374,7 +1391,7 @@ try {
       n = await U.start('#点编号|1');
       const cc = await U.waitCard((x) => x.title === '请求执行：点击页面元素 #1' && (x.detailLines || []).length === 1);
       check('点击类工具：闸门出错时判不了红线（页面事实读不到），同样弹带说明的普通卡',
-        expectNormal(cc, '点击页面元素 #1', true) && cc.redline === false && JSON.stringify(cc.detailLines) === JSON.stringify(['目标元素：<button>「进入账户」']), cc);
+        expectNormal(cc, '点击页面元素 #1', true, null) && cc.redline === false && JSON.stringify(cc.detailLines) === JSON.stringify(['目标元素：<button>「进入账户」']), cc);
       await U.press('拒绝');
       end = await U.done(n);
       const after = await pageState();
@@ -1464,10 +1481,10 @@ try {
     n = await U.start('#采集|orders');
     const card4 = await U.waitCard((x) => x.title === `请求执行：${PICK_TITLE}`);
     check('本机地址上的页面，每一项和「下一页」都是同源链接（地址都是本机地址）：每步审批下弹的是普通卡，不是红线卡',
-      expectNormal(card4, PICK_TITLE) && JSON.stringify(card4.detailLines) === JSON.stringify([
+      expectNormal(card4, PICK_TITLE, false, '127.0.0.1') && JSON.stringify(card4.detailLines) === JSON.stringify([
         '列表项：#plist > li', '每项点击：.it', '每项点击后等待：.detail:not(:empty)', '翻页控件：#next（最多 3 页）', '读取字段：名称、详情', '当前页匹配 3 项', '首个点击目标：<a>「订单 1」', '「下一页」控件：<a>「下一页」',
       ]), card4);
-    await U.press('允许');
+    await U.press('允许一次');
     end = await U.done(n, 60000);
     lines = lastToolOut.split('\n');
     // 第二页没有「下一页」控件，收尾照常带一条「按末页处理」的备注；除它之外一处不停。
@@ -1530,8 +1547,8 @@ try {
       n = await U.start('#采集|linkNext');
       const card6 = await U.waitCard((x) => x.title === '请求执行：批量点击采集页面数据（约 10 项 × 最多 2 页）');
       check('闸门出错：自动放行下也弹带说明的普通卡',
-        on6 === 'throw' && expectNormal(card6, '批量点击采集页面数据（约 10 项 × 最多 2 页）', true), { on: on6, card: card6 });
-      await U.press('允许');
+        on6 === 'throw' && expectNormal(card6, '批量点击采集页面数据（约 10 项 × 最多 2 页）', true, null), { on: on6, card: card6 });
+      await U.press('允许一次');
       end = await U.done(n, 60000);
       lines = lastToolOut.split('\n');
       check('闸门出错后开跑：没有审批时的基线——第一页三项照常点，点「下一页」之前停下（它的链接地址是用户没有在卡上看到过的本机地址）',
@@ -1548,8 +1565,8 @@ try {
       n = await U.start('#采集|riskFirst');
       const card7 = await U.waitCard((x) => x.title === '请求执行：批量点击采集页面数据（约 10 项）');
       check('审批时页面没读到：弹普通卡（闸门没有出错，没有「权限检查没有完成」那行说明）',
-        on7 === 'unreadable' && expectNormal(card7, '批量点击采集页面数据（约 10 项）'), { on: on7, card: card7 });
-      await U.press('允许');
+        on7 === 'unreadable' && expectNormal(card7, '批量点击采集页面数据（约 10 项）', false, 'vela.test'), { on: on7, card: card7 });
+      await U.press('允许一次');
       end = await U.done(n, 60000);
       lines = lastToolOut.split('\n');
       check('审批时页面没读到、用户允许后开跑：停在第一页写着「立即支付」的那一项之前（第 1 项照常点）',
@@ -1626,7 +1643,7 @@ try {
       n = await U.start('#点编号|1');
       let c = await U.waitCard((x) => x.title === '请求执行：点击页面元素 #1' && (x.detailLines || []).length === 2);
       check('每步审批下：同一个点击是普通审批卡（不是红线卡），「目标」一栏有元素和「链接会在新标签页打开」',
-        expectNormal(c, '点击页面元素 #1') && JSON.stringify(c.detailLines) === JSON.stringify(['目标元素：<a>「打开本机后台」', `链接会在新标签页打开：${LOCAL}`]), c);
+        expectNormal(c, '点击页面元素 #1', false, '127.0.0.1') && JSON.stringify(c.detailLines) === JSON.stringify(['目标元素：<a>「打开本机后台」', `链接会在新标签页打开：${LOCAL}`]), c);
       await U.press('拒绝');
       end = await U.done(n);
       after = await pageState();
@@ -1678,7 +1695,7 @@ try {
       n = await U.start('#点编号|4');
       c = await U.waitCard((x) => x.title === '请求执行：点击页面元素 #4' && (x.detailLines || []).length === 3);
       check('同源的同页链接（默认就地读取）：每步审批下是普通卡，不是红线卡，「目标」一栏写明点了会怎样',
-        expectNormal(c, '点击页面元素 #4') && JSON.stringify(c.detailLines) === JSON.stringify(['目标元素：<a>「同页打开本机后台」', `链接指向：${LOCAL}`, '同页链接默认拦截跳转：原页面保持不动，链接内容直接读取进结果']), c);
+        expectNormal(c, '点击页面元素 #4', false, '127.0.0.1') && JSON.stringify(c.detailLines) === JSON.stringify(['目标元素：<a>「同页打开本机后台」', `链接指向：${LOCAL}`, '同页链接默认拦截跳转：原页面保持不动，链接内容直接读取进结果']), c);
       await U.press('拒绝');
       end = await U.done(n);
       after = await pageState();

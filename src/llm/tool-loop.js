@@ -87,7 +87,11 @@ function validVerdict(v) {
  * @param {Array} o.tools [{name, description, parameters, needsApproval?, summarize?, run(args,{signal, decision})}]
  *   run 的 decision 是闸门对这次调用的结论（没交闸门时没有）：批量点击采集拿它带回审批时读到的页面事实
  * @param {Function} o.callModel ({messages, tools, signal, onText}) => Promise<{toolCalls?, error?}>
- * @param {Function} o.approve ({tool, args, title, decision}) => Promise<boolean>
+ * @param {Function} o.approve ({tool, args, title, decision}) => Promise<boolean | {ok, stored?, site?, note?}>
+ *   布尔是老契约（true 执行，其余算拒绝）。对象是「在本网站总是允许」的落定：
+ *   ok=true 就执行本次调用；stored===true 且 site 是非空字符串时，执行之前先发一帧
+ *   tool_call_update，带 note 和 rowAction { kind: 'site-allowed', site }（步骤行画「撤销」）；
+ *   规则没存上（stored 缺省或 false）就没有这一帧，其余处理和布尔完全一样
  * @param {Function} [o.gate] 权限闸门（界面侧提供）：每次工具调用在参数校验之后、审批之前问一次，返回
  *   { action:'run', note? } 直接执行（note 写进步骤行）| { action:'ask' } 普通审批卡 |
  *   { action:'redline', redLine, card, target } 红线卡 | { action:'block', message, note? } 不执行。
@@ -202,10 +206,29 @@ export async function runToolLoop({ messages, tools, callModel, approve, gate, o
         if (act === 'block') { finish('failed', verdict.message || '用户不允许执行这个操作。', true); continue; }
       }
       if (act !== 'run' && (tool.needsApproval || act === 'ask' || act === 'redline')) {
+        // 审批落定：布尔（允许 / 拒绝）或「在本网站总是允许」的对象 { ok, stored, site, note }。
+        // ok=true 就执行本次调用；规则确实存上了（stored===true 且带 site）才在执行之前发一帧
+        // 备注 + rowAction，步骤行上出「撤销」——没存上（满了 / 存储坏了）就没有这帧，没有「撤销」
         let ok = false;
-        try { ok = await approve({ tool, args, title, decision: verdict }); } catch { ok = false; }
+        let siteAllow = null;
+        try {
+          const r = await approve({ tool, args, title, decision: verdict });
+          if (r && typeof r === 'object') {
+            ok = r.ok === true;
+            if (ok && r.stored === true && typeof r.site === 'string' && r.site) {
+              siteAllow = { site: r.site, note: typeof r.note === 'string' ? r.note : '' };
+            }
+          } else ok = r === true;
+        } catch { ok = false; }
         if (signal?.aborted) { finish('cancelled', '用户已停止'); return end('cancelled'); }
         if (!ok) { finish('failed', '用户拒绝了这个操作。请不要重试同一操作，改用其他方式或直接回答。', true); continue; }
+        if (siteAllow) {
+          emit({
+            kind: 'tool_call_update', id,
+            ...(siteAllow.note ? { note: siteAllow.note } : {}),
+            rowAction: { kind: 'site-allowed', site: siteAllow.site },
+          });
+        }
       }
       try {
         // decision：闸门的结论原样交给工具（没交闸门时没有）

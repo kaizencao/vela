@@ -461,7 +461,7 @@ details.om-agent-step { display: block; }
   max-height: 120px;
   overflow-y: auto;
 }
-.om-perm-actions { display: flex; gap: var(--om-sp-2); margin-top: 8px; }
+.om-perm-actions { display: flex; flex-wrap: wrap; gap: var(--om-sp-2); margin-top: 8px; }
 .om-perm-actions button {
   border: none;
   border-radius: var(--om-radius-full);
@@ -491,6 +491,38 @@ details.om-agent-step { display: block; }
 .om-perm-reason { margin-top: 6px; color: #7a4a00; }
 /* LLM 任务：闸门自己出错时普通审批卡上多的一行说明（权限检查没有完成，按最谨慎的方式问） */
 .om-perm-note { margin-top: 6px; color: #7a4a00; }
+/* 第五轮：普通审批卡的网站行与「做了会怎样」。小字、次要色、能折行；
+   左边不带缩进（红线卡的 .om-perm-site 有 ⚠ 占位的 padding-left，这里没有图标） */
+.om-perm-site-line, .om-perm-effect {
+  margin-top: 3px;
+  color: var(--om-text-2);
+  font-size: var(--om-fs-xs);
+  overflow-wrap: anywhere;
+}
+/* 「在本网站总是允许」：品牌色描边、不填底，和实心的「允许一次」分得出主次 */
+.om-perm-actions .om-perm-site-allow {
+  background: var(--om-surface);
+  color: var(--om-brand);
+  border: 1px solid var(--om-brand);
+}
+.om-perm-actions .om-perm-site-allow:hover { background: var(--om-brand-weak); }
+/* 等存储落定期间三个按钮都禁用：要有看得出点不了的样子 */
+.om-perm-actions button:disabled { opacity: 0.55; cursor: default; }
+/* 「管理网站规则」：一行文字链接的样子（无边框无背景、品牌色、下划线、小字、靠左） */
+.om-perm-manage {
+  display: inline-block;
+  margin-top: 6px;
+  padding: 0;
+  background: none;
+  border: none;
+  color: var(--om-brand);
+  font: var(--om-fs-xs) var(--om-font);
+  text-align: left;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  cursor: pointer;
+}
+.om-perm-manage:hover { color: var(--om-brand-hover); }
 @media (prefers-color-scheme: dark) {
   .om-perm-redline { background: rgba(255, 176, 32, 0.10); border-color: #b8862b; }
   .om-perm-warn, .om-perm-redline .om-perm-title, .om-perm-reason, .om-perm-note { color: #f5b454; }

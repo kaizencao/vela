@@ -19,8 +19,9 @@ import { createTurnState, applyEvent, markRendered, turnStateToMeta, stateFromMe
 import { runToolLoop, repairToolTrail } from '../llm/tool-loop.js';
 import { BROWSER_TOOLS, TOOLS_SYSTEM_PROMPT } from '../llm/browser-tools.js';
 import { createPermGate } from '../perm/runtime.js';
-import { getSiteState, touchSiteRule, loadSiteRules, removeSiteRule, onSiteRulesChanged } from '../perm/site-rules.js';
+import { getSiteState, touchSiteRule, loadSiteRules, setSiteRule, removeSiteRule, onSiteRulesChanged } from '../perm/site-rules.js';
 import { siteKey } from '../perm/decide.js';
+import { shouldShowSite, settingsSiteHash, toastSiteStored, toastSiteFull, toastSiteSaveFailed, siteAllowNote } from './perm-card-logic.js';
 import { plainDetailEl, redlineCardEl } from './perm-card.js';
 import { createFsTools, discoverSkills, fsSystemPrompt } from '../llm/fs-tools.js';
 import { putHandle, putSnapshot, deleteHandle, loadRoots, ensurePermission } from '../kb/store.js';
@@ -536,8 +537,10 @@ export async function createChatView() {
   }
 
   // ---- 设置页（顶栏齿轮 + 侧栏底部，双入口） ----
-  const openSettings = () => {
-    chrome.tabs.create({ url: chrome.runtime.getURL('src/options/options.html') });
+  // hash 可省略：审批卡「管理网站规则」传 #site=<网站>，设置页定位到那一行；不传行为不变
+  const openSettings = (hash = '') => {
+    const suffix = hash ? (hash.startsWith('#') ? hash : `#${hash}`) : '';
+    chrome.tabs.create({ url: chrome.runtime.getURL('src/options/options.html') + suffix });
   };
   R.topSettingsBtn.addEventListener('click', openSettings);
   R.settingsBtn.addEventListener('click', openSettings);
@@ -1698,9 +1701,11 @@ export async function createChatView() {
   function askToolApproval(convId, answerId, { tool, args, decision }, signal) {
     if (decision?.action === 'redline') return askRedlineApproval(answerId, { tool, args, decision }, signal);
     // 闸门自己出错时按「问」收口（decision.reason === 'gate-failed'）：只读工具也会走到这里。
-    // 卡上多一行说明，放在明细上面；其余和普通审批卡一样
+    // 卡上多一行说明（标题下面）；网站相关的三样都不画——连落在哪个网站都不可信
     const gateFailed = decision?.reason === 'gate-failed';
+    const site = shouldShowSite(decision) ? decision.site : '';
     return new Promise((resolve) => {
+      let settled = false; // 落定一次就收口：「停止」和「总是允许」的存储等待可能撞在一起
       const card = document.createElement('div');
       card.className = 'om-perm om-llm-perm';
       const title = document.createElement('div');
@@ -1710,6 +1715,21 @@ export async function createChatView() {
       const note = document.createElement('div');
       note.className = 'om-perm-note';
       note.textContent = '权限检查没有完成，这次按最谨慎的方式问你。';
+      // 网站一行：这次操作落在哪个网站（有副作用的操作都按网站算；点「管理网站规则」去设置页）
+      const siteLine = document.createElement('div');
+      siteLine.className = 'om-perm-site-line';
+      siteLine.textContent = `网站 ${site}`;
+      // 「做了会怎样」：tool.approvalEffect（字符串或 (args)=>string），大白话、不出现工具名。
+      // 没配这句的工具不画这一行；求值出错当没写
+      const effect = document.createElement('div');
+      effect.className = 'om-perm-effect';
+      let effectText = '';
+      try {
+        effectText = typeof tool.approvalEffect === 'function'
+          ? String(tool.approvalEffect(args) || '')
+          : String(tool.approvalEffect || '');
+      } catch { effectText = ''; }
+      if (effectText) effect.textContent = effectText;
       const detail = document.createElement('div');
       detail.className = 'om-perm-detail';
       detail.textContent = JSON.stringify(args, null, 2).slice(0, 1200);
@@ -1731,25 +1751,67 @@ export async function createChatView() {
       actions.className = 'om-perm-actions';
       const allow = document.createElement('button');
       allow.className = 'om-perm-allow';
-      allow.textContent = '允许';
+      allow.textContent = '允许一次';
       const deny = document.createElement('button');
       deny.className = 'om-perm-deny';
       deny.textContent = '拒绝';
-      const done = (ok) => {
+      // 「在本网站总是允许」：这次照常执行，同时把网站记成总是允许（setSiteRule）。
+      // 规则满了 / 存储坏了只放行这一次，步骤行没有「撤销」；两个允许按钮都照原样记勾选框
+      const siteAllow = document.createElement('button');
+      siteAllow.className = 'om-perm-site-allow';
+      siteAllow.textContent = '在本网站总是允许';
+      const done = (ok, result) => {
+        if (settled) return;
+        settled = true;
         signal?.removeEventListener('abort', onAbort);
         if (ok && box.checked) {
           if (!toolAllow.has(convId)) toolAllow.set(convId, new Set());
           toolAllow.get(convId).add(tool.name);
         }
         card.remove();
-        resolve(ok);
+        resolve(result !== undefined ? result : ok);
       };
       const onAbort = () => done(false);
       signal?.addEventListener('abort', onAbort, { once: true });
       allow.addEventListener('click', () => done(true));
       deny.addEventListener('click', () => done(false));
-      actions.append(allow, deny);
-      card.append(title, ...(gateFailed ? [note] : []), detail, always, actions);
+      siteAllow.addEventListener('click', () => {
+        if (settled) return;
+        for (const b of [allow, deny, siteAllow]) b.disabled = true;
+        // setSiteRule 最多等 3 秒：超时按没存上收口，这一次照常放行。
+        // 存储拒绝也收口成同一种结果；等待期间用户停了本轮就按拒绝落定，结果回来不再提示
+        Promise.race([
+          Promise.resolve(setSiteRule(site, 'allow')).catch(() => ({ ok: false })),
+          new Promise((r) => setTimeout(() => r({ ok: false }), 3000)),
+        ]).then((r) => {
+          if (settled) return;
+          if (r && r.ok === true) {
+            showToast(R.toast, toastSiteStored(site));
+            done(true, { ok: true, site, stored: true, note: siteAllowNote(site) });
+          } else if (r && r.error === 'full') {
+            showToast(R.toast, toastSiteFull(), 'error');
+            done(true, { ok: true, site, stored: false });
+          } else {
+            showToast(R.toast, toastSiteSaveFailed(), 'error');
+            done(true, { ok: true, site, stored: false });
+          }
+        });
+      });
+      // 「管理网站规则」：新开设置页并定位到这个网站；不影响卡，回来还能接着点
+      const manage = document.createElement('button');
+      manage.type = 'button';
+      manage.className = 'om-perm-manage';
+      manage.textContent = '管理网站规则';
+      manage.addEventListener('click', () => openSettings(settingsSiteHash(site)));
+      if (site) actions.append(allow, siteAllow, deny); else actions.append(allow, deny);
+      card.append(
+        title,
+        ...(gateFailed ? [note] : []),
+        ...(site ? [siteLine] : []),
+        ...(effectText ? [effect] : []),
+        detail, always, actions,
+        ...(site ? [manage] : []),
+      );
       const host = stepsHostOf(answerId);
       if (!host) { done(false); return; }
       host.appendChild(card);

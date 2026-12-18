@@ -150,11 +150,15 @@ const SNAP = `function (c) {
     detail: txt('.om-perm-detail'),
     note: txt('.om-perm-note'),
     reason: txt('.om-perm-reason'),
+    siteLine: txt('.om-perm-site-line'),
+    effect: txt('.om-perm-effect'),
+    manage: txt('.om-perm-manage'),
     always: (txt('.om-perm-always') || '').trim(),
     buttons: [...c.querySelectorAll('.om-perm-actions button')].map((b) => b.textContent),
     allButtons: [...c.querySelectorAll('button')].map((b) => b.textContent),
     checkboxes: c.querySelectorAll('input[type=checkbox]').length,
     inputs: c.querySelectorAll('input').length,
+    children: [...c.children].map((e) => e.className),
   };
 }`;
 const ARM = `(() => {
@@ -252,13 +256,17 @@ function ui(s) {
   return U;
 }
 
-// 断言：普通审批卡（title 由调用方传——点击卡按目标文字显示，这里不猜）
-const expectNormal = (c, title) => !!c
+// 断言：普通审批卡（title 由调用方传——点击卡按目标文字显示，这里不猜）。
+// 这里的卡都在 vela.test 上（点击 / 联网读取按网站算）：带网站行、三个按钮、「管理网站规则」
+const expectNormal = (c, title, site = 'vela.test') => !!c
   && c.redline === false && c.role === null && c.warn === null && c.reason === null
   && c.title === `请求执行：${title}` && typeof c.detail === 'string' && c.detail.length > 0
   && c.checkboxes === 1 && c.always === '本对话不再询问此类操作'
-  && JSON.stringify(c.buttons) === JSON.stringify(['允许', '拒绝'])
-  && JSON.stringify(c.allButtons) === JSON.stringify(['允许', '拒绝'])
+  && typeof c.effect === 'string' && c.effect.length > 0
+  && c.siteLine === `网站 ${site}` && c.manage === '管理网站规则'
+  && JSON.stringify(c.buttons) === JSON.stringify(['允许一次', '在本网站总是允许', '拒绝'])
+  && JSON.stringify(c.allButtons) === JSON.stringify(['允许一次', '在本网站总是允许', '拒绝', '管理网站规则'])
+  && JSON.stringify(c.children) === JSON.stringify(['om-perm-title', 'om-perm-site-line', 'om-perm-effect', 'om-perm-detail', 'om-perm-always', 'om-perm-actions', 'om-perm-manage'])
   && c.note === null;
 // 断言：红线卡（还是那两个按钮，网站规则不豁免）
 const expectRedline = (c) => !!c

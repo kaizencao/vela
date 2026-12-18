@@ -5,8 +5,8 @@
 //
 // 测试浏览器里的 bridge 地址写在没人听的端口（ws://127.0.0.1:39299），而且是在打开任何扩展页面
 // 之前写进存储的（launch 先开 about:blank，种子经 SW 写完才开设置页 / 聊天页）——设置页一打开就会
-// 去连 bridge，地址是默认值的话会连上主人正在用的真实 bridge。跑之前和跑完之后各查一次
-// 39217 端口的监听与 vela-bridge 协议注册表，前后必须一样（不一样 = 碰到了主人的 bridge，测试算失败）。
+// 去连 bridge，地址是默认值的话会连上用户正在用的真实 bridge。跑之前和跑完之后各查一次
+// 39217 端口的监听与 vela-bridge 协议注册表，前后必须一样（不一样 = 碰到了用户的 bridge，测试算失败）。
 //
 // 覆盖：
 //   1. 设置页面板：空状态 / 添加（网址归一）/ 搜索 / 改档 / 删除 / 重载还在 / 保存全部不碰规则 /
@@ -33,11 +33,11 @@ import { startMockLlm } from './lib/mock-llm.mjs';
 
 const { check, summary } = createChecker();
 const PAGES = join(dirname(fileURLToPath(import.meta.url)), 'fixtures', 'pages');
-const SHOTS = 'C:/Users/70981/AppData/Local/Temp/vela-round4-logs/shots';
+const SHOTS = process.env.VELA_SITE_SHOTS || join(tmpdir(), 'vela-site-rules-shots'); // 截图目录：默认系统临时目录，VELA_SITE_SHOTS 可覆盖
 const ONLY = String(process.env.VELA_SITE_SECTIONS || '').split(',').filter(Boolean);
 mkdirSync(SHOTS, { recursive: true });
 
-// ---------- 主人的 bridge 不能碰：前后各查一次 39217 监听与 vela-bridge 注册表 ----------
+// ---------- 用户的 bridge 不能碰：前后各查一次 39217 监听与 vela-bridge 注册表 ----------
 const sh = (cmd, args) => new Promise((res) => execFile(cmd, args, { encoding: 'utf8', timeout: 15000 }, (e, stdout, stderr) => res({ code: e && typeof e.code === 'number' ? e.code : 0, out: `${stdout || ''}\n${stderr || ''}`.trim() })));
 async function envSnapshot() {
   if (process.platform !== 'win32') return 'skip';
@@ -778,8 +778,9 @@ try {
   web.close();
   await sleep(400);
   try { rmSync(PROFILE, { recursive: true, force: true, maxRetries: 10, retryDelay: 300 }); } catch { /* Windows 句柄未释放时放弃：临时目录留给系统清 */ }
-  // 前后必须一样：不一样 = 碰到了主人的 bridge（端口被占 / 被停、协议处理器被换），测试算失败
+  // 前后必须一样：不一样 = 碰到了用户的 bridge（端口被占 / 被停、协议处理器被换），测试算失败
   const envAfter = await envSnapshot();
-  check('39217 监听与 vela-bridge 注册表前后一致（没碰主人的 bridge）', envAfter === envBefore, { before: envBefore, after: envAfter });
+  check('39217 监听与 vela-bridge 注册表前后一致（没碰用户的 bridge）', envAfter === envBefore, { before: envBefore, after: envAfter });
 }
+console.log(`截图目录：${SHOTS}`);
 process.exit(summary());

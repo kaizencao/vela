@@ -159,6 +159,10 @@ docs/agent-bridge.md          bridge WS protocol and event vocabulary
 docs/cws-publishing.md        Chrome Web Store publishing notes (maintainers, Chinese)
 ```
 
+## Red-line Blind Benchmark (maintainers)
+
+`node scripts/score-redline-blind.mjs` scores the red-line classifier against 157 blind-authored samples (`scripts/fixtures/redline-blind-samples.json`, written by an isolated agent from the semantic brief only) and reports miss / false-alarm rates with per-item details. It is a measurement tool — not registered in test-all or CI. See `scripts/fixtures/redline-blind-report.md` for the round-9 readings.
+
 ## Security Notes
 
 - API keys are stored in plaintext in `chrome.storage.local` (readable only on this machine). Acceptable for personal use; on shared machines, remove provider configs when done

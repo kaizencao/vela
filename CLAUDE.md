@@ -40,6 +40,7 @@ node scripts/test-perm-runtime-unit.mjs  # 权限闸门接线：工具分类 / �
 node scripts/test-sensitive-input.mjs    # 敏感输入框脱敏：识别规则 / 遮罩视图 / 四个取值出口嵌入一致性 单元
 node scripts/verify-perm-redline.mjs     # 红线闸门浏览器测试（mock LLM；VELA_PERM_SECTIONS=1,3 只跑指定小节）
 node scripts/verify-perm-masking.mjs     # 敏感输入框脱敏浏览器测试：四个取值出口值不给原文（mock LLM）
+node scripts/score-redline-blind.mjs     # 红线盲样例集跑分：157 条盲写样例测红线判定的漏检率 / 误伤率（测量工具，不进 test-all / CI；报告 scripts/fixtures/redline-blind-report.md）
 
 # 打包
 node scripts/package.mjs         # → dist/vela-<manifest 版本>.zip（白名单：manifest.json/src/assets）

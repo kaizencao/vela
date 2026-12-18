@@ -159,6 +159,10 @@ docs/agent-bridge.md          bridge WS 协议与事件词汇表
 docs/cws-publishing.md        商店上架维护者笔记（不属于用户文档）
 ```
 
+## 红线盲样例集跑分（维护者）
+
+`node scripts/score-redline-blind.mjs` 用 157 条盲写样例（`scripts/fixtures/redline-blind-samples.json`，由仅依据语义任务书出卷的独立代理盲写）给红线判定跑分，输出漏检率 / 误伤率与逐条错分明细。这是测量工具，不进 test-all / CI。第九轮读数见 `scripts/fixtures/redline-blind-report.md`。
+
 ## 安全说明
 
 - API Key 明文存于 `chrome.storage.local`（仅本机可读）。个人使用可接受；共享机器建议用完移除供应商配置

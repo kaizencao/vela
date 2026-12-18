@@ -34,6 +34,7 @@ export const SUITES = [
   ['权限闸门接线：红线卡文字 / 工具循环四种结论 / 自动接受编辑 单元', ['scripts/test-perm-runtime-unit.mjs'], { offline: true }],
   ['审批卡按网站放开：网站行 / 做了会怎样 / 总是允许落定 单元', ['scripts/test-perm-card-unit.mjs'], { offline: true }],
   ['自动放行：生效档位 / session 键名 / 确认框与提示文案 / 设置归一 单元', ['scripts/test-perm-mode-unit.mjs'], { offline: true }],
+  ['敏感输入框脱敏：识别规则 / 遮罩视图 / 四个取值出口嵌入一致性 单元', ['scripts/test-sensitive-input.mjs'], { offline: true }],
   ['品牌标识一致性', ['scripts/test-brand.mjs'], { offline: true }],
   ['打包扩展', ['scripts/package.mjs'], { offline: true }],
   ['测试登记完整性（防漏检查）', ['scripts/test-registration.mjs'], { offline: true }],
@@ -76,6 +77,7 @@ export const SUITES = [
   ['网站规则：设置页面板 / #site= 定位 / 禁止与总是允许的效果（mock LLM）', ['scripts/verify-site-rules.mjs']],
   ['审批卡按网站放开：网站行 / 做了会怎样 / 在本网站总是允许（mock LLM）', ['scripts/verify-perm-card.mjs']],
   ['自动放行：确认框 / 常驻标记 / 切回停轮 / 不跨重启（mock LLM）', ['scripts/verify-perm-bypass.mjs']],
+  ['敏感输入框脱敏：四个取值出口值不给原文（mock LLM）', ['scripts/verify-perm-masking.mjs']],
 
   // ---- 浏览器组：需要 bridge 在线（入口确认 127.0.0.1:39217，不在线就拉起本仓库 bridge）----
   ['知识库同步到 Agent 工作区（bridge）', ['scripts/verify-kb-agent-sync.mjs'], { bridge: true }],

@@ -233,6 +233,7 @@ function elementLines(a, page) {
   if (!page?.ok || !d) return ['（当前页面读取不了，无法预览目标元素；执行时若序号过期会失败，不会误点别的元素）'];
   if (d.kind !== 'element' || !d.ok) return ['（快照序号已找不到对应元素——页面可能刷新或重渲染过；执行时同样找不到会失败，不会误点别的元素）'];
   const lines = [`目标元素：<${d.tag}${d.role ? ` role=${d.role}` : ''}>「${d.text || d.aria || d.value || '（无文本）'}」`];
+  if (d.note) lines.push(`（${d.note}）`); // 敏感输入框：值不给原文，行内标注（PS-3）
   lines.push(...linkLines(a, d));
   if (d.disabled) lines.push('（该元素当前是禁用状态）');
   return lines;
@@ -251,7 +252,7 @@ function recipeSpec(a) {
   };
 }
 // 第 2 项起的目标只带回文字线索（cues），没有单独的 text
-const fmtTarget = (t) => (t ? `<${t.tag}>「${t.text || t.aria || (Array.isArray(t.cues) ? t.cues[0] : '') || '（无文本）'}」` : '');
+const fmtTarget = (t) => (t ? `<${t.tag}>「${t.text || t.aria || (Array.isArray(t.cues) ? t.cues[0] : '') || '（无文本）'}」${t.note ? `（${t.note}）` : ''}` : '');
 // hit = 红线卡上命中的那个目标（闸门的 decision.target.hit：{ part: 'first' | 'item' | 'next', index, address }）。
 // 预览里原本只列首个点击目标和翻页控件，第 2 项起的目标看不到：命中在哪一个上，就把那一个列出来、
 // 放在其余预览行的前面（卡片的「目标」一栏取第一行）；命中在链接地址上（address 非空）时紧跟一行地址
@@ -577,7 +578,9 @@ export const BROWSER_TOOLS = [
       const tab = await currentTab();
       const r = await runIn(tab.id, injected.getSelectionText);
       const text = (r?.text || '').trim();
-      return text ? `网页：${r.title}（${r.url}）\n选中内容：\n${cut(text, MAX_CHARS)}` : '当前网页没有选中任何文字';
+      // 选中落在敏感输入框里：值已换成「（已隐藏）」，行内标注（PS-3）
+      const noteLine = r?.note ? `\n（${r.note}）` : '';
+      return text ? `网页：${r.title}（${r.url}）\n选中内容：\n${cut(text, MAX_CHARS)}${noteLine}` : '当前网页没有选中任何文字';
     },
   },
   {
@@ -710,7 +713,8 @@ export const BROWSER_TOOLS = [
       const max = Math.min(Math.max(Number(args.max_items) || 80, 10), 300);
       const r = await runIn(tab.id, injected.snapInteractive, [max]);
       if (!r) throw new Error('页面没有返回内容');
-      const lines = (r.items || []).map((it) => `#${it.n} <${it.tag}${it.role ? ` role=${it.role}` : ''}> ${it.text || it.aria || it.value || '（无文本）'} | ${it.path}`);
+      // 敏感输入框（密码 / 验证码 / 卡号这一类）：值是「（已隐藏）」，行内标注「这是敏感输入框」（PS-3）
+      const lines = (r.items || []).map((it) => `#${it.n} <${it.tag}${it.role ? ` role=${it.role}` : ''}> ${it.text || it.aria || it.value || '（无文本）'}${it.note ? `（${it.note}）` : ''} | ${it.path}`);
       const tail = r.truncated
         ? `\n（可交互元素共 ${r.total} 个，只列出前 ${r.items.length} 个；更靠后的元素没有编号，可调大 max_items）`
         : `（可交互元素共 ${r.total} 个）`;
@@ -776,6 +780,7 @@ export const BROWSER_TOOLS = [
         if (!c) throw new Error('页面没有返回内容');
         if (!c.ok) throw new Error(c.error || '点击失败');
         note = `已点击 ${c.clicked || ref}`;
+        if (c.note) note += `（${c.note}）`; // 点的是敏感输入框：返回文本没有原值，行内标注（PS-3）
         if (c.heldNav) {
           note += '（已拦截同页跳转，当前页保持不动）';
           if (c.heldNav.split('#')[0] === before) {

@@ -9,6 +9,7 @@ const CONNECT_TIMEOUT_MS = 10000;
 
 import { loadSettings, saveSettings } from '../llm/store.js';
 import { isCtxInvalid } from '../util/ctx-guard.js';
+import { EXT_PROTOCOL_VERSION, protocolMismatch } from './protocol.js';
 
 let singleton = null;
 
@@ -90,9 +91,18 @@ function createClient() {
         const connectTimer = setTimeout(() => { try { ws.close(); } catch { /* 已关 */ } }, CONNECT_TIMEOUT_MS);
         ws.onopen = () => {
           clearTimeout(connectTimer);
-          client._request('hello', { token: client._token, v: 1 })
+          client._request('hello', { token: client._token, v: EXT_PROTOCOL_VERSION })
             .then((res) => {
-              // 自动配对：token 缺失/不匹配时 bridge 在 hello 响应里下发当前 token，落盘复用
+              // 协议版本检查（PS-6）：bridge 返回的 v 与扩展协议比对，缺失按 1（老 bridge）。
+              // 不匹配明确报错并断开——不静默降级，让用户知道该更新哪一头。
+              const mismatch = protocolMismatch(EXT_PROTOCOL_VERSION, res?.v);
+              if (mismatch) {
+                ws.close();
+                client._failReady(mismatch);
+                return;
+              }
+              // 自动配对：token 缺失时 bridge 在 hello 响应里下发当前 token，落盘复用
+              //（带错 token 的连接 bridge 直接拒，走不到这里）
               if (res?.token && res.token !== client._token) {
                 client._token = res.token;
                 loadSettings()
@@ -197,10 +207,11 @@ function createClient() {
       return client._request('permission.respond', { sessionId, requestId, outcome });
     },
     replay(sessionId, fromSeq) { return client._request('events.replay', { sessionId, fromSeq }); },
-    fsCheck(path) { return client._request('fs.check', { path }); },
+    // root（可选）：KB 条目路径，bridge 据此把请求路径约束在授权目录内（AI 改不了 root）
+    fsCheck(path, root) { return client._request('fs.check', { path, ...(root ? { root } : {}) }); },
     // opts.hidden：保留点号目录；opts.stat：条目附带 size / mtimeMs（LLM 文件工具用）
-    fsList(path, opts = {}) { return client._request('fs.list', { path, ...opts }); },
-    fsRead(path, maxBytes) { return client._request('fs.read', { path, ...(maxBytes ? { maxBytes } : {}) }); },
+    fsList(path, opts = {}, root) { return client._request('fs.list', { path, ...opts, ...(root ? { root } : {}) }); },
+    fsRead(path, maxBytes, root) { return client._request('fs.read', { path, ...(maxBytes ? { maxBytes } : {}), ...(root ? { root } : {}) }); },
     // 一次性写入小文件（会话导出）：{path} 或 {cwdBase, workspaceId, relPath}
     fsWrite(params) { return client._request('fs.write', params); },
     removeWorkspace(params) { return client._request('workspace.remove', params); },

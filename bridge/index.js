@@ -4,18 +4,20 @@
 // 拉起本进程）；VELA_NO_PROTOCOL_REGISTER=1 可跳过注册。
 
 import { execFile } from 'node:child_process';
+import { readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createHub } from './turn.js';
 import { ensureToken, tokenFilePath } from './token.js';
 import { startServer } from './server.js';
 
-const BRIDGE_VERSION = '0.5.0';
+// 版本单一来源：bridge/package.json（手写常量会跟 package.json 漂移）。
+const bridgeDir = resolve(dirname(fileURLToPath(import.meta.url)));
+const BRIDGE_VERSION = JSON.parse(readFileSync(join(bridgeDir, 'package.json'), 'utf8')).version;
 
 const portArg = process.argv.indexOf('--port');
 const port = portArg !== -1 ? Number(process.argv[portArg + 1]) || 39217 : 39217;
 const token = ensureToken();
-const bridgeDir = resolve(dirname(fileURLToPath(import.meta.url)));
 
 const hub = createHub();
 

@@ -158,7 +158,7 @@ const makeBridge = () => {
       const reply = (result) => ws.send(JSON.stringify({ id: m.id, ok: true, result }));
       switch (m.op) {
         case 'hello':
-          reply({ token: 'mock-token-r6' });
+          reply({ v: 2, token: 'mock-token-r6' });
           break;
         case 'agents.list':
           setTimeout(() => reply({ agents: [

@@ -35,7 +35,13 @@ export function resolveWorkspaceRoot({ cwdBase, workspaceId }) {
 }
 
 // 删除会话工作区（删除会话时调用）。幂等：目录不存在返回 removed:false。
+// 删除是破坏性操作，workspaceId 只接受会话 ID 形状（conv: + UUID，即扩展 conversations.js
+// 的客户端生成格式）——不是任意安全字符的目录段名，误传别的东西宁可拒绝。
+const CONV_ID_SHAPE = /^conv:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 export function removeWorkspaceRoot({ cwdBase, workspaceId }) {
+  if (!CONV_ID_SHAPE.test(String(workspaceId || ''))) {
+    throw err('bad-workspace', 'workspaceId 必须是会话 ID 形状（conv:UUID）');
+  }
   const root = workspaceRootPath({ cwdBase, workspaceId });
   if (!existsSync(root)) return { removed: false };
   rmSync(root, { recursive: true, force: true });

@@ -1,6 +1,6 @@
 # 本地 Agent 桥接设计
 
-目标版本：0.5.0。状态：B1 + B2 已实现——bridge 全链路（server/turn/token/claude 适配器）+ 扩展侧（client/render/引擎切换/事件渲染）+ 设置页 Agent 区；0.5.0 在协议上追加会话工作区（`cwdBase`/`workspaceId`）与分块上传（`upload.*`），修复 resume 后 bridge 会话 id 丢失、`agentSessionId` 存错两个 bug，并新增 codex 适配器（`bridge/agents/codex.js`，协议 schema 取自 `codex app-server generate-json-schema`，0.162.x 实测）；`bridge/turn.test.js`、`bridge/codex-adapter.test.js`、`bridge/smoke.js`、`bridge/live-check.js`（真机 turn）全部通过。与设计的偏差：单实例锁用端口占用即退出实现；Origin 校验放宽为 `chrome-extension://` 前缀（不锁单扩展 id）。参考实现：Orca（`src/main/claude`、`src/main/codex`、`src/main/acp`）。
+目标版本：0.5.0。状态：B1 + B2 已实现——bridge 全链路（server/turn/token/claude 适配器）+ 扩展侧（client/render/引擎切换/事件渲染）+ 设置页 Agent 区；0.5.0 在协议上追加会话工作区（`cwdBase`/`workspaceId`）与分块上传（`upload.*`），修复 resume 后 bridge 会话 id 丢失、`agentSessionId` 存错两个 bug，并新增 codex 适配器（`bridge/agents/codex.js`，协议 schema 取自 `codex app-server generate-json-schema`，0.162.x 实测）；`bridge/turn.test.js`、`bridge/server.test.js`、`bridge/codex-adapter.test.js`、`bridge/smoke.js`、`bridge/live-check.js`（真机 turn）全部通过。协议收紧（PS-6）：握手带协议版本 `v`（现 2，缺失按 1 兼容老扩展）、来源只认 manifest 固定 key 决定的扩展 ID（`bridge/known-extensions.js`，fork 经 `VELA_EXTRA_EXTENSION_IDS` 追加）、token 只发给认得的 ID（无 token 自动配对照旧，错 token 拒）、事件按会话投递（拥有者 + 显式订阅，不再全量广播）、`fs.*` 可带 `root` 把请求路径约束在授权目录内、`workspace.remove` 只收 `conv:UUID`。参考实现：Orca（`src/main/claude`、`src/main/codex`、`src/main/acp`）。
 
 ## 需求概述
 
@@ -51,7 +51,7 @@ ACP 的 `session/new` 自带 `cwd` + `additionalDirectories`，与需求 2/3 一
 
 | 文件 | 职责 |
 |---|---|
-| `bridge/server.js` | 启动：生成/读取 token，绑 `127.0.0.1:39217`（`--port` 可配），单实例锁（端口占用即退出并提示）。每连接：校验 Origin（只放行 `chrome-extension://` 前缀），首条消息必须为 `hello`；token 匹配直接放行，缺失/不匹配自动配对（响应下发当前 token，客户端存下复用）。分发 `upload.*` 到上传管道，每分钟 sweep 闲置上传。 |
+| `bridge/server.js` | 启动：生成/读取 token，绑 `127.0.0.1:39217`（`--port` 可配），单实例锁（端口占用即退出并提示）。每连接：校验 Origin（只放行 `chrome-extension://<已知扩展 ID>`，未知 ID 握手前即拒），首条消息必须为 `hello`；协议版本缺失按 1、显式 <1 或 >2 拒；token 匹配直接放行，无 token 自动配对（响应下发当前 token，客户端存下复用），错 token 拒绝。事件按会话投递（拥有者连接 + `events.subscribe`/`events.replay` 订阅者）。分发 `upload.*` 到上传管道，每分钟 sweep 闲置上传。 |
 | `bridge/workspace.js` | 工作区解析（`baseDir/<workspaceId>`，mkdir recursive）与 `sanitizeRelPath` 清洗；`createUploadManager` 分块上传状态机（begin/chunk/end/cancel/sweep）。与 session 生命周期解耦。 |
 | `bridge/registry.js` | 探测：对每个适配器跑其 `probe()`（如 `claude --version`，3s 超时）；返回 `[{id, name, version, authed}]`。`authed` 由适配器判定（claude：`~/.claude` 凭证存在；探测失败归为未安装）。 |
 | `bridge/turn.js` | 会话与 turn 状态机：`sessions: Map<sessionId, {agentId, agentSessionId, cwd, contextDirs, busy}>`。spawn 归 bridge 管，记 pid；客户端断开不杀子进程，重连后事件按 `seq` 补发（每会话保留最近 500 条环形缓冲）。 |
@@ -77,7 +77,7 @@ manifest 不需要新权限：扩展页连 `ws://127.0.0.1` 不受 MV3 CSP 的 `
 客户端 → bridge，请求/响应按 `id` 配对：
 
 ```
-hello        {token}                                   → {ok, v, bridgeVersion；token 缺失/不匹配时附 token（自动配对）}
+hello        {token, v}                                → {ok, v, bridgeVersion；无 token（自动配对）或未配对时附 token；错 token / 版本越界拒}
 agents.list  {}                                        → {agents: [{id, name, version, authed, loginCommand}]}
 models.list  {agentId}                                 → {models: [modelId, ...]}
 session.new  {agentId, cwdBase, workspaceId, contextDirs[], permissionMode, projectDir, model} → {sessionId, cwd, workspacePath}
@@ -85,18 +85,22 @@ session.resume {agentId, agentSessionId, cwdBase, workspaceId, contextDirs[], pe
 session.prompt {sessionId, text}                       → {accepted}（事件走 event 流）
 session.cancel {sessionId}                             → {ok}
 permission.respond {sessionId, requestId, outcome: 'allow'|'deny'} → {ok}
-fs.check     {path}                                    → {exists, isDirectory, size, mtimeMs}
-fs.list      {path, hidden?, stat?, limit?}            → {path, parent, entries:[{name,path,isDirectory,size?,mtimeMs?}], truncated}   // 默认过滤点号 / $ 开头；hidden 保留，stat 给文件附 size/mtimeMs；limit 默认 1000（浏览器 UI），封顶 50000（LLM 文件工具用）
-fs.read      {path, maxBytes?}                         → {path, size, mtimeMs, b64}（默认上限 30MiB，封顶 64MiB；LLM 任务读知识库里的本机路径）
-fs.write     {path | cwdBase+workspaceId+relPath, content} → {path, bytes}（≤10MiB，父目录自动创建，覆盖同名文件）
-events.replay {sessionId, fromSeq}                     → {events: [...]}
+fs.check     {path, root?}                             → {exists, isDirectory, size?, mtimeMs?, isSymlink}
+fs.list      {path, root?, hidden?, stat?, limit?}     → {path, parent, entries:[{name,path,isDirectory,isSymlink,size?,mtimeMs?}], truncated}   // 默认过滤点号 / $ 开头；hidden 保留，stat 给文件附 size/mtimeMs；limit 默认 1000（浏览器 UI），封顶 50000（LLM 文件工具用）
+fs.read      {path, root?, maxBytes?}                  → {path, size, mtimeMs, b64}（默认上限 30MiB，封顶 64MiB；LLM 任务读知识库里的本机路径）
+fs.write     {root?, path | cwdBase+workspaceId+relPath, content} → {path, bytes}（≤10MiB，父目录自动创建，覆盖同名文件）
+events.replay {sessionId, fromSeq}                     → {events: [...]}（并视为对该 sessionId 的订阅）
+events.subscribe {sessionId}                           → {ok}（订阅该会话的实时事件）
 upload.begin {cwdBase, workspaceId, relPath, overwrite?} → {uploadId, path, name}   // overwrite=true 原名覆盖（默认重名加 “ -2” 后缀）
 upload.chunk {uploadId, b64}                           → {bytes}
 upload.end   {uploadId}                                → {path, name, bytes}
 upload.cancel {uploadId}                               → {ok}（幂等）
-workspace.remove {cwdBase, workspaceId}                → {removed}（幂等；删除会话时清工作区）
+workspace.remove {cwdBase, workspaceId}                → {removed}（幂等；workspaceId 只收会话 ID 形状 conv:UUID）
 bridge.shutdown {}                                     → {ok}（回 ok 后关连接并优雅退出进程）
 ```
+
+- `hello` 的 `v`（协议版本，现 2）：缺失按 1 处理（老扩展继续可用）；显式 <1 或 >2 拒（回 `protocol-version` 错误帧后断开）。token 纪律：token 只发给认得的 ID——无 token 走自动配对（响应下发当前 token），带 token 且不匹配拒绝（`auth-failed`，不再无条件回显）。
+- `root`（PS-6，fs.* 可选）：请求路径 realpath 后必须落在 `root` 的 realpath 之内，否则报 `{code:'outside-root'}`；符号链接 realpath 解析后出界同样拒；目标尚不存在（fs.write 新文件）按最深已存在祖先判界。root 缺省行为不变（设置页手动浏览路径不受限）。root 来自扩展的 KB 条目配置，AI 只能改请求路径——root 正是防 AI 改路径的。
 
 - `bridge.shutdown`：设置页「停止 bridge」按钮。服务端先回 ok 响应再关 `wss`/`httpServer` 并退出（100ms 延时保证响应帧发出）；客户端发出后应预期断连，不当作错误。bridge 启动时在 Windows 注册 `vela-bridge://` URL 协议（`HKCU\Software\Classes`，幂等覆盖），设置页「启动」按钮导航 `vela-bridge://launch` 由 `launcher.vbs` 拉起进程（端口已占用时新实例自行退出，幂等）；`VELA_NO_PROTOCOL_REGISTER=1` 跳过注册。
 
@@ -187,10 +191,14 @@ transcript 照旧全量存 `conversations`：agent 模式下助手项 `content` 
 ## 安全设计
 
 1. bridge 只绑 `127.0.0.1`；token 首启生成（`crypto.randomBytes(32)` hex），写 `%USERPROFILE%/.vela-bridge/token.json`。扩展与 bridge 首次握手时自动获取 token 存 `storage.local`，用户无需手动粘贴。防的是任意网页打进 localhost（Origin 校验挡在前面）；本地恶意进程本就能直接读该文件。
-2. Origin 校验：只放行本扩展 id 的 `chrome-extension://` Origin，防 DNS rebinding 与仿冒页。
-3. 权限默认最小：`permissionMode` 默认 'default'（每次审批）；'bypassPermissions' 不再出现在设置页默认档位里——只能在对话里经应用内确认框临时开启（记扩展侧 storage.session，不跨浏览器重启），bridge 不持久化，每轮由 session.new/resume 传入。
-4. 目录白名单：`session.new` 的 cwd/contextDirs 先过 `fs.check`（存在且为目录）才 spawn；不引入静默越权。
-5. 上传落盘约束在工作区内：`upload.begin` 的 `relPath` 经 `sanitizeRelPath` 清洗——拒绝绝对路径、盘符（`C:`）、`..` 段、反斜杠与空字节（报 `bad-path`），段内 Windows 保留字符替换 `_`；扩展侧先做一遍同规则清洗。workspaceId 校验拒绝 `/`、`..` 等路径段注入（报 `bad-workspace`）。单文件 200MB、单次 200 个文件、闲置 10 分钟清理，全部在 bridge 侧强制。
+2. 来源白名单（PS-6）：Origin 只放行 `chrome-extension://<已知扩展 ID>`——扩展 ID 由 manifest 固定 key 决定（`bridge/known-extensions.js` 的 `VELA_EXTENSION_ID`，`scripts/compute-extension-id.mjs --check` 可复核，`bridge/server.test.js` 断言算出的 == 写死的），fork 经 `VELA_EXTRA_EXTENSION_IDS` 追加。未知 ID 握手前即拒（4003），token 一律不给。防 DNS rebinding 与仿冒页。
+3. token 纪律（PS-6）：token 只发给认得的 ID。已知 ID + 无 token → 自动配对照旧；已知 ID + 错 token → 拒（不再无条件回显）。
+4. 事件按会话投递（PS-6）：事件帧只发给创建该会话的连接与显式订阅者（`events.subscribe` / `events.replay` 即订阅），不再全量广播——别的连接（含同机其它本地进程冒充的连接）摸不到无关会话的事件流。
+5. 审批档白名单（PS-6）：`session.new`/`session.resume` 的 `permissionMode` 只接受扩展端实际在用的三个取值（default / acceptEdits / bypassPermissions），未知取值报 `bad-params`。
+6. fs root 约束（PS-6）：`fs.*` 可带 `root`（KB 条目路径），请求路径 realpath 后必须落在 root 内（符号链接出界同样拒），越界报 `outside-root`；`fs.check`/`fs.list` 附带 `isSymlink` 标记。root 缺省行为不变。
+7. 权限默认最小：`permissionMode` 默认 'default'（每次审批）；'bypassPermissions' 不再出现在设置页默认档位里——只能在对话里经应用内确认框临时开启（记扩展侧 storage.session，不跨浏览器重启），bridge 不持久化，每轮由 session.new/resume 传入。
+8. 目录白名单：`session.new` 的 cwd/contextDirs 先过 `fs.check`（存在且为目录）才 spawn；不引入静默越权。
+9. 上传落盘约束在工作区内：`upload.begin` 的 `relPath` 经 `sanitizeRelPath` 清洗——拒绝绝对路径、盘符（`C:`）、`..` 段、反斜杠与空字节（报 `bad-path`），段内 Windows 保留字符替换 `_`；扩展侧先做一遍同规则清洗。workspaceId 校验拒绝 `/`、`..` 等路径段注入（报 `bad-workspace`）。`workspace.remove` 的 workspaceId 只收会话 ID 形状（`conv:UUID`）。单文件 200MB、单次 200 个文件、闲置 10 分钟清理，全部在 bridge 侧强制。
 
 ## 异常处理
 
@@ -208,7 +216,7 @@ transcript 照旧全量存 `conversations`：agent 模式下助手项 `content` 
 
 - bridge 随 repo 分发：双击 `bridge\start.bat`（自动切目录、首次装依赖、启动），或手动 `cd /d bridge && npm i && node index.js`。开机自启：注册 HKCU Run 键指向 `bridge\bridge-hidden.vbs`（隐藏窗口，输出记 `bridge-autostart.log`；schtasks 的 onlogon 触发器需要管理员权限，Run 键不需要，见 README 命令）。B2 起提供 `npm i -g` 包装。
 - 端口默认 39217，被占即退出提示 `--port`；设置页 URL 与端口对应可改。
-- 升级扩展不要求升级 bridge；WS 协议带 `v:1` 字段（`hello` 时交换），不兼容时明确报"bridge 版本过旧/过新"。
+- 升级扩展不要求升级 bridge；WS 协议带 `v` 字段（`hello` 时交换，现 2；bridge 缺失该字段按 1 兼容老扩展），不匹配时明确报「bridge 版本不匹配，请更新（扩展协议 2，bridge 协议 X）」。
 
 ## 分期
 

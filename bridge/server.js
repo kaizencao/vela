@@ -1,16 +1,25 @@
-// WS 服务：鉴权（hello token）、Origin 校验、请求/响应 id 配对、op 分发。
+// WS 服务：鉴权（hello token）、来源白名单（只认 Vela 扩展 ID）、请求/响应 id 配对、
+// op 分发、事件按会话投递。
 // 帧格式：
 //   客户端→bridge  {id, op, params}
 //   bridge→客户端  {id, ok, result} / {id, ok:false, error:{code,message}} / {type:'event', sessionId, seq, event}
 
 import { createServer as createHttpServer } from 'node:http';
-import { stat, readdir, mkdir, writeFile, readFile } from 'node:fs/promises';
-import { resolve, dirname, join } from 'node:path';
+import { stat, lstat, readdir, mkdir, writeFile, readFile, realpath } from 'node:fs/promises';
+import { resolve, dirname, join, relative, isAbsolute } from 'node:path';
 import { WebSocketServer } from 'ws';
 import { getAdapter, listAgents } from './agents/registry.js';
 import { expandTilde, resolveWorkspaceRoot, removeWorkspaceRoot, sanitizeRelPath, createUploadManager } from './workspace.js';
+import { knownExtensionIds } from './known-extensions.js';
 
-const PROTOCOL_VERSION = 1;
+// 协议版本：握手时扩展带 v（缺失按 1 = 老扩展），显式 <1 或 >2 拒。
+// 2 = PS-6 收紧后的协议（来源白名单 / token 纪律 / 事件按会话投递 / fs root 约束）；
+// 协议 1 与 2 的请求语义兼容，1 只存在于老扩展客户端。
+const PROTOCOL_VERSION = 2;
+
+// 审批档白名单：扩展端实际在用的三个取值（effectivePermMode 的输出域）。
+// session.new / session.resume 传入未知取值一律拒绝——bridge 不猜。
+const PERM_MODES = ['default', 'acceptEdits', 'bypassPermissions'];
 
 // 盘符列表：并行探测 + 单盘 250ms 超时 + 60s 缓存。
 // 断连的网络映射盘/空读卡器单次 stat 可阻塞数秒，串行探测会把盘根目录列表整个拖住
@@ -51,13 +60,21 @@ export function startServer({ port, token, hub, bridgeVersion, onShutdown }) {
   setInterval(() => uploads.sweep(), 60_000).unref();
 
   wss.on('connection', (ws, req) => {
-    // Origin 校验：只放行 chrome-extension://（token 是第二道门）
-    const origin = req.headers.origin || '';
-    if (!origin.startsWith('chrome-extension://')) {
+    // 来源白名单：origin 必须是 chrome-extension://<已知 ID>（manifest 固定 key 决定的
+    // Vela 扩展 ID；fork 可经 VELA_EXTRA_EXTENSION_IDS 追加）。未知 ID 握手前即拒，
+    // token 一律不给——网页伪造不了 chrome-extension:// 来源，本地进程另说（它本就
+    // 能读 token.json，token 防的是网页）。
+    const origin = String(req.headers.origin || '');
+    const originId = origin.startsWith('chrome-extension://') ? origin.slice('chrome-extension://'.length).toLowerCase() : '';
+    if (!originId || !knownExtensionIds().includes(originId)) {
       ws.close(4003, 'origin not allowed');
       return;
     }
     let authed = false;
+    // 事件按会话投递：owned = 本连接创建的会话；subs = 显式订阅（events.subscribe /
+    // events.replay）。两个集合都不在的连接收不到任何事件帧。
+    ws.ownedSessions = new Set();
+    ws.subSessions = new Set();
 
     ws.on('message', async (raw) => {
       let msg;
@@ -71,10 +88,22 @@ export function startServer({ port, token, hub, bridgeVersion, onShutdown }) {
           ws.close(4001, 'auth failed');
           return;
         }
-        // token 匹配直接放行；缺失/不匹配走自动配对：连接已过 chrome-extension://
-        // Origin 校验，网页进不来；本地进程本就能读 token.json，token 防的是网页。
-        // 对扩展下发当前 token（客户端存下，下次带对 token 即走快路径）
+        // 协议版本：缺失按 1（老扩展继续可用是硬要求）；显式 <1 或 >2 拒（先回错误
+        // 帧再断，扩展端 hello 的 reject 能拿到明确文案，而不是干巴巴的断连）。
+        const v = msg.params?.v === undefined ? 1 : Number(msg.params.v);
+        if (!Number.isFinite(v) || v < 1 || v > 2) {
+          send(ws, { id: msg.id, ok: false, error: { code: 'protocol-version', message: `协议版本不支持：${msg.params?.v}（本 bridge 协议 ${PROTOCOL_VERSION}，请更新扩展）` } });
+          ws.close(4004, 'protocol version not supported');
+          return;
+        }
+        // token 纪律：只发给认得的 ID。带 token 且不匹配 → 拒（不再无条件回显）；
+        // 无 token → 自动配对，下发当前 token（客户端存下，下次带对 token 走快路径）。
         const matched = msg.params?.token === token;
+        if (!matched && msg.params?.token) {
+          send(ws, { id: msg.id, ok: false, error: { code: 'auth-failed', message: 'token 不匹配，请重新配对' } });
+          ws.close(4001, 'auth failed');
+          return;
+        }
         authed = true;
         send(ws, { id: msg.id, ok: true, result: { v: PROTOCOL_VERSION, bridgeVersion, ...(matched ? {} : { token }) } });
         return;
@@ -96,14 +125,18 @@ export function startServer({ port, token, hub, bridgeVersion, onShutdown }) {
     if (ws.readyState === ws.OPEN) ws.send(JSON.stringify(obj));
   }
 
+  // 事件按会话投递：只发给拥有该会话的连接（创建它的）和显式订阅了该会话的连接
+  //（events.subscribe / events.replay 都算订阅）。不再全量广播。
   hub.attachBroadcast((frame) => {
     const data = JSON.stringify(frame);
+    const sid = frame.sessionId;
     for (const client of wss.clients) {
-      if (client.readyState === client.OPEN) client.send(data);
+      if (client.readyState !== client.OPEN) continue;
+      if (client.ownedSessions?.has(sid) || client.subSessions?.has(sid)) client.send(data);
     }
   });
 
-  async function dispatch(op, params) {
+  async function dispatch(op, params, ws) {
     switch (op) {
       case 'ping':
         return {};
@@ -123,9 +156,10 @@ export function startServer({ port, token, hub, bridgeVersion, onShutdown }) {
         const session = hub.create({
           agentId: params.agentId,
           ...dirs,
-          permissionMode: params.permissionMode || 'default',
+          permissionMode: checkPermMode(params.permissionMode),
           model: typeof params.model === 'string' ? params.model.trim().slice(0, 100) : '',
         });
+        ws.ownedSessions.add(session.id);
         return { sessionId: session.id, cwd: session.cwd, workspacePath: dirs.workspacePath };
       }
       case 'session.resume': {
@@ -135,10 +169,11 @@ export function startServer({ port, token, hub, bridgeVersion, onShutdown }) {
         const session = hub.create({
           agentId: params.agentId,
           ...dirs,
-          permissionMode: params.permissionMode || 'default',
+          permissionMode: checkPermMode(params.permissionMode),
           model: typeof params.model === 'string' ? params.model.trim().slice(0, 100) : '',
         });
         session.agentSessionId = params.agentSessionId;
+        ws.ownedSessions.add(session.id);
         return { sessionId: session.id, cwd: session.cwd, workspacePath: dirs.workspacePath };
       }
       case 'session.prompt':
@@ -160,7 +195,15 @@ export function startServer({ port, token, hub, bridgeVersion, onShutdown }) {
       case 'events.replay': {
         const session = hub.get(params.sessionId);
         if (!session) throw err('no-session', '会话不存在');
+        // replay 即订阅：重连后补帧的连接从这一刻起继续收该会话的实时事件
+        ws.subSessions.add(session.id);
         return { events: hub.replay(session, params.fromSeq || 0) };
+      }
+      case 'events.subscribe': {
+        const session = hub.get(params.sessionId);
+        if (!session) throw err('no-session', '会话不存在');
+        ws.subSessions.add(session.id);
+        return { ok: true };
       }
       case 'upload.begin':
         return uploads.begin(params);
@@ -173,12 +216,19 @@ export function startServer({ port, token, hub, bridgeVersion, onShutdown }) {
       case 'fs.check': {
         const target = expandTilde(String(params.path || ''));
         if (!target) throw err('bad-params', '缺少 path');
-        try {
-          const st = await stat(target);
-          return { exists: true, isDirectory: st.isDirectory(), size: st.size, mtimeMs: st.mtimeMs };
-        } catch {
-          return { exists: false, isDirectory: false };
-        }
+        const abs = resolve(target);
+        // lstat 不跟链接：symlink 标记（含断链）；stat 取目标属性
+        let lst = null;
+        try { lst = await lstat(abs); } catch { /* 不存在 */ }
+        let st = null;
+        if (lst) { try { st = await stat(abs); } catch { /* 断链 symlink */ } }
+        if (st && params.root) await assertWithinRoot(params.root, abs);
+        return {
+          exists: !!st,
+          isDirectory: st ? st.isDirectory() : false,
+          ...(st ? { size: st.size, mtimeMs: st.mtimeMs } : {}),
+          isSymlink: lst ? lst.isSymbolicLink() : false,
+        };
       }
       case 'fs.list': {
         // 知识库面板的本机目录浏览器：bridge 有 fs 权限，扩展页没有——
@@ -186,6 +236,7 @@ export function startServer({ port, token, hub, bridgeVersion, onShutdown }) {
         const target = expandTilde(String(params.path || ''));
         if (!target) throw err('bad-params', '缺少 path');
         const abs = resolve(target);
+        if (params.root) await assertWithinRoot(params.root, abs);
         // 盘符探测与目录枚举并行，互不等待
         const drivesPromise = /^[A-Za-z]:[\\/]?$/.test(abs) ? probeDrives() : null;
         let dirents;
@@ -206,6 +257,7 @@ export function startServer({ port, token, hub, bridgeVersion, onShutdown }) {
               }
               return {
                 name: d.name, path: join(abs, d.name), isDirectory,
+                isSymlink: d.isSymbolicLink(),
                 ...(params.stat && st && !isDirectory ? { size: st.size, mtimeMs: st.mtimeMs } : {}),
               };
             }),
@@ -230,6 +282,7 @@ export function startServer({ port, token, hub, bridgeVersion, onShutdown }) {
         if (!target) throw err('bad-params', '缺少 path');
         const cap = Math.min(64 * 1024 * 1024, Math.max(1, Number(params.maxBytes) || 30 * 1024 * 1024));
         const abs = resolve(target);
+        if (params.root) await assertWithinRoot(params.root, abs);
         let st;
         try { st = await stat(abs); } catch (e) { throw err('bad-path', `无法读取：${e.message}`); }
         if (!st.isFile()) throw err('bad-path', '不是文件');
@@ -252,6 +305,7 @@ export function startServer({ port, token, hub, bridgeVersion, onShutdown }) {
         } else {
           throw err('bad-params', '缺少 path 或 workspaceId/relPath');
         }
+        if (params.root) await assertWithinRoot(params.root, target);
         await mkdir(dirname(target), { recursive: true });
         await writeFile(target, content, 'utf8');
         return { path: target, bytes };
@@ -275,6 +329,45 @@ export function startServer({ port, token, hub, bridgeVersion, onShutdown }) {
       default:
         throw err('bad-op', `未知操作: ${op}`);
     }
+  }
+
+  // 审批档白名单：未传按 default；传了未知取值拒绝（session.new / session.resume 共用）
+  function checkPermMode(v) {
+    if (v === undefined || v === null || v === '') return 'default';
+    if (!PERM_MODES.includes(v)) throw err('bad-params', `未知 permissionMode: ${v}（只接受 ${PERM_MODES.join(' / ')}）`);
+    return v;
+  }
+
+  // fs.* 的 root 约束（PS-6）：root 来自扩展的 KB 条目配置（用户认可的读取范围），
+  // AI 只能改请求路径——root 正是防 AI 改路径的。请求路径 realpath 后必须落在
+  // root 的 realpath 之内，否则报 outside-root；符号链接 realpath 解析后出界同样拒。
+  // 目标可能尚不存在（fs.write 新文件）：对最深已存在祖先做 realpath 判界——
+  // 已存在段都在界内时，尚未创建的尾段不可能经符号链接出界。
+  async function assertWithinRoot(rootParam, targetAbs) {
+    let rootReal;
+    try {
+      rootReal = await realpath(expandTilde(String(rootParam)));
+    } catch {
+      throw err('outside-root', '授权目录不存在或无法解析');
+    }
+    let probe = targetAbs;
+    let targetReal = '';
+    for (;;) {
+      try {
+        targetReal = await realpath(probe);
+        break;
+      } catch (e) {
+        // 不存在/路径中段不是目录：向上找最深已存在祖先；其余错误按出界收口（fail-closed）
+        if (e.code !== 'ENOENT' && e.code !== 'ENOTDIR') throw err('outside-root', `无法定位请求路径：${e.message}`);
+        const parent = dirname(probe);
+        if (parent === probe) break; // 已到盘根仍不存在
+        probe = parent;
+      }
+    }
+    if (!targetReal) throw err('outside-root', '请求路径不存在且无法定位');
+    const rel = relative(rootReal, targetReal);
+    if (rel === '' || (!rel.startsWith('..') && !isAbsolute(rel))) return; // 界内（含 root 本身）
+    throw err('outside-root', '请求路径不在授权目录内');
   }
 
   // 会话目录：workspaceId 优先（bridge 侧解析 baseDir/<workspaceId> 并 mkdir，

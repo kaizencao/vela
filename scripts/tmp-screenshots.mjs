@@ -137,7 +137,7 @@ wss.on('connection', (ws) => {
     const m = JSON.parse(raw.toString());
     const reply = (result) => ws.send(JSON.stringify({ id: m.id, ok: true, result }));
     switch (m.op) {
-      case 'hello': reply({ token: 'mock-token' }); break;
+      case 'hello': reply({ v: 2, token: 'mock-token' }); break;
       case 'agents.list': reply({ agents: [{ id: 'claude-code', name: 'Claude Code', authed: true, version: 'mock' }] }); break;
       case 'models.list': reply({ models: [] }); break;
       case 'session.new': reply({ sessionId: 's-shot', workspacePath: 'C:/tmp/w' }); break;

@@ -1146,6 +1146,24 @@ details.om-agent-step { display: block; }
 }
 .om-bypass-banner:hover { text-decoration: underline; }
 
+/* ===================== 多窗口占用提示条（第十八轮） ===================== */
+/* 只读提示条：顶栏与消息区之间一行，不可点击不可关闭——占用解除才消失。
+   与自动放行标记（警示色）区分开：这里是中性信息色，非按钮无手型 */
+.om-occupancy-banner {
+  flex: none;
+  width: 100%;
+  border-bottom: 1px solid var(--om-border);
+  background: var(--om-brand-weak);
+  color: var(--om-text);
+  font: 600 var(--om-fs-xs)/1.5 var(--om-font);
+  padding: 7px var(--om-sp-4);
+  text-align: left;
+  white-space: normal;
+  word-break: break-word;
+  user-select: none;
+}
+.om-occupancy-banner[hidden] { display: none; }
+
 /* 确认框：整层遮罩 + 居中卡片。层级在抽屉 / 知识库弹层之上、toast(99) 之下——
    开启成功 / 写入失败的提示要能盖在框上 */
 .om-bypass-mask {

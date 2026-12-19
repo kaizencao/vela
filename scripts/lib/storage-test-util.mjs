@@ -62,7 +62,60 @@ export function fakeStorage() {
     setQuota(n) { quota = n; },
     failSet(fn) { failSet = fn; },
   };
-  return { storage: { local }, calls, data, usedBytes };
+
+  // ---- session 区（第十八轮多窗口占用测试用）：与 local 同语义，外加 onChanged——
+  // 真实 chrome.storage.session 的 set/remove 会以 {[键]: {oldValue, newValue}} 通知全部
+  // 监听者，两个 watch 共享同一份假存储时靠它互相看见对方的登记 / 清键。
+  // emit 是注入旋钮：不走 set 直接派发变化事件（模拟外部界面写入 / 键消失） ----
+  const sessionData = new Map();
+  const sessionListeners = new Set();
+  const fireSession = (changes) => { for (const fn of [...sessionListeners]) fn(changes); };
+  const session = {
+    async get(keys) {
+      const want = keys === null || keys === undefined ? [...sessionData.keys()] : Array.isArray(keys) ? keys : [keys];
+      calls.push({ op: 'get', area: 'session', keys: [...want] });
+      const out = {};
+      for (const k of want) if (sessionData.has(k)) out[k] = clone(sessionData.get(k));
+      return out;
+    },
+    async set(obj) {
+      const keys = Object.keys(obj);
+      calls.push({ op: 'set', area: 'session', keys, obj: clone(obj) });
+      const changes = {};
+      for (const k of keys) {
+        changes[k] = { oldValue: sessionData.has(k) ? clone(sessionData.get(k)) : undefined, newValue: clone(obj[k]) };
+        sessionData.set(k, clone(obj[k]));
+      }
+      fireSession(changes);
+    },
+    async remove(keys) {
+      const ks = Array.isArray(keys) ? keys : [keys];
+      calls.push({ op: 'remove', area: 'session', keys: [...ks] });
+      const changes = {};
+      for (const k of ks) {
+        if (!sessionData.has(k)) continue;
+        changes[k] = { oldValue: clone(sessionData.get(k)), newValue: undefined };
+        sessionData.delete(k);
+      }
+      if (Object.keys(changes).length) fireSession(changes);
+    },
+    // ---- 测试专用旋钮，不是 chrome API ----
+    onChanged: {
+      addListener(fn) { sessionListeners.add(fn); },
+      removeListener(fn) { sessionListeners.delete(fn); },
+    },
+    emit(key, oldValue, newValue) {
+      if (newValue === undefined) sessionData.delete(key);
+      else sessionData.set(key, clone(newValue));
+      fireSession({ [key]: { oldValue, newValue } });
+    },
+    getStore() {
+      const out = {};
+      for (const [k, v] of sessionData) out[k] = clone(v);
+      return out;
+    },
+  };
+  return { storage: { local, session }, calls, data, sessionData, usedBytes };
 }
 
 let runSeq = 0; // 每次全新模块实例：conversations.js 的差量缓存是模块级的，测试之间不能串

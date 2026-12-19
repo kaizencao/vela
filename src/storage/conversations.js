@@ -4,13 +4,16 @@
 //                        记录结构与旧整表里的元素完全一致，字段一个不增不删）
 //   conversations.index  会话 id 数组，顺序 = 侧栏顺序
 //   conversations        旧整表键：只在本轮升级的迁移期存在，逐条搬空后删除
-// 对外四个函数（loadConversations / saveConversations / updateConversation / deleteConversation）
-// 名字、参数、返回语义与旧单键版完全一致，调用方（chat-ui）无感。
+// 对外函数（loadConversations / saveConversations / updateConversation / deleteConversation
+// / restoreFromBackup）：前四个名字、参数、返回语义与旧单键版完全一致，调用方（chat-ui）无感；
+// restoreFromBackup 是第二十轮（TRD §3.7）新增的备份恢复入口。
 //
 // saveConversations 差量写：存储层自己比较上次存过的内容（模块级缓存 saved，每个 JS 上下文一份），
 // 只写新建的、删掉的、内容变了的会话，不再整表重写；语义与旧整表 last-writer-wins 等价——
 // 传入的 list 就是真值，不在 list 里的 id = 删除，内容相同 = 跳过。内容比较用 JSON 串逐字节比。
 // 多视图并发的「占用」治理是下一轮的事，本轮的并发语义与今天相同（整表 last-writer-wins）。
+
+import { mergeConversations } from './backup.js';
 
 const INDEX_KEY = 'conversations.index';
 const OLD_KEY = 'conversations';
@@ -320,4 +323,54 @@ export async function deleteConversation(convId) {
 export function makeTitle(text) {
   const s = (text || '').replace(/\s+/g, ' ').trim();
   return s.length > 24 ? s.slice(0, 24) + '…' : s || '新对话';
+}
+
+// 恢复导入（第二十轮，TRD §3.7）：把备份里的会话按新旧合并进本机存储，只合并不删除。
+// 持迁移全局锁（MIGRATION_LOCK，与 ensureMigration / purgeFromOldTable 同一把：迁移 + 恢复
+// 「只能一个界面做」），锁下重读 index + 全部现记录再合并——别的界面可能已恢复 / 迁移完，
+// 后进锁者以锁内此刻的存储为准，不覆盖先者的结果。两个界面同时恢复时安全。
+// 顺序红线：必须先 ensureMigration() 把旧表搬空、再进锁——同一把锁同上下文二次请求会排队
+// 死等（Web Locks 不可重入），锁内不得再调 ensureMigration() / loadConversations()。
+// 写入（与 saveConversations 同一套口径）：插入 = 记录 + index 追加到末尾同一次 set（逐条原子，
+// 任何一条落定后存储都自洽，中途失败不留「index 指向缺失记录」的悬空）；更新 = 单键 set。
+// 单条失败（写满 / 存储损坏）不拦后面的条目，failed 计数返回，已导入的不回滚。
+// 基线（saved）只在真正落盘成功后前进：恢复后同一上下文的差量写不会把恢复内容重写一遍。
+export async function restoreFromBackup(incoming) {
+  const arr = Array.isArray(incoming) ? incoming : [];
+  await ensureMigration(); // 先搬空旧表（旧表还在时它是可读真源，不能在它旁边另起一份）
+  return withLock(MIGRATION_LOCK, async () => {
+    const index = await getIndex();
+    const recs = await getRecordsByIds(index);
+    // index 里的 id 一律算「本机已有」（记录缺失 / 损坏成非对象的用 { id } 占位，updatedAt 按 0）：
+    // 备份更新的走单键更新把记录修好，备份更旧的跳过——绝不对已在 index 里的 id 走插入（会重复挂 index）
+    const current = index.map((id) => {
+      const r = recs.get(id);
+      return r && typeof r === 'object' ? r : { id };
+    });
+    const { inserted, updated, skipped } = mergeConversations(current, arr);
+    let imported = 0;
+    let failed = 0;
+    const nextIndex = [...index];
+    for (const rec of inserted) {
+      nextIndex.push(rec.id);
+      try {
+        await chrome.storage.local.set({ [recordKey(rec.id)]: rec, [INDEX_KEY]: [...nextIndex] });
+        saved.set(rec.id, JSON.stringify(rec)); // 基线只在真正落盘成功后前进
+        imported++;
+      } catch {
+        nextIndex.pop(); // 这条没写进去：index 回退，下次恢复再试
+        failed++;
+      }
+    }
+    for (const rec of updated) {
+      try {
+        await chrome.storage.local.set({ [recordKey(rec.id)]: rec });
+        saved.set(rec.id, JSON.stringify(rec));
+        imported++;
+      } catch {
+        failed++;
+      }
+    }
+    return { imported, skipped, failed };
+  });
 }

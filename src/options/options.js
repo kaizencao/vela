@@ -421,6 +421,12 @@ import('./site-rules-panel.js').then((m) => m.mountSiteRulesPanel($('#om-site-ca
   console.error('网站规则面板挂载失败', e);
 });
 
+// 数据与备份面板（第二十轮，TRD §3.7）：备份全部会话 / 从备份恢复（立即生效，不走「保存全部」）。
+// 挂载失败只影响这一块，设置页其余部分照常。
+import('./data-panel.js').then((m) => m.mountDataPanel($('#om-data-card'))).catch((e) => {
+  console.error('数据与备份面板挂载失败', e);
+});
+
 // ---- 存储占用（第十九轮，TRD §4.6）：进度条 + 最大的 10 个会话的清理列表 ----
 // 只读展示 + 单条删除（立即生效，不走「保存全部」）；存储一变就刷新（防抖 200ms 合并
 // 连续写，聊天页那边的自动重试写回也走这一路），清理完进度条与列表原地跟上

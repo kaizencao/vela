@@ -4192,7 +4192,10 @@ export async function createChatView() {
   // 此时以存储刷新内存会把 patch 回滚掉
   let syncTimer = 0;
   chrome.storage.onChanged.addListener((changes, area) => {
-    if (area !== 'local' || !changes.conversations) return;
+    // 第十七轮起会话存储分键（conv:<id> 记录 + conversations.index 顺序索引），旧整表键
+    // conversations 只在迁移期出现——三个键名任一变化都触发重载。这里看的是原始存储键名，
+    // 不是四个存储函数的调用点（那些一行没动）。
+    if (area !== 'local' || !(changes.conversations || changes['conversations.index'] || Object.keys(changes).some((k) => k.startsWith('conv:')))) return;
     clearTimeout(syncTimer);
     syncTimer = setTimeout(async () => {
       if (streaming || preparing || patchPending) return;

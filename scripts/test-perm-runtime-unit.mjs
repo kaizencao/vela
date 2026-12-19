@@ -2052,6 +2052,7 @@ const fakeSite = (pages) => {
         if (func === injected.listRecipeItems) return [{ result: { count: p.items.length, samples: p.items.slice(0, a[2]).map((it, i) => ({ i: i + 1, text: it.text })) } }];
         if (func === injected.clickRecipeItem) { clicks.push([cur + 1, a[3]]); return [{ result: { ok: true } }]; }
         if (func === injected.waitSignal) return [{ result: { ok: true, ms: 0 } }];
+        if (func === injected.waitRecipeReady) return [{ result: { ok: true, how: 'item', ms: 0 } }];
         if (func === injected.extractRecipeFields) return [{ result: { 名称: p.items[a[5]].text } }];
         if (func === injected.clickRecipeNext) {
           if (!p.next) return [{ result: { ok: false, gone: true } }];

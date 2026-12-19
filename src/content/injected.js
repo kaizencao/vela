@@ -865,7 +865,8 @@ export function pageFacts(spec) {
   return out;
 }
 
-// 等待信号：文本子串 / 选择器出现（或 gone=true 时消失），无信号参数就是纯延时。
+// 等待信号：文本子串 / 选择器出现（或 gone=true 时消失）。无信号参数时条件恒真——
+// 第一次轮询（约 120ms）就返回，调用方要纯延时应自己在预算上体现，这里不空烧。
 // 250ms 轮询在页面里跑，超时返回 { ok:false, timeout:true } 不抛错
 export function waitSignal(text, selector, ms, gone) {
   const budget = Math.min(Math.max(Number(ms) || 8000, 200), 30000);
@@ -885,6 +886,45 @@ export function waitSignal(text, selector, ms, gone) {
       if (has()) { resolve({ ok: true, ms: Date.now() - t0 }); return; }
       if (Date.now() - t0 >= budget) { resolve({ ok: false, timeout: true, ms: budget }); return; }
       setTimeout(tick, 250);
+    };
+    setTimeout(tick, 120);
+  });
+}
+
+// 翻页就绪等待：有信号参数（waitText / waitSelector）时语义与 waitSignal 相同（等信号出现）；
+// 无信号参数时等「首个列表项文本非空且与翻页前不同」——整页跳转翻页没有信号可等，拿内容
+// 变化当就绪信号，就绪即返回，不再盲等整个预算。超时 { ok:false, timeout:true } 不抛错。
+// 供 extract_click_collect 翻页用（配合扩展侧 waitFlipReady 的注入重试：注入撞上跳转的
+// 文档销毁窗口会挂到预算上限，那边静默重试，这里只管落在真页面上以后按条件提前返回）。
+export function waitRecipeReady(itemsSel, scopeSel, beforeText, waitText, waitSelector, ms) {
+  const budget = Math.min(Math.max(Number(ms) || 1200, 200), 30000);
+  const t0 = Date.now();
+  const firstItemText = () => {
+    try {
+      let root = document;
+      if (scopeSel) {
+        root = document.querySelector(scopeSel);
+        if (!root) return '';
+      }
+      const el = root.querySelectorAll(itemsSel)[0];
+      return el ? (el.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 40) : '';
+    } catch { return ''; }
+  };
+  return new Promise((resolve) => {
+    const tick = () => {
+      if (waitText || waitSelector) {
+        try {
+          const hit = waitSelector
+            ? !!document.querySelector(waitSelector)
+            : !!(document.body?.innerText || '').includes(waitText);
+          if (hit) { resolve({ ok: true, how: 'signal', ms: Date.now() - t0 }); return; }
+        } catch { /* 选择器语法错误按永不满足处理 */ }
+      } else {
+        const t = firstItemText();
+        if (t && t !== beforeText) { resolve({ ok: true, how: 'item', ms: Date.now() - t0 }); return; }
+      }
+      if (Date.now() - t0 >= budget) { resolve({ ok: false, timeout: true, ms: Date.now() - t0 }); return; }
+      setTimeout(tick, Math.max(50, Math.min(250, budget - (Date.now() - t0))));
     };
     setTimeout(tick, 120);
   });

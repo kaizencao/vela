@@ -99,6 +99,11 @@ async function runIn(tabId, fn, args = [], budgetMs = 8000) {
 
 const FACTS_BUDGET_MS = 5000; // 闸门在每次点击前都要跑：卡住的页面不能把工具循环拖住，比 runIn 的预算短
 
+// 带页内等待的工具调用，runIn 注入预算都在等待时长之外多给 5 秒余量：等待本身不占注入时间，
+// 余量是给注入落地和整页跳转的文档销毁窗口兜底的（撞上销毁窗口的注入既不执行也不报错，只会
+// 挂到预算上限被兜住）。改这个值要同步看 docs/DESIGN.md 里「注入竞速兜底」一段。
+const INJECT_HEADROOM_MS = 5000;
+
 const noFacts = () => ({ ok: false, url: '', signals: null, target: undefined });
 const tabFacts = (tab) => ({ ok: true, url: String(tab?.url || ''), signals: null, target: undefined });
 const safeTabFacts = async (getTab) => {
@@ -793,7 +798,7 @@ export const BROWSER_TOOLS = [
             }
           }
         } else if (args.wait_text || args.wait_selector || args.wait_ms != null) {
-          const waitBudget = clampWaitMs(args.wait_ms, 8000) + 5000;
+          const waitBudget = clampWaitMs(args.wait_ms, 8000) + INJECT_HEADROOM_MS;
           let w = null;
           try {
             w = await runIn(tab.id, injected.waitSignal, [String(args.wait_text || ''), String(args.wait_selector || ''), clampWaitMs(args.wait_ms, 8000), !!args.gone], waitBudget);
@@ -838,7 +843,7 @@ export const BROWSER_TOOLS = [
     run: async (args) => {
       if (!args.text && !args.selector && args.timeout_ms == null) throw new Error('要给 text、selector 或 timeout_ms 之一');
       const tab = await currentTab();
-      const w = await runIn(tab.id, injected.waitSignal, [String(args.text || ''), String(args.selector || ''), clampWaitMs(args.timeout_ms, 8000), !!args.gone], clampWaitMs(args.timeout_ms, 8000) + 5000);
+      const w = await runIn(tab.id, injected.waitSignal, [String(args.text || ''), String(args.selector || ''), clampWaitMs(args.timeout_ms, 8000), !!args.gone], clampWaitMs(args.timeout_ms, 8000) + INJECT_HEADROOM_MS);
       return w?.ok
         ? `信号已${args.gone ? '消失' : '出现'}（等了 ${w.ms}ms）`
         : `超时（${w?.ms ?? '?'}ms）——条件在时限内没有${args.gone ? '满足（内容仍在）' : '出现'}`;
@@ -930,6 +935,31 @@ export const BROWSER_TOOLS = [
         chars += 60;
         notes.push(`第 ${i + 1} 项：${msg}`);
       };
+      // 翻页后的等待：条件等待（信号出现，或无信号配方时首项文本变化）+ 注入重试。
+      // 旧行为是盲等 waitMs + INJECT_HEADROOM_MS：整页跳转翻页（<a href="?page=2">）时，
+      // waitSignal 的注入会撞上跳转的文档销毁窗口——既不执行也不报错，挂到预算上限才被
+      // 兜住——于是每次翻页都白等约 6 秒，还多一条「页面注入超时」备注。现在：注入挂死
+      // 视为「页面正在跳」，静默后重试；新文档一起来，下一次注入就落在真页面上，按条件
+      // 提前返回。总上限不变（waitMs + INJECT_HEADROOM_MS），慢站点不会比以前等得少。
+      // 单次等待的上限仍是 p.next.waitMs（配方语义）；返回 null = 总上限内一次都没等到
+      // 可信结果（一直在销毁窗口里打转），调用方给一句备注后照常读当前页面。
+      const waitFlipReady = async (beforeText) => {
+        const deadline = Date.now() + p.next.waitMs + INJECT_HEADROOM_MS;
+        for (;;) {
+          if (stopped || signal?.aborted) return null;
+          const left = deadline - Date.now();
+          if (left < 200) return null;
+          const cap = Math.max(200, Math.min(p.next.waitMs, left - 400)); // 单次上限=waitMs（配方语义）；先夹 200 下限再让剩余时间收紧（400ms 留给注入落地，不吃等待时长）
+          let r = null;
+          try {
+            r = await runIn(tab.id, injected.waitRecipeReady,
+              [p.items, p.scope, beforeText, p.next.waitText, p.next.waitSelector, cap],
+              Math.min(cap + 400, left));
+          } catch { /* 注入挂死 = 撞上跳转销毁窗口：静默重试，不算页面操作失败 */ }
+          if (r) return r; // 注入落地了，结果可信（就绪或超时都算）——不再重试
+          await nap(250); // 用户停止时 nap 立即返回，下一圈开头就被上面的检查接住
+        }
+      };
 
       for (let page = 1; page <= p.next.maxPages && !stopped; page++) {
         // 每页重查列表（SPA 重渲染后旧引用失效）；翻页后数量以本页为准
@@ -948,7 +978,7 @@ export const BROWSER_TOOLS = [
             if (checkAbort()) break;
             const c = await step(injected.clickRecipeItem, [p.items, p.scope, p.click, i]);
             if (!c?.ok) { pushError(page, i, c?.error || '点击失败'); continue; }
-            const w = await step(injected.waitSignal, [p.waitText, p.waitSelector, p.waitMs], p.waitMs + 5000);
+            const w = await step(injected.waitSignal, [p.waitText, p.waitSelector, p.waitMs], p.waitMs + INJECT_HEADROOM_MS);
             if (!w?.ok && (p.waitText || p.waitSelector)) notes.push(`第 ${i + 1} 项等待信号超时（仍按当前页面读取）`);
           }
           const row = await step(injected.extractRecipeFields, [p.items, p.scope, p.fields, p.fieldsScope, p.rel, i]);
@@ -961,14 +991,15 @@ export const BROWSER_TOOLS = [
         }
         if (stopped || rows.length >= p.itemLimit || page >= p.next.maxPages) break;
         if (!p.next) break;
-        // 翻页：点「下一页」→ 等信号 → 首项文本没变说明没翻过去（末页误点、控件失灵）
+        // 翻页：点「下一页」→ 条件等待 → 首项文本没变说明没翻过去（末页误点、控件失灵）
         const before = await step(injected.listRecipeItems, [p.items, p.scope, 1]);
         // 点「下一页」之前同样复查一次
         const nhit = await recheck('next', 0, page);
         if (nhit) { stopNote = stopText(nhit, page, 0); break; }
         const nc = await step(injected.clickRecipeNext, [p.next.click]);
         if (!nc?.ok) { notes.push(nc?.reason === 'disabled' ? '「下一页」已禁用，按末页处理' : `没点动「下一页」（${p.next.click}），按末页处理`); break; }
-        await step(injected.waitSignal, [p.next.waitText, p.next.waitSelector, p.next.waitMs], p.next.waitMs + 5000);
+        const wr = await waitFlipReady(before?.samples?.[0]?.text);
+        if (!wr && !stopped && !signal?.aborted) notes.push('翻页后等待没有完成（页面可能仍在跳转），按当前页面读取');
         const after = await step(injected.listRecipeItems, [p.items, p.scope, 1]);
         const a1 = before?.samples?.[0]?.text;
         const a2 = after?.samples?.[0]?.text;

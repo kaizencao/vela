@@ -38,12 +38,34 @@ document.getElementById('panel-btn').addEventListener('click', function () {
 });
 </script></body></html>`;
 };
+// 慢渲染翻页 fixture：第 2 页的列表项在文档载入后 1200ms 才由 setTimeout 渲染。
+// 翻页等待要等到内容真出来再读——这一页专门钉「不就绪继续等」，防提前判末页
+const slowPage = (page) => {
+  const rows = Array.from({ length: 5 }, (_, k) => {
+    const n = (page - 1) * 5 + k + 1;
+    return `<li><button class="it">项目${n}</button></li>`;
+  }).join('');
+  const next = page < 2 ? '<a id="next" href="?page=2">下一页</a>' : '<span class="end">没有更多</span>';
+  const fill = page < 2 ? ''
+    : `setTimeout(function () { document.getElementById('plist').innerHTML = ${JSON.stringify(rows)}; }, 1200);`;
+  return `<!doctype html><html><head><title>慢渲染采集列表（第${page}页）</title></head><body>
+<ul id="plist">${page < 2 ? rows : ''}</ul>${next}
+<script>${fill}</script></body></html>`;
+};
 const web = createServer((req, res) => {
   const m = req.url.match(/^\/list\?page=(\d+)(&nav=\d+)?$/);
   if (m) {
     res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
     res.end(listPage(Number(m[1])));
-  } else { res.writeHead(404); res.end(); }
+    return;
+  }
+  const s = req.url.match(/^\/slow\?page=(\d+)$/);
+  if (s) {
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+    res.end(slowPage(Number(s[1])));
+    return;
+  }
+  res.writeHead(404); res.end();
 });
 await new Promise((r) => web.listen(0, '127.0.0.1', r));
 const WEB = `http://vela.test:${web.address().port}`;
@@ -59,6 +81,17 @@ const RECIPE = {
   itemLimit: 10,
   intervalMs: 50,
   next: { click: 'a#next', waitMs: 300, maxPages: 5 },
+};
+
+// 慢渲染 fixture 的配方：第 2 页 1200ms 后才有列表项，waitMs 2500 留足余量——
+// 条件等待就绪即返回（约 1.3 秒，不烧满上限）；旧实现盲等 waitMs+5000 同样能等到，行数一致但白等 6 秒
+const RECIPE3 = {
+  items: '#plist > li',
+  rel: 'item',
+  fields: [{ name: '名称', selector: 'button.it' }],
+  itemLimit: 10,
+  intervalMs: 50,
+  next: { click: 'a#next', waitMs: 2500, maxPages: 5 },
 };
 
 const mock = await startMockLlm({
@@ -112,6 +145,10 @@ const mock = await startMockLlm({
       }
       return { text: `同页链路: ${mine.join(' | ')}` };
     }
+    if (/慢翻页采集/.test(userText)) {
+      if (turn === 0) return { toolCalls: [{ id: 'w1', name: 'extract_click_collect', arguments: { recipe: RECIPE3 } }] };
+      return { text: `慢翻页汇总：${last.includes('采集完成：10 行 / 2 页') ? '两页都在' : '页数或行数不对'}${/页面操作失败|注入超时|等待没有完成/.test(last) ? '，备注有异常' : '，备注干净'}` };
+    }
     return { text: 'mock 默认回答' };
   },
 });
@@ -153,6 +190,7 @@ try {
   await sleep(400);
 
   // ---- 1. 快照 → 配方批量采集（审批允许）→ 汇总 ----
+  const collectT0 = Date.now();
   await sendMsg('循环采集列表');
   const card1 = await waitFor(() => E(`document.querySelector('.om-llm-perm .om-perm-title')?.textContent || ''`), { timeout: 12000 });
   check('批量采集前弹审批卡，文案带项数与页数', /批量点击采集页面数据（约 10 项 × 最多 5 页）/.test(card1 || ''), { card1, reqs: mock.requests.length });
@@ -177,6 +215,13 @@ try {
   const rows = collectReq?.messages.at(-1).toolResults[0].content || '';
   check('首行落在第 1 页且字段齐（点击确实发生后才读到详情）', rows.includes('{"_page":1,"_item":1,"名称":"项目1","详情":"DETAIL-1-MARKER 详情文字"}'), rows.slice(0, 200));
   check('末行落在第 2 页（整页跳转翻页后继续采集）', rows.includes('"_page":2') && rows.includes('DETAIL-10-MARKER'), rows.slice(-200));
+  const collectMs = Date.now() - collectT0;
+  // 旧实现的翻页等待烧满 waitMs+5000ms 注入预算（整页跳转的销毁窗口里注入永不落定），
+  // 每次翻页都留一句「页面注入超时」。新实现条件等待就绪后立即继续——这条备注必须消失。
+  // collectMs 是读数不是断言（机器快慢影响绝对值）：fixture waitMs 300 时旧实现实测约 8.5 秒，
+  // 新实现每次翻页只等就绪（约 0.5 秒），整体预期 4 秒上下
+  check('翻页等待不烧固定预算：采集结果无「页面操作失败 / 注入超时」备注',
+    !/页面操作失败|注入超时/.test(rows), { notes: (rows.split('备注：')[1] || '（无备注）').trim(), collectMs });
   const st1 = await store();
   const steps1 = st1.conversations[0].items.find((x) => x.meta?.tools?.steps)?.meta.tools.steps || [];
   check('工具步骤持久化：快照与批量采集各一步、状态完成', steps1.map((s) => (s.title || '').split(':')[0].trim()).join(',') === 'snapshot_interactive,extract_click_collect' && steps1.every((s) => s.status === 'completed'), {
@@ -237,6 +282,22 @@ try {
   check('同页链接默认拦截：原页面不动、第 1 页内容就地读出；navigate 真跳有注明', a3.ok
     && /已拦截同页跳转/.test(a3.text) && /采集测试列表（第1页）/.test(a3.text)
     && /导航到了/.test(a3.text) && /nav=1/.test(a3.text), a3.text);
+
+  // ---- 4. 慢渲染翻页：第 2 页列表 1200ms 后才渲染，等待必须等到位再读（宁稳勿快） ----
+  await sleep(600); // 等任务 3 收尾持久化
+  const slowT0 = Date.now();
+  await browser.openTab(`${WEB}/slow?page=1`, { wait: 800 });
+  await sendMsg('慢翻页采集');
+  const card4 = await waitFor(() => E(`document.querySelector('.om-llm-perm .om-perm-title')?.textContent || ''`), { timeout: 12000 });
+  if (/批量点击采集页面数据/.test(card4 || '')) await E(`document.querySelector('.om-llm-perm .om-perm-allow').click()`);
+  const a4 = await waitAnswer(/慢翻页汇总/, 4);
+  const slowMs = Date.now() - slowT0;
+  check('慢渲染翻页：等到内容就绪再读，采齐 10 行 / 2 页（不提前判末页）',
+    a4.ok && /两页都在/.test(a4.text) && !/备注有异常/.test(a4.text), { ok: a4.ok, text: a4.text, slowMs, exceptions });
+  const slowReq = [...mock.requests].reverse().find((r) => r.messages.at(-1)?.role === 'tool' && /采集完成/.test(r.messages.at(-1).toolResults?.[0]?.content || ''));
+  const slowRows = slowReq?.messages.at(-1).toolResults[0].content || '';
+  check('慢渲染翻页原始结果：第 2 页 5 行都在、无注入超时 / 等待备注',
+    slowRows.includes('{"_page":2,"_item":5,"名称":"项目10"}') && !/页面操作失败|注入超时|等待没有完成/.test(slowRows), slowRows.slice(-300));
 
   check('全程无未捕获异常', exceptions.length === 0, exceptions);
   chat.close();

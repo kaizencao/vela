@@ -4,6 +4,7 @@
 
 import { LOGO_SVG } from './brand.js';
 import { BYPASS_BANNER_TEXT, BYPASS_CONFIRM_TITLE } from '../perm/perm-mode.js';
+import { OCCUPANCY_BANNER_TEXT } from '../storage/occupancy.js';
 
 const I = (inner, size = 20) => {
   const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
@@ -221,13 +222,19 @@ export function buildShell({ variant = 'panel' }) {
   bypassConfirm.id = 'om-bypass-confirm';
   bypassConfirm.hidden = true;
 
+  // ---- 多窗口占用提示条（第十八轮）：顶栏与消息区之间一行，非按钮不可关闭——
+  // 占用解除才消失。纯提示（无动作），点击不响应；文案是 TRD 固定原文 ----
+  const occupancyBanner = el('div', 'om-occupancy-banner', [document.createTextNode(OCCUPANCY_BANNER_TEXT)]);
+  occupancyBanner.id = 'om-occupancy-banner';
+  occupancyBanner.hidden = true;
+
   // 跳到最新：流式期间用户上滚翻历史时浮现，点按回到底部并恢复自动跟随
   const jump = el('button', 'om-jump', [I(ICONS.arrowDown, 13), el('span', '', [document.createTextNode('最新')])]);
   jump.id = 'om-jump';
   jump.title = '跳到最新消息';
   jump.hidden = true;
 
-  const main = el('main', 'om-main', [topbar, bypassBanner, messages, composer, jump]);
+  const main = el('main', 'om-main', [topbar, bypassBanner, occupancyBanner, messages, composer, jump]);
 
   const toast = el('div', 'om-toast');
   toast.id = 'om-toast';
@@ -242,6 +249,7 @@ export function buildShell({ variant = 'panel' }) {
     attachBtn, kbBtn, attachRow,
     model, engine, agentSelect, permSelect, agentModel,
     bypassBanner, bypassConfirm, bypassTitle, bypassLines, bypassCancel, bypassOk,
+    occupancyBanner,
     newBtn, settingsBtn, delBtn, regenBtn, exportBtn,
     toast,
   };

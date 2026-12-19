@@ -24,6 +24,7 @@ import {
   bypassConfirmLines, bypassEnabledToast, bypassOffToast, BYPASS_CONFIRM_TITLE, BYPASS_ERROR_TOAST, BYPASS_OFF_ERROR_TOAST,
 } from '../perm/perm-mode.js';
 import { getSiteState, touchSiteRule, loadSiteRules, setSiteRule, removeSiteRule, onSiteRulesChanged } from '../perm/site-rules.js';
+import { createOccupancyWatch, OCCUPANCY_TOAST_BLOCKED, OCCUPANCY_TOAST_TASK } from '../storage/occupancy.js';
 import { siteKey } from '../perm/decide.js';
 import { shouldShowSite, shouldShowSiteAllow, settingsSiteHash, toastSiteStored, toastSiteFull, toastSiteSaveFailed, siteAllowNote } from './perm-card-logic.js';
 import { plainDetailEl, redlineCardEl } from './perm-card.js';
@@ -379,6 +380,39 @@ export async function createChatView() {
       closeBypassConfirm();
     }
   }
+
+  // ---- 多窗口占用（第十八轮）：session 键 omOccupancy:<对话 id> = {viewId, updatedAt}，
+  // 本界面跑任务时每 5 秒心跳；别的界面 15 秒内有心跳 → 本界面对该对话只读（提示条 +
+  // 输入区禁用 + 写入口拦截），任务结束 / 关页 / 崩溃后 15 秒过期自动解除。标记不是锁：
+  // 只拦别的界面的入口，从不拦标记主人自己的写盘；自己是主人（viewId 相同）永不算被占用。
+  // session 存储不可用时整特性静默关闭（isOccupied 恒 false），一切照常 ----
+  const occupancy = createOccupancyWatch({
+    onStateChange: (convId) => {
+      if (convId !== currentId) return; // 别的对话：等切过去时 syncEngineUi 自然带上
+      syncOccupancyUi();
+      setBusyUi();
+    },
+  });
+  occupancy.startSweep();
+
+  // 写入口统一守卫：被占用 → toast 说明并拦下。只读操作（导出 / 复制 / 查看）不经这里
+  function convWriteBlocked(convId) {
+    if (!occupancy.isOccupied(convId)) return false;
+    showToast(R.toast, OCCUPANCY_TOAST_BLOCKED, 'error');
+    return true;
+  }
+
+  // 占用只读态的界面同步：提示条显隐 + 输入 / 发送 / 附件 / 知识库禁用 + 知识库弹层收起。
+  // 无条件赋值（occupied 与禁用互为镜像），兼作 send 上传路径 finally 里的恢复调用
+  function syncOccupancyUi() {
+    const occupied = occupancy.isOccupied(currentId);
+    R.occupancyBanner.hidden = !occupied;
+    R.input.disabled = occupied;
+    R.send.disabled = occupied;
+    R.attachBtn.disabled = occupied;
+    R.kbBtn.disabled = occupied;
+    if (occupied && !kbPop.hidden) kbPop.hidden = true;
+  }
   // 模型下拉选项经 bridge 的 models.list 动态拉取（agent 背后的 LLM 网关 /v1/models，
   // 与 Orca 同思路）；拉不到时回退别名。别名按 agent 家族区分：claude 系 CLI 认
   // opus/sonnet/haiku；codex 系模型名随版本迭代快，离线时不硬编码错误名字，只留默认项
@@ -449,6 +483,7 @@ export async function createChatView() {
     // bypassPermissions 按不存在处理，不再显示出来。标记与确认框归 syncBypassUi
     R.permSelect.value = displayPermMode(conv);
     syncBypassUi();
+    syncOccupancyUi();
     if (engine === 'agent') {
       R.agentModel.style.display = '';
       syncAgentModelOptions(conv);
@@ -482,6 +517,10 @@ export async function createChatView() {
       showToast(R.toast, 'LLM 引擎需要先在设置页配置供应商', 'error');
       return;
     }
+    if (convWriteBlocked(currentId)) { // 占用下不写会话记录；下拉显示值由 syncEngineUi 弹回
+      syncEngineUi();
+      return;
+    }
     defaultEngine = key;
     loadSettings().then((s) => saveSettings({ ...s, chat: { ...s.chat, defaultEngine: key } })).catch(() => {});
     const conv = conversations.find((c) => c.id === currentId);
@@ -500,6 +539,7 @@ export async function createChatView() {
   // LLM 模型选择（会话级）：存 [providerId, model]，发送时按会话精确路由到该供应商
   R.model.addEventListener('change', async () => {
     const conv = conversations.find((c) => c.id === currentId);
+    if (convWriteBlocked(currentId)) { syncEngineUi(); return; } // 占用下不改会话记录
     const sel = selectedLlm();
     if (!conv || !sel.model) return;
     await patchConversation(conv, (c) => { c.llmProviderId = sel.providerId; c.llmModel = sel.model; });
@@ -511,6 +551,7 @@ export async function createChatView() {
   R.permSelect.addEventListener('change', async () => {
     const conv = conversations.find((c) => c.id === currentId);
     if (!conv) return;
+    if (convWriteBlocked(conv.id)) { syncBypassUi(); return; } // 占用下不改会话记录；下拉弹回
     const v = R.permSelect.value;
     if (v === 'bypassPermissions') {
       R.permSelect.value = displayPermMode(conv); // 确认框开着时下拉显示原来的值
@@ -631,6 +672,7 @@ export async function createChatView() {
   R.agentModel.addEventListener('change', async () => {
     const conv = conversations.find((c) => c.id === currentId);
     if (!conv) return;
+    if (convWriteBlocked(conv.id)) { syncEngineUi(); return; } // 占用下不改会话记录
     const v = R.agentModel.value;
     await patchConversation(conv, (c) => {
       if (v) c.model = v; else delete c.model;
@@ -739,6 +781,7 @@ export async function createChatView() {
 
   // 标题行内编辑：铅笔按钮或双击进入；Enter/blur 提交（空值回退原标题），Esc 取消
   function startConvRename(item, conv) {
+    if (convWriteBlocked(conv.id)) return; // 占用下不重命名
     const title = item.querySelector('.om-conv-title');
     if (!title) return;
     const input = document.createElement('input');
@@ -825,6 +868,7 @@ export async function createChatView() {
   }
 
   async function removeConversation(id) {
+    if (convWriteBlocked(id)) return; // 占用下不删除
     if (streaming) return;
     if (!confirm('删除该对话？')) return;
     await deleteConversation(id);
@@ -1451,8 +1495,9 @@ export async function createChatView() {
 
   function setBusyUi() {
     const busy = !!streaming || translating;
-    R.regenBtn.disabled = busy;
-    R.delBtn.disabled = busy;
+    const occupied = occupancy.isOccupied(currentId); // 占用只拦写：重生成 / 删除禁用，导出照常
+    R.regenBtn.disabled = busy || occupied;
+    R.delBtn.disabled = busy || occupied;
     R.exportBtn.disabled = busy || exporting || !hasExportableItems();
   }
 
@@ -2358,23 +2403,30 @@ export async function createChatView() {
       conversations.unshift(conv);
       currentId = conv.id;
     }
-    if (conv.items.length === 0) conv.title = title || makeTitle(text);
-    if (attachPageCtx(conv)) renderCtxRow();
-    const userItem = newUserItem(conv.id, text, conv.items.at(-1)?.id ?? '');
-    if (meta) userItem.meta = meta;
-    conv.items.push(userItem);
-    await saveConversations(conversations);
-    renderConvList();
-    renderMessages();
-    syncEngineUi();
-    // agent 轮进行中：入队，本轮结束后自动发出（userItem 已落盘，关页不丢）
-    if (streaming?.kind === 'agent') {
-      agentQueue.push({ convId: conv.id, userItem });
-      showToast(R.toast, `已排队（第 ${agentQueue.length} 条），本轮结束后自动发送`);
-      return;
+    // 占用登记（第十八轮）：从落盘提问起就占（含 agent 队列早退前的写入），轮结束 / 出错 /
+    // 排队即放。重复 hold 靠引用计数嵌套（send 附件上传路径外层已 hold 过）
+    const hb = occupancy.hold(conv.id);
+    try {
+      if (conv.items.length === 0) conv.title = title || makeTitle(text);
+      if (attachPageCtx(conv)) renderCtxRow();
+      const userItem = newUserItem(conv.id, text, conv.items.at(-1)?.id ?? '');
+      if (meta) userItem.meta = meta;
+      conv.items.push(userItem);
+      await saveConversations(conversations);
+      renderConvList();
+      renderMessages();
+      syncEngineUi();
+      // agent 轮进行中：入队，本轮结束后自动发出（userItem 已落盘，关页不丢）
+      if (streaming?.kind === 'agent') {
+        agentQueue.push({ convId: conv.id, userItem });
+        showToast(R.toast, `已排队（第 ${agentQueue.length} 条），本轮结束后自动发送`);
+        return;
+      }
+      if (currentEngine() === 'agent') await runAgentTurn(conv, userItem, selectedAgent());
+      else await runAssistantTurn(conv, userItem, selectedLlm());
+    } finally {
+      hb.release(); // 任务结束（完成 / 出错 / 停止 / 入队）立即清占用键，不等 15 秒过期
     }
-    if (currentEngine() === 'agent') await runAgentTurn(conv, userItem, selectedAgent());
-    else await runAssistantTurn(conv, userItem, selectedLlm());
   }
 
   // 发送准备期（落盘提问 → 流式开始之间有多次 await）：多视图同步不得整表替换内存，
@@ -2447,6 +2499,7 @@ export async function createChatView() {
     const text = R.input.value.trim();
     const pending = [...pendingAttachments];
     if (!text && !pending.length) return;
+    if (convWriteBlocked(currentId)) return; // 占用下不发送（界面禁用只是第一道）
     if (!ensureEngine()) return;
     await ensureKbAccess(conversations.find((c) => c.id === currentId));
     if (pending.length && currentEngine() !== 'agent') {
@@ -2459,7 +2512,8 @@ export async function createChatView() {
       await sendPrepared(text);
       return;
     }
-    // 带附件：先确保会话存在（工作区 id = 会话 id，先建会话再上传）→ 逐个上传 → 成功后才清输入
+    // 带附件：先确保会话存在（工作区 id = 会话 id，先建会话再上传）→ 逐个上传 → 成功后才清输入。
+    // 大附件上传可能跑几分钟，上传期就占住会话（发送管线 sendPreparedInner 里的 hold 与这里嵌套）
     R.send.disabled = true;
     try {
       let conv = conversations.find((c) => c.id === currentId);
@@ -2470,36 +2524,41 @@ export async function createChatView() {
         await saveConversations(conversations);
         renderConvList();
       }
-      const settings = await loadSettings();
-      const cwdBase = settings.agentBridge.baseDir || '';
-      const attachments = [];
-      for (const p of pending) {
-        showToast(R.toast, `上传 ${p.name}…`, 'info', true);
-        const r = await agentClient.uploadFile({
-          cwdBase,
-          workspaceId: conv.id,
-          relPath: 'uploads/' + sanitizeName(p.name),
-          file: p.file,
-          onProgress: (done, total) => {
-            showToast(R.toast, `上传 ${p.name} ${Math.round((done / total) * 100)}%`, 'info', true);
-          },
-        });
-        attachments.push({ name: p.name, path: r.path, relPath: 'uploads/' + r.name });
+      const hb = occupancy.hold(conv.id);
+      try {
+        const settings = await loadSettings();
+        const cwdBase = settings.agentBridge.baseDir || '';
+        const attachments = [];
+        for (const p of pending) {
+          showToast(R.toast, `上传 ${p.name}…`, 'info', true);
+          const r = await agentClient.uploadFile({
+            cwdBase,
+            workspaceId: conv.id,
+            relPath: 'uploads/' + sanitizeName(p.name),
+            file: p.file,
+            onProgress: (done, total) => {
+              showToast(R.toast, `上传 ${p.name} ${Math.round((done / total) * 100)}%`, 'info', true);
+            },
+          });
+          attachments.push({ name: p.name, path: r.path, relPath: 'uploads/' + r.name });
+        }
+        pendingAttachments = [];
+        renderAttachRow();
+        R.input.value = '';
+        autoGrow();
+        await sendPrepared(
+          text,
+          { attachments },
+          text ? '' : (pending.length === 1 ? pending[0].name : `附件消息（${pending.length} 个文件）`),
+        );
+      } finally {
+        hb.release();
       }
-      pendingAttachments = [];
-      renderAttachRow();
-      R.input.value = '';
-      autoGrow();
-      await sendPrepared(
-        text,
-        { attachments },
-        text ? '' : (pending.length === 1 ? pending[0].name : `附件消息（${pending.length} 个文件）`),
-      );
     } catch (e) {
       // 上传失败：文本与 chips 原地保留，可重试（bridge 侧重名自动加后缀，不会覆盖）
       showToast(R.toast, `附件上传失败：${e.message}`, 'error');
     } finally {
-      R.send.disabled = false;
+      syncOccupancyUi(); // 恢复发送钮：占用态由它统一判（含占用恰好在恢复前开始的情况）
     }
   }
 
@@ -2560,17 +2619,23 @@ export async function createChatView() {
     if (streaming) return;
     const conv = conversations.find((c) => c.id === currentId);
     if (!conv) return;
+    if (convWriteBlocked(conv.id)) return; // 占用下不重发
     await ensureKbAccess(conv);
     const lastUserIdx = conv.items.map((i) => i.type).lastIndexOf('question');
     if (lastUserIdx === -1) return;
-    // 丢弃最后的助手回复（如有），重发最后一条用户消息
-    if (lastUserIdx < conv.items.length - 1) {
-      conv.items = conv.items.slice(0, lastUserIdx + 1);
-      await saveConversations(conversations);
+    const hb = occupancy.hold(conv.id);
+    try {
+      // 丢弃最后的助手回复（如有），重发最后一条用户消息
+      if (lastUserIdx < conv.items.length - 1) {
+        conv.items = conv.items.slice(0, lastUserIdx + 1);
+        await saveConversations(conversations);
+      }
+      renderMessages();
+      if (currentEngine() === 'agent') await runAgentTurn(conv, conv.items[lastUserIdx], selectedAgent());
+      else await runAssistantTurn(conv, conv.items[lastUserIdx], selectedLlm());
+    } finally {
+      hb.release();
     }
-    renderMessages();
-    if (currentEngine() === 'agent') await runAgentTurn(conv, conv.items[lastUserIdx], selectedAgent());
-    else await runAssistantTurn(conv, conv.items[lastUserIdx], selectedLlm());
   }
 
   // ---- 附件（本条消息）：回形针 / 拖放 / 粘贴，发送时上传工作区 uploads/ ----
@@ -2873,7 +2938,7 @@ export async function createChatView() {
     } catch (e) {
       showToast(R.toast, `知识库上传失败：${e.message}`, 'error');
     } finally {
-      R.send.disabled = false;
+      syncOccupancyUi(); // 恢复发送钮：占用态由它统一判
     }
   }
 
@@ -3481,7 +3546,7 @@ export async function createChatView() {
     rm.textContent = '×';
     rm.addEventListener('click', async () => {
       const c = conversations.find((x) => x.id === currentId);
-      if (!c) return;
+      if (!c || convWriteBlocked(c.id)) return; // 占用下不移除上下文
       c.pageCtx = null;
       await saveConversations(conversations);
       renderCtxRow();
@@ -3633,14 +3698,17 @@ export async function createChatView() {
       return;
     }
     translating = true;
+    const hb = occupancy.hold(currentId); // 翻译也占线（TRD §4.5：占流式的都算任务）；挂在当前会话上
     setBusyUi();
     loadSettings().then((settings) => translateCurrentTab(settings, (ev) => {
       if (ev.phase === 'done') {
         translating = false;
+        hb.release();
         setBusyUi();
       }
     })).catch((e) => {
       translating = false;
+      hb.release();
       setBusyUi();
       if (e?.name === 'AbortError') showToast(R.toast, '翻译已取消');
       else if (e?.message === '用户关闭翻译') { /* 浮球「关闭」：静默收场 */ }
@@ -3658,6 +3726,7 @@ export async function createChatView() {
   async function readSeries(task = {}) {
     if (streaming || translating) { showToast(R.toast, '请等待当前任务完成再开始连读', 'error'); return; }
     if (!ensureModel()) return;
+    if (convWriteBlocked(currentId)) return; // 占用下不开始（首页提取之前的提前拦截）
     showToast(R.toast, '正在读取当前页…', 'info', true);
     let first;
     try {
@@ -3673,15 +3742,20 @@ export async function createChatView() {
       conversations.unshift(conv);
       currentId = conv.id;
     }
-    if (conv.items.length === 0) conv.title = `连读：${first.title || first.url}`.slice(0, 60);
-    const userItem = newUserItem(conv.id, `请从本页开始连续阅读，自动跟随「下一页」链接读完这组文档并汇总。起始页：${first.url}`, conv.items.at(-1)?.id ?? '');
-    userItem.meta = { kind: 'read-series', url: first.url, title: first.title };
-    conv.items.push(userItem);
-    await saveConversations(conversations);
-    renderConvList();
-    renderMessages();
-    syncEngineUi();
-    await runReadSeriesTurn(conv, userItem, first, selectedLlm());
+    const hb = occupancy.hold(conv.id); // 连读逐页总结占线整个期间；出错 / 完成即放
+    try {
+      if (conv.items.length === 0) conv.title = `连读：${first.title || first.url}`.slice(0, 60);
+      const userItem = newUserItem(conv.id, `请从本页开始连续阅读，自动跟随「下一页」链接读完这组文档并汇总。起始页：${first.url}`, conv.items.at(-1)?.id ?? '');
+      userItem.meta = { kind: 'read-series', url: first.url, title: first.title };
+      conv.items.push(userItem);
+      await saveConversations(conversations);
+      renderConvList();
+      renderMessages();
+      syncEngineUi();
+      await runReadSeriesTurn(conv, userItem, first, selectedLlm());
+    } finally {
+      hb.release();
+    }
   }
 
   // 可中止的等待：礼貌间隔期间点「停止」立刻结束
@@ -3886,62 +3960,67 @@ export async function createChatView() {
     applyEngineKey(conv, 'llm'); // PDF 会话以问答起步（可手动切 Agent；切后快照自动同步工作区）
     conversations.unshift(conv);
     currentId = conv.id;
-    await saveConversations(conversations);
-    renderConvList();
-    renderMessages();
-    syncEngineUi();
-    // PDF 入会话知识库（快照条目）：字节进 IndexedDB，追问 / 切引擎都在，不用重下
-    const kbId = crypto.randomUUID();
-    const wsPath = `knowledge/${sanitizeName(name)}`;
-    await putSnapshot(kbId, { files: [{ rel: '', file: new File([doc.bytes], name, { type: 'application/pdf' }) }] });
-    await saveKnowledge(conv, [...(conv.knowledge ?? []), { id: kbId, kind: 'snapshot', name, handleKind: 'file', wsPath }]);
+    const hb = occupancy.hold(conv.id); // PDF 任务（下载后的整段处理）占线新会话；预填早退同样立即放
+    try {
+      await saveConversations(conversations);
+      renderConvList();
+      renderMessages();
+      syncEngineUi();
+      // PDF 入会话知识库（快照条目）：字节进 IndexedDB，追问 / 切引擎都在，不用重下
+      const kbId = crypto.randomUUID();
+      const wsPath = `knowledge/${sanitizeName(name)}`;
+      await putSnapshot(kbId, { files: [{ rel: '', file: new File([doc.bytes], name, { type: 'application/pdf' }) }] });
+      await saveKnowledge(conv, [...(conv.knowledge ?? []), { id: kbId, kind: 'snapshot', name, handleKind: 'file', wsPath }]);
 
-    if (job.action === 'chat') {
-      // 分析：只预填不自动发，用户按需改问法
-      if (oversize) showToast(R.toast, `文档 ${sizeText}，超过附件上限 ${fmtSize(LIMITS.pdfBytes)}：问答模式带不上全文，建议切到 Agent 引擎处理`, 'error');
-      R.input.value = '请分析这份 PDF 文档';
-      autoGrow();
-      R.input.focus();
-      return;
-    }
-    if (oversize) {
-      const agentPrompt = buildPdfAgentPrompt({ name, wsPath, outName: `${name.replace(/\.pdf$/i, '')}-译稿.md` });
-      if (!selectedAgent()) {
-        showToast(R.toast, `PDF ${sizeText} 超过附件上限 ${fmtSize(LIMITS.pdfBytes)}：需要 Agent 引擎处理——请先启动 bridge 并登录 agent`, 'error');
-        R.input.value = agentPrompt;
+      if (job.action === 'chat') {
+        // 分析：只预填不自动发，用户按需改问法
+        if (oversize) showToast(R.toast, `文档 ${sizeText}，超过附件上限 ${fmtSize(LIMITS.pdfBytes)}：问答模式带不上全文，建议切到 Agent 引擎处理`, 'error');
+        R.input.value = '请分析这份 PDF 文档';
         autoGrow();
         R.input.focus();
         return;
       }
-      applyEngineKey(conv, 'agent');
-      syncEngineUi();
-      const userItem = newUserItem(conv.id, agentPrompt, '');
-      userItem.meta = { kind: 'pdf-doc', url: job.url, title: job.title || name, action: job.action, sizeText, via: 'agent' };
+      if (oversize) {
+        const agentPrompt = buildPdfAgentPrompt({ name, wsPath, outName: `${name.replace(/\.pdf$/i, '')}-译稿.md` });
+        if (!selectedAgent()) {
+          showToast(R.toast, `PDF ${sizeText} 超过附件上限 ${fmtSize(LIMITS.pdfBytes)}：需要 Agent 引擎处理——请先启动 bridge 并登录 agent`, 'error');
+          R.input.value = agentPrompt;
+          autoGrow();
+          R.input.focus();
+          return;
+        }
+        applyEngineKey(conv, 'agent');
+        syncEngineUi();
+        const userItem = newUserItem(conv.id, agentPrompt, '');
+        userItem.meta = { kind: 'pdf-doc', url: job.url, title: job.title || name, action: job.action, sizeText, via: 'agent' };
+        conv.items.push(userItem);
+        await saveConversations(conversations);
+        renderMessages();
+        await runAgentTurn(conv, userItem, selectedAgent());
+        return;
+      }
+      const targetLang = await txTargetLang();
+      const content = job.action === 'translate'
+        ? buildPdfTranslatePrompt({ name, sizeText, targetLang })
+        : buildPdfSummaryPrompt({ name, sizeText });
+      if (!(await ensureEngineAsync())) {
+        R.input.value = content;
+        autoGrow();
+        R.input.focus();
+        return;
+      }
+      const userItem = newUserItem(conv.id, content, '');
+      userItem.meta = { kind: 'pdf-doc', url: job.url, title: job.title || name, action: job.action, sizeText };
       conv.items.push(userItem);
       await saveConversations(conversations);
+      renderConvList();
       renderMessages();
-      await runAgentTurn(conv, userItem, selectedAgent());
-      return;
+      // 翻译要可复现、不串味：temperature 0；总结走默认参数
+      if (job.action === 'translate') await runAssistantTurn(conv, userItem, selectedLlm(), { temperature: 0 });
+      else await runAssistantTurn(conv, userItem, selectedLlm());
+    } finally {
+      hb.release();
     }
-    const targetLang = await txTargetLang();
-    const content = job.action === 'translate'
-      ? buildPdfTranslatePrompt({ name, sizeText, targetLang })
-      : buildPdfSummaryPrompt({ name, sizeText });
-    if (!(await ensureEngineAsync())) {
-      R.input.value = content;
-      autoGrow();
-      R.input.focus();
-      return;
-    }
-    const userItem = newUserItem(conv.id, content, '');
-    userItem.meta = { kind: 'pdf-doc', url: job.url, title: job.title || name, action: job.action, sizeText };
-    conv.items.push(userItem);
-    await saveConversations(conversations);
-    renderConvList();
-    renderMessages();
-    // 翻译要可复现、不串味：temperature 0；总结走默认参数
-    if (job.action === 'translate') await runAssistantTurn(conv, userItem, selectedLlm(), { temperature: 0 });
-    else await runAssistantTurn(conv, userItem, selectedLlm());
   }
 
   // PDF 翻译目标语言：跟随设置页「网页翻译」的目标语言配置
@@ -4037,6 +4116,12 @@ export async function createChatView() {
     try {
       const { pendingTask, pendingPrompt } = await chrome.storage.session.get(['pendingTask', 'pendingPrompt']);
       if (pendingTask) {
+        // 多窗口占用（第十八轮）：目标会话被别的界面占用时不自动执行——保留任务不消费
+        // （与「未配置供应商时保留任务」同语义），提示稍后手动发送。翻译不写会话记录，照常执行
+        if (pendingTask.kind !== 'translate-page' && occupancy.isOccupied(currentId)) {
+          showToast(R.toast, OCCUPANCY_TOAST_TASK, 'error');
+          return;
+        }
         // 划词提问 / 面板追问是 LLM 快问：卡按页新建的空白会话引擎取全局默认（常为 agent），
         // 不掰到 LLM 会被下方 agent 守卫拦住等 bridge，提问石沉大海。只动零消息的空白会话，
         // 用户已有内容的会话引擎不碰（那才是用户自己的选择）。
@@ -4136,6 +4221,9 @@ export async function createChatView() {
   renderConvList();
   renderMessages();
   syncEngineUi();
+  setBusyUi();
+  await occupancy.refresh(); // 占用缓存先就位：初始只读态与接下来的任务自动消费都要用它
+  syncOccupancyUi();
   setBusyUi();
   R.input.focus();
   // 聊天卡：等宿主页上下文回来再对齐会话、再消费 pendingTask——从某个网页触发的动作
@@ -4254,6 +4342,9 @@ export async function createChatView() {
       try { streaming.abort?.abort(); } catch { /* 已中止 */ }
       try { streaming.flushNow?.(); } catch { /* 页面正在销毁 */ }
     }
+    // 尽力清掉本视图持有的占用键（15 秒过期是兜底，主动清让别的界面立刻解除只读）。
+    // fire-and-forget：销毁路径里不能 await
+    occupancy.releaseAll();
   });
 
   return { renderMessages, renderConvList, renderModelOptions };

@@ -9,6 +9,8 @@
 //   network 需要真实外网，只有 --network 才跑
 //   realLlm 需要真实模型，只有 --real-llm 才跑（产生调用）
 //   diag    人工诊断用：任何模式都不跑（--list 可见），要用直接 node scripts/<文件>
+//   timeoutSec 单独放宽这一项的超时上限（秒；缺省 300，见 test-all.mjs 的 run）——只放本地慢车道，
+//           到点照样杀掉并显式记「超时截断，未完成」，不许静默当过
 // 以上都没标的是普通浏览器测试（e2e，mock LLM / mock bridge，不需要 bridge 在线）。
 // 分组判定见 groupOf。
 import { join, dirname } from 'node:path';
@@ -73,7 +75,9 @@ export const SUITES = [
   ['超长消息渲染截断（mock LLM）', ['scripts/verify-render-clamp.mjs']],
   ['PDF 标签页总结管线（mock LLM）', ['scripts/verify-pdf-doc.mjs']],
   ['LLM 任务循环点击采集 + 同页链接拦截（mock LLM）', ['scripts/verify-extract.mjs']],
-  ['红线闸门：三类红线 × 三种档位弹红线卡（mock LLM）', ['scripts/verify-perm-redline.mjs']],
+  // 红线组全跑约 11 分钟（第 13 节的页面往返计时测量占大头），300 秒必截断：单独放宽到 900 秒。
+  // 本地车道（自带浏览器 / mock LLM / 本地服务），CI 只跑 --offline 不含它；放宽不影响其余脚本的 300 秒。
+  ['红线闸门：三类红线 × 三种档位弹红线卡（mock LLM）', ['scripts/verify-perm-redline.mjs'], { timeoutSec: 900 }],
   ['网站规则：设置页面板 / #site= 定位 / 禁止与总是允许的效果（mock LLM）', ['scripts/verify-site-rules.mjs']],
   ['审批卡按网站放开：网站行 / 做了会怎样 / 在本网站总是允许（mock LLM）', ['scripts/verify-perm-card.mjs']],
   ['自动放行：确认框 / 常驻标记 / 切回停轮 / 不跨重启（mock LLM）', ['scripts/verify-perm-bypass.mjs']],

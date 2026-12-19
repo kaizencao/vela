@@ -11,6 +11,7 @@
 import { createServer } from 'node:http';
 import { launch, sleep, waitFor, connect, createChecker, seedStorage } from './lib/cdp.mjs';
 import { startMockLlm } from './lib/mock-llm.mjs';
+import { readConvsExpr, convSeedObj } from './lib/conv-store.mjs';
 
 const { check, summary } = createChecker();
 
@@ -80,17 +81,17 @@ try {
       activeProviderId: 'p',
       chat: { defaultEngine: 'llm' },
     },
-    conversations: [],
+    ...convSeedObj([]), // r17 起会话分键存储：空表 = 无 conv:<id> 记录 + 空 index
   });
   sw.close();
 
   // ---- 场景A：总结任务完整链路 ----
   const page = await dispatchPdfJob(b, 'pdf-t1', `${BASE}/deck.pdf`, 'summary');
   const E = (x) => page.evaluate(x);
-  const pdfConv = async () => JSON.parse(await E(`chrome.storage.local.get('conversations').then((o) => {
-    const c = (o.conversations || []).find((c) => (c.items || []).some((i) => i.type === 'question' && i.meta?.kind === 'pdf-doc'));
+  const pdfConv = async () => JSON.parse(await E(`(async () => {
+    const c = (await (${readConvsExpr()})).find((c) => (c.items || []).some((i) => i.type === 'question' && i.meta?.kind === 'pdf-doc'));
     return JSON.stringify({ conv: c, q: c?.items.find((i) => i.meta?.kind === 'pdf-doc'), ans: c?.items.find((i) => i.type === 'answer') });
-  })`));
+  })()`));
 
   const a1 = await waitFor(async () => {
     const { ans } = await pdfConv();
@@ -131,18 +132,18 @@ try {
   })());
 
   // ---- 场景C：后缀像 PDF、内容是 HTML → 报错、不建会话 ----
-  const convCountC = (await JSON.parse(await E(`chrome.storage.local.get('conversations').then((o) => JSON.stringify({ n: (o.conversations || []).length }))`))).n;
+  const convCountC = await E(`(async () => (await (${readConvsExpr()})).length)()`);
   const pageC = await dispatchPdfJob(b, 'pdf-t2', `${BASE}/fake.pdf`, 'summary');
   await waitFor(() => pageC.evaluate(`(document.getElementById('om-toast')?.textContent || '').includes('不是 PDF')`), { timeout: 15000, interval: 150 });
   check('场景C：非 PDF 内容给出明确报错', true);
-  const afterC = JSON.parse(await pageC.evaluate(`chrome.storage.local.get('conversations').then((o) => JSON.stringify({ n: (o.conversations || []).length, q: (o.conversations || []).filter((c) => (c.items || []).some((i) => i.meta?.kind === 'pdf-doc')).length }))`));
+  const afterC = await pageC.evaluate(`(async () => { const l = await (${readConvsExpr()}); return { n: l.length, q: l.filter((c) => (c.items || []).some((i) => i.meta?.kind === 'pdf-doc')).length }; })()`);
   check('场景C：不建会话（无半截副作用）', afterC.n === convCountC && afterC.q === 1, afterC);
 
   // ---- 场景D：HTTP 404 → 报错、不建会话 ----
   const pageD = await dispatchPdfJob(b, 'pdf-t3', `${BASE}/missing.pdf`, 'translate');
   await waitFor(() => pageD.evaluate(`(document.getElementById('om-toast')?.textContent || '').includes('HTTP 404')`), { timeout: 15000, interval: 150 });
   check('场景D：404 给出状态码报错', true);
-  const afterD = JSON.parse(await pageD.evaluate(`chrome.storage.local.get('conversations').then((o) => JSON.stringify({ n: (o.conversations || []).length, q: (o.conversations || []).filter((c) => (c.items || []).some((i) => i.meta?.kind === 'pdf-doc')).length }))`));
+  const afterD = await pageD.evaluate(`(async () => { const l = await (${readConvsExpr()}); return { n: l.length, q: l.filter((c) => (c.items || []).some((i) => i.meta?.kind === 'pdf-doc')).length }; })()`);
   check('场景D：不建会话', afterD.n === convCountC && afterD.q === 1, afterD);
 
   check('无未捕获异常', true);

@@ -11,6 +11,7 @@ import { launch, sleep, waitFor, connect, createChecker, seedStorage } from './l
 import { createServer } from 'node:http';
 import { startMockLlm } from './lib/mock-llm.mjs';
 import { sampleDocx, sampleXlsx, samplePptx } from './lib/test-zip.mjs';
+import { readConvsExpr, convSeedObj } from './lib/conv-store.mjs';
 
 const { check, summary } = createChecker();
 const b64 = (u8) => Buffer.from(u8).toString('base64');
@@ -95,7 +96,7 @@ try {
       agentBridge: { url: 'ws://127.0.0.1:39299' },
       chat: { defaultEngine: 'llm-tools', toolMaxSteps: 12 },
     },
-    conversations: [],
+    ...convSeedObj([]), // r17 起会话分键存储：空表 = 无 conv:<id> 记录 + 空 index
   });
   sw.close();
 
@@ -128,7 +129,7 @@ try {
     return 1;
   })()`);
   await stubPickers();
-  const store = async () => JSON.parse(await E(`chrome.storage.local.get('conversations').then((o) => JSON.stringify(o.conversations))`));
+  const store = async () => E(readConvsExpr());
   const send = (t) => E(`(() => { const i = document.getElementById('om-input'); i.value = ${JSON.stringify(t)}; document.getElementById('om-send').click(); return 1; })()`);
   // 断言读存储里的原始 Markdown（渲染后的 innerText 会改写换行与符号）：当前会话的回答
   const answers = async () => {

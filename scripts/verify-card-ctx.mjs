@@ -11,6 +11,7 @@
 import { createServer } from 'node:http';
 import { launch, sleep, waitFor, connect, createChecker, seedStorage } from './lib/cdp.mjs';
 import { startMockLlm } from './lib/mock-llm.mjs';
+import { readConvsExpr, modConvsExpr, convSeedObj } from './lib/conv-store.mjs';
 
 const { check, summary } = createChecker();
 const FILL = '内容填充'.repeat(30);
@@ -35,12 +36,12 @@ try {
       agentBridge: { url: 'ws://127.0.0.1:39299' },
       chat: { defaultEngine: 'llm' },
     },
-    conversations: [],
+    ...convSeedObj([]), // r17 起会话分键存储：空表 = 无 conv:<id> 记录 + 空 index
   });
   sw0.close();
 
   // ---- 工具 ----
-  const store = async () => JSON.parse(await (await browser.sw().then(async (s) => { const r = await s.evaluate(`chrome.storage.local.get('conversations').then((o) => JSON.stringify(o.conversations || []))`); s.close(); return r; })));
+  const store = async () => await browser.sw().then(async (s) => { const r = await s.evaluate(readConvsExpr()); s.close(); return r; });
   const swDo = async (expr) => { const s = await browser.sw(); const r = await s.evaluate(expr); s.close(); return r; };
   const tabAction = (urlPrefix, type) => swDo(`chrome.tabs.query({}).then((ts) => { const t = ts.find((x) => (x.url || '').startsWith(${JSON.stringify(urlPrefix)})); return chrome.tabs.sendMessage(t.id, { type: ${JSON.stringify(type)} }); }).then(() => 'ok')`);
   const seenFrames = new Set();
@@ -132,11 +133,11 @@ try {
 
   // ---- 7. 从网页触发的动作 + 最近会话绑着旧网页：任务用当前页上下文，不污染旧会话 ----
   const future = Date.now() + 3_600_000; // 让它成为「最近活跃」会话
-  await swDo(`chrome.storage.local.get('conversations').then((o) => chrome.storage.local.set({ conversations: [{
+  await swDo(modConvsExpr(`(convs) => [{
     id: 'conv:stale', title: '旧网页对话', engine: 'llm', llmMode: 'chat', createdAt: ${future}, updatedAt: ${future},
     pageCtx: { title: 'Old Page', url: '${BASE}/old', text: 'OLD-PAGE-MARKER ${FILL}' },
     items: [{ id: 'msg:q0', type: 'question', content: '旧问题', createdAt: ${future}, parentItemId: '' }, { id: 'msg:a0', type: 'answer', content: '旧回答', createdAt: ${future}, parentItemId: 'msg:q0', model: 'm', error: '', stopped: false }],
-  }, ...o.conversations] })).then(() => 1)`);
+  }, ...convs]`));
   const tabE = await browser.openTab(`${BASE}/e`, { wait: 2200 });
   await tabE.send('Page.bringToFront');
   await swDo(`chrome.storage.session.set({ pendingTask: { kind: 'quick-action', prompt: '解释一下这页', title: '解释' } }).then(() => 1)`);

@@ -11,6 +11,7 @@
 import { createServer } from 'node:http';
 import { sleep, launch, waitFor, createChecker, seedStorage } from './lib/cdp.mjs';
 import { startMockLlm } from './lib/mock-llm.mjs';
+import { readConvsExpr, convSeedObj } from './lib/conv-store.mjs';
 
 const { check, summary } = createChecker();
 
@@ -165,7 +166,7 @@ try {
       activeProviderId: 'p-a',
       agentBridge: { url: 'ws://127.0.0.1:39299', token: '', defaultAgentId: '', baseDir: '~/.vela-bridge/workspaces', permissionMode: 'default', model: '' },
     },
-    conversations: [],
+    ...convSeedObj([]), // r17 起会话分键存储：空表 = 无 conv:<id> 记录 + 空 index
   });
   sw.close();
 
@@ -175,7 +176,7 @@ try {
   });
   await waitFor(() => chat.evaluate(`!!document.getElementById('om-engine')`));
   const E = (expr) => chat.evaluate(expr);
-  const store = async () => JSON.parse(await E(`chrome.storage.local.get(['conversations']).then((o) => JSON.stringify(o))`));
+  const store = async () => ({ conversations: await E(readConvsExpr()) });
   const setSelect = (id, value) => E(`(() => { const s = document.getElementById('${id}'); s.value = ${JSON.stringify(value)}; s.dispatchEvent(new Event('change')); return s.value; })()`);
   const sendMsg = (text) => E(`(() => { const i = document.getElementById('om-input'); i.value = ${JSON.stringify(text)}; document.getElementById('om-send').click(); return true; })()`);
   const lastAnswer = () => E(`(() => { const a = [...document.querySelectorAll('.om-msg-answer')].at(-1); return a ? a.querySelector('.om-body').innerText : ''; })()`);

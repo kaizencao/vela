@@ -15,6 +15,7 @@
 import { createServer } from 'node:http';
 import { launch, sleep, waitFor, connect, createChecker, seedStorage } from './lib/cdp.mjs';
 import { startMockLlm } from './lib/mock-llm.mjs';
+import { readConvsExpr, modConvsExpr, convSeedObj } from './lib/conv-store.mjs';
 
 const { check, summary } = createChecker();
 const FILL = '内容填充'.repeat(30);
@@ -50,12 +51,12 @@ try {
       activeProviderId: 'p',
       chat: { defaultEngine: 'llm' },
     },
-    conversations: [],
+    ...convSeedObj([]), // r17 起会话分键存储：空表 = 无 conv:<id> 记录 + 空 index
   });
   sw0.close();
 
   // ---- 工具（verify-card-ctx 同款） ----
-  const store = async () => JSON.parse(await (await browser.sw().then(async (s) => { const r = await s.evaluate(`chrome.storage.local.get('conversations').then((o) => JSON.stringify(o.conversations || []))`); s.close(); return r; })));
+  const store = async () => await browser.sw().then(async (s) => { const r = await s.evaluate(readConvsExpr()); s.close(); return r; });
   const swDo = async (expr) => { const s = await browser.sw(); const r = await s.evaluate(expr); s.close(); return r; };
   const tabAction = (urlPrefix, type) => swDo(`chrome.tabs.query({}).then((ts) => { const t = ts.find((x) => (x.url || '').startsWith(${JSON.stringify(urlPrefix)})); return chrome.tabs.sendMessage(t.id, { type: ${JSON.stringify(type)} }); }).then(() => 'ok')`);
   const seenFrames = new Set();
@@ -155,11 +156,11 @@ try {
     { id: 'msg:lq', type: 'question', content: '老问题', createdAt: Date.now(), parentItemId: '' },
     { id: 'msg:la', type: 'answer', content: '老回答', createdAt: Date.now(), parentItemId: 'msg:lq', model: 'm', error: '', stopped: false },
   ];
-  await swDo(`chrome.storage.local.get('conversations').then((o) => chrome.storage.local.set({ conversations: [{
+  await swDo(modConvsExpr(`(convs) => [{
     id: 'conv:legacy', title: 'Legacy Page', engine: 'llm', llmMode: 'chat', createdAt: ${Date.now()}, updatedAt: ${Date.now()},
     pageCtx: { title: 'Legacy Page', url: '${BASE}/legacy', text: 'LEGACY-MARKER ${FILL}' },
     items: ${JSON.stringify(legacyItems)},
-  }, ...o.conversations] })).then(() => 1)`);
+  }, ...convs]`));
   const tabL = await browser.openTab(`${BASE}/legacy`, { wait: 2200 });
   await tabL.send('Page.bringToFront');
   const cardL = await openCard(`${BASE}/legacy`);
@@ -224,11 +225,11 @@ try {
     { id: `msg:${a}`, type: 'answer', content: a, createdAt: Date.now(), parentItemId: `msg:${q}`, model: 'm', error: '', stopped: false },
   ];
   // 现在是最近活跃的一条：老格式、只带 pageCtx（按页认领规则它属于 /legacy）→ 不许被别的页续用
-  await swDo(`chrome.storage.local.get('conversations').then((o) => chrome.storage.local.set({ conversations: [{
+  await swDo(modConvsExpr(`(convs) => [{
     id: 'conv:legacy2', title: 'Legacy 2', engine: 'llm', llmMode: 'chat', createdAt: ${Date.now()}, updatedAt: ${Date.now()},
     pageCtx: { title: 'Legacy Page', url: '${BASE}/legacy', text: 'LEGACY-MARKER ${FILL}' },
     items: ${JSON.stringify(itemsOf('老格式追问', '老格式回答'))},
-  }, ...o.conversations] })).then(() => 1)`);
+  }, ...convs]`));
   const openNew = async (path) => {
     const tab = await browser.openTab(`${BASE}${path}`, { wait: 2200 });
     await tab.send('Page.bringToFront');
@@ -249,10 +250,10 @@ try {
   await sleep(400);
 
   // 最近活跃的一条没绑任何页（独立聊天页 / 原生侧边栏里聊的）且有消息 → G 页的卡续用它
-  await swDo(`chrome.storage.local.get('conversations').then((o) => chrome.storage.local.set({ conversations: [{
+  await swDo(modConvsExpr(`(convs) => [{
     id: 'conv:free', title: '自由对话', engine: 'llm', llmMode: 'chat', createdAt: ${Date.now()}, updatedAt: ${Date.now()},
     items: ${JSON.stringify(itemsOf('自由提问', '自由回答'))},
-  }, ...o.conversations] })).then(() => 1)`);
+  }, ...convs]`));
   n = (await store()).length;
   const cardG = await openNew('/g');
   convs = await store();
@@ -270,9 +271,9 @@ try {
   await sleep(400);
 
   // 最近活跃的一条是空的（刚点了「新对话」没发消息）：不续用，照旧按页新建
-  await swDo(`chrome.storage.local.get('conversations').then((o) => chrome.storage.local.set({ conversations: [{
+  await swDo(modConvsExpr(`(convs) => [{
     id: 'conv:empty', title: '新对话', engine: 'llm', llmMode: 'chat', createdAt: ${Date.now()}, updatedAt: ${Date.now()}, items: [],
-  }, ...o.conversations] })).then(() => 1)`);
+  }, ...convs]`));
   n = (await store()).length;
   const cardH = await openNew('/h');
   convs = await store();

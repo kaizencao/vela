@@ -17,6 +17,7 @@
 // 用法：node scripts/verify-chat-entry.mjs
 import { createServer } from 'node:http';
 import { launch, sleep, waitFor, connect, createChecker, seedStorage } from './lib/cdp.mjs';
+import { readConvsExpr, convSeedObj } from './lib/conv-store.mjs';
 import { startMockLlm } from './lib/mock-llm.mjs';
 
 const { check, summary } = createChecker();
@@ -41,12 +42,12 @@ try {
       activeProviderId: 'p',
       chat: { defaultEngine: 'llm' },
     },
-    conversations: [],
+    ...convSeedObj([]), // r17 起会话分键存储：空表 = 无 conv:<id> 记录 + 空 index
   });
   sw0.close();
 
   // ---- 工具 ----
-  const store = async () => JSON.parse(await (await browser.sw().then(async (s) => { const r = await s.evaluate(`chrome.storage.local.get('conversations').then((o) => JSON.stringify(o.conversations || []))`); s.close(); return r; })));
+  const store = async () => await browser.sw().then(async (s) => { const r = await s.evaluate(readConvsExpr()); s.close(); return r; });
   const swDo = async (expr) => { const s = await browser.sw(); const r = await s.evaluate(expr); s.close(); return r; };
   const tabIdOf = (url) => swDo(`chrome.tabs.query({}).then((ts) => ts.find((x) => x.url === ${JSON.stringify(url)})?.id ?? 0)`);
   const activeConvOf = (view) => view.evaluate(`document.querySelector('.om-conv-item.om-active')?.dataset.convId || ''`);

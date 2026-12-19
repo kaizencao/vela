@@ -12,6 +12,7 @@ import { join, basename } from 'node:path';
 import { launch, sleep, waitFor, connect, createChecker, seedStorage } from './lib/cdp.mjs';
 import { startMockLlm } from './lib/mock-llm.mjs';
 import { sampleDocx } from './lib/test-zip.mjs';
+import { readConvsExpr, convSeedObj } from './lib/conv-store.mjs';
 
 const { check, summary } = createChecker();
 // 本机「项目」：真实目录
@@ -66,7 +67,7 @@ try {
       agentBridge: { url: 'ws://127.0.0.1:39217', token: '' }, // 真实 bridge：自动配对
       chat: { defaultEngine: 'llm-tools' },
     },
-    conversations: [],
+    ...convSeedObj([]), // r17 起会话分键存储：空表 = 无 conv:<id> 记录 + 空 index
   });
   const page = await b.openTab(BASE + '/', { wait: 2200 });
   await page.send('Page.bringToFront');
@@ -77,7 +78,7 @@ try {
   await card.send('Runtime.enable');
   await waitFor(() => card.evaluate(`!!document.getElementById('om-kb')`));
   const E = (x) => card.evaluate(x);
-  const store = async () => JSON.parse(await E(`chrome.storage.local.get('conversations').then((o) => JSON.stringify(o.conversations || []))`));
+  const store = async () => E(readConvsExpr());
   const rect = (sel) => E(`(() => { const e = document.querySelector(${JSON.stringify(sel)}); if (!e) return null; const r = e.getBoundingClientRect(); return JSON.stringify({ x: r.left + r.width / 2, y: r.top + r.height / 2 }); })()`).then((v) => v && JSON.parse(v));
 
   // ---- 1. 卡片里的知识库弹层 ----

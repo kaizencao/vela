@@ -10,6 +10,7 @@
 import { createServer } from 'node:http';
 import { launch, sleep, waitFor, connect, createChecker, seedStorage } from './lib/cdp.mjs';
 import { startMockLlm } from './lib/mock-llm.mjs';
+import { readConvsExpr, convSeedObj } from './lib/conv-store.mjs';
 
 const { check, summary } = createChecker();
 
@@ -63,7 +64,7 @@ try {
       chat: { defaultEngine: 'llm' },
       readSeries: { maxPages: 2 },
     },
-    conversations: [],
+    ...convSeedObj([]), // r17 起会话分键存储：空表 = 无 conv:<id> 记录 + 空 index
   });
   const page = await b.openTab(`${BASE}/docs/p1.html`, { wait: 2500 });
   await page.send('Page.bringToFront');
@@ -100,14 +101,14 @@ try {
   await waitFor(() => card.evaluate(`!!document.getElementById('om-engine')`), { timeout: 15000 });
   const E = (x) => card.evaluate(x);
   // 最新一个含连读提问的会话（新会话在前）
-  const seriesAnswer = async () => JSON.parse(await E(`chrome.storage.local.get('conversations').then((o) => {
-    for (const c of o.conversations || []) {
+  const seriesAnswer = async () => JSON.parse(await E(`(async () => {
+    for (const c of await (${readConvsExpr()})) {
       if ((c.items || []).some((i) => i.type === 'question' && i.meta?.kind === 'read-series')) {
         return JSON.stringify({ conv: c, ans: [...c.items].reverse().find((i) => i.type === 'answer') });
       }
     }
     return '{}';
-  })`));
+  })()`));
 
   const a1 = await waitFor(async () => {
     const { ans } = await seriesAnswer();

@@ -49,6 +49,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { connect, createChecker, launch, seedStorage, sleep, waitFor } from './lib/cdp.mjs';
+import { readConvsExpr, modConvsExpr, convSeedObj } from './lib/conv-store.mjs';
 import { startMockLlm } from './lib/mock-llm.mjs';
 
 const EXT_ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
@@ -513,7 +514,7 @@ try {
       chat: { defaultEngine: 'llm-tools', toolMaxSteps: 12 },
       agentBridge: { url: 'ws://127.0.0.1:39299', token: '', defaultAgentId: 'claude-code', baseDir: '~/.vela-bridge/workspaces', permissionMode: 'default', model: '' },
     },
-    conversations: [],
+    ...convSeedObj([]), // r17 起会话分键存储：空表 = 无 conv:<id> 记录 + 空 index
   });
   sw0.close();
 
@@ -657,10 +658,10 @@ try {
 
   // ---------- 6. 旧记录里的 bypassPermissions 当每步审批 ----------
   await section('6', '预置对话 permissionMode=bypassPermissions：打开是每步审批、无标记、普通操作弹卡', async () => {
-    await U.E(`chrome.storage.local.get('conversations').then((o) => chrome.storage.local.set({ conversations: [{
+    await U.E(modConvsExpr(`(convs) => [{
       id: 'conv:legacy-bypass-r6', title: '旧档旧记录', engine: 'llm', llmMode: 'tools', permissionMode: 'bypassPermissions',
       createdAt: ${Date.now()}, updatedAt: ${Date.now()}, items: [],
-    }, ...(o.conversations || []) ] }))`);
+    }, ...convs]`));
     await reloadChat();
     await waitFor(() => U.E(`document.querySelector('.om-conv-item.om-active')?.dataset.convId === 'conv:legacy-bypass-r6'`), { timeout: 8000, interval: 150 });
     const st = await U.snap();
@@ -1004,7 +1005,7 @@ try {
       const stx = await U.snap();
       const sessx = await U.sessJson();
       // E 表达式里 JSON.stringify 过一层（返回值带引号），parse 回来再比
-      const storedRaw = await U.E(`chrome.storage.local.get('conversations').then((o) => JSON.stringify((o.conversations || []).find((c) => c.id === ${JSON.stringify(id)})?.permissionMode || ''))`);
+      const storedRaw = await U.E(`(async () => JSON.stringify((await (${readConvsExpr()})).find((c) => c.id === ${JSON.stringify(id)})?.permissionMode || ''))()`);
       let storedx = '';
       try { storedx = JSON.parse(storedRaw) || ''; } catch { storedx = storedRaw; }
       last = { select: stx.select, banner: stx.bannerShown, stored: storedx, key: sessx[bypassKeyOf(id)] };
@@ -1070,7 +1071,7 @@ try {
         // 诊断：卡片没长出来时把链路每一环的状态打满（整行进日志不截断，throw 里只带短版）。
         // rafAlive：rAF 死没死；stored：落盘的回答内容（有 mock 文本 = applyEvent 跑过，只是没渲染）
         const rafAlive = await U.E(`new Promise((r) => { const t = setTimeout(() => r(0), 800); requestAnimationFrame(() => { clearTimeout(t); r(1); }); })`).catch(() => 'eval失败');
-        const storedRaw = await U.E(`chrome.storage.local.get('conversations').then((o) => { const c = (o.conversations || []).find((c) => c.id === ${JSON.stringify(id)}) || {}; const answers = (c.items || []).filter((i) => i.role === 'assistant'); return JSON.stringify((answers.at(-1) || {}).content || ''); })`).catch(() => '');
+        const storedRaw = await U.E(`(async () => { const c = (await (${readConvsExpr()})).find((c) => c.id === ${JSON.stringify(id)}) || {}; const answers = (c.items || []).filter((i) => i.role === 'assistant'); return JSON.stringify((answers.at(-1) || {}).content || ''); })()`).catch(() => '');
         let stored = ''; try { stored = String(JSON.parse(storedRaw) || ''); } catch { stored = String(storedRaw || ''); }
         const dbg = await U.E(`JSON.stringify({ liveText: (document.querySelector('.om-agent-live')?.textContent || '').slice(0, 80), bodyText: (document.querySelector('.om-body')?.textContent || '').slice(0, 60), stop: !document.getElementById('om-stop').hidden, engine: document.getElementById('om-engine').value, vis: document.visibilityState })`).catch((e) => 'eval失败: ' + e.message);
         console.log('[19-diag] ' + JSON.stringify({

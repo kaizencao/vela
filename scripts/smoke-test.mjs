@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { findChrome, killTree } from './lib/chrome.mjs';
+import { readConvsExpr, writeConvsExpr } from './lib/conv-store.mjs';
 
 const EXT_ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 const CHROME = process.argv[2] || findChrome();
@@ -246,11 +247,11 @@ try {
         id, title, createdAt: created, updatedAt: created,
         items: itemAt ? [{ id: 'msg:' + id, conversationId: id, type: 'question', parentItemId: '', content: 'x', createdAt: itemAt }] : [],
       });
-      await chrome.storage.local.set({ conversations: [
+      await ${writeConvsExpr(`[
         mk('conv:old', '旧会话', now - 90000, now - 80000), // 创建早、消息也早 → 应排最后
         mk('conv:new', '新会话', now - 200000, now - 1000), // 创建更早但最后消息最新 → 应排最前
         mk('conv:empty', '无消息', now - 5000, null),       // 无消息看 createdAt → 居中
-      ]});
+      ]`)};
       return 'ok';
     })()`);
     check('种子会话写入', seed === 'ok', String(seed));
@@ -269,8 +270,7 @@ try {
       input.value = '改名后的会话';
       input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
       await new Promise((r) => setTimeout(r, 500));
-      const stored = await chrome.storage.local.get('conversations');
-      const conv = stored.conversations.find((c) => c.id === 'conv:new');
+      const conv = (await ${readConvsExpr()}).find((c) => c.id === 'conv:new');
       return conv?.title === '改名后的会话' ? 'ok' : 'title=' + conv?.title;
     })()`);
     check('铅笔按钮重命名（Enter 提交落 storage）', rename === 'ok', String(rename));
@@ -286,8 +286,7 @@ try {
       input.value = '   '; // 空值回退原标题
       input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
       await new Promise((r) => setTimeout(r, 500));
-      const stored = await chrome.storage.local.get('conversations');
-      const conv = stored.conversations.find((c) => c.id === 'conv:old');
+      const conv = (await ${readConvsExpr()}).find((c) => c.id === 'conv:old');
       return conv?.title === '旧会话' ? 'ok' : 'title=' + conv?.title;
     })()`);
     check('双击进入编辑、空值回退原标题', dbl === 'ok', String(dbl));
@@ -304,8 +303,7 @@ try {
       sel.value = 'acceptEdits';
       sel.dispatchEvent(new Event('change', { bubbles: true }));
       await new Promise((r) => setTimeout(r, 500));
-      const stored = await chrome.storage.local.get('conversations');
-      const conv = stored.conversations.find((c) => c.id === 'conv:old');
+      const conv = (await ${readConvsExpr()}).find((c) => c.id === 'conv:old');
       return conv?.permissionMode === 'acceptEdits' ? 'ok' : 'perm=' + conv?.permissionMode;
     })()`);
     check('权限模式切换落 storage（下一轮生效）', perm === 'ok', String(perm));
@@ -319,14 +317,12 @@ try {
       sel.value = 'sonnet';
       sel.dispatchEvent(new Event('change', { bubbles: true }));
       await new Promise((r) => setTimeout(r, 500));
-      const stored = await chrome.storage.local.get('conversations');
-      let conv = stored.conversations.find((c) => c.id === 'conv:old');
+      let conv = (await ${readConvsExpr()}).find((c) => c.id === 'conv:old');
       if (conv?.model !== 'sonnet') return 'model=' + conv?.model;
       sel.value = '';
       sel.dispatchEvent(new Event('change', { bubbles: true }));
       await new Promise((r) => setTimeout(r, 500));
-      const stored2 = await chrome.storage.local.get('conversations');
-      conv = stored2.conversations.find((c) => c.id === 'conv:old');
+      conv = (await ${readConvsExpr()}).find((c) => c.id === 'conv:old');
       return conv?.model === undefined ? 'ok' : 'model-not-cleared=' + conv?.model;
     })()`);
     check('agent 模型下拉切换落 storage（空值清回默认）', modelSel === 'ok', String(modelSel));
@@ -386,7 +382,7 @@ try {
   {
     const { t, sess } = await openPage(`chrome-extension://${extId}/src/chatpage/chat.html`);
     const seed = await evalInPage(sess, `(async () => {
-      await chrome.storage.local.set({ conversations: [{
+      await ${writeConvsExpr(`[{
         id: 'conv:agent', title: 'agent 会话', createdAt: Date.now(), updatedAt: Date.now(), engine: 'agent',
         items: [
           { id: 'msg:q1', conversationId: 'conv:agent', type: 'question', parentItemId: '', content: '分析', createdAt: Date.now() },
@@ -404,7 +400,7 @@ try {
               thought: '', durationMs: 95000, costUSD: 0.1234,
             } },
         }],
-      }]});
+      }]`)};
       return 'ok';
     })()`);
     check('agent 会话种子写入', seed === 'ok', String(seed));

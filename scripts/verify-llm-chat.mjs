@@ -16,6 +16,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { launch, sleep, waitFor, createChecker, seedStorage } from './lib/cdp.mjs';
 import { startMockLlm } from './lib/mock-llm.mjs';
+import { readConvsExpr, modConvsExpr, convSeedObj } from './lib/conv-store.mjs';
 
 const { check, summary } = createChecker();
 const PAGE_MARKER = 'VELA-PAGE-MARKER-42';
@@ -126,7 +127,7 @@ try {
       // bridge 指向死端口：本测试只走 LLM，不受本机 bridge 状态影响
       agentBridge: { url: 'ws://127.0.0.1:39299', token: '', defaultAgentId: '', baseDir: '~/.vela-bridge/workspaces', permissionMode: 'default', model: '' },
     },
-    conversations: [],
+    ...convSeedObj([]), // r17 起会话分键存储：空表 = 无 conv:<id> 记录 + 空 index（旧整表键已废弃）
   });
   sw.close();
 
@@ -144,7 +145,12 @@ try {
   };
   let chat = await openChat();
   const E = (expr) => chat.evaluate(expr);
-  const store = async () => JSON.parse(await E(`chrome.storage.local.get(['conversations','llmSettings']).then((o) => JSON.stringify(o))`));
+  // r17 起会话分键存储（conv:<id> + conversations.index）：store() 仍返回 { conversations, llmSettings } 形状，
+  // conversations 走共享助手读新布局，调用方不动
+  const store = async () => JSON.parse(await E(`(async () => {
+    const o = await chrome.storage.local.get(['llmSettings']);
+    return JSON.stringify({ conversations: await (${readConvsExpr()}), llmSettings: o.llmSettings });
+  })()`));
   const setSelect = async (id, value) => {
     await E(`(() => { const s = document.getElementById('${id}'); s.value = ${JSON.stringify(value)}; s.dispatchEvent(new Event('change')); return true; })()`);
     if (id === 'om-perm' && value === 'bypassPermissions') {
@@ -273,7 +279,7 @@ try {
     // 再等 3s 二次采样，区分「永久卡死」与「迟到完成」
     const dump = async (tag) => {
       const snap = await E(`(() => ({ answers: document.querySelectorAll('.om-msg-answer').length, questions: document.querySelectorAll('.om-msg-question').length, lastAnswerLen: ([...document.querySelectorAll('.om-msg-answer')].at(-1)?.querySelector('.om-body')?.innerText || '').length, streaming: document.getElementById('om-send').classList.contains('om-streaming'), sendLabel: document.getElementById('om-send').textContent.trim(), card: !!document.querySelector('.om-llm-perm'), toast: document.getElementById('om-toast')?.textContent.slice(0, 60) || '' }))()`);
-      const items = await E(`(async () => { const { conversations } = await chrome.storage.local.get(['conversations']); const c = conversations[0]; return { convs: conversations.length, items: c?.items?.length, types: (c?.items || []).map((i) => i.type).join(','), lastLen: (c?.items || []).at(-1)?.content?.length ?? -1 }; })()`);
+      const items = await E(`(async () => { const conversations = await (${readConvsExpr()}); const c = conversations[0]; return { convs: conversations.length, items: c?.items?.length, types: (c?.items || []).map((i) => i.type).join(','), lastLen: (c?.items || []).at(-1)?.content?.length ?? -1 }; })()`);
       console.log(`[诊断:${tag}] 现场=${JSON.stringify(snap)} 落库=${JSON.stringify(items)} mock请求数=${mock.requests.length} 末请求末条=${JSON.stringify(String((mock.requests.at(-1)?.messages || []).at(-1)?.content || '')).slice(0, 120)} 近期console错误=${JSON.stringify(consoleErrs.slice(-5))}`);
     };
     await dump('t0');
@@ -482,13 +488,13 @@ try {
     .filter((m) => m.role === 'assistant' && m.toolCalls?.length)
     .every((m) => m.toolCalls.every((c) => answeredIds.has(c.id))), JSON.stringify(stoppedTrail));
   // 模拟旧版本毒数据：把停止轮轨迹里的 tool 消息全部删掉，再重发——拼装时必须修复
-  await E(`chrome.storage.local.get(['conversations']).then((o) => {
-    const convs = o.conversations;
-    const cv = convs.find((c) => c.id === ${JSON.stringify(activeId)});
+  // （读改写走共享助手：写 conv:<id> 记录 + index，storage.onChanged 照常触发 200ms 防抖同步）
+  await E(modConvsExpr(`(convs, convId) => {
+    const cv = convs.find((c) => c.id === convId);
     const it = cv.items.at(-1);
     it.meta.tools.trail = (it.meta.tools.trail ?? []).filter((m) => m.role !== 'tool');
-    return chrome.storage.local.set({ conversations: convs });
-  })`);
+    return convs;
+  }`, JSON.stringify(activeId)));
   await sleep(800); // 等 storage.onChanged 防抖同步进内存
   const beforeRetry = mock.requests.length;
   await sendAndConfirm('读外链');

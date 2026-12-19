@@ -4,6 +4,7 @@
 // 另覆盖任务角标：收起期间球亮绿点（在跑）→ 跑完转橙点（完成未看）→ 展开即清除。
 // 用法：node scripts/verify-card-collapse-keep.mjs
 import { launch, sleep, waitFor, createChecker, seedStorage, connect } from './lib/cdp.mjs';
+import { readConvsExpr, convSeedObj } from './lib/conv-store.mjs';
 import { startMockLlm } from './lib/mock-llm.mjs';
 import { createServer } from 'node:http';
 
@@ -35,11 +36,11 @@ try {
       activeProviderId: 'p',
       chat: { defaultEngine: 'llm' },
     },
-    conversations: [],
+    ...convSeedObj([]), // r17 起会话分键存储：空表 = 无 conv:<id> 记录 + 空 index
   });
   sw0.close();
 
-  const store = async () => JSON.parse(await (await browser.sw().then(async (s) => { const r = await s.evaluate(`chrome.storage.local.get('conversations').then((o) => JSON.stringify(o.conversations || []))`); s.close(); return r; })));
+  const store = async () => await browser.sw().then(async (s) => { const r = await s.evaluate(readConvsExpr()); s.close(); return r; });
   const swDo = async (expr) => { const s = await browser.sw(); const r = await s.evaluate(expr); s.close(); return r; };
   const tabAction = (type) => swDo(`chrome.tabs.query({}).then((ts) => { const t = ts.find((x) => (x.url || '').startsWith(${JSON.stringify(BASE)})); return chrome.tabs.sendMessage(t.id, { type: ${JSON.stringify(type)} }); }).then(() => 'ok')`);
   const cardTargets = async () => (await browser.targets()).filter((x) => x.type === 'iframe' && x.url.includes('/src/sidepanel/sidepanel.html'));

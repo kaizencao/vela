@@ -40,6 +40,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { connect, createChecker, launch, seedStorage, sleep, waitFor } from './lib/cdp.mjs';
+import { readConvsExpr, convSeedObj } from './lib/conv-store.mjs';
 import { startMockLlm } from './lib/mock-llm.mjs';
 
 const { check, summary } = createChecker();
@@ -409,7 +410,7 @@ try {
       chat: { defaultEngine: 'llm-tools', toolMaxSteps: 12 },
       agentBridge: { url: 'ws://127.0.0.1:39299', token: '', defaultAgentId: '', baseDir: '~/.vela-bridge/workspaces', permissionMode: 'default', model: '' },
     },
-    conversations: [],
+    ...convSeedObj([]), // r17 起会话分键存储：空表 = 无 conv:<id> 记录 + 空 index
   });
   sw0.close();
 
@@ -458,7 +459,7 @@ try {
       chat: { defaultEngine: 'llm-tools', toolMaxSteps: 12 },
       agentBridge: { url: 'ws://127.0.0.1:39299', token: '', defaultAgentId: '', baseDir: '~/.vela-bridge/workspaces', permissionMode: 'default', model: '' },
     },
-    conversations: [],
+    ...convSeedObj([]), // r17 起会话分键存储：空表 = 无 conv:<id> 记录 + 空 index
   });
   sw1.close();
   await chat.send('Page.navigate', { url: `chrome-extension://${browser.extId}/src/chatpage/chat.html` });
@@ -502,7 +503,7 @@ try {
     await U.E(`document.querySelector('[data-kb-act="grant-dir"]').click()`);
     await sleep(700);
     await U.E(`(() => { const p = document.querySelector('.om-kb-pop'); if (p && !p.hidden) document.getElementById('om-kb').click(); return 1; })()`);
-    const kb = await U.E(`chrome.storage.local.get('conversations').then((o) => { const c = (o.conversations || [])[0]; return c && c.knowledge && c.knowledge[0] ? c.knowledge[0].kind : ''; })`);
+    const kb = await U.E(`(async () => { const c = (await (${readConvsExpr()}))[0]; return c && c.knowledge && c.knowledge[0] ? c.knowledge[0].kind : ''; })()`);
     check('知识库里有本机文件夹（文件工具跟着这个对话）', kb === 'handle', kb);
 
     const n = await U.start('#改文件');

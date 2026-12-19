@@ -459,7 +459,8 @@ test('接线：shell.js 提示条元素（TRD 文案、默认隐藏、插在顶�
   assert.ok(seg.includes("occupancyBanner.id = 'om-occupancy-banner'"));
   assert.ok(seg.includes('OCCUPANCY_BANNER_TEXT'), '文案来自模块常量（TRD 原文）');
   assert.ok(seg.includes('occupancyBanner.hidden = true'), '默认隐藏');
-  assert.ok(shell.includes('[topbar, bypassBanner, occupancyBanner, messages, composer, jump]'), '插在顶栏与消息区之间');
+  // 第十九轮在其后插入了未保存警示条（unsavedBanner），主数组随之演进
+  assert.ok(shell.includes('[topbar, bypassBanner, occupancyBanner, unsavedBanner, messages, composer, jump]'), '插在顶栏与消息区之间');
   assert.ok(shell.includes('occupancyBanner,'), 'R 导出给 chat-ui 用');
   const css = srcOf('../src/ui/chat.css');
   assert.ok(css.includes('.om-occupancy-banner {'), '样式块存在');

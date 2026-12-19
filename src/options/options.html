@@ -128,6 +128,16 @@
     <p class="hint">prompt 模板中的 {text} 会替换为选中文本（截前 2000 字符）。保存后右键菜单自动刷新。</p>
   </div>
 
+  <h2>存储占用</h2>
+  <p class="hint">聊天会话与这里的全部设置共用浏览器给扩展的本地存储（约 10 MB）。快满（80%）时先在下面清理最大的旧会话；要留底的会话可在聊天界面导出备份。</p>
+  <div class="card" id="om-capacity-card">
+    <div class="om-cap-row">
+      <div class="om-cap-bar" id="om-cap-bar"><div class="om-cap-fill" id="om-cap-fill"></div></div>
+      <span id="om-cap-text" class="hint om-cap-text">正在读取…</span>
+    </div>
+    <div id="om-cap-list"></div>
+  </div>
+
   <div id="om-status" class="status"></div>
   <button id="om-save">保存全部</button>
 

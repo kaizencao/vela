@@ -5,9 +5,15 @@
 import { renderMarkdown } from './markdown.js';
 import { streamChat, loadSettings, saveSettings } from '../llm/store.js';
 import {
-  loadConversations, saveConversations, newConversation,
-  newUserItem, newAssistantItem, updateConversation, deleteConversation, makeTitle,
+  loadConversations, saveConversations as storeSaveConversations, newConversation,
+  newUserItem, newAssistantItem, updateConversation as storeUpdateConversation, deleteConversation, makeTitle,
 } from '../storage/conversations.js';
+import {
+  createUnsavedMarks, getStorageUsage, isCapacityWarn,
+  SAVED_TOAST, UNSAVED_SETTINGS_FAIL_TOAST,
+  RETRY_INTERVAL_MS, RETRY_DEBOUNCE_MS,
+  capacityHintText, CAPACITY_FULL_HINT_TEXT,
+} from '../storage/capacity.js';
 import { buildShell, showToast, ICONS } from './shell.js';
 import { summarizeCurrentTab, translateCurrentTab, cancelTranslate, readSeriesFirstPage } from '../page/page-actions.js';
 import { buildSeriesPagePrompt, buildSeriesDigestPrompt, buildPdfSummaryPrompt, buildPdfTranslatePrompt, buildPdfAgentPrompt } from '../llm/tasks.js';
@@ -97,14 +103,31 @@ export async function createChatView() {
   kbBadge.hidden = true;
   R.kbBtn.appendChild(kbBadge);
 
-  let conversations = await loadConversations();
+  // ---- 写满不丢内容（第十九轮，TRD §4.6 / GB-1）：状态先行。标记实例 / 重试定时器 /
+  // 容量提示的闭包变量要在任何回调可能触达前就位（函数体在下方「容量与自动重试」块，
+  // 声明提升到这里可见）。onChange：标记增删 → 界面（横幅 / 容量提示）与 30 秒兜底
+  // 重试定时器跟着启停。conversations / currentId 先声明再赋值：keepUnsavedConvs 在
+  // 下面的初始化表达式里就要读内存列表（TDZ）----
+  let conversations = [];
+  let currentId = '';
+  let capRatio = 0;          // 最近一次读到的用量占比（0-1；读不到保持旧值）
+  let capHintClosed = false; // 80% 提示的 ×：本次页面会话不再因 80% 出现（写满时仍强制显示）
+  let retryTimer = 0;        // 30 秒兜底重试（存在未保存会话期间才跑）
+  let retryDebounce = 0;     // storage.onChanged 触发的 200ms 防抖
+  const unsaved = createUnsavedMarks({
+    onChange: (id, present) => {
+      if (present) ensureRetryTimer(); else stopRetryTimerIfIdle();
+      if (id === currentId) syncUnsavedUi();
+    },
+  });
+  await unsaved.refresh(); // 初读 session 镜像：重载前 / 别的视图标的会话先回到内存（下面的并回要用）
+  conversations = keepUnsavedConvs(await loadConversations());
   // 初始会话（聊天卡按宿主页绑定）：?conv=<id>（本标签页手动选择记忆）优先；其次 ?page=
   // 匹配该页自己的会话（pageKey 字段优先，老会话按 pageCtx.url 推导认领——零迁移）。
   // 都没有时不再回退「全局最近活跃」——那会把 A 页的会话串到 B 页的卡里；改为标记
   // cardNew，在文件尾的初始会话块创建绑本页的会话（那里 newConv 依赖的模块常量才就绪，
   // 此处直接建会 ReferenceError）。顶层视图（侧边栏 / 聊天页）与缺 ?page 的卡
   // （旧版缓存 widget 开的）保持旧回退。pt 是 widget 顺带传来的页面标题，用作新会话标题
-  let currentId = '';
   let cardNew = null; // { pageKey, title }：卡按页新建会话的参数（初始会话块消费）
   let cardAdopt = null; // 卡续用的无页绑定会话 id：宿主页上下文回来后补挂上下文并绑页（settleAdopted 消费）
   const isCard = window.parent !== window;
@@ -190,6 +213,63 @@ export async function createChatView() {
     onEvent: handleAgentEvent,
     onStatus: handleAgentStatus,
   });
+
+  // ---- 保存包装（第十九轮，TRD §4.6 / GB-1 写满时不丢内容）：全文的保存调用都走这两个
+  // 本地包装（与 storage 层导入同名遮蔽，调用点一行不用改）。失败接住：标「未保存」→
+  // 返回 null / 空结果，绝不把抛错漏给调用方——发送 / 流式 / 补丁流程照常走完，消息留在
+  // 界面，内存真值完整；成功交由差量写 saveConversations 清标记（见下）----
+  async function saveConversations(list) {
+    try {
+      const r = await storeSaveConversations(list);
+      // 逐条隔离的失败也在结构化返回里（failedIds）：不抛错但没写上——照标。发送的第一笔
+      // 提问落盘走的就是这条路（差量 set 失败返回 failedIds）；不标的话后续 persist 的
+      // read-modify-write 全在陈旧存储副本上做，可能永远撞不上配额，横幅就永远不出现
+      for (const id of r?.failedIds || []) unsaved.mark(id);
+      const newly = (r?.savedIds || []).filter((id) => unsaved.has(id));
+      for (const id of newly) unsaved.clear(id);
+      if (newly.length) showToast(R.toast, SAVED_TOAST);
+      return r;
+    } catch {
+      // 逐条隔离后只剩整层失败（getIndex 读存储都失败）：变更过的会话整批标上——
+      // 无从知道具体哪条失败，宁多勿漏；重试的差量写自然收敛
+      for (const c of Array.isArray(list) ? list : []) {
+        if (c && typeof c === 'object' && typeof c.id === 'string' && c.id) unsaved.mark(c.id);
+      }
+      return { savedIds: [], failedIds: [] };
+    }
+  }
+  async function updateConversation(convId, fn) {
+    try {
+      const saved = await storeUpdateConversation(convId, fn);
+      return saved || null;
+    } catch {
+      unsaved.mark(convId); // 写满 / 损坏：标上，等自动重试；绝不打断调用方（writeChain 不再被毒死）
+      return null;
+    }
+  }
+
+  // 存储快照替换内存前的并回（TRD §4.6）：带「未保存」标记的会话，存储里的快照必然落后
+  //（失败 = 没写进去），整表替换会把没存上的内容从内存里洗掉——本轮收尾重载 / 多视图同步 /
+  // 停止轮重载都走这里。fresh 里有的用内存版原位替换（内存 ≥ 存储：失败意味着没写入），
+  // fresh 缺的按内存原位并回（插在内存里它前面第一个仍在 fresh 的会话之后）。
+  // 删除例外：记录键被删时标记已先清（见本地 storage.onChanged），不会把删掉的并回来
+  function keepUnsavedConvs(fresh) {
+    const marked = conversations.filter((c) => unsaved.has(c.id));
+    if (!marked.length) return fresh;
+    const out = fresh.slice();
+    for (const conv of marked) {
+      const k = out.findIndex((f) => f.id === conv.id);
+      if (k >= 0) { out[k] = conv; continue; }
+      let at = 0;
+      const from = conversations.indexOf(conv);
+      for (let i = from - 1; i >= 0; i--) {
+        const j = out.findIndex((f) => f.id === conversations[i].id);
+        if (j >= 0) { at = j + 1; break; }
+      }
+      out.splice(at, 0, conv);
+    }
+    return out;
+  }
 
   // 会话字段小改：内存与存储同改，并把存储侧刷新的 updatedAt 同步回内存。
   // 只写存储会让多视图同步（storage.onChanged 200ms 防抖、内容比对）判定为外部改动而
@@ -484,6 +564,7 @@ export async function createChatView() {
     R.permSelect.value = displayPermMode(conv);
     syncBypassUi();
     syncOccupancyUi();
+    syncUnsavedUi(); // 未保存横幅随当前会话跟人走（切到没存上的会话显、切走隐）
     if (engine === 'agent') {
       R.agentModel.style.display = '';
       syncAgentModelOptions(conv);
@@ -872,6 +953,7 @@ export async function createChatView() {
     if (streaming) return;
     if (!confirm('删除该对话？')) return;
     await deleteConversation(id);
+    unsaved.clear(id); // 删除即放弃：清掉未保存标记（记录键移除也会经本地 onChanged 兜底清一次）
     writeBypass(id, ''); // 自动放行确认跟着对话删（session 键；尽力清，失败无妨）
     // 同步删掉 baseDir/<会话 id> 工作区（bridge 不在也不阻塞删除；幂等，失败静默）
     loadSettings()
@@ -880,7 +962,7 @@ export async function createChatView() {
         workspaceId: id,
       }))
       .catch(() => {});
-    conversations = await loadConversations();
+    conversations = keepUnsavedConvs(await loadConversations());
     if (currentId === id) currentId = '';
     if (!conversations.length) {
       const conv = newConv('新对话');
@@ -1588,6 +1670,16 @@ export async function createChatView() {
     let lastPersist = 0;
     let writeChain = Promise.resolve();
     const persist = () => {
+      // 内存真值同步（第十九轮，TRD §4.6）：帧内容此前只在闭包 localContent 与存储副本之间
+      // 流动，内存会话对象不跟着走。写满时存储写不进、收尾整表重载被「未保存并回」拦下，
+      // 内存对象就是唯一真源——重试的差量写（比内存与基线）与界面重渲染都靠它；保存成功时
+      // 收尾重载换回权威快照，这里的同步不留偏差
+      const mem = conversations.find((c) => c.id === conv.id)?.items.find((i) => i.id === answer.id);
+      if (mem) {
+        mem.content = localContent;
+        mem.error = localError;
+        if (localSteps) mem.meta = { ...(mem.meta || {}), tools: { steps: localSteps, ...(localTrail ? { trail: localTrail } : {}) } };
+      }
       writeChain = writeChain.then(() =>
         updateConversation(conv.id, (c) => {
           const it = c.items.find((i) => i.id === answer.id);
@@ -1608,6 +1700,8 @@ export async function createChatView() {
     };
     const persistNow = async (patchStopped = false) => {
       if (patchStopped) {
+        const mem = conversations.find((c) => c.id === conv.id)?.items.find((i) => i.id === answer.id);
+        if (mem) mem.stopped = true;
         writeChain = writeChain.then(() =>
           updateConversation(conv.id, (c) => {
             const it = c.items.find((i) => i.id === answer.id);
@@ -1793,7 +1887,7 @@ export async function createChatView() {
     // DOM 和后续落盘里洗掉（吞发送竞态的根子）。等待期 preparing 有增量就保持内存版
     const basePreparing = preparing;
     const fresh = await loadConversations();
-    if (preparing === basePreparing) conversations = fresh;
+    if (preparing === basePreparing) conversations = keepUnsavedConvs(fresh); // 没存上的会话留在内存（TRD §4.6）
     renderConvList();
     renderMessages();
   }
@@ -2216,6 +2310,15 @@ export async function createChatView() {
     let lastPersist = 0;
     let writeChain = Promise.resolve();
     const persist = () => {
+      // 内存真值同步（第十九轮，TRD §4.6，同 LLM 轮）：agentTurn.state 只在闭包里，
+      // 写满时内存会话对象是唯一真源——重试的差量写与界面重渲染都靠它
+      const mem = conversations.find((c) => c.id === conv.id)?.items.find((i) => i.id === answer.id);
+      if (mem) {
+        mem.content = agentTurn?.state.content ?? mem.content;
+        mem.error = localError;
+        const meta = agentTurn ? turnStateToMeta(agentTurn.state, agentId) : mem.meta?.agent;
+        if (meta) mem.meta = { ...(mem.meta ?? {}), agent: meta };
+      }
       writeChain = writeChain.then(() =>
         updateConversation(conv.id, (c) => {
           const it = c.items.find((i) => i.id === answer.id);
@@ -2333,6 +2436,7 @@ export async function createChatView() {
         agentTurn.settled = true; // 收尾中：迟到的 interrupt 不再覆盖结论
         // 网页上下文已并入本条 prompt（compose 检测 pageCtxSent）：agent 会话有记忆，只注入一次
         if (conv.pageCtx && !conv.pageCtxSent) {
+          conv.pageCtxSent = true; // 内存同步（TRD §4.6）：写满丢失时重试写回的是已注入状态，下轮不会重复注入
           writeChain = writeChain.then(() => updateConversation(conv.id, (c) => { c.pageCtxSent = true; }));
         }
       }
@@ -2351,6 +2455,8 @@ export async function createChatView() {
     liveEl.querySelector('.om-perm')?.remove();
     const stopped = agentTurn?.state.stopReason === 'cancelled';
     if (stopped) {
+      const mem = conversations.find((c) => c.id === conv.id)?.items.find((i) => i.id === answer.id);
+      if (mem) mem.stopped = true;
       writeChain = writeChain.then(() =>
         updateConversation(conv.id, (c) => {
           const it = c.items.find((i) => i.id === answer.id);
@@ -2358,7 +2464,9 @@ export async function createChatView() {
         }),
       );
     }
-    // SDK 会话 id 写回会话记录，下一轮才能 resume（agentTurn 置空前取值）
+    // SDK 会话 id 写回会话记录，下一轮才能 resume（agentTurn 置空前取值）。
+    // 内存同步（TRD §4.6）：写满丢失时重试把会话 id 写回，下一轮 resume 不断
+    if (agentTurn?.state.agentSessionId) conv.agentSessionId = agentTurn.state.agentSessionId;
     writeChain = writeChain.then(() =>
       updateConversation(conv.id, (c) => {
         c.agentId = agentId;
@@ -2377,7 +2485,7 @@ export async function createChatView() {
     // 存储快照不含那条消息，整表替换会把刚发出的提问洗掉
     const basePreparing = preparing;
     const fresh = await loadConversations();
-    if (preparing === basePreparing) conversations = fresh;
+    if (preparing === basePreparing) conversations = keepUnsavedConvs(fresh); // 没存上的会话留在内存（TRD §4.6）
     renderConvList();
     renderMessages();
     drainAgentQueue(agentId);
@@ -2485,7 +2593,7 @@ export async function createChatView() {
     notifyHostTask('done'); // 手动停止也是轮收尾，角标状态一致
     setStreamingUi(false);
     await s.persistStopped();
-    conversations = await loadConversations();
+    conversations = keepUnsavedConvs(await loadConversations());
     renderConvList();
     renderMessages();
     return true;
@@ -3492,7 +3600,9 @@ export async function createChatView() {
     }
   }
 
-  R.exportBtn.addEventListener('click', () => {
+  // 导出弹层开关：顶栏导出钮与未保存横幅「导出这个对话」共用同一处理（TRD §4.6——
+  // 写满也能导出，导出不写本地存储）。作用于当前会话
+  function openExportPop() {
     const conv = conversations.find((c) => c.id === currentId);
     if (!conv?.items?.length) return; // 空会话按钮已置灰，这里双保险
     exportName = defaultExportName(conv); // 每次打开重取：时间戳跟随当前时刻
@@ -3501,10 +3611,22 @@ export async function createChatView() {
       renderExportPop();
       exportPop.querySelector('.om-export-name')?.select();
     }
+  }
+  R.exportBtn.addEventListener('click', openExportPop);
+
+  // ---- 未保存横幅动作（第十九轮，TRD §4.6） ----
+  R.unsavedExport.addEventListener('click', openExportPop);
+  R.unsavedSettings.addEventListener('click', () => {
+    try {
+      const p = chrome.runtime.openOptionsPage?.();
+      if (p?.catch) p.catch(() => showToast(R.toast, UNSAVED_SETTINGS_FAIL_TOAST, 'error'));
+    } catch {
+      showToast(R.toast, UNSAVED_SETTINGS_FAIL_TOAST, 'error'); // 上下文失效等同步抛错
+    }
   });
   document.addEventListener('click', (e) => {
     if (exportPop.hidden) return;
-    if (exportPop.contains(e.target) || R.exportBtn.contains(e.target)) return;
+    if (exportPop.contains(e.target) || R.exportBtn.contains(e.target) || R.unsavedExport.contains(e.target)) return;
     closeExportPop();
   });
 
@@ -3798,6 +3920,13 @@ export async function createChatView() {
       localContent = `> ${statusLine}\n\n${SECTIONS().join('\n\n')}${digest ? `\n\n## 总览\n\n${digest}` : ''}`;
     };
     const persist = () => {
+      // 内存真值同步（第十九轮，TRD §4.6，同 LLM 轮）：写满时内存会话对象是唯一真源
+      const mem = conversations.find((c) => c.id === conv.id)?.items.find((i) => i.id === answer.id);
+      if (mem) {
+        mem.content = localContent;
+        mem.error = localError;
+        if (pages.length) mem.meta = { ...(mem.meta || {}), readSeries: { pages: pages.map(({ index, url, title }) => ({ index, url, title })), stopReason } };
+      }
       writeChain = writeChain.then(() => updateConversation(conv.id, (c) => {
         const it = c.items.find((i) => i.id === answer.id);
         if (!it) return;
@@ -3813,6 +3942,8 @@ export async function createChatView() {
     };
     const persistNow = async (patchStopped = false) => {
       if (patchStopped) {
+        const mem = conversations.find((c) => c.id === conv.id)?.items.find((i) => i.id === answer.id);
+        if (mem) mem.stopped = true;
         writeChain = writeChain.then(() => updateConversation(conv.id, (c) => {
           const it = c.items.find((i) => i.id === answer.id);
           if (it) it.stopped = true;
@@ -3936,7 +4067,7 @@ export async function createChatView() {
     notifyHostTask('done');
     setStreamingUi(false);
     setBusyUi();
-    conversations = await loadConversations();
+    conversations = keepUnsavedConvs(await loadConversations()); // 连读收尾重载：没存上的会话留在内存（TRD §4.6）
     renderConvList();
     renderMessages();
   }
@@ -4224,6 +4355,8 @@ export async function createChatView() {
   setBusyUi();
   await occupancy.refresh(); // 占用缓存先就位：初始只读态与接下来的任务自动消费都要用它
   syncOccupancyUi();
+  syncUnsavedUi(); // 未保存横幅就位（session 镜像已在 init 顶部初读过）
+  refreshCapacityUsage(); // 用量初读：≥80% 时容量提示出现
   setBusyUi();
   R.input.focus();
   // 聊天卡：等宿主页上下文回来再对齐会话、再消费 pendingTask——从某个网页触发的动作
@@ -4273,6 +4406,64 @@ export async function createChatView() {
   onSiteRulesChanged(() => refreshSiteRuleModes());
   refreshSiteRuleModes();
 
+  // ---- 容量与自动重试（第十九轮，TRD §4.6 / GB-1）----
+  // 界面同步：横幅只跟当前会话（切到没存上的会话显、切走隐）；容量提示 = 写满强制显示
+  //（换成写满文案），否则用量 ≥80% 时显示（× 关闭后本次页面会话不再出现）。
+  // syncEngineUi（含会话切换 / 收尾重渲染）与标记变化都会调到
+  function syncUnsavedUi() {
+    R.unsavedBanner.hidden = !unsaved.has(currentId);
+    syncCapacityHint();
+  }
+  function syncCapacityHint() {
+    const full = unsaved.ids().length > 0;
+    const show = full || (isCapacityWarn(capRatio) && !capHintClosed);
+    R.capacityHint.hidden = !show;
+    R.capacityHint.querySelector('.om-cap-hint-text').textContent = full
+      ? CAPACITY_FULL_HINT_TEXT
+      : capacityHintText(Math.min(100, Math.round(capRatio * 100)));
+  }
+  async function refreshCapacityUsage() {
+    try { capRatio = (await getStorageUsage()).ratio; } catch { /* 读不到保持旧值 */ }
+    syncCapacityHint();
+  }
+  // 自动重试 = 现成保存路径重放：saveConversations 差量写只补「基线之外」的记录（失败的
+  // 基线没前进），帧类内容已在 persist 里同步进内存会话对象，整表重放即按内存真值重写。
+  // 让路约定与多视图同步相同：streaming / preparing / patchPending 任一在途就跳过这一拍——
+  // 进行中的帧由 writeChain 串行写，重试插进来会与帧写交错；跳过的拍不补，下一拍
+  //（30 秒内）/ 下一轮收尾自然收敛。重试成功会清标记 + toast「已保存」
+  async function retryUnsavedSaves() {
+    if (!unsaved.ids().length) return;
+    if (streaming || preparing || patchPending) return;
+    await saveConversations(conversations);
+    refreshCapacityUsage();
+  }
+  function ensureRetryTimer() {
+    if (retryTimer || !unsaved.ids().length) return;
+    retryTimer = setInterval(() => { void retryUnsavedSaves(); }, RETRY_INTERVAL_MS);
+  }
+  function stopRetryTimerIfIdle() {
+    if (retryTimer && !unsaved.ids().length) { clearInterval(retryTimer); retryTimer = 0; }
+  }
+  R.capacityHint.querySelector('.om-cap-hint-close')?.addEventListener('click', () => {
+    capHintClosed = true; // × 只关本次页面会话（不落盘，会话级内存标记）；写满时提示会强制回来
+    syncCapacityHint();
+  });
+
+  // 本地存储变化（第十九轮，TRD §4.6）：记录键被删 = 有视图 / 设置页删掉了那个会话——
+  // 删除意图优先，清掉它的未保存标记（不再并回内存版、不再重试写回）。其余变化 →
+  // 刷新用量（80% 提示跟上）+ 200ms 防抖重试一拍（写满期间空间被释放 / 设置页清理后，
+  // 自动把没存上的补进存储；仍失败继续标着等下一拍）。注意键即会话 id（第十七轮起
+  // 记录键就是 conv:<id> 本身），与多视图同步监听互不干扰（那边只认会话键变化）
+  chrome.storage.onChanged.addListener((changes, area) => {
+    if (area !== 'local') return;
+    for (const [k, ch] of Object.entries(changes)) {
+      if (k.startsWith('conv:') && ch.newValue === undefined) unsaved.clear(k);
+    }
+    refreshCapacityUsage();
+    clearTimeout(retryDebounce);
+    retryDebounce = setTimeout(() => { retryDebounce = 0; void retryUnsavedSaves(); }, RETRY_DEBOUNCE_MS);
+  });
+
   // 多视图同步：侧边栏/聊天页/聊天卡各自持有内存 conversations，任一视图
   // 写 storage 后其余视图重载。流式中跳过（turn 收尾本就 loadConversations 兜底），
   // 防止 stale 全量写复活已删会话。防抖 200ms 合并连续写；内容一致即自己写的，跳过。
@@ -4290,7 +4481,7 @@ export async function createChatView() {
       const fresh = await loadConversations();
       if (streaming || preparing || patchPending) return; // 读存储期间 patch 又启动了：同样放弃替换
       if (JSON.stringify(fresh) === JSON.stringify(conversations)) return;
-      conversations = fresh;
+      conversations = keepUnsavedConvs(fresh); // 没存上的会话不被存储快照洗掉（TRD §4.6）
       if (!conversations.some((c) => c.id === currentId)) currentId = conversations[0]?.id ?? '';
       if (!conversations.length) {
         const conv = newConv('新对话');

@@ -53,6 +53,17 @@ export function fakeStorage() {
       calls.push({ op: 'remove', keys: [...ks] });
       for (const k of ks) data.delete(k);
     },
+    // MV3 有 getBytesInUse(null)（chrome.storage.local 全部已用字节）：与配额同一套口径
+    // （键名 + 值 JSON 字节数）；第十九轮容量提示（80%）的用量读取走这里
+    async getBytesInUse(keys) {
+      const want = keys === null || keys === undefined ? [...data.keys()] : Array.isArray(keys) ? keys : [keys];
+      calls.push({ op: 'getBytesInUse', keys: [...want] });
+      let n = 0;
+      for (const k of want) if (data.has(k)) n += k.length + bytes(data.get(k));
+      return n;
+    },
+    // QUOTA_BYTES 镜像 setQuota 的配额旋钮：一处设置，set 抛错与用量占比同一口径
+    get QUOTA_BYTES() { return quota; },
     // ---- 下面三个是测试专用旋钮，不是 chrome API ----
     getStore() {
       const out = {};

@@ -7,6 +7,8 @@ import {
 } from '../llm/store.js';
 import { ProviderHttpError, httpErrorMessage } from '../llm/sse.js';
 import { normalizeDefaultMode } from '../perm/perm-mode.js';
+import { deleteConversation } from '../storage/conversations.js';
+import { getStorageUsage, listConversationSizes, isCapacityWarn } from '../storage/capacity.js';
 
 const $ = (sel) => document.querySelector(sel);
 const tpl = $('#om-provider-tpl');
@@ -330,7 +332,14 @@ $('#om-save').addEventListener('click', async () => {
     },
     quickActions: readQuickActions(),
   };
-  await saveSettings(next);
+  // 写失败不再静默（第十九轮，TRD §4.6）：旧实现 await 不接，写满时设置页只在控制台
+  // 抛未处理拒绝，用户以为存上了。报给 #om-status 并指路清理
+  try {
+    await saveSettings(next);
+  } catch (err) {
+    setStatus(`保存失败：${err.message || err}——多为存储写满，先到下方「存储占用」清理旧会话`, 'err');
+    return;
+  }
   try {
     await chrome.runtime.sendMessage({ type: 'om:refresh-menus' });
   } catch { /* SW 未拉起时 onInstalled 已建好默认菜单 */ }
@@ -411,3 +420,83 @@ for (const qa of settings.quickActions) qaList.appendChild(qaRow(structuredClone
 import('./site-rules-panel.js').then((m) => m.mountSiteRulesPanel($('#om-site-card'))).catch((e) => {
   console.error('网站规则面板挂载失败', e);
 });
+
+// ---- 存储占用（第十九轮，TRD §4.6）：进度条 + 最大的 10 个会话的清理列表 ----
+// 只读展示 + 单条删除（立即生效，不走「保存全部」）；存储一变就刷新（防抖 200ms 合并
+// 连续写，聊天页那边的自动重试写回也走这一路），清理完进度条与列表原地跟上
+const capFill = $('#om-cap-fill');
+const capText = $('#om-cap-text');
+const capList = $('#om-cap-list');
+
+function fmtBytes(n) {
+  if (!Number.isFinite(n) || n < 0) return '?';
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  return `${(n / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+async function renderCapacityList() {
+  let rows = [];
+  try { rows = await listConversationSizes(); } catch { /* 读失败按空列表，绝不炸 */ }
+  capList.textContent = '';
+  const top = rows.slice(0, 10); // 只列最大的 10 个：清理场景用不着全量
+  if (!top.length) {
+    const p = document.createElement('p');
+    p.className = 'hint';
+    p.textContent = '还没有聊天会话。';
+    capList.appendChild(p);
+    return;
+  }
+  for (const r of top) {
+    const row = document.createElement('div');
+    row.className = 'om-cap-item';
+    const name = document.createElement('span');
+    name.className = 'om-cap-item-title grow';
+    name.textContent = r.title;
+    name.title = r.title;
+    const size = document.createElement('span');
+    size.className = 'hint om-cap-item-size';
+    size.textContent = fmtBytes(r.bytes);
+    const del = document.createElement('button');
+    del.className = 'danger om-cap-item-del';
+    del.textContent = '删除';
+    del.addEventListener('click', async () => {
+      if (!confirm(`删除会话「${r.title}」？删除后不可恢复。`)) return;
+      try {
+        await deleteConversation(r.id);
+        await refreshCapacity();
+      } catch (err) {
+        setStatus(`删除失败：${err.message || err}`, 'err');
+      }
+    });
+    row.append(name, size, del);
+    capList.appendChild(row);
+  }
+  if (rows.length > top.length) {
+    const p = document.createElement('p');
+    p.className = 'hint';
+    p.textContent = `另有 ${rows.length - top.length} 个更小的会话没有列出。`;
+    capList.appendChild(p);
+  }
+}
+
+async function refreshCapacity() {
+  try {
+    const { used, quota, ratio } = await getStorageUsage();
+    const pct = Math.min(100, Math.round(ratio * 100));
+    capFill.style.width = `${pct}%`;
+    capFill.classList.toggle('om-cap-warn', isCapacityWarn(ratio)); // ≥80% 转警示橙
+    capText.textContent = `已用 ${fmtBytes(used)} / ${fmtBytes(quota)}（${pct}%）`;
+  } catch {
+    capText.textContent = '存储占用读不到';
+  }
+  await renderCapacityList();
+}
+
+let capDebounce = 0;
+chrome.storage.onChanged.addListener((_changes, area) => {
+  if (area !== 'local') return;
+  clearTimeout(capDebounce);
+  capDebounce = setTimeout(() => { capDebounce = 0; void refreshCapacity(); }, 200);
+});
+refreshCapacity();

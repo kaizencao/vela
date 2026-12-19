@@ -8,6 +8,7 @@ import { join, dirname } from 'node:path';
 import { WebSocket } from 'ws';
 import { createHub } from './turn.js';
 import { startServer } from './server.js';
+import { VELA_EXTENSION_ID } from './known-extensions.js';
 
 const assert = (name, ok, detail = '') => {
   console.log(`${ok ? 'PASS' : 'FAIL'} ${name}${detail ? ' — ' + detail : ''}`);
@@ -20,7 +21,7 @@ const hub = createHub();
 const { httpServer } = await startServer({ port: PORT, token: TOKEN, hub, bridgeVersion: 'smoke' });
 
 function connect() {
-  return new WebSocket(`ws://127.0.0.1:${PORT}`, { origin: 'chrome-extension://smoke' });
+  return new WebSocket(`ws://127.0.0.1:${PORT}`, { origin: `chrome-extension://${VELA_EXTENSION_ID}` });
 }
 const req = (ws, op, params) =>
   new Promise((resolve, reject) => {
@@ -36,16 +37,25 @@ const req = (ws, op, params) =>
     ws.send(JSON.stringify({ id, op, params }));
   });
 
-// 错 token 不再断开：Origin 校验通过即自动配对，hello 响应下发当前 token
+// PS-6 token 纪律：已知 ID + 无 token → 自动配对下发 token；错 token → 拒
+{
+  const ws = connect();
+  const res = await new Promise((resolve) => {
+    ws.on('open', () => ws.send(JSON.stringify({ id: 'h1', op: 'hello', params: {} })));
+    ws.on('message', (raw) => { const m = JSON.parse(String(raw)); if (m.id === 'h1') resolve(m); });
+  });
+  assert('无 token 自动配对并回 token', res.ok === true && res.result?.token === TOKEN, JSON.stringify(res.result ?? res.error));
+  const agents = await req(ws, 'agents.list', {});
+  assert('配对后的连接可发请求', Array.isArray(agents.agents));
+  ws.close();
+}
 {
   const ws = connect();
   const res = await new Promise((resolve) => {
     ws.on('open', () => ws.send(JSON.stringify({ id: 'h1', op: 'hello', params: { token: 'wrong' } })));
     ws.on('message', (raw) => { const m = JSON.parse(String(raw)); if (m.id === 'h1') resolve(m); });
   });
-  assert('错 token 自动配对并回 token', res.ok === true && res.result?.token === TOKEN, JSON.stringify(res.result ?? res.error));
-  const agents = await req(ws, 'agents.list', {});
-  assert('配对后的连接可发请求', Array.isArray(agents.agents));
+  assert('错 token 被拒（不回显 token）', res.ok === false && res.error?.code === 'auth-failed', JSON.stringify(res.result ?? res.error));
   ws.close();
 }
 // 错 Origin 必须被拒
@@ -55,11 +65,18 @@ const req = (ws, op, params) =>
   const code = await closed;
   assert('非扩展 Origin 被拒', code === 4003, `close code=${code}`);
 }
+// 未知扩展 ID 被拒（形状合法但不认识的 ID）
+{
+  const ws = new WebSocket(`ws://127.0.0.1:${PORT}`, { origin: `chrome-extension://${'a'.repeat(32)}` });
+  const closed = new Promise((r) => ws.on('close', (code) => r(code)));
+  const code = await closed;
+  assert('未知扩展 ID 被拒', code === 4003, `close code=${code}`);
+}
 
 const ws = connect();
 await new Promise((r) => ws.on('open', r));
-const hello = await req(ws, 'hello', { token: TOKEN, v: 1 });
-assert('hello 通过并回协议版本', hello.v === 1);
+const hello = await req(ws, 'hello', { token: TOKEN, v: 2 });
+assert('hello 通过并回协议版本', hello.v === 2);
 
 const { agents } = await req(ws, 'agents.list', {});
 const claude = agents.find((a) => a.id === 'claude-code');
@@ -273,13 +290,19 @@ try {
     );
   }
 
-  // ---- workspace.remove：删会话工作区，幂等 ----
-  const removed = await req(ws, 'workspace.remove', { cwdBase: tmpBase, workspaceId: 'conv:smoke_ws-1' });
-  assert('workspace.remove 删除目录', removed.removed === true && !existsSync(expectedRoot));
-  const removedAgain = await req(ws, 'workspace.remove', { cwdBase: tmpBase, workspaceId: 'conv:smoke_ws-1' });
+  // ---- workspace.remove：只收会话 ID 形状（conv:UUID），删会话工作区，幂等 ----
+  const rmId = 'conv:0f0e1d2c-3b4a-4f5e-8a7b-9c0d1e2f3a4b';
+  const rmWs = await req(ws, 'fs.write', { cwdBase: tmpBase, workspaceId: rmId, relPath: 'knowledge/x.txt', content: 'x' });
+  const rmDir = join(tmpBase, 'conv-0f0e1d2c-3b4a-4f5e-8a7b-9c0d1e2f3a4b');
+  assert('待删工作区已按 conv:UUID 建出', existsSync(rmDir), rmWs.path);
+  const removed = await req(ws, 'workspace.remove', { cwdBase: tmpBase, workspaceId: rmId });
+  assert('workspace.remove 删除目录', removed.removed === true && !existsSync(rmDir));
+  const removedAgain = await req(ws, 'workspace.remove', { cwdBase: tmpBase, workspaceId: rmId });
   assert('workspace.remove 幂等', removedAgain.removed === false);
-  const badRemove = await req(ws, 'workspace.remove', { cwdBase: tmpBase, workspaceId: '../evil' }).catch((e) => e);
-  assert('workspace.remove 拒绝非法 id', badRemove.code === 'bad-workspace', `code=${badRemove.code}`);
+  for (const [label, id] of [['非 UUID 的 conv: 前缀', 'conv:smoke_ws-1'], ['路径段注入', '../evil']]) {
+    const badRemove = await req(ws, 'workspace.remove', { cwdBase: tmpBase, workspaceId: id }).catch((e) => e);
+    assert(`workspace.remove 拒绝非法 id（${label}）`, badRemove.code === 'bad-workspace', `code=${badRemove.code}`);
+  }
 
   // ---- bridge.shutdown：回 ok 后关连接、关服务句柄（smoke 不传 onShutdown，默认只关不退进程）----
   const shutdownWs = connect();

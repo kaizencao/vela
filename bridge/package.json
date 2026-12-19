@@ -9,7 +9,7 @@
   },
   "scripts": {
     "start": "node index.js",
-    "test": "node turn.test.js && node claude-options.test.js && node codex-adapter.test.js"
+    "test": "node turn.test.js && node server.test.js && node claude-options.test.js && node codex-adapter.test.js"
   },
   "dependencies": {
     "@anthropic-ai/claude-agent-sdk": "^0.3.300",

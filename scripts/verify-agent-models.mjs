@@ -45,7 +45,7 @@ const makeBridge = () => {
       const reply = (result) => ws.send(JSON.stringify({ id: m.id, ok: true, result }));
       switch (m.op) {
         case 'hello':
-          reply({ token: 'mock-token' });
+          reply({ v: 2, token: 'mock-token' });
           break;
         case 'agents.list':
           reply({ agents: AGENTS.map((a) => ({ ...a, authed: authedAll })) });

@@ -244,6 +244,9 @@ for (const [label, v, ok] of [['显式 1（老扩展）', 1, true], ['显式 2�
     // 越界：直接路径 / .. 归一后越界 / 不存在的新文件
     assert('fs.check 越界拒', (await reqErr(ws, 'fs.check', { path: join(outsideDir, 'secret.txt'), root: rootDir })).code === 'outside-root');
     assert('fs.check .. 归一越界拒', (await reqErr(ws, 'fs.check', { path: join(rootDir, '..', 'outside', 'secret.txt'), root: rootDir })).code === 'outside-root');
+    assert('fs.check 越界不存在也拒（存在性预言机封堵）', (await reqErr(ws, 'fs.check', { path: join(outsideDir, 'no-such-probe.txt'), root: rootDir })).code === 'outside-root');
+    const missIn = await req(ws, 'fs.check', { path: p('nope.txt'), root: rootDir });
+    assert('fs.check root 界内不存在仍 exists:false', missIn.exists === false && missIn.isSymlink === false, JSON.stringify(missIn));
     assert('fs.read 越界拒', (await reqErr(ws, 'fs.read', { path: join(outsideDir, 'secret.txt'), root: rootDir })).code === 'outside-root');
     assert('fs.list 越界拒', (await reqErr(ws, 'fs.list', { path: outsideDir, root: rootDir })).code === 'outside-root');
     const wIn = await req(ws, 'fs.write', { path: p('missing', 'deeper', 'new.txt'), root: rootDir, content: 'made' });

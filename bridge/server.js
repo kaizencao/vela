@@ -217,12 +217,15 @@ export function startServer({ port, token, hub, bridgeVersion, onShutdown }) {
         const target = expandTilde(String(params.path || ''));
         if (!target) throw err('bad-params', '缺少 path');
         const abs = resolve(target);
+        // root 判界先于一切路径触碰、有 root 就无条件执行：目标不存在（含断链）
+        // 也必须判，否则界外「已存在的报 outside-root、不存在的报 exists:false」
+        // 可区分，构成存在性预言机；与 fs.list/fs.read/fs.write 的先判界保持一致。
+        if (params.root) await assertWithinRoot(params.root, abs);
         // lstat 不跟链接：symlink 标记（含断链）；stat 取目标属性
         let lst = null;
         try { lst = await lstat(abs); } catch { /* 不存在 */ }
         let st = null;
         if (lst) { try { st = await stat(abs); } catch { /* 断链 symlink */ } }
-        if (st && params.root) await assertWithinRoot(params.root, abs);
         return {
           exists: !!st,
           isDirectory: st ? st.isDirectory() : false,

@@ -133,3 +133,37 @@ details summary { cursor: pointer; margin: 6px 0; }
 .om-site-clear-row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin: 8px 0 2px; }
 .om-site-confirm-text { color: var(--danger); font-size: 13px; }
 .om-site-clear-yes, .om-site-clear-no { padding: 5px 12px; }
+
+/* ===================== 存储占用（第十九轮，TRD §4.6） ===================== */
+.om-cap-row { display: flex; align-items: center; gap: 12px; margin: 6px 0 10px; }
+.om-cap-bar {
+  flex: 1;
+  height: 8px;
+  border-radius: 4px;
+  background: var(--om-brand-weak);
+  overflow: hidden;
+}
+.om-cap-fill {
+  height: 100%;
+  width: 0%;
+  border-radius: 4px;
+  background: var(--om-brand);
+  transition: width 0.25s ease;
+}
+/* ≥80% 转警示橙（light+dark 都由 token 给出） */
+.om-cap-fill.om-cap-warn { background: var(--om-warn-fg); }
+.om-cap-text { flex: none; white-space: nowrap; }
+.om-cap-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 5px 0;
+  border-top: 1px solid var(--border);
+}
+.om-cap-item-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.om-cap-item-size { flex: none; }
+.om-cap-item-del { flex: none; padding: 2px 9px; font-size: 13px; }

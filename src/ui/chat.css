@@ -1164,6 +1164,72 @@ details.om-agent-step { display: block; }
 }
 .om-occupancy-banner[hidden] { display: none; }
 
+/* ===================== 未保存警示条 + 容量提示（第十九轮，TRD §4.6） ===================== */
+/* 未保存警示条：顶栏与消息区之间一行，当前对话没存上才显示。警示色（橙）——
+   与占用提示的中性色区分（这是要用户行动的提示），与自动放行的红区分（不是错误）；
+   文字可折行，400 宽不溢出 */
+.om-unsaved-banner {
+  flex: none;
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: var(--om-sp-3);
+  flex-wrap: wrap;
+  border-bottom: 1px solid var(--om-border);
+  background: var(--om-warn-bg);
+  color: var(--om-warn-fg);
+  font: 600 var(--om-fs-xs)/1.5 var(--om-font);
+  padding: 7px var(--om-sp-4);
+  text-align: left;
+  white-space: normal;
+  word-break: break-word;
+  user-select: none;
+}
+.om-unsaved-banner .om-unsaved-text { flex: 1 1 auto; }
+.om-unsaved-banner .om-unsaved-btn {
+  flex: none;
+  font: 600 var(--om-fs-xs) var(--om-font);
+  border: 1px solid var(--om-warn-fg);
+  border-radius: var(--om-radius-sm);
+  background: transparent;
+  color: var(--om-warn-fg);
+  padding: 3px 10px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.om-unsaved-banner .om-unsaved-btn:hover { filter: brightness(0.92); }
+.om-unsaved-banner[hidden] { display: none; }
+
+/* 容量提示：输入框上方一条可关闭的提示。≥80% 用量橙色；写满强制显示（同一份橙） */
+.om-cap-hint {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: var(--om-sp-2);
+  margin: 0 var(--om-sp-4) var(--om-sp-2);
+  padding: 6px 10px;
+  border: 1px solid var(--om-warn-fg);
+  border-radius: var(--om-radius-sm);
+  background: var(--om-warn-bg);
+  color: var(--om-warn-fg);
+  font: 600 var(--om-fs-xs)/1.5 var(--om-font);
+  white-space: normal;
+  word-break: break-word;
+  user-select: none;
+}
+.om-cap-hint[hidden] { display: none; }
+.om-cap-hint .om-cap-hint-text { flex: 1 1 auto; }
+.om-cap-hint .om-cap-hint-close {
+  flex: none;
+  display: flex;
+  border: none;
+  background: none;
+  color: inherit;
+  cursor: pointer;
+  padding: 2px;
+}
+.om-cap-hint .om-cap-hint-close:hover { filter: brightness(0.9); }
+
 /* 确认框：整层遮罩 + 居中卡片。层级在抽屉 / 知识库弹层之上、toast(99) 之下——
    开启成功 / 写入失败的提示要能盖在框上 */
 .om-bypass-mask {

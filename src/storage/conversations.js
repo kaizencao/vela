@@ -222,37 +222,62 @@ export async function loadConversations() {
   return index.map((id) => recs.get(id));
 }
 
-// 差量写：只写新建 / 内容变化的记录；index 变了（增删 / 换序）与记录同一次 set
-// （新建会话的记录和顺序索引就在同一次 set 里完成）；删掉的单独 remove。
-// 没有任何变化的列表一次写都不发生。
+// 差量写：只写新建 / 内容变化的记录；删掉的单独 remove；没有任何变化的列表一次写都不发生。
+// 第十九轮（TRD §4.6 / GB-1 写满时不丢内容）改成逐条写、失败隔离：
+//   - 单条失败（写满 / 存储损坏）不拦后面的条目——旧实现整批一次 set，写满时全批失败，
+//     「这一轮后面所有会话的保存」跟着作废；
+//   - 基线（saved）只在对应记录真正落盘成功后前进——旧实现 await 前就 saved.set，失败后
+//     基线假装已存，后续差量把这些记录当「没变化」跳过，静默永久丢失；
+//   - 失败的 id 以 { savedIds, failedIds } 结构化返回，上层据此标「未保存」并自动重试；
+//     不读返回值的调用方语义不变（仍不抛错）。
+// 新会话（id 不在存储 index 里）的记录与顺序索引同一次 set 原子落盘（防「记录在、index 缺」
+// 的孤儿——孤儿只在加载自愈里被捡回；同 updateConversation 的兜底路径）；已有记录单独写。
+// 整体只可能从开头的 getIndex 抛错（storage.get 都失败了，存储层整个不可用），其余一律收进
+// failedIds / 静默重试。
 export async function saveConversations(list) {
   const arr = Array.isArray(list) ? list : [];
   const valid = arr.filter((c) => c && typeof c === 'object' && typeof c.id === 'string' && c.id);
   const listIds = new Set(valid.map((c) => c.id));
   const storedIndex = await getIndex();
-  const writes = {};
-  let changed = 0;
-  for (const c of valid) {
-    const json = JSON.stringify(c);
-    if (saved.get(c.id) === json) continue; // 内容相同 = 跳过
-    writes[recordKey(c.id)] = c;
-    saved.set(c.id, json);
-    changed += 1;
-  }
   // 不在 list 里的 id = 删除：以存储里的 index（别的视图可能增删过）和本上下文上次写过的为准
   const removeIds = [...new Set([...storedIndex, ...saved.keys()])].filter((id) => !listIds.has(id));
   const newIndex = valid.map((c) => c.id);
   const indexChanged = JSON.stringify(newIndex) !== JSON.stringify(storedIndex);
-  if (changed || indexChanged) {
-    await chrome.storage.local.set(indexChanged ? { ...writes, [INDEX_KEY]: newIndex } : writes);
+  const savedIds = [];
+  const failedIds = [];
+  let indexWritten = false; // 新会话的原子 set 里带上了最终 index，落定即不必再单独写
+  for (const c of valid) {
+    const json = JSON.stringify(c);
+    if (saved.get(c.id) === json) continue; // 内容相同 = 跳过
+    const key = recordKey(c.id);
+    try {
+      if (storedIndex.includes(c.id) || saved.has(c.id)) {
+        await chrome.storage.local.set({ [key]: c });
+      } else {
+        // 新会话：记录 + 顺序索引同一次 set（原子）
+        await chrome.storage.local.set({ [key]: c, [INDEX_KEY]: newIndex });
+        indexWritten = true;
+      }
+      saved.set(c.id, json); // 基线只在真正落盘成功后前进
+      savedIds.push(c.id);
+    } catch {
+      failedIds.push(c.id); // 写满 / 损坏：本条失败，后面的条目照常试（可能更小写得进）
+    }
+  }
+  // 只是换序 / 删（没有新键搭车落 index）时单独写一次 index；失败也不拦删除（释放空间的
+  // 操作照做，失败的下一次差量写再补）
+  if (indexChanged && !indexWritten) {
+    try { await chrome.storage.local.set({ [INDEX_KEY]: newIndex }); } catch { /* 下次保存再试 */ }
   }
   if (removeIds.length) {
     // 先落记录 + index（真值），再删多余的记录键：中途被打断最多留下「index 已删、记录还在」——
-    // 加载自愈会补进尾部，数据不丢；反过来先删会丢刚写入的内容
+    // 加载自愈会补进尾部，数据不丢；反过来先删会丢刚写入的内容。基线先清：remove 万一失败，
+    // 下次差量会把「不在 list 里」的判定再走一遍（removeIds 以存储 index 为准），重试删除
     for (const id of removeIds) saved.delete(id);
-    await chrome.storage.local.remove(removeIds.map(recordKey));
-    await purgeFromOldTable(removeIds); // 旧表还在（迁移卡住）时顺带拿掉，防归并复活
+    try { await chrome.storage.local.remove(removeIds.map(recordKey)); } catch { /* 下次保存再试 */ }
+    try { await purgeFromOldTable(removeIds); } catch { /* 旧表清理尽力而为 */ } // 旧表还在（迁移卡住）时顺带拿掉，防归并复活
   }
+  return { savedIds, failedIds };
 }
 
 // 单键原子追加一帧（§3.6）：只读写 conv:<id> 一个键，读写期间 navigator.locks.request

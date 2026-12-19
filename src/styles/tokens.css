@@ -31,6 +31,9 @@
   --om-err-bg: #fdecec;
   --om-err-fg: #d93025;
   --om-ok-fg: #1a9c6b;
+  /* 警示（橙）：用量 80% / 存储写满这类「要用户行动」的提示，与错误红（自动放行横幅）区分 */
+  --om-warn-bg: #fdf3e4;
+  --om-warn-fg: #b45309;
 
   /* 尺寸 */
   --om-sidebar-w: 248px;
@@ -90,6 +93,8 @@
     --om-err-bg: rgba(217, 48, 37, 0.16);
     --om-err-fg: #ff8182;
     --om-ok-fg: #4cc590;
+    --om-warn-bg: rgba(245, 176, 76, 0.14);
+    --om-warn-fg: #f0a04b;
 
     --om-shadow: 0 4px 16px rgba(0, 0, 0, 0.32);
     --om-shadow-pop: 0 8px 32px rgba(0, 0, 0, 0.48);

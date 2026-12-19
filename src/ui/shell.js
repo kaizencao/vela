@@ -5,6 +5,10 @@
 import { LOGO_SVG } from './brand.js';
 import { BYPASS_BANNER_TEXT, BYPASS_CONFIRM_TITLE } from '../perm/perm-mode.js';
 import { OCCUPANCY_BANNER_TEXT } from '../storage/occupancy.js';
+import {
+  UNSAVED_BANNER_TEXT, UNSAVED_EXPORT_LABEL, UNSAVED_SETTINGS_LABEL,
+  CAPACITY_FULL_HINT_TEXT, capacityHintText,
+} from '../storage/capacity.js';
 
 const I = (inner, size = 20) => {
   const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
@@ -176,7 +180,23 @@ export function buildShell({ variant = 'panel' }) {
   agentModel.title = 'agent 模型：默认模型用设置页配置，会话级覆盖下一轮生效';
   agentModel.style.display = 'none';
 
+  // ---- 容量提示（第十九轮，TRD §4.6）：输入框上方一条可关闭的提示。用量 ≥80% 时出现
+  // （× 只关本次页面会话，不落盘）；写满（有未保存会话）时强制显示并换成写满文案。
+  // 默认文案按整数百分比即时生成（要含「存储」与百分比数字） ----
+  const capacityHint = el('div', 'om-cap-hint', [
+    el('span', 'om-cap-hint-text', [document.createTextNode(capacityHintText(80))]),
+    (() => {
+      const b = el('button', 'om-cap-hint-close', [I(ICONS.close, 12)]);
+      b.type = 'button';
+      b.title = '本次不再提示';
+      return b;
+    })(),
+  ]);
+  capacityHint.id = 'om-cap-hint';
+  capacityHint.hidden = true;
+
   const composer = el('footer', 'om-composer', [
+    capacityHint,
     el('div', 'om-input-card', [
       attachRow,
       input,
@@ -228,13 +248,32 @@ export function buildShell({ variant = 'panel' }) {
   occupancyBanner.id = 'om-occupancy-banner';
   occupancyBanner.hidden = true;
 
+  // ---- 未保存警示条（第十九轮，TRD §4.6 / GB-1 写满时不丢内容）：顶栏与消息区之间一行，
+  // 当前对话没存上才显示（随会话切换跟人走；保存成功即隐）。警示色（橙，与占用提示的
+  // 中性色区分——这是要用户行动的提示）。文案与两个按钮是 TRD 固定原文：
+  // 导出走 exportBtn 同一处理（写满也能导出——导出不写本地存储）；
+  // 「去设置清理」打开设置页（chat-ui 接线，openOptionsPage 失败 toast 兜底） ----
+  const unsavedExport = el('button', 'om-unsaved-btn', [document.createTextNode(UNSAVED_EXPORT_LABEL)]);
+  unsavedExport.type = 'button';
+  unsavedExport.id = 'om-unsaved-export';
+  const unsavedSettings = el('button', 'om-unsaved-btn', [document.createTextNode(UNSAVED_SETTINGS_LABEL)]);
+  unsavedSettings.type = 'button';
+  unsavedSettings.id = 'om-unsaved-settings';
+  const unsavedBanner = el('div', 'om-unsaved-banner', [
+    el('span', 'om-unsaved-text', [document.createTextNode(UNSAVED_BANNER_TEXT)]),
+    unsavedExport,
+    unsavedSettings,
+  ]);
+  unsavedBanner.id = 'om-unsaved-banner';
+  unsavedBanner.hidden = true;
+
   // 跳到最新：流式期间用户上滚翻历史时浮现，点按回到底部并恢复自动跟随
   const jump = el('button', 'om-jump', [I(ICONS.arrowDown, 13), el('span', '', [document.createTextNode('最新')])]);
   jump.id = 'om-jump';
   jump.title = '跳到最新消息';
   jump.hidden = true;
 
-  const main = el('main', 'om-main', [topbar, bypassBanner, occupancyBanner, messages, composer, jump]);
+  const main = el('main', 'om-main', [topbar, bypassBanner, occupancyBanner, unsavedBanner, messages, composer, jump]);
 
   const toast = el('div', 'om-toast');
   toast.id = 'om-toast';
@@ -250,6 +289,7 @@ export function buildShell({ variant = 'panel' }) {
     model, engine, agentSelect, permSelect, agentModel,
     bypassBanner, bypassConfirm, bypassTitle, bypassLines, bypassCancel, bypassOk,
     occupancyBanner,
+    unsavedBanner, unsavedExport, unsavedSettings, capacityHint,
     newBtn, settingsBtn, delBtn, regenBtn, exportBtn,
     toast,
   };

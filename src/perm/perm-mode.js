@@ -53,11 +53,18 @@ export function effectivePermMode({ bypassEngine = '', engine = 'llm', convMode 
 
 export const BYPASS_CONFIRM_TITLE = '开启「自动放行」？';
 
-// 确认框说明，按引擎逐字固定。agentId 入参留给以后 bridge 批次区分（Claude Code 与
-// Codex 现为同一段）；Agent 版刻意不提「本机」「内网」「例外」——那一句以后才来。
+// 确认框说明，按引擎逐字固定。Claude Code 与 Codex 分开：Claude Code 的桥侧挂了内网红线钩子
+// （本机 / 内网地址照问），确认框要交代这个例外；Codex 没有钩子，不写那一句（写了就是假话）。
 export function bypassConfirmLines({ engine, agentId } = {}) {
   if (engine === 'agent') {
-    void agentId;
+    if (agentId === 'claude-code') {
+      return [
+        '开启后，Agent 可以不经确认直接在你电脑上执行命令，网页操作也不再询问。',
+        '这个模式下 Agent 的操作不会再来问你，付款、登录、删除也拦不住。',
+        '读写本机和内网地址时例外，那一步仍然会问你。',
+        '建议只在可信环境、只对当前对话开启。',
+      ];
+    }
     return [
       '开启后，Agent 可以不经确认直接在你电脑上执行命令，网页操作也不再询问。',
       '这个模式下 Agent 的操作不会再来问你，付款、登录、删除也拦不住。',

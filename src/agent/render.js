@@ -63,11 +63,23 @@ export function applyEvent(state, event) {
       c.meta = true;
       break;
     case 'permission_request':
-      state.permission = { requestId: event.requestId, title: event.title, detail: event.detail };
+      // redLine / matched / reason 是红线审批（自动放行下的内网地址）的可选字段；
+      // 旧 bridge 的事件没有这些字段，照普通审批卡画
+      state.permission = {
+        requestId: event.requestId,
+        title: event.title || '',
+        detail: event.detail || '',
+        ...(event.redLine ? { redLine: true, matched: Array.isArray(event.matched) ? event.matched : [], reason: event.reason || '' } : {}),
+      };
       c.meta = true;
       break;
     case 'permission_settled':
-      if (state.permission?.requestId === event.requestId) state.permission = null;
+      // reason 'timeout' = 桥侧超时自动拒绝：卡片不撤，定格成已拒绝状态展示文案；
+      // 其余（用户点卡自己合成的、桥侧中止的）都撤卡
+      if (state.permission?.requestId === event.requestId) {
+        if (event.reason === 'timeout') state.permission.settled = { reason: 'timeout', message: event.message || '' };
+        else state.permission = null;
+      }
       c.meta = true;
       break;
     case 'usage':

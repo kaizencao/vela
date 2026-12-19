@@ -129,19 +129,29 @@ test('确认框：LLM 任务版四句逐字', () => {
   ]);
 });
 
-test('确认框：Agent 版三句逐字；Claude Code 与 Codex 完全相同', () => {
+test('确认框：Claude Code 四句（带内网例外）；Codex 三句（无钩子不写例外）', () => {
+  // 第十六轮起桥侧给 Claude Code 挂了内网红线钩子：自动放行下读写本机 / 内网地址仍会问，
+  // 确认框必须交代这个例外；Codex 没有钩子，写那句就是假话
   const claude = bypassConfirmLines({ engine: 'agent', agentId: 'claude-code' });
   assert.deepEqual(claude, [
     '开启后，Agent 可以不经确认直接在你电脑上执行命令，网页操作也不再询问。',
     '这个模式下 Agent 的操作不会再来问你，付款、登录、删除也拦不住。',
+    '读写本机和内网地址时例外，那一步仍然会问你。',
     '建议只在可信环境、只对当前对话开启。',
   ]);
-  assert.deepEqual(bypassConfirmLines({ engine: 'agent', agentId: 'codex' }), claude);
-  // 这一句（读写本机和内网地址时例外……）是以后 bridge 批次的，这轮不许出现
-  const all = claude.join('');
-  for (const banned of ['本机', '内网', '仍然会问你', '例外']) {
-    assert.ok(!all.includes(banned), `Agent 版不该出现「${banned}」`);
+  assert.deepEqual(bypassConfirmLines({ engine: 'agent', agentId: 'codex' }), [
+    '开启后，Agent 可以不经确认直接在你电脑上执行命令，网页操作也不再询问。',
+    '这个模式下 Agent 的操作不会再来问你，付款、登录、删除也拦不住。',
+    '建议只在可信环境、只对当前对话开启。',
+  ]);
+  // agentId 缺省按 Codex 算（保守：没有钩子就没有例外句）
+  assert.deepEqual(bypassConfirmLines({ engine: 'agent' }), bypassConfirmLines({ engine: 'agent', agentId: 'codex' }));
+  // Codex 版不提「本机」「内网」「例外」「仍然会问你」；Claude Code 版恰好多出的就是那一句
+  const codexAll = bypassConfirmLines({ engine: 'agent', agentId: 'codex' }).join('');
+  for (const banned of ['本机', '内网', '例外', '仍然会问你']) {
+    assert.ok(!codexAll.includes(banned), `Codex 版不该出现「${banned}」`);
   }
+  assert.ok(claude.join('').includes('读写本机和内网地址时例外，那一步仍然会问你。'));
 });
 
 test('确认框：LLM 任务版里有「仍然会问你」；engine 缺省按 LLM 任务算', () => {

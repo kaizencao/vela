@@ -25,6 +25,7 @@ export const SUITES = [
   ['bridge server 协议收紧（来源 / token / 版本 / 事件投递 / root 约束）', ['server.test.js'], { cwd: BRIDGE, offline: true }],
   ['bridge 协议冒烟', ['smoke.js'], { cwd: BRIDGE, offline: true }],
   ['bridge claude 选项', ['claude-options.test.js'], { cwd: BRIDGE, offline: true }],
+  ['bridge claude 内网红线钩子（地址抽取 / 四种收场 / 180 秒时限 / 撤卡）', ['claude-hook.test.js'], { cwd: BRIDGE, offline: true }],
   ['bridge codex 适配器', ['codex-adapter.test.js'], { cwd: BRIDGE, offline: true }],
   ['语法检查（全部 ES module）', ['--experimental-vm-modules', 'scripts/check-syntax.mjs'], { offline: true }],
   ['LLM 适配器 / 路由 / 工具循环 单元', ['scripts/test-llm-unit.mjs'], { offline: true }],

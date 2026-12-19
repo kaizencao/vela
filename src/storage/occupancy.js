@@ -175,7 +175,8 @@ export function createOccupancyWatch({
     for (const id of [...cache.keys()]) {
       notify(id, judge(id));
       const r = parseOccupancy(cache.get(id));
-      if (r && Date.now() - r.updatedAt >= staleMs && !held.has(id)) cache.delete(id);
+      // 垃圾值（解析得 null）同样清出本地缓存：它永远判不占用，留着只会让 sweep 门禁回不到零成本
+      if ((!r || Date.now() - r.updatedAt >= staleMs) && !held.has(id)) cache.delete(id);
     }
   }
 

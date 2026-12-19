@@ -280,12 +280,14 @@ test('sweep 门禁：无登记无持有时直接返回（平时零成本），�
     const b = createOccupancyWatch({ viewId: 'v-b', onStateChange: (id, occupied) => events.push([id, occupied]) });
     b.sweep(); // 空 cache 空 held：无事发生、不炸
     assert.equal(events.length, 0);
-    // 垃圾键进缓存后 sweep 能清（parse 得出记录才判过期，垃圾直接被清）
+    // 垃圾键进缓存后 sweep 一并清出本地缓存（!r || 过期 && 不在本视图手里）：
+    // 它永远判不占用，清掉只为 sweep 门禁回得到零成本
     await st.storage.session.set({ [occupancyKey('conv:j')]: 'garbage' });
     await b.refresh();
     assert.equal(b.isOccupied('conv:j'), false, '垃圾值不判占用');
     b.sweep();
     assert.equal(b.isOccupied('conv:j'), false);
+    assert.equal(events.length, 0, '垃圾值从进场到清出全程不产生通知（对外行为无任何变化）');
     b.stop();
   });
 });

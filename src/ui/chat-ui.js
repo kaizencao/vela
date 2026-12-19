@@ -3548,7 +3548,6 @@ export async function createChatView() {
       const c = conversations.find((x) => x.id === currentId);
       if (!c || convWriteBlocked(c.id)) return; // 占用下不移除上下文
       c.pageCtx = null;
-      c.pageCtx = null;
       await saveConversations(conversations);
       renderCtxRow();
     });

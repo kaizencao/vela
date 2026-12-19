@@ -86,6 +86,13 @@ const AGENT_LINES = [
   '这个模式下 Agent 的操作不会再来问你，付款、登录、删除也拦不住。',
   '建议只在可信环境、只对当前对话开启。',
 ];
+// 第十六轮起桥侧给 Claude Code 挂内网红线钩子：确认框多一句例外；Codex 没有钩子，不写
+const CLAUDE_AGENT_LINES = [
+  AGENT_LINES[0],
+  AGENT_LINES[1],
+  '读写本机和内网地址时例外，那一步仍然会问你。',
+  AGENT_LINES[2],
+];
 const TOAST_ON_LLM = '已开启自动放行：只对当前对话有效。付款、登录、删除类操作仍然会问你。';
 const TOAST_ON_AGENT = '已开启自动放行：只对当前对话有效。Agent 的操作不再来问你，付款、登录、删除也拦不住。';
 const TOAST_OFF = '已切回「每步审批」';
@@ -807,17 +814,18 @@ try {
     await waitFor(() => U.E(`document.querySelectorAll('#om-agent option').length >= 2 && document.getElementById('om-agent').value === 'claude-code'`), { timeout: 15000, interval: 200 });
     await U.newConv();
     await U.setSelect('om-engine', 'agent');
-    // Claude Code 的确认框：Agent 三句逐字
+    // Claude Code 的确认框：Agent 四句逐字（第 3 句是内网读写例外，第十六轮起）
     let st = await U.openConfirm();
-    check('Agent 确认框：标题逐字、三句说明逐字（没有「本机 / 内网 / 例外 / 仍然会问你」）',
-      st.title === TITLE && JSON.stringify(st.lines) === JSON.stringify(AGENT_LINES)
-      && AGENT_LINES.every((l) => !l.includes('本机') && !l.includes('内网') && !l.includes('例外') && !l.includes('仍然会问你')), st);
+    check('Agent（Claude Code）确认框：标题逐字、四句说明逐字（例外句只有 Claude Code 有）',
+      st.title === TITLE && JSON.stringify(st.lines) === JSON.stringify(CLAUDE_AGENT_LINES), st);
     await U.closeConfirmBy('om-bypass-cancel');
-    // Codex：与 Claude Code 同一段
+    // Codex：三句，没有例外句
     await U.setSelect('om-agent', 'codex');
     const stCodex = await U.openConfirm();
-    check('Codex 的确认框与 Claude Code 逐字相同', JSON.stringify(stCodex.lines) === JSON.stringify(AGENT_LINES)
-      && JSON.stringify(st.lines) === JSON.stringify(stCodex.lines), stCodex);
+    check('Codex 的确认框是三句（没有内网例外句）',
+      JSON.stringify(stCodex.lines) === JSON.stringify(AGENT_LINES)
+      && AGENT_LINES.every((l) => !l.includes('本机') && !l.includes('内网') && !l.includes('例外') && !l.includes('仍然会问你'))
+      && JSON.stringify(stCodex.lines) !== JSON.stringify(CLAUDE_AGENT_LINES), stCodex);
     await U.closeConfirmBy('om-bypass-cancel');
     await U.setSelect('om-agent', 'claude-code');
     // 开启 → 发一轮 → bridge 收到 bypassPermissions

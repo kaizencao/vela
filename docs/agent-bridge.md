@@ -132,6 +132,8 @@ bridge → 客户端，事件帧统一：
 {kind:'tool_call_update', id, status, title?, detail?, result?, summary?, durationMs?}  状态: pending|in_progress|completed|failed；result: 工具结果文本 ≤2500 字符，failed 带结果时红点；durationMs: 工具开始到结果的耗时（适配器按 tool_call/tool_result 时间戳差计算）。扩展侧在 turn_end 把遗留 in_progress 定格为 cancelled（仅 UI 态，协议无此事件）
 {kind:'plan', entries:[{content, status}]}
 {kind:'permission_request', requestId, title, detail}   暂停该 turn，等 permission.respond
+                                                可选 redLine:true + matched:[地址] + reason（第十六轮起，claude 适配器在自动放行档的内网红线审批；旧前端不认识这些字段照普通卡画）
+{kind:'permission_settled', requestId, outcome:'deny', reason:'timeout'|'aborted', message?}   桥侧主动收场红线审批时补发（仅 redLine 审批有）：timeout = 180 秒未决定自动拒绝（message 是给用户看的文案）、aborted = 本轮停止 / session.cancel 撤下等待中的卡；用户 respond 的收场不发（点卡的前端自己已撤）
 {kind:'session_info', agentSessionId}           agent 侧会话 id，持久化用于 resume
 {kind:'usage', costUSD?, durationMs?}           durationMs: 本轮总耗时（SDK result 消息的 duration_ms）
 {kind:'turn_end', stopReason: 'end'|'cancelled'|'error', error?}
@@ -149,6 +151,7 @@ bridge → 客户端，事件帧统一：
 | 增量文本 | `stream_event` → `content_block_delta`（text_delta / thinking_delta） |
 | 工具调用 | assistant 消息 `tool_use` 块 → `tool_call`；对应 `tool_result` → `tool_call_update`。消息的 `parent_tool_use_id` 透传为 `parentId`（子智能体归组），两侧时间戳差透传为 `durationMs`（每步耗时） |
 | 权限审批 | `options.canUseTool` 回调 → 发 `permission_request`、挂起等待 → 回 `{behavior:'allow'/'deny'}`；30 分钟无响应按 deny |
+| 内网红线（自动放行档） | `permissionMode:'bypassPermissions'` 时 `canUseTool` 不再被调用（CLI 跳过一切询问），改挂 **PreToolUse 钩子**（`options.hooks`，matcher `'*'`、SDK 侧超时 300 秒；钩子不受权限档影响，第十四轮实验验证）：`extractPrivateAddresses` 从工具参数抽本机 / 内网地址（网址形参数整判 + 命令文字抽取，判定用与扩展侧逐字节相同的 `bridge/private-address.js`），没有命中返回空对象（对 CLI 不可见）；命中走既有审批管线发 `permission_request`（带 `redLine/matched/reason`），允许→`permissionDecision:'allow'`，拒绝 / 180 秒未决定（桥侧 `REDLINE_TIMEOUT_MS` 先于 SDK 超时）/ 本轮停止→`deny` 并带对应理由。每步审批档不挂钩子（`canUseTool` 本来就在问）。已知局限：拼接写法（`127.0.0.1` 拆在两个参数里）、hosts 别名内网域名（`http://wiki/` 这种不带点内网名只在带网页协议头的整值里认）、经公网网址 302 跳进内网（跳转发生在工具执行期）都拦不住——钩子只看参数本身 |
 | 取消 | `AbortController` → `options.abortController`，SDK 负责杀子进程；**abort 宽限收场**：SDK 不公开 pid、杀不干净时（Windows 偶发，进程树挂着守护进程）generator 永不返回，abort 后 5s（`ABORT_GRACE_MS`）放弃等待循环、强制发 `turn_end(cancelled)` 并复位 busy，防止「上一轮还没结束」永久卡死 |
 | 权限模式 | `permissionMode`：'default' / 'acceptEdits' / 'bypassPermissions'，来自 `session.new` 参数，默认 'default' |
 | system prompt | `systemPrompt: {type:'preset', preset:'claude_code', append: [LARGE_TASK_HINT, TAB_DISCIPLINE_HINT].join('\n\n')}`——preset 后追加两段引导：大任务拆分（2–4 个并行 Task 子智能体替代主线程串行 Grep/Glob/Read）与标签页纪律（agent 替用户操作网页时优先当前页导航、点开的新标签页读完即关、不批量开页、**绝不关用户的主页面**——CLI 驱动浏览器的行为协议层拦不住，只能进 prompt）。SDK snapshot 语义：append 在会话首个请求固化进 transcript，旧会话 resume 不重读，只有新会话生效 |
@@ -199,6 +202,7 @@ transcript 照旧全量存 `conversations`：agent 模式下助手项 `content` 
 7. 权限默认最小：`permissionMode` 默认 'default'（每次审批）；'bypassPermissions' 不再出现在设置页默认档位里——只能在对话里经应用内确认框临时开启（记扩展侧 storage.session，不跨浏览器重启），bridge 不持久化，每轮由 session.new/resume 传入。
 8. 目录白名单：`session.new` 的 cwd/contextDirs 先过 `fs.check`（存在且为目录）才 spawn；不引入静默越权。
 9. 上传落盘约束在工作区内：`upload.begin` 的 `relPath` 经 `sanitizeRelPath` 清洗——拒绝绝对路径、盘符（`C:`）、`..` 段、反斜杠与空字节（报 `bad-path`），段内 Windows 保留字符替换 `_`；扩展侧先做一遍同规则清洗。workspaceId 校验拒绝 `/`、`..` 等路径段注入（报 `bad-workspace`）。`workspace.remove` 的 workspaceId 只收会话 ID 形状（`conv:UUID`）。单文件 200MB、单次 200 个文件、闲置 10 分钟清理，全部在 bridge 侧强制。
+10. 自动放行下的内网红线（第十六轮）：`bypassPermissions` 档对 Claude Code 会话挂 PreToolUse 钩子，工具参数里找得到本机 / 内网地址就走审批管线问一次（事件带 `redLine`），180 秒不决定按拒绝。确认框按 agent 区分：Claude Code 的说明带「读写本机和内网地址时例外，那一步仍然会问你」，Codex 无钩子、不写这句。地址判定规则与扩展侧共用一份（`bridge/private-address.js` 与 `src/perm/private-address.js` 逐字节相同，`bridge/claude-hook.test.js` 钉住）。已知拦不住的写法：地址拼接在多个参数里、hosts 别名的内网域名（不带协议头的裸内网名不猜）、公网网址执行期跳转进内网。
 
 ## 异常处理
 
@@ -210,7 +214,8 @@ transcript 照旧全量存 `conversations`：agent 模式下助手项 `content` 
 | turn 中 WS 断开 | bridge 不杀子进程，任务继续；重连后 `events.replay` 补帧 |
 | turn 中 bridge 崩溃 | 子进程树随进程组终止；会话恢复后 `session.resume` 续聊 |
 | 未知事件/字段 | 丢弃，不报错 |
-| 审批无响应 | 30 分钟超时按 deny，turn 结束 |
+| 审批无响应 | 30 分钟超时按 deny，turn 结束；红线审批（redLine）180 秒超时自动拒绝并补发 `permission_settled`（timeout），必须赶在 SDK 钩子超时（300 秒）之前落地 |
+| 本轮停止 / session.cancel（红线审批等待中） | 撤下等待中的卡：resolve('aborted') + 补发 `permission_settled`（reason:'aborted'），钩子按拒绝落地；普通审批不受影响（仍等 respond） |
 
 ## 部署与安装
 

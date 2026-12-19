@@ -657,7 +657,8 @@ export async function createChatView() {
     // 审批卡在消息流里，滚出视口就看不见——30 分钟无人应答按拒绝收场，
     // 看起来就是「卡死」。toast 提醒用户去看审批卡
     if (frame.event.kind === 'permission_request') {
-      showToast(R.toast, `等待权限审批：${frame.event.title || ''}`, 'info');
+      if (frame.event.redLine) showToast(R.toast, 'AI 要访问本机或内网地址，需要你确认');
+      else showToast(R.toast, `等待权限审批：${frame.event.title || ''}`, 'info');
     }
     if (frame.event.kind === 'turn_end') agentTurn.done?.();
     else scheduleAgentFlush();
@@ -2042,24 +2043,77 @@ export async function createChatView() {
     return ui.result;
   }
 
+  // Agent 审批卡。普通审批（每步审批档）是「允许 / 拒绝」两钮；红线审批（perm.redLine，
+  // 自动放行下桥侧钩子查到本机 / 内网地址）与 LLM 任务的红线卡同款视觉：⚠、原因一行、
+  // 命中的地址逐行列出，只有「允许一次」「拒绝」，没有「本对话不再询问」。
+  // perm.settled = 桥侧超时自动拒绝后的定格态：只展示文案，不给按钮。
   function permissionEl(perm) {
+    const redline = !!perm.redLine;
     const card = document.createElement('div');
-    card.className = 'om-perm';
-    const title = document.createElement('div');
-    title.className = 'om-perm-title';
-    title.textContent = `请求执行：${perm.title}`;
-    const parts = [title];
+    card.className = redline ? 'om-perm om-llm-perm om-perm-redline' : 'om-perm'; // 带 om-llm-perm：步骤区里认审批卡的选择器照常认得
+    if (redline) card.setAttribute('role', 'alert');
+    const parts = [];
+    if (redline) {
+      const head = document.createElement('div');
+      head.className = 'om-perm-redline-head';
+      const warn = document.createElement('span');
+      warn.className = 'om-perm-warn';
+      warn.setAttribute('aria-hidden', 'true');
+      warn.textContent = '⚠';
+      const title = document.createElement('div');
+      title.className = 'om-perm-title';
+      title.textContent = `请求执行：${perm.title}`;
+      head.append(warn, title);
+      parts.push(head);
+    } else {
+      const title = document.createElement('div');
+      title.className = 'om-perm-title';
+      title.textContent = `请求执行：${perm.title}`;
+      parts.push(title);
+    }
+    if (redline && (perm.matched || []).length) {
+      const target = document.createElement('div');
+      target.className = 'om-perm-target';
+      perm.matched.forEach((addr, i) => {
+        const row = document.createElement('div');
+        row.className = 'om-perm-target-line';
+        if (i === 0) {
+          const cap = document.createElement('span');
+          cap.className = 'om-perm-cap';
+          cap.textContent = '目标：';
+          row.append(cap, document.createTextNode(String(addr)));
+        } else {
+          row.textContent = String(addr);
+        }
+        target.appendChild(row);
+      });
+      parts.push(target);
+    }
+    if (redline && perm.reason) {
+      const reason = document.createElement('div');
+      reason.className = 'om-perm-reason';
+      reason.textContent = perm.reason;
+      parts.push(reason);
+    }
     if (perm.detail) {
       const detail = document.createElement('div');
       detail.className = 'om-perm-detail';
       detail.textContent = perm.detail;
       parts.push(detail);
     }
+    if (perm.settled) {
+      const note = document.createElement('div');
+      note.className = 'om-perm-reason';
+      note.textContent = perm.settled.message || '用户未在时限内决定，已按拒绝处理';
+      parts.push(note);
+      card.append(...parts);
+      return card;
+    }
     const actions = document.createElement('div');
     actions.className = 'om-perm-actions';
     const allow = document.createElement('button');
     allow.className = 'om-perm-allow';
-    allow.textContent = '允许';
+    allow.textContent = redline ? '允许一次' : '允许';
     const deny = document.createElement('button');
     deny.className = 'om-perm-deny';
     deny.textContent = '拒绝';

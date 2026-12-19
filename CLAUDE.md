@@ -20,7 +20,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 cd /d E:\code\vela\bridge && node index.js    # 或双击 bridge\start.bat；--port 可改端口
 
 # bridge 测试（都在 bridge/ 目录下跑）
-npm test                    # = turn.test.js && claude-options.test.js && codex-adapter.test.js（三个自测串行）
+npm test                    # = turn / server / claude-options / claude-hook / codex-adapter 五个自测串行
 node smoke.js               # 协议冒烟：进程内起 server + ws 客户端走关键 op（需先 npm i）
 node claude-options.test.js
 node live-check.js          # 真实 claude turn，产生真实调用，不进 CI

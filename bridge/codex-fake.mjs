@@ -48,6 +48,32 @@ async function runTurn(threadId) {
   notify('item/agentMessage/delta', { threadId, turnId, itemId: msgId, delta: '你好，' });
   notify('item/agentMessage/delta', { threadId, turnId, itemId: msgId, delta: '结果在此' });
 
+  if (SCENARIO === 'auto-gate') {
+    // r23 红线门场景：两条 commandExecution 审批请求——一条不带地址（bypass 档应自动批）、
+    // 一条带本机地址（bypass 档应走红线审批问用户）。决策按序落 approvals 供断言。
+    const run = async (id, command) => {
+      notify('item/started', {
+        threadId, turnId,
+        item: { type: 'commandExecution', id, command, cwd: 'E:/code/vela', status: 'inProgress' },
+        startedAtMs: Date.now(),
+      });
+      const d = await requestApproval('item/commandExecution/requestApproval', { threadId, turnId, itemId: id, command, cwd: 'E:/code/vela' });
+      const ok = d.decision === 'accept';
+      notify('item/completed', {
+        threadId, turnId,
+        item: {
+          type: 'commandExecution', id, command, cwd: 'E:/code/vela',
+          status: ok ? 'completed' : 'declined',
+          aggregatedOutput: ok ? 'ok' : null,
+          exitCode: ok ? 0 : null, durationMs: 5,
+        },
+        completedAtMs: Date.now(),
+      });
+    };
+    await run('exec_clean', 'echo hi');
+    await run('exec_private', 'curl http://127.0.0.1:9/');
+  }
+
   if (['full', 'deny', 'legacy', 'filechange', 'unknown-req'].includes(SCENARIO)) {
     const execId = 'exec_1';
     notify('item/started', {

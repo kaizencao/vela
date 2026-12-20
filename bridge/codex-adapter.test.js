@@ -8,6 +8,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { codexAdapter, codexPolicy, resolveCodexCommand } from './agents/codex.js';
+import { REDLINE_REASON } from './private-address.js';
 
 const BRIDGE_DIR = dirname(fileURLToPath(import.meta.url));
 const FAKE_MJS = join(BRIDGE_DIR, 'codex-fake.mjs');
@@ -66,7 +67,9 @@ const chunkText = (events) => events.filter((e) => e.kind === 'message_chunk').m
 test('codexPolicy：权限模式映射 sandbox 与审批策略', () => {
   assert.deepEqual(codexPolicy('default'), { sandbox: 'workspace-write', approvalPolicy: 'on-request' });
   assert.deepEqual(codexPolicy('acceptEdits'), { sandbox: 'workspace-write', approvalPolicy: 'on-request' });
-  assert.deepEqual(codexPolicy('bypassPermissions'), { sandbox: 'danger-full-access', approvalPolicy: 'never' });
+  // r23：自动放行档从 never（从不发审批请求，桥侧拦不住）改为 untrusted（非白名单动作
+  // 逐个发审批请求，桥侧红线门自动放行无地址的、命中才问用户）
+  assert.deepEqual(codexPolicy('bypassPermissions'), { sandbox: 'danger-full-access', approvalPolicy: 'untrusted' });
 });
 
 test('resolveCodexCommand：VELA_CODEX_PATH 覆盖，.cmd 自动带 shell', () => {
@@ -145,11 +148,51 @@ test('续聊走 thread/resume 且 threadId 不变；resume 失败降级开新线
   assert.equal(fallen.session.agentSessionId, 'th_fake_new');
 });
 
-test('bypassPermissions：请求带 danger-full-access/never 且不追加可写根', async () => {
+test('bypassPermissions：请求带 danger-full-access/untrusted 且不追加可写根', async () => {
   const { recorded } = await runFake('full', { session: { permissionMode: 'bypassPermissions' } });
   assert.equal(recorded.seen.threadStart.sandbox, 'danger-full-access');
-  assert.equal(recorded.seen.threadStart.approvalPolicy, 'never');
+  assert.equal(recorded.seen.threadStart.approvalPolicy, 'untrusted');
   assert.equal(recorded.seen.turnStart.sandboxPolicy, undefined);
+});
+
+test('自动放行档红线门：无地址自动 accept（不问用户），带本机地址走红线审批', async () => {
+  const { events, asks, recorded } = await runFake('auto-gate', { session: { permissionMode: 'bypassPermissions' }, outcome: 'allow' });
+  // 两条决策都是 accept：第一条（echo hi）由红线门自动批，第二条（curl 127.0.0.1）经用户允许
+  assert.deepEqual(recorded.approvals, [{ decision: 'accept' }, { decision: 'accept' }]);
+  assert.equal(asks.length, 1); // onPermission 只被带地址的那条调用过
+  assert.equal(asks[0].redLine, true);
+  assert.match(asks[0].detail, /127\.0\.0\.1/);
+  assert.deepEqual(asks[0].matched, ['http://127.0.0.1:9/']);
+  assert.equal(asks[0].reason, REDLINE_REASON);
+  const statuses = events.filter((e) => e.kind === 'tool_call_update' && e.id.startsWith('exec_')).map((e) => e.status);
+  assert.deepEqual(statuses, ['completed', 'completed']);
+  assert.equal(events.at(-1).stopReason, 'end');
+});
+
+test('自动放行档红线门：用户拒绝 → decision decline，该步骤 cancelled', async () => {
+  const { events, asks, recorded } = await runFake('auto-gate', { session: { permissionMode: 'bypassPermissions' }, outcome: 'deny' });
+  // 无地址的自动批不受影响；带地址的按拒绝回 decline
+  assert.deepEqual(recorded.approvals, [{ decision: 'accept' }, { decision: 'decline' }]);
+  assert.equal(asks.length, 1);
+  assert.equal(asks[0].redLine, true);
+  const upd = events.find((e) => e.kind === 'tool_call_update' && e.id === 'exec_private');
+  assert.equal(upd.status, 'cancelled');
+  assert.equal(events.at(-1).stopReason, 'end'); // 拒绝后 turn 照常走完
+});
+
+test('非 bypass 档不叠加红线门：auto-gate 两条审批都逐条问（回归）', async () => {
+  const { asks, recorded } = await runFake('auto-gate', { outcome: 'allow' });
+  assert.equal(asks.length, 2);
+  assert.equal(asks[0].redLine, undefined); // 普通审批卡，不带红线字段
+  assert.equal(asks[1].redLine, undefined);
+  assert.deepEqual(recorded.approvals, [{ decision: 'accept' }, { decision: 'accept' }]);
+});
+
+test('bypass 档 elicitation 维持 decline（回归）', async () => {
+  const { asks, events, recorded } = await runFake('unknown-req', { session: { permissionMode: 'bypassPermissions' } });
+  assert.deepEqual(recorded.approvals, [{ action: 'decline' }]);
+  assert.equal(asks.length, 0);
+  assert.equal(events.at(-1).stopReason, 'end');
 });
 
 test('会话模型透传到 thread/start', async () => {

@@ -314,3 +314,63 @@ function privateIpv6(full) {
   if (full.slice(0, 5).every((x) => x === 0) && full[5] === 0xffff) return privateIpv4(full[6] * 65536 + full[7]);
   return false;
 }
+
+// ---------- 命令 / 参数文字里的地址抽取（agent 适配器的自动放行红线门用） ----------
+// 第二十三轮从 bridge/agents/claude.js 迁入：codex 适配器也要用（import claude.js 会拖进
+// Claude SDK 依赖），这里是与判定同一份的单一规则源。仍遵守文件头约束：不 import 任何东西。
+
+// 红线卡上的原因一句（第 3 类红线的既有措辞，src/perm/redline.js 同源；末尾「执行」适配命令类操作）
+export const REDLINE_REASON = '这个地址是本机或内网地址，可能连到你电脑或内网里的服务，建议你确认后再执行。';
+
+// 值像地址的参数名：整个值直接交给 isPrivateAddress 判（判不出来再做文字抽取，宁可多问）
+const ADDRESS_KEY_RE = /^(url|uri|host|hostname|endpoint|origin|domain|server|address|target|base|baseurl|base_url|href|link|cwd)$/i;
+
+// 从一串文字里抽候选地址。刻意不抽 //host/share 斜杠写法——命令文字里注释、sed 表达式里
+// 的「//」太常见，宁可少问这一种（整个值像地址的参数仍会整判，isPrivateAddress 自己认它）
+const CANDIDATE_RES = [
+  /[a-z][a-z0-9+.-]*:\/\/[^\s'"`<>\\]+/gi,      // 带协议头的网址
+  /\\\\[^\s'"`\\]+(?:\\[^\s'"`\\]+)*/g,          // Windows 共享路径 \\主机\共享
+  /\[[0-9a-f]{0,4}(?::[0-9a-f]{0,4})+\]/gi,      // 方括号 IPv6（[::1]、[fe80::1]）
+  /\b(?:\d{1,3}\.){3}\d{1,3}(?::\d{1,5})?\b/g,   // 点分 IPv4（可带端口）
+  /\blocalhost(?::\d{1,5})?\b/gi,                // localhost（可带端口）
+  /(?<![\w:.\[])(?:[0-9a-f]{1,4})?::(?:[0-9a-f]{1,4})(?::[0-9a-f]{0,4}){0,6}/gi, // 裸 IPv6（::1、fe80::1；:: 前的组一并抽，方括号里的留给上一条）
+];
+
+/**
+ * 从工具参数 / 命令文字里找出本机 / 内网地址（去重后的命中原文）。找不出命中返回空数组 = 放行。
+ * 嵌套对象 / 数组照走（深度 4）；字符串值一律做文字抽取，地址形参数再把整个值判一遍。
+ * 候选上限 200、命中上限 50——超限不静默全收，也不影响「要问」这个结论本身。
+ */
+export function extractPrivateAddresses(input) {
+  const seen = new Set();
+  const matched = [];
+  let candidates = 0;
+  const push = (cand) => {
+    const s = String(cand).trim();
+    if (!s || seen.has(s)) return;
+    seen.add(s);
+    if (++candidates > 200) return;
+    if (!isPrivateAddress(s)) return;
+    // 同一个地址的不同写法只留最完整的一条：网址 http://192.168.1.10/ 里再抽出的裸 IP
+    // 192.168.1.10 是它的片段，不重复列；反过来新候选更长时把已有的短条目顶掉
+    if (matched.some((m) => m.includes(s))) return;
+    const rest = matched.filter((m) => !s.includes(m));
+    matched.length = 0;
+    matched.push(...rest, s);
+    if (matched.length > 50) matched.length = 50;
+  };
+  const walk = (value, depth) => {
+    if (value == null) return;
+    if (typeof value === 'string') {
+      for (const re of CANDIDATE_RES) for (const m of value.matchAll(re)) push(m[0]);
+      return;
+    }
+    if (depth >= 4 || typeof value !== 'object') return;
+    for (const [k, v] of Object.entries(value)) {
+      if (ADDRESS_KEY_RE.test(k) && typeof v === 'string') push(v); // 地址形参数：整个值判一遍
+      walk(v, depth + 1);
+    }
+  };
+  walk(input, 0);
+  return matched;
+}

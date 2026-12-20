@@ -1,6 +1,6 @@
 # 本地 Agent 桥接设计
 
-目标版本：0.5.0。状态：B1 + B2 已实现——bridge 全链路（server/turn/token/claude 适配器）+ 扩展侧（client/render/引擎切换/事件渲染）+ 设置页 Agent 区；0.5.0 在协议上追加会话工作区（`cwdBase`/`workspaceId`）与分块上传（`upload.*`），修复 resume 后 bridge 会话 id 丢失、`agentSessionId` 存错两个 bug，并新增 codex 适配器（`bridge/agents/codex.js`，协议 schema 取自 `codex app-server generate-json-schema`，0.162.x 实测）；`bridge/turn.test.js`、`bridge/server.test.js`、`bridge/codex-adapter.test.js`、`bridge/smoke.js`、`bridge/live-check.js`（真机 turn）全部通过。协议收紧（PS-6）：握手带协议版本 `v`（现 2，缺失按 1 兼容老扩展）、来源只认 manifest 固定 key 决定的扩展 ID（`bridge/known-extensions.js`，fork 经 `VELA_EXTRA_EXTENSION_IDS` 追加）、token 只发给认得的 ID（无 token 自动配对照旧，错 token 拒）、事件按会话投递（拥有者 + 显式订阅，不再全量广播）、`fs.*` 可带 `root` 把请求路径约束在授权目录内、`workspace.remove` 只收 `conv:UUID`。参考实现：Orca（`src/main/claude`、`src/main/codex`、`src/main/acp`）。
+目标版本：0.6.0。状态：B1 + B2 已实现——bridge 全链路（server/turn/token/claude 适配器）+ 扩展侧（client/render/引擎切换/事件渲染）+ 设置页 Agent 区；0.5.0 在协议上追加会话工作区（`cwdBase`/`workspaceId`）与分块上传（`upload.*`），修复 resume 后 bridge 会话 id 丢失、`agentSessionId` 存错两个 bug，并新增 codex 适配器（`bridge/agents/codex.js`，协议 schema 取自 `codex app-server generate-json-schema`，0.162.x 实测）；`bridge/turn.test.js`、`bridge/server.test.js`、`bridge/codex-adapter.test.js`、`bridge/smoke.js`、`bridge/live-check.js`（真机 turn）全部通过。协议收紧（PS-6）：握手带协议版本 `v`（现 2，缺失按 1 兼容老扩展）、来源只认 manifest 固定 key 决定的扩展 ID（`bridge/known-extensions.js`，fork 经 `VELA_EXTRA_EXTENSION_IDS` 追加）、token 只发给认得的 ID（无 token 自动配对照旧，错 token 拒）、事件按会话投递（拥有者 + 显式订阅，不再全量广播）、`fs.*` 可带 `root` 把请求路径约束在授权目录内、`workspace.remove` 只收 `conv:UUID`。第十六轮起：自动放行档（bypassPermissions）的内网红线审批挂 PreToolUse 钩子——工具参数里抽到本机 / 内网地址（判定用 `bridge/private-address.js`，与扩展侧逐字节同一份）就走审批管线问一次，180 秒不决定桥侧先拒并补发 `permission_settled`，本轮停止 / `session.cancel` 双端撤销等待中的卡。参考实现：Orca（`src/main/claude`、`src/main/codex`、`src/main/acp`）。
 
 ## 需求概述
 
@@ -181,13 +181,13 @@ bridge → 客户端，事件帧统一：
 `chrome.storage.local`：
 
 - `llmSettings` 增 `agentBridge: {url: 'ws://127.0.0.1:39217', token: '', defaultAgentId: '', baseDir: '~/.vela-bridge/workspaces'}`
-- `conversations` 每会话增：
+- 会话记录（r17 起分键存储：每会话一键 `conv:<id>`，顺序索引 `conversations.index`；完整布局见 `docs/DESIGN.md` 数据模型）每会话增：
   - `engine: 'llm' | 'agent'`（缺省 'llm'，旧数据自然兼容）
   - `agentId`、`agentSessionId`（SDK 会话 id，由 `session_info` 事件回填，resume 时传回 bridge；0.5.0 前误存过 bridge 会话 id `s:<uuid>`，加载时清空）
   - `knowledge: [{id, kind: 'upload', name, relPath} | {id, kind: 'local', path}]`：upload 条目已拷入工作区 `knowledge/`；local 条目是本机绝对路径，每轮作为 `contextDirs` 传给 bridge
   - `cwd`、`contextDirs: string[]`（0.5.0 起只读遗留字段，工作目录由 baseDir/<会话 id> 生成）
 
-transcript 照旧全量存 `conversations`：agent 模式下助手项 `content` 为最终文本，`meta.agent = {agentId, steps: [{title, status}]}` 存步骤摘要供离线回放（bridge 不在线时历史照常可见）。
+transcript 照旧全量存会话记录（r17 起每会话一键 `conv:<id>`）：agent 模式下助手项 `content` 为最终文本，`meta.agent = {agentId, steps: [{title, status}]}` 存步骤摘要供离线回放（bridge 不在线时历史照常可见）。
 
 `bridge` 侧不持久化会话（agent 自己持久化，claude 有 `--resume`/SDK resume，codex 有 thread 存储）；bridge 只存运行时 sessions 表与环形事件缓冲。
 
@@ -222,6 +222,7 @@ transcript 照旧全量存 `conversations`：agent 模式下助手项 `content` 
 - bridge 随 repo 分发：双击 `bridge\start.bat`（自动切目录、首次装依赖、启动），或手动 `cd /d bridge && npm i && node index.js`。开机自启：注册 HKCU Run 键指向 `bridge\bridge-hidden.vbs`（隐藏窗口，输出记 `bridge-autostart.log`；schtasks 的 onlogon 触发器需要管理员权限，Run 键不需要，见 README 命令）。B2 起提供 `npm i -g` 包装。
 - 端口默认 39217，被占即退出提示 `--port`；设置页 URL 与端口对应可改。
 - 升级扩展不要求升级 bridge；WS 协议带 `v` 字段（`hello` 时交换，现 2；bridge 缺失该字段按 1 兼容老扩展），不匹配时明确报「bridge 版本不匹配，请更新（扩展协议 2，bridge 协议 X）」。
+- 升级 bridge 本体（协议 / 事件词汇有变化）时的部署顺序：**先重启或替换 bridge 进程，再重载扩展**——新扩展发出的新事件 / 字段旧 bridge 认不全（未知 kind 一律丢弃），先换 bridge 才保证两端一致；反过来旧扩展配新 bridge 按协议版本兼容规则降级可用（`v` 缺失按 1）。
 
 ## 分期
 
@@ -229,6 +230,7 @@ transcript 照旧全量存 `conversations`：agent 模式下助手项 `content` 
 |---|---|---|
 | B1（0.4.0） | bridge 骨架（WS/token/状态机/重连补帧）+ claude 适配器（流式/审批/resume/取消）+ 设置页 Agent 区 + 聊天卡引擎切换与事件渲染（消息/思考/工具步骤/审批卡/plan）+ cwd/附加目录手输 + 会话记忆 | 配好 bridge 后：选 agent 发消息流式回复；工具步骤可见、审批可批；关卡重开 resume 续聊；直连 LLM 会话不受影响 |
 | 0.5.0 | 会话工作区（设置页 baseDir，bridge 按 baseDir/<会话 id> 建目录并设为 cwd）+ 知识库（`fs.list` 本机目录浏览器零拷贝引用 / 上传进工作区 knowledge/ / 手填本地路径）+ 附件（文件/图片/音视频上传进 uploads/，prompt 以相对路径引用）+ 删除会话时清工作区（`workspace.remove`）+ 多视图 conversations 同步（storage.onChanged）+ resume 会话 id 修复 | 发消息即建工作区；知识库三种方式均可用；附件上传后 agent 能读取；删除会话后工作区目录消失、其他视图会话列表即时刷新；bridge 重启后同会话续聊仍记得上文 |
+| 0.6.0 | 协议收紧（PS-6，r15）：来源白名单（`bridge/known-extensions.js`，fork 经 `VELA_EXTRA_EXTENSION_IDS` 追加）+ token 纪律（只发给认得的 ID，错 token 拒）+ 事件按会话订阅（拥有者连接 + `events.subscribe`/`events.replay` 即订阅，不再全量广播）+ 审批档白名单（permissionMode 只收 default / acceptEdits / bypassPermissions）+ `fs.*` root 判界（`assertWithinRoot`，越界报 `outside-root`）+ `workspace.remove` 只收 `conv:UUID` + `BRIDGE_VERSION` 改读 package.json。自动放行档内网红线（r16）：PreToolUse 钩子拦本机 / 内网地址 + `permission_settled` 收场事件 + 桥侧 180 秒超时自动拒绝 + abort 双端撤销 | 未知来源 ID 握手前即拒；错 token 拒；别的连接摸不到无关会话的事件流；fs 越界报 `outside-root`；红线审批 180 秒不决定自动拒绝，停轮 / cancel 即撤卡 |
 | B2 | codex 适配器（app-server）+ 最近目录列表 | codex 会话与 claude 会话同一套 UI |
 | B3 | ACP 通用适配器（加 agent = 一行 launch spec：hermes、pi 等）+ 权限模式设置页 + 工具渲染细化 + 项目级 CLAUDE.md 注入提示 | 新增一个 ACP agent 只改 launch-spec 数据不改协议代码 |
 

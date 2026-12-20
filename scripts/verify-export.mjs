@@ -6,6 +6,7 @@ import { tmpdir, homedir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { findChrome, killTree } from './lib/chrome.mjs';
+import { convSeedObj } from './lib/conv-store.mjs';
 
 const EXT_ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 const CHROME = findChrome();
@@ -60,16 +61,19 @@ try {
   await sleep(1500); // 等页面首载完成（含默认会话初始化），再覆盖种子数据
 
   // 种子写在页面上下文（与 smoke-test 同款时序）：先开页再写，避免首载的
-  // 默认会话初始化把种子覆盖掉
+  // 默认会话初始化把种子覆盖掉。会话按 r17 分键布局播种（conv:<id> 记录 +
+  // conversations.index，经 conv-store 的 convSeedObj 展开）——这是全仓最后一个
+  // 旧整表键种子，改后不再依赖迁移合并路径。
+  const now = Date.now();
+  const items = [];
+  for (let i = 0; i < 3; i++) {
+    items.push({ id: 'msg:q' + i, conversationId: 'conv:export-test', type: 'question', parentItemId: '', content: Q[i], createdAt: now - 6000 + i * 1000 });
+    items.push({ id: 'msg:a' + i, conversationId: 'conv:export-test', type: 'answer', parentItemId: 'msg:q' + i, content: A[i], model: 'agent · claude-code', createdAt: now - 5000 + i * 1000, stopped: false, error: '' });
+  }
+  const seed = convSeedObj([{ id: 'conv:export-test', title: '导出验证会话', engine: 'agent', createdAt: now - 7000, updatedAt: now, items }]);
   const seeded = await evalInPage(sess, `(async () => {
     await chrome.storage.local.set({ llmSettings: { agentBridge: { url: 'ws://127.0.0.1:39217', token: '', defaultAgentId: '', baseDir: '~/.vela-bridge/workspaces', permissionMode: 'default', model: '' } } });
-    const now = Date.now();
-    const items = [];
-    for (let i = 0; i < 3; i++) {
-      items.push({ id: 'msg:q' + i, conversationId: 'conv:export-test', type: 'question', parentItemId: '', content: ${JSON.stringify(Q)}[i], createdAt: now - 6000 + i * 1000 });
-      items.push({ id: 'msg:a' + i, conversationId: 'conv:export-test', type: 'answer', parentItemId: 'msg:q' + i, content: ${JSON.stringify(A)}[i], model: 'agent · claude-code', createdAt: now - 5000 + i * 1000, stopped: false, error: '' });
-    }
-    await chrome.storage.local.set({ conversations: [{ id: 'conv:export-test', title: '导出验证会话', engine: 'agent', createdAt: now - 7000, updatedAt: now, items }] });
+    await chrome.storage.local.set(${JSON.stringify(seed)});
     return 'ok';
   })()`);
   if (seeded !== 'ok') throw new Error('种子写入失败: ' + seeded);

@@ -44,6 +44,7 @@ export const SUITES = [
   ['容量提示与写满处理：常量钉值 / 未保存标记 / 逐条隔离与基线回归 / 接线与结构钉 单元', ['scripts/test-capacity-unit.mjs'], { offline: true }],
   ['备份 / 恢复：生成与密钥剔除 / 文件名 / 解析与合并 / 恢复导入与锁 单元', ['scripts/test-backup-unit.mjs'], { offline: true }],
   ['品牌标识一致性', ['scripts/test-brand.mjs'], { offline: true }],
+  ['旧紫收编守卫：src/ 无旧紫族字面量 / 次要面零散十六进制 / A 档三页挂 tokens', ['scripts/test-old-purple-ban.mjs'], { offline: true }],
   ['打包扩展', ['scripts/package.mjs'], { offline: true }],
   ['测试登记完整性（防漏检查）', ['scripts/test-registration.mjs'], { offline: true }],
 
@@ -113,6 +114,7 @@ export const SUITES = [
   // ---- 人工诊断用：默认 / --offline / --e2e 都不跑，只进 --list ----
   ['高亮无色问题人工诊断（真实页 nightlies.apache.org）', ['scripts/diag-hl-real.mjs'], { diag: true }],
   ['二十五轮 UI 截图（审批卡 / 红线卡 / 建议 chips / 会话列表 / 浮窗任务态，亮暗各一套）', ['scripts/diag-r25-shots.mjs'], { diag: true }],
+  ['二十六轮暗色 360px 走查截图（旧紫收编后：options / chat 空态与审批卡 / 浮窗任务态 / sel-panel / media）', ['scripts/diag-r26-shots.mjs'], { diag: true }],
 ];
 
 // 分组：登记项归属哪条车道。判定顺序即优先级，从特例到一般。

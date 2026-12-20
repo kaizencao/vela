@@ -88,8 +88,8 @@ const MAX_LABEL_W = 230; // 节点标签最大宽度，超出折行
 const MAX_LINES = 5;     // 单节点最多行数，超出截断加省略号（防超长标签撑爆画布）
 const GAP_SIB = 12;      // 兄弟节点纵向间距
 const GAP_LEVEL = 56;    // 层级横向间距
-const BRANCH_COLORS = ['#6841EA', '#0E7CE4', '#0E9F6E', '#E4810E', '#D6409F', '#0F9EB5', '#C2410C', '#6D7180'];
-const ROOT_BG = '#3a3450';
+const BRANCH_COLORS = ['#4C5BD5', /* accent-9 */ '#0E7CE4', '#0E9F6E', '#E4810E', '#D6409F', '#0F9EB5', '#C2410C', '#6D7180'];
+const ROOT_BG = '#272F6E'; /* = --om-accent-12 亮档 */
 
 const mctx = document.createElement('canvas').getContext('2d');
 

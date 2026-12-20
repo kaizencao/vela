@@ -108,12 +108,12 @@ const sleep = (ms, signal) => new Promise((res, rej) => {
 });
 
 const TX_CSS = [
-  '.om-tx-dst { opacity: 0.94; border-left: 2px solid rgba(104,65,234,.4); padding-left: 10px; margin: 6px 0 10px; animation: om-tx-in .28s ease; }',
+  '.om-tx-dst { opacity: 0.94; border-left: 2px solid rgba(76,91,213,.4); padding-left: 10px; margin: 6px 0 10px; animation: om-tx-in .28s ease; }', /* accent-9 @40% */
   '@keyframes om-tx-in { from { opacity: 0; transform: translateY(3px); } }',
   '[data-om-tx].om-tx-wait::after { content: \'翻译中\'; margin-left: 8px; color: #d93025; font-size: 12px; font-weight: 500; line-height: 1; vertical-align: 1px; animation: om-tx-blink 1.2s ease infinite; }',
   '@keyframes om-tx-blink { 50% { opacity: .35; } }',
   '[data-om-tx].om-tx-failed { border-bottom: 1px dotted rgba(217,48,37,.65); }',
-  '@media (prefers-color-scheme: dark) { .om-tx-dst { border-left-color: rgba(152,128,248,.5); } [data-om-tx].om-tx-wait::after { color: #f0883a; } }',
+  '@media (prefers-color-scheme: dark) { .om-tx-dst { border-left-color: rgba(139,154,255,.5); } [data-om-tx].om-tx-wait::after { color: #f0883a; } }', /* accent-9 暗档 @50% */
 ].join('\n');
 
 // 全流程：注入 bridge → bridge 视口上报待译块 → 小批量并发翻译 → 逐批回填。

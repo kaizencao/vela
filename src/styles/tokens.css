@@ -89,6 +89,9 @@
   /* 品牌 logo 渐变（侧栏 logo 底，与 brand.js 的 BRAND_GRADIENT 图标底同源） */
   --om-logo-grad: linear-gradient(135deg, #7D8CFF, #4638CF);
 
+  /* 品牌 logo 阴影（logo 底上的柔和品牌色投影，chat.css 两处消费） */
+  --om-logo-shadow: 0 1px 3px rgba(76, 91, 213, 0.35);
+
   /* 焦点环（键盘焦点：一圈底色挖空再一圈品牌色；组件也可直接用 outline 版） */
   --om-focus-ring: 0 0 0 2px var(--om-bg), 0 0 0 4px var(--om-brand);
 
@@ -201,6 +204,8 @@
     --om-diff-del-fg: var(--om-danger-9);
 
     --om-logo-grad: linear-gradient(135deg, #7D8CFF, #4638CF);
+
+    --om-logo-shadow: 0 1px 3px rgba(76, 91, 213, 0.35);
 
     --om-shadow: 0 4px 16px rgba(0, 0, 0, 0.32);
     --om-shadow-pop: 0 8px 32px rgba(0, 0, 0, 0.48);

@@ -1,6 +1,8 @@
 # 自动检查：每次 push 和 pull request 跑一遍离线测试（不开浏览器、不产生模型调用）。
 # 浏览器 e2e 与需要网络 / 真实模型的车道不在这里跑，本机用 node scripts/test-all.mjs 跑；
 # 新增的测试必须登记进 scripts/lib/suites.mjs，否则这里的防漏检查会失败。
+# 浏览器 e2e 单独一个 job 在 Windows 机器上尽力跑（TRD §4.9 GB-2）：先不卡合并，
+# 连续稳定若干次再改成卡。
 name: CI
 
 on:
@@ -34,3 +36,77 @@ jobs:
             git status --porcelain
             exit 1
           fi
+
+  browser-tests:
+    # 浏览器道（TRD §4.9 GB-2「尽力做」）：Windows runner（scripts/lib/chrome.mjs 的
+    # 自动回退只认 Windows 路径）+ VELA_CHROME 指定浏览器，跑全量 --e2e。
+    # continue-on-error：首轮先不卡合并，观察稳定后由后续轮次改卡。
+    name: 浏览器 e2e（尽力做，暂不卡合并）
+    runs-on: windows-latest
+    continue-on-error: true
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - name: 装 bridge 依赖（按锁文件）
+        run: npm ci
+        working-directory: bridge
+      # e2e 需要 --load-extension，只能用 Chromium（品牌版 Chrome 137+ 已禁用该开关，
+      # 见 scripts/lib/chrome.mjs 头注）。镜像预装的品牌版 Chrome 只在版本足够老时可用；
+      # 否则用 chocolatey 装 Chromium 并探测其安装路径。失败给明确报错。
+      - name: 确定 Chrome / Chromium 路径
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $candidates = @(
+            "$env:ProgramFiles\Google\Chrome\Application\chrome.exe",
+            "${env:ProgramFiles(x86)}\Google\Chrome\Application\chrome.exe"
+          )
+          $chrome = $null
+          foreach ($p in $candidates) {
+            if (-not (Test-Path $p)) { continue }
+            $major = [int](((Get-Item $p).VersionInfo.ProductVersion ?? '0').Split('.')[0])
+            if ($major -lt 137) { $chrome = $p; break }
+            Write-Host "跳过品牌版 Chrome $major（137+ 禁 --load-extension，加载不了扩展）：$p"
+          }
+          if (-not $chrome) {
+            Write-Host '镜像没有可用的品牌版 Chrome，用 chocolatey 安装 Chromium…'
+            choco install chromium --no-progress --yes
+            $preferred = @(
+              "$env:ProgramFiles\Chromium\Application\chrome.exe",
+              "${env:ProgramFiles(x86)}\Chromium\Application\chrome.exe",
+              "$env:LOCALAPPDATA\Chromium\Application\chrome.exe"
+            ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+            if ($preferred) {
+              $chrome = $preferred
+            } else {
+              $roots = @(
+                "$env:ProgramFiles\Chromium",
+                "${env:ProgramFiles(x86)}\Chromium",
+                "$env:LOCALAPPDATA\Chromium",
+                "$env:ProgramData\chocolatey\lib\chromium"
+              )
+              $chrome = (Get-ChildItem $roots -Recurse -Filter chrome.exe -ErrorAction SilentlyContinue |
+                Select-Object -First 1).FullName
+            }
+          }
+          if (-not $chrome -or -not (Test-Path $chrome)) {
+            throw '找不到可用的 Chrome / Chromium：VELA_CHROME 无法确定。请检查镜像预装路径或 chocolatey 安装输出。'
+          }
+          "VELA_CHROME=$chrome" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "VELA_CHROME=$chrome"
+      - name: 跑浏览器 e2e
+        run: node scripts/test-all.mjs --e2e
+      # 与离线道同一纪律：测试跑完工作区必须干净（Windows 用 pwsh 判）
+      - name: 工作区必须干净
+        if: "success() || failure()"
+        shell: pwsh
+        run: |
+          $dirty = git status --porcelain
+          if ($dirty) {
+            Write-Host "测试跑完后工作区有改动："
+            Write-Host $dirty
+            exit 1
+          }

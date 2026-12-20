@@ -780,8 +780,13 @@ export async function createChatView() {
     // 审批卡在消息流里，滚出视口就看不见——30 分钟无人应答按拒绝收场，
     // 看起来就是「卡死」。toast 提醒用户去看审批卡
     if (frame.event.kind === 'permission_request') {
+      // 形态即状态（二十五轮）：审批等待中，宿主页浮窗角标转琥珀脉冲
+      notifyHostTask('awaiting');
       if (frame.event.redLine) showToast(R.toast, 'AI 要访问本机或内网地址，需要你确认');
       else showToast(R.toast, `等待权限审批：${frame.event.title || ''}`, 'info');
+    }
+    if (frame.event.kind === 'permission_settled') {
+      notifyHostTask('running');
     }
     if (frame.event.kind === 'turn_end') agentTurn.done?.();
     else scheduleAgentFlush();
@@ -860,6 +865,24 @@ export async function createChatView() {
     return c.items?.[c.items.length - 1]?.createdAt ?? c.createdAt ?? 0;
   }
 
+  // 相对时间（二十五轮会话列表行尾）：刚刚 / N 分钟前 / N 小时前 / 昨天 / M月D日（跨年带年份）。
+  // 绝对时间放 title；排序与存储不动
+  function convTimeLabel(ts) {
+    if (!ts) return '';
+    const d = new Date(ts);
+    if (Number.isNaN(d.getTime())) return '';
+    const now = new Date();
+    const diff = Date.now() - ts;
+    if (diff < 60e3) return '刚刚';
+    if (diff < 3600e3) return `${Math.floor(diff / 60e3)} 分钟前`;
+    if (diff < 86400e3 && d.getDate() === now.getDate()) return `${Math.floor(diff / 3600e3)} 小时前`;
+    const yest = new Date(now);
+    yest.setDate(now.getDate() - 1);
+    if (d.toDateString() === yest.toDateString()) return '昨天';
+    const md = `${d.getMonth() + 1}月${d.getDate()}日`;
+    return d.getFullYear() === now.getFullYear() ? md : `${d.getFullYear()}年${md}`;
+  }
+
   // 标题行内编辑：铅笔按钮或双击进入；Enter/blur 提交（空值回退原标题），Esc 取消
   function startConvRename(item, conv) {
     if (convWriteBlocked(conv.id)) return; // 占用下不重命名
@@ -907,6 +930,11 @@ export async function createChatView() {
       const item = document.createElement('div');
       item.className = `om-conv-item${c.id === currentId ? ' om-active' : ''}`;
       item.dataset.convId = c.id;
+      // 引擎小图标（二十五轮）：一眼区分 Agent / LLM 任务 / LLM 问答
+      const ico = document.createElement('span');
+      ico.className = 'om-conv-ico';
+      ico.setAttribute('aria-hidden', 'true');
+      ico.appendChild(svgIcon(c.engine === 'agent' ? 'bot' : c.engine === 'llm-tools' ? 'wrench' : 'message', 14));
       const title = document.createElement('span');
       title.className = 'om-conv-title';
       title.textContent = c.title;
@@ -915,6 +943,13 @@ export async function createChatView() {
         e.stopPropagation();
         startConvRename(item, c);
       });
+      // 行尾相对时间（二十五轮）；绝对时间在 title
+      const when = document.createElement('span');
+      when.className = 'om-conv-time';
+      const at = lastActive(c);
+      const atDate = at ? new Date(at) : null;
+      when.textContent = convTimeLabel(at);
+      when.title = atDate && !Number.isNaN(atDate.getTime()) ? atDate.toLocaleString('zh-CN') : '';
       const edit = document.createElement('button');
       edit.className = 'om-conv-edit';
       edit.title = '重命名对话';
@@ -931,7 +966,7 @@ export async function createChatView() {
         e.stopPropagation();
         removeConversation(c.id);
       });
-      item.append(title, edit, del);
+      item.append(ico, title, when, edit, del);
       item.addEventListener('click', () => {
         if (streaming) return;
         currentId = c.id;
@@ -1391,7 +1426,15 @@ export async function createChatView() {
       wrap.appendChild(body);
       return wrap;
     }
-    // answer
+    // answer：头部统一 om-msg-head（二十五轮）——品牌帆形头像 + 名称（om-meta 原样保留）+ 时间；
+    // 用户消息不带头像，不加头
+    const head = document.createElement('div');
+    head.className = 'om-msg-head';
+    const avatar = document.createElement('span');
+    avatar.className = 'om-avatar';
+    avatar.setAttribute('aria-hidden', 'true');
+    avatar.appendChild(svgIcon('logo', 13));
+    head.appendChild(avatar);
     const meta = document.createElement('div');
     meta.className = 'om-meta';
     meta.textContent = item.model || '助手';
@@ -1412,7 +1455,19 @@ export async function createChatView() {
         meta.appendChild(tag);
       }
     }
-    wrap.appendChild(meta);
+    head.appendChild(meta);
+    // 时间（二十五轮）：今天只给 时:分，更早带 M月D日；完整时间在 title
+    const at = item.createdAt ? new Date(item.createdAt) : null;
+    if (at && !Number.isNaN(at.getTime())) {
+      const hm = at.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' });
+      const today = new Date();
+      const t = document.createElement('span');
+      t.className = 'om-msg-time';
+      t.textContent = at.toDateString() === today.toDateString() ? hm : `${at.getMonth() + 1}月${at.getDate()}日 ${hm}`;
+      t.title = at.toLocaleString('zh-CN');
+      head.appendChild(t);
+    }
+    wrap.appendChild(head);
     if (item.meta?.agent) {
       const st = stateFromMeta(item.meta.agent);
       const thought = agentThoughtEl(st.thought);
@@ -1537,13 +1592,47 @@ export async function createChatView() {
     return card;
   }
 
+  // 空会话建议 chips（二十五轮）：点击只填输入框（autoGrow + 聚焦）不自动发送；
+  // 文案与真实能力对齐——有页面上下文给页面向，没有给通用向。引导卡在场时不出（同一位置两套会挤）
+  function suggestChipsEl(conv) {
+    const box = document.createElement('div');
+    box.className = 'om-suggest';
+    const label = document.createElement('div');
+    label.className = 'om-suggest-label';
+    label.textContent = '可以试试';
+    box.appendChild(label);
+    const row = document.createElement('div');
+    row.className = 'om-suggest-row';
+    const hasPage = !!(conv?.pageCtx?.text);
+    const items = hasPage
+      ? ['总结这个网页的要点', '这篇文章的目标读者是谁？', '提炼文中可执行的建议']
+      : ['帮我写一封请假邮件', '用一句话解释什么是 HTTP', '你能帮我做什么？'];
+    for (const text of items) {
+      const chip = document.createElement('button');
+      chip.type = 'button';
+      chip.className = 'om-suggest-chip';
+      chip.textContent = text;
+      chip.addEventListener('click', () => {
+        R.input.value = text;
+        autoGrow();
+        R.input.focus();
+      });
+      row.appendChild(chip);
+    }
+    box.appendChild(row);
+    return box;
+  }
+
   function renderMessages() {
     const conv = conversations.find((c) => c.id === currentId);
     R.column.innerHTML = '';
+    const guiding = (providersEmpty && currentEngine() === 'llm') || agentEmptyVisible();
     if (providersEmpty && currentEngine() === 'llm') R.column.appendChild(emptyCardEl());
     else if (agentEmptyVisible()) R.column.appendChild(agentEmptyCardEl());
     renderCtxRow();
     if (!conv) return;
+    // 空会话建议 chips：只在会话真空着、且没有引导卡占位时出现
+    if (!conv.items?.length && !guiding) R.column.appendChild(suggestChipsEl(conv));
     for (const item of conv.items) R.column.appendChild(messageEl(item));
     R.messages.scrollTop = R.messages.scrollHeight;
     scrollPinned = true;
@@ -2069,17 +2158,49 @@ export async function createChatView() {
           : String(tool.approvalEffect || '');
       } catch { effectText = ''; }
       if (effectText) effect.textContent = effectText;
-      const detail = document.createElement('div');
+      // 参数详情默认折叠（二十五轮）：details + summary 一行摘要（工具名 + 关键参数截断），
+      // 点击 / Enter 展开，键盘可达；异步详情（diff / 目标反查）到达后自动展开并更新摘要。
+      // 卡的子元素序列不变（.om-perm-detail 还是同一个 className），详情文本断言（正则 /
+      // includes）读 textContent 时摘要行在前、照常包含全部内容
+      const detail = document.createElement('details');
       detail.className = 'om-perm-detail';
-      detail.textContent = JSON.stringify(args, null, 2).slice(0, 1200);
+      const detailSum = document.createElement('summary');
+      const detailBody = document.createElement('div');
+      detailBody.className = 'om-perm-detail-body';
+      detail.append(detailSum, detailBody);
+      // 一行摘要：前 3 个参数「键: 值」各截 40 字符；求不出就给通用提示
+      const summarizeArgs = (a) => {
+        let inner = '';
+        try {
+          inner = Object.entries(a && typeof a === 'object' ? a : {})
+            .slice(0, 3)
+            .map(([k, v]) => `${k}: ${String(typeof v === 'string' ? v : JSON.stringify(v)).slice(0, 40)}`)
+            .join(' · ');
+        } catch { inner = ''; }
+        return inner || '查看完整参数';
+      };
+      detailSum.textContent = `${tool.name} · ${summarizeArgs(args)}`;
+      const fillDetail = (node) => {
+        detailBody.replaceChildren(node);
+        detailSum.textContent = `${tool.name} · 已读取详情`;
+        detail.open = true;
+      };
+      const argsPre = document.createElement('pre');
+      argsPre.className = 'om-perm-args';
+      argsPre.textContent = JSON.stringify(args, null, 2).slice(0, 1200);
+      detailBody.appendChild(argsPre);
       // 写文件类工具换修改前后 diff（+/- 着色）；点击类工具换目标元素的纯文本描述
       //（异步算好后替换默认的参数 JSON；闸门已经读过页面的话直接复用它读到的目标，不再注入一次）
       if (tool.approvalDetail) {
-        detail.textContent = '正在读取详情…';
+        detailSum.textContent = `${tool.name} · 正在读取详情…`;
         Promise.resolve(tool.approvalDetail(args, decision?.target)).then((d) => {
           title.textContent = `请求执行：${d.title}`;
-          detail.replaceChildren(d.diff != null ? diffEl(d.diff || '（无改动）') : plainDetailEl(d.detail || '（无详情）'));
-        }).catch((e) => { detail.textContent = `无法生成预览：${e.message}（允许后执行多半也会失败）`; });
+          fillDetail(d.diff != null ? diffEl(d.diff || '（无改动）') : plainDetailEl(d.detail || '（无详情）'));
+        }).catch((e) => {
+          const p = document.createElement('div');
+          p.textContent = `无法生成预览：${e.message}（允许后执行多半也会失败）`;
+          fillDetail(p);
+        });
       }
       const always = document.createElement('label');
       always.className = 'om-perm-always';
@@ -2108,6 +2229,8 @@ export async function createChatView() {
           toolAllow.get(convId).add(tool.name);
         }
         card.remove();
+        // 形态即状态（二十五轮）：卡落定后恢复任务态——轮还在跑回「running」，已收尾由轮收尾的上报兜底
+        notifyHostTask(streaming ? 'running' : 'done');
         resolve(result !== undefined ? result : ok);
       };
       const onAbort = () => done(false);
@@ -2158,6 +2281,8 @@ export async function createChatView() {
       if (!host) { done(false); return; }
       host.appendChild(card);
       if (scrollPinned) R.messages.scrollTop = R.messages.scrollHeight;
+      // 形态即状态（二十五轮）：审批等待中，宿主页浮窗角标转琥珀脉冲（卡形态才有宿主页可报）
+      notifyHostTask('awaiting');
       showToast(R.toast, gateFailed ? '权限检查没有完成，需要你确认一个操作' : '任务需要你确认一个操作');
     });
   }
@@ -2178,8 +2303,10 @@ export async function createChatView() {
     if (!host) return Promise.resolve(false);
     host.appendChild(ui.el);
     if (scrollPinned) R.messages.scrollTop = R.messages.scrollHeight;
+    // 形态即状态（二十五轮）：红线卡同样上报等待态；落定恢复任务态
+    notifyHostTask('awaiting');
     showToast(R.toast, 'AI 要做的操作有风险，需要你确认');
-    return ui.result;
+    return ui.result.finally(() => notifyHostTask(streaming ? 'running' : 'done'));
   }
 
   // Agent 审批卡。普通审批（每步审批档）是「允许 / 拒绝」两钮；红线审批（perm.redLine，
@@ -2198,7 +2325,8 @@ export async function createChatView() {
       const warn = document.createElement('span');
       warn.className = 'om-perm-warn';
       warn.setAttribute('aria-hidden', 'true');
-      warn.textContent = '⚠';
+      // 二十五轮：与 LLM 红线卡同款，字符「⚠」换 triangle-alert 内联 SVG
+      warn.appendChild(svgIcon('triangle-alert', 16));
       const title = document.createElement('div');
       title.className = 'om-perm-title';
       title.textContent = `请求执行：${perm.title}`;
@@ -2262,6 +2390,8 @@ export async function createChatView() {
         showToast(R.toast, `审批发送失败：${e.message}`, 'error');
       });
       card.remove();
+      // 形态即状态（二十五轮）：应答即回「running」（与 bridge 回帧的 settled 复位重复也无妨，状态幂等）
+      notifyHostTask('running');
     };
     allow.addEventListener('click', () => respond('allow'));
     deny.addEventListener('click', () => respond('deny'));

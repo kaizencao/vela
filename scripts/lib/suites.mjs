@@ -112,6 +112,7 @@ export const SUITES = [
 
   // ---- 人工诊断用：默认 / --offline / --e2e 都不跑，只进 --list ----
   ['高亮无色问题人工诊断（真实页 nightlies.apache.org）', ['scripts/diag-hl-real.mjs'], { diag: true }],
+  ['二十五轮 UI 截图（审批卡 / 红线卡 / 建议 chips / 会话列表 / 浮窗任务态，亮暗各一套）', ['scripts/diag-r25-shots.mjs'], { diag: true }],
 ];
 
 // 分组：登记项归属哪条车道。判定顺序即优先级，从特例到一般。

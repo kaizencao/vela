@@ -141,7 +141,7 @@ const SNAP = `function (c) {
   return {
     redline: c.classList.contains('om-perm-redline'),
     role: c.getAttribute('role'),
-    warn: txt('.om-perm-warn'),
+    warn: (() => { const e = c.querySelector('.om-perm-warn'); return e ? (e.querySelector('svg') ? 'svg' : (e.textContent || '空')) : null; })(),
     title: txt('.om-perm-title'),
     site: txt('.om-perm-site'),
     siteShown: shown('.om-perm-site'),
@@ -268,9 +268,10 @@ const expectNormal = (c, title, site = 'vela.test') => !!c
   && JSON.stringify(c.allButtons) === JSON.stringify(['允许一次', '在本网站总是允许', '拒绝', '管理网站规则'])
   && JSON.stringify(c.children) === JSON.stringify(['om-perm-title', 'om-perm-site-line', 'om-perm-effect', 'om-perm-detail', 'om-perm-always', 'om-perm-actions', 'om-perm-manage'])
   && c.note === null;
-// 断言：红线卡（还是那两个按钮，网站规则不豁免）
+// 断言：红线卡（还是那两个按钮，网站规则不豁免；二十五轮 warn「⚠」字符换 triangle-alert
+// 内联 SVG——等强度同步：结构断言 role=alert + om-perm-redline 类 + warn 容器内存在 svg）
 const expectRedline = (c) => !!c
-  && c.redline === true && c.role === 'alert' && c.warn === '⚠'
+  && c.redline === true && c.role === 'alert' && c.warn === 'svg'
   && String(c.title || '').startsWith('请求执行：点击「立即支付」')
   && c.site === '网站 vela.test' && c.siteShown === true
   && c.reason === R2 + TAIL

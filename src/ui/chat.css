@@ -100,7 +100,11 @@ html, body {
 }
 .om-conv-item:hover { background: var(--om-hover); }
 .om-conv-item.om-active { background: var(--om-brand-weak); color: var(--om-brand); font-weight: 600; }
-.om-conv-title { flex: 1 1 auto; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.om-conv-title { flex: 1 1 auto; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+/* 引擎小图标 + 行尾相对时间（二十五轮） */
+.om-conv-ico { flex: none; display: inline-flex; align-items: center; color: var(--om-text-2); }
+.om-conv-item.om-active .om-conv-ico { color: var(--om-brand); }
+.om-conv-time { flex: none; font-size: var(--om-fs-xs); color: var(--om-text-2); white-space: nowrap; }
 /* 标题行内编辑输入框（铅笔/双击进入） */
 .om-conv-title-input {
   flex: 1 1 auto;
@@ -449,15 +453,53 @@ details.om-agent-step { display: block; }
 
 .om-perm {
   margin: 6px 0;
-  padding: 8px 10px;
+  padding: 10px 12px;
   background: var(--om-surface);
   border: 1px solid var(--om-border-strong);
-  border-radius: var(--om-radius-sm);
+  border-radius: var(--om-radius-md);
   font-size: var(--om-fs-sm);
 }
 .om-perm-title { font-weight: 600; }
+/* 参数详情（二十五轮重设计）：普通卡默认折叠为 details，summary 一行摘要（工具名 + 关键参数），
+   点击 / Enter 展开；agent 卡（permissionEl）仍是纯文本 div——基础规则保持原样给它用 */
 .om-perm-detail {
-  margin-top: 2px;
+  margin-top: 4px;
+  font: var(--om-fs-xs)/1.5 var(--om-mono), var(--om-font);
+  color: var(--om-text-2);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+details.om-perm-detail {
+  border: 1px solid var(--om-border);
+  border-radius: var(--om-radius-sm);
+  background: var(--om-bg);
+}
+details.om-perm-detail > summary {
+  list-style: none;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 8px;
+  color: var(--om-text-2);
+  font: 500 var(--om-fs-xs) var(--om-font);
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  border-radius: var(--om-radius-sm);
+}
+details.om-perm-detail > summary::-webkit-details-marker { display: none; }
+details.om-perm-detail > summary::before {
+  content: '▸';
+  flex: none;
+  color: var(--om-text-2);
+  transition: transform 0.15s ease;
+}
+details.om-perm-detail[open] > summary::before { transform: rotate(90deg); }
+details.om-perm-detail > summary:hover { color: var(--om-text); }
+details.om-perm-detail > summary:focus-visible { outline: var(--om-focus-ring); outline-offset: -1px; }
+.om-perm-detail-body {
+  padding: 0 8px 6px;
   font: var(--om-fs-xs)/1.5 var(--om-mono), var(--om-font);
   color: var(--om-text-2);
   white-space: pre-wrap;
@@ -465,6 +507,7 @@ details.om-agent-step { display: block; }
   max-height: 120px;
   overflow-y: auto;
 }
+.om-perm-detail .om-perm-args { margin: 0; }
 .om-perm-actions { display: flex; flex-wrap: wrap; gap: var(--om-sp-2); margin-top: 8px; }
 .om-perm-actions button {
   border: none;
@@ -475,16 +518,42 @@ details.om-agent-step { display: block; }
 }
 .om-perm-allow { background: var(--om-brand); color: var(--om-on-brand); }
 .om-perm-allow:hover { background: var(--om-brand-hover); }
-.om-perm-deny { background: var(--om-surface); color: var(--om-text-2); border: 1px solid var(--om-border); }
-.om-perm-deny:hover { color: var(--om-err-fg); border-color: var(--om-err-fg); }
+/* 拒绝（二十五轮重设计）：danger 描边 ghost，推到行尾——破坏性动作与主按钮拉开距离，
+   hover 才填 danger 弱底 */
+.om-perm-actions .om-perm-deny {
+  margin-left: auto;
+  background: var(--om-surface);
+  color: var(--om-err-fg);
+  border: 1px solid var(--om-err-fg);
+  /* 基础规则 border:none + 4px 14px；这里 1px 描边，内减 1px 保持同高同宽 */
+  padding: 3px 13px;
+}
+.om-perm-actions .om-perm-deny:hover { background: var(--om-err-bg); }
 .om-perm-always { display: flex; align-items: center; gap: 4px; margin-top: 6px; color: var(--om-text-2); cursor: pointer; }
 /* LLM 任务：红线卡（警示样式）。任何权限档位都停下来问，卡上只有「允许一次」「拒绝」。
-   暗色由 --om-warn-* 令牌自动带出，不再单独覆盖 */
-.om-perm-redline { background: var(--om-warn-bg); border-color: var(--om-warn-solid); }
+   暗色由 --om-warn-* 令牌自动带出，不再单独覆盖。
+   二十五轮：加 warn 左边条强化警示层级；warn 角标升级为 warn 令牌圆角色块 */
+.om-perm-redline {
+  background: var(--om-warn-bg);
+  border-color: var(--om-warn-solid);
+  border-left: 3px solid var(--om-warn-solid);
+}
 .om-perm-redline-head { display: flex; align-items: flex-start; gap: 6px; }
-.om-perm-warn { flex: none; font-weight: 700; line-height: 1.3; color: var(--om-warn-fg); }
+.om-perm-warn {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border-radius: var(--om-radius-sm);
+  background: var(--om-warn-3);
+  border: 1px solid var(--om-warn-9);
+  color: var(--om-warn-11);
+}
+.om-perm-warn svg { flex: none; }
 .om-perm-redline .om-perm-title { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; color: var(--om-warn-fg); }
-.om-perm-site { margin-top: 2px; padding-left: 21px; color: var(--om-text-2); font-size: var(--om-fs-xs); }
+.om-perm-site { margin-top: 2px; padding-left: 28px; color: var(--om-text-2); font-size: var(--om-fs-xs); }
 .om-perm-target {
   margin-top: 6px; padding: 6px 8px;
   background: var(--om-bg); border: 1px solid var(--om-border); border-radius: var(--om-radius-sm);
@@ -549,22 +618,38 @@ details.om-agent-step { display: block; }
   overflow-wrap: anywhere;
 }
 
+/* AI 消息头部（二十五轮）：om-msg-head = 品牌帆形头像 + 名称（om-meta）+ 时间；用户消息无头 */
+.om-msg-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 4px;
+}
+.om-avatar {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  border-radius: var(--om-radius-sm);
+  background: var(--om-logo-grad);
+  color: #fff;
+  box-shadow: 0 1px 3px rgba(90, 50, 224, 0.35);
+}
 .om-msg-answer .om-meta {
   display: flex;
   align-items: center;
   gap: 6px;
   font: 600 var(--om-fs-xs) var(--om-font);
   color: var(--om-text-2);
-  margin-bottom: 4px;
+  flex: 1 1 auto;
+  min-width: 0;
 }
-.om-msg-answer .om-meta::before {
-  content: '';
-  width: 18px;
-  height: 18px;
-  border-radius: var(--om-radius-sm);
-  background: var(--om-brand);
-  -webkit-mask: url('data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M6.5 17.5v-11l5.5 7 5.5-7v11"/></svg>') center / 12px no-repeat, linear-gradient(var(--om-on-brand), var(--om-on-brand));
-  -webkit-mask-composite: source-over;
+.om-msg-time {
+  flex: none;
+  font: 400 var(--om-fs-xs) var(--om-font);
+  color: var(--om-text-2);
 }
 .om-msg-answer .om-body { padding: 0 2px; overflow-wrap: anywhere; }
 .om-msg-answer.om-streaming .om-body::after {
@@ -1125,6 +1210,25 @@ details.om-agent-step { display: block; }
 }
 .om-empty-btn:hover { background: var(--om-brand-hover); }
 .om-kb-hint { margin-top: 6px; color: var(--om-text-3); font-size: var(--om-fs-xs); line-height: 1.5; }
+
+/* ===================== 空会话建议 chips（二十五轮） ===================== */
+/* 点击只填输入框不自动发送；文案引擎无关。引导卡在场时不出现（同一位置） */
+.om-suggest { margin: var(--om-sp-4) 0 var(--om-sp-2); }
+.om-suggest-label { font: 600 var(--om-fs-xs) var(--om-font); color: var(--om-text-3); margin-bottom: var(--om-sp-2); }
+.om-suggest-row { display: flex; flex-wrap: wrap; gap: var(--om-sp-2); }
+.om-suggest-chip {
+  border: 1px solid var(--om-border-strong);
+  background: var(--om-surface);
+  color: var(--om-text-2);
+  border-radius: var(--om-radius-full);
+  padding: 5px 12px;
+  font: var(--om-fs-xs) var(--om-font);
+  cursor: pointer;
+  text-align: left;
+  overflow-wrap: anywhere;
+}
+.om-suggest-chip:hover { border-color: var(--om-brand); color: var(--om-brand); background: var(--om-brand-weak); }
+.om-suggest-chip:focus-visible { outline: var(--om-focus-ring); outline-offset: 1px; }
 
 /* ===================== 自动放行：常驻标记 + 确认框（第六轮） ===================== */
 /* 常驻标记：顶栏与消息区之间一行，警示底色但不刺眼；文字可折行，400 宽不溢出 */

@@ -135,6 +135,7 @@
   // 聊天卡宽度表达式与浮窗列让位偏移共用：窄视口时压缩，给浮窗列留位
   const CARD_WIDTH = 'min(420px, calc(100vw - 104px))';
   let pillEl = null;
+  let ballEl = null;
 
   // 卡是否活着（含收起后的隐藏态）：收起 = display:none 藏起来，iframe 不销毁——
   // 里面正在跑的流式任务（LLM 流式 / agent 轮）继续执行；销毁会触发卡片 pagehide
@@ -150,16 +151,22 @@
   }
 
   // 卡片任务角标：收起 ≠ 销毁之后，卡隐藏期间任务照跑——球与胶囊亮小标记让用户知道
-  // 「后台有活 / 干完了」，不然收起像把任务吞了。状态由卡片 iframe 经 om:card-task 上报
+  // 「后台有活 / 干完了」，不然收起像把任务吞了。状态由卡片 iframe 经 om:card-task 上报。
+  // 形态即状态（二十五轮）：新增 awaiting（审批等待）——琥珀脉冲角标 + 球呼吸 + 胶囊微展开
   let cardTaskBadges = []; // [球上的角标, 胶囊上的角标]，build() 里填充
-  let cardTaskState = '';  // '' | 'running'（绿点呼吸） | 'done'（橙点常亮，仅卡收起时亮出）
+  let cardTaskState = '';  // '' | 'running'（绿点呼吸） | 'awaiting'（琥珀脉冲） | 'done'（橙点常亮，仅卡收起时亮出）
   function syncTaskBadge() {
     const showRun = cardTaskState === 'running';
+    const showAwait = cardTaskState === 'awaiting';
     const showDone = cardTaskState === 'done' && !chatCardOpen();
     for (const b of cardTaskBadges) {
       b.classList.toggle('run', showRun);
+      b.classList.toggle('await', showAwait);
       b.classList.toggle('done', showDone);
     }
+    // 形态即状态：球呼吸（在跑 / 等审批都有活），胶囊等审批时轻微展开——不看角标也能从形态读出状态
+    ballEl?.classList.toggle('task-run', showRun || showAwait);
+    pillEl?.classList.toggle('task-await', showAwait);
   }
 
   // 卡片贴右满高打开时浮窗列左移让位，收卡后回到右缘
@@ -794,6 +801,9 @@
         .om-ball.dragging { cursor: grabbing; transition: none; }
         .om-ball:hover { transform: scale(1.06); }
         .om-ball.hide { display: none; }
+        /* 形态即状态（二十五轮）：任务在跑 / 等审批时球轻微呼吸——不看角标也从形态读出「有活」 */
+        .om-ball.task-run { animation: om-ball-breathe 2.4s ease-in-out infinite; }
+        @keyframes om-ball-breathe { 50% { transform: scale(1.08); box-shadow: 0 4px 18px rgba(68,44,180,.5); } }
         .act {
           position: relative;
           width: 36px; height: 36px; border-radius: 50%; border: none; cursor: pointer;
@@ -810,10 +820,12 @@
           display: flex; align-items: center; gap: 6px; padding: 0 12px 0 7px;
           box-shadow: 0 4px 14px rgba(68,44,180,.36);
           font: 600 12px/1 system-ui, "Segoe UI", sans-serif;
-          transition: transform .12s ease;
+          /* 形态即状态（二十五轮）：padding 也在过渡里——等审批时右 padding 加宽轻微展开 */
+          transition: transform .12s ease, padding .25s ease;
           user-select: none; -webkit-user-select: none;
         }
         .pill:hover { transform: scale(1.04); }
+        .pill.task-await { padding-right: 18px; }
         .pill .logo {
           width: 25px; height: 25px; border-radius: 50%; background: #fff; color: #5a32e0;
           display: flex; align-items: center; justify-content: center; flex: none;
@@ -918,8 +930,15 @@
         }
         .om-ball .om-task-badge { top: -2px; bottom: auto; right: -2px; width: 11px; height: 11px; }
         .om-task-badge.run { display: block; background: #3ddc84; animation: om-task-pulse 1.2s ease infinite; }
+        /* 形态即状态（二十五轮）：等审批 = 琥珀脉冲（区别于在跑的绿、完成的橙）。
+           局部常量：shadow DOM 引不到 tokens.css，取 r25 warn-9 令牌同款色值 */
+        .om-task-badge.await { display: block; background: #d99a1b; animation: om-task-pulse 1.2s ease infinite; }
         .om-task-badge.done { display: block; background: #ffb020; }
         @keyframes om-task-pulse { 50% { transform: scale(1.4); opacity: .7; } }
+        /* 动画尊重系统「减弱动态效果」设置：呼吸 / 脉冲全关（角标保留静态色） */
+        @media (prefers-reduced-motion: reduce) {
+          .om-ball.task-run, .om-task-badge.run, .om-task-badge.await { animation: none; }
+        }
       </style>
       <button class="om-ball" title="Vela AI 助手（悬停展开菜单，按住可上下拖动）"></button>
       <div class="stack">
@@ -967,7 +986,7 @@
     // 悬停 180ms 展开（略过快速划过），移开 300ms 收起；点球立即展开（触屏兜底）。
     // 聊天卡开着或翻译设置弹层开着时常开——胶囊关卡入口 / 弹层关闭钮都在列侧，收掉就够不着了；
     // 点击 host 外收起（pin 时不收）。
-    const ballEl = root.querySelector('.om-ball');
+    ballEl = root.querySelector('.om-ball'); // 模块级引用：syncTaskBadge 挂任务态形态类用
     const stackEl = root.querySelector('.stack');
     let ballShowT = 0, ballHideT = 0;
     const stackOpen = () => stackEl.classList.contains('open');
@@ -1316,10 +1335,11 @@
         }
         return;
       }
-      // 聊天卡上报任务状态（running / done）：驱动球与胶囊的任务角标。
-      // 卡开着时收「done」= 用户正看着结果，不亮橙点；收起后才亮
+      // 聊天卡上报任务状态（running / awaiting / done）：驱动球与胶囊的任务角标与形态类。
+      // 卡开着时收「done」= 用户正看着结果，不亮橙点；收起后才亮。
+      // awaiting（审批等待）与 running 一样不看开合——球呼吸 / 琥珀脉冲正是要把视线引过去
       if (d?.type === 'om:card-task') {
-        if (ev.source === cardFrame() && (d.state === 'running' || d.state === 'done')) {
+        if (ev.source === cardFrame() && (d.state === 'running' || d.state === 'awaiting' || d.state === 'done')) {
           cardTaskState = d.state === 'done' && chatCardOpen() ? '' : d.state;
           syncTaskBadge();
         }

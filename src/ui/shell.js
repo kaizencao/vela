@@ -10,7 +10,8 @@ import {
   CAPACITY_FULL_HINT_TEXT, capacityHintText,
 } from '../storage/capacity.js';
 
-const I = (inner, size = 20) => {
+// 二十五轮起导出给 perm-card.js 等子模块复用（此前仅模块内使用）
+export const I = (inner, size = 20) => {
   const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
   svg.setAttribute('viewBox', '0 0 24 24');
   svg.setAttribute('width', size);
@@ -56,6 +57,9 @@ export const ICONS = {
   arrowDown: '<path d="M12 5v14"/><path d="m19 12-7 7-7-7"/>',
   arrowUp: '<path d="m5 12 7-7 7 7"/><path d="M12 19V5"/>',
   copy: '<rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/>',
+  // 二十五轮增补：triangle-alert（红线卡警示，lucide triangle-alert）与 message（会话列表 LLM 会话，lucide message-square）
+  'triangle-alert': '<path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 20h16a2 2 0 0 0 1.73-2Z"/><path d="M12 9v4"/><path d="M12 17h.01"/>',
+  message: '<path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>',
 };
 
 function el(tag, cls, children = []) {
@@ -156,7 +160,7 @@ export function buildShell({ variant = 'panel' }) {
   const input = el('textarea', 'om-input');
   input.id = 'om-input';
   input.rows = 1;
-  input.placeholder = '输入消息，Enter 发送，Shift+Enter 换行';
+  input.placeholder = '输入消息';
 
   // 附件（回形针）与知识库（书）入口在 composer 左侧；待发附件 chips 在输入框上方
   const attachBtn = iconBtn('om-attach', 'paperclip', '附件（文件/图片/音视频）');

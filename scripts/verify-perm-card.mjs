@@ -156,7 +156,7 @@ const SNAP = `function (c) {
   return {
     redline: c.classList.contains('om-perm-redline'),
     role: c.getAttribute('role'),
-    warn: txt('.om-perm-warn'),
+    warn: (() => { const e = c.querySelector('.om-perm-warn'); return e ? (e.querySelector('svg') ? 'svg' : (e.textContent || '空')) : null; })(),
     title: txt('.om-perm-title'),
     site: txt('.om-perm-site'),
     siteShown: shown('.om-perm-site'),
@@ -289,9 +289,10 @@ const expectNormal = (c, title, site = 'vela.test') => !!c
     ? c.siteLine === null && c.manage === null && c.children.includes('om-perm-site-line') === false && c.children.includes('om-perm-manage') === false
     : c.siteLine === `网站 ${site}` && c.manage === '管理网站规则')
   && JSON.stringify(c.children) === JSON.stringify(site ? NORMAL_CHILDREN_SITE : ['om-perm-title', 'om-perm-effect', 'om-perm-detail', 'om-perm-always', 'om-perm-actions']);
-// 断言：红线卡（本轮没改它一个字：两处按钮、布局、文案都钉着）
+// 断言：红线卡（两处按钮、布局、文案都钉着；二十五轮 warn「⚠」字符换 triangle-alert 内联
+// SVG——等强度同步：结构断言 role=alert + om-perm-redline 类 + warn 容器内存在 svg）
 const expectRedline = (c) => !!c
-  && c.redline === true && c.role === 'alert' && c.warn === '⚠'
+  && c.redline === true && c.role === 'alert' && c.warn === 'svg'
   && String(c.title || '').startsWith('请求执行：点击「立即支付」')
   && c.site === '网站 vela.test' && c.siteShown === true
   && c.reason === R2 + TAIL

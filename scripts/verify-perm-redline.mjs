@@ -277,7 +277,7 @@ const SNAP = `function (c) {
   return {
     redline: c.classList.contains('om-perm-redline'),
     role: c.getAttribute('role'),
-    warn: txt('.om-perm-warn'),
+    warn: (() => { const e = c.querySelector('.om-perm-warn'); return e ? (e.querySelector('svg') ? 'svg' : (e.textContent || '空')) : null; })(),
     title: txt('.om-perm-title'),
     site: txt('.om-perm-site'),
     siteShown: shown('.om-perm-site'),
@@ -407,8 +407,10 @@ const bailAll = async () => { for (const u of extra) { try { await u.bail(); } c
 // 断言：红线卡的样子（PRD 5.1）。两处按钮都查：卡上任何角落都不该有第三个按钮。
 // 原因那句判定层已经写全了：第 1 类自己带着「建议你自己操作」，卡上不再接后半句；其余两类后面接 TAIL
 const withTail = (reason) => (reason.includes('建议你自己操作') ? reason : reason + TAIL);
+// 二十五轮：warn「⚠」字符换 triangle-alert 内联 SVG——等强度同步：结构断言 role=alert +
+// om-perm-redline 类 + warn 容器内存在 svg
 const expectRedline = (c, { title, site, reason, target }) => !!c
-  && c.redline === true && c.role === 'alert' && c.warn === '⚠'
+  && c.redline === true && c.role === 'alert' && c.warn === 'svg'
   && c.title === `请求执行：${title}` && c.site === site && c.siteShown === true
   && c.reason === withTail(reason)
   && JSON.stringify(c.buttons) === JSON.stringify(['允许一次', '拒绝'])

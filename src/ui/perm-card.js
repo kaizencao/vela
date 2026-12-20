@@ -4,6 +4,8 @@
 // 内网。任何权限档位都停下来问，卡上只有「允许一次」和「拒绝」，没有「本对话不再询问」。
 // 文字全部由权限闸门给好（src/perm/runtime.js 的 card），这里只管摆出来；一律 textContent 赋值，防注入。
 
+import { ICONS, I } from './shell.js';
+
 // 纯文本详情（点击类工具的目标元素描述）：逐行 div 渲染（textContent 赋值，防注入），
 // 不做 diff 着色——页面元素文本什么字符都可能带，「+ 关注」会被误染成新增行
 export function plainDetailEl(text) {
@@ -35,7 +37,8 @@ export function redlineCardEl(card, { signal } = {}) {
   const warn = document.createElement('span');
   warn.className = 'om-perm-warn';
   warn.setAttribute('aria-hidden', 'true');
-  warn.textContent = '⚠';
+  // 二十五轮：字符「⚠」换 Lucide triangle-alert（视觉统一 + warn 令牌着色）；aria-hidden 保持
+  warn.appendChild(I(ICONS['triangle-alert'], 16));
   const title = document.createElement('div');
   title.className = 'om-perm-title';
   title.textContent = `请求执行：${card.title}`;

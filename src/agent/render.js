@@ -5,7 +5,8 @@ export function createTurnState() {
   return {
     content: '',
     thought: '',
-    steps: new Map(), // id -> {title, status, detail, result, parentId, durationMs}
+    steps: new Map(), // id -> {title, status, detail, result, parentId, durationMs, ts}
+    plan: [], // 计划预览（TodoWrite → plan 事件）：[{content, status, activeForm?}]
     agentSessionId: '',
     costUSD: null,
     durationMs: null, // 轮总耗时（result 消息的 duration_ms）
@@ -36,6 +37,7 @@ export function applyEvent(state, event) {
         detail: event.detail || prev?.detail || '',
         parentId: event.parentId || prev?.parentId || '',
         durationMs: prev?.durationMs ?? null,
+        ts: prev?.ts ?? event.ts ?? null, // 开始时刻（时间线用）：首次出现为准
       });
       c.steps = true;
       break;
@@ -114,6 +116,8 @@ export function turnStateToMeta(state, agentId) {
     // 值里带 id：离线回放用合成 key 重建 Map，parentId 引用原始 id，需要它重映射
     steps: [...state.steps.entries()].map(([id, s]) => ({ ...s, id })),
     thought: state.thought,
+    // 计划预览只在有内容时落盘：空数组是常态，不制造持久化噪音
+    ...(state.plan?.length ? { plan: state.plan } : {}),
     ...(state.costUSD != null ? { costUSD: state.costUSD } : {}),
     ...(state.durationMs != null ? { durationMs: state.durationMs } : {}),
   };
@@ -140,5 +144,6 @@ export function stateFromMeta(agentMeta) {
   }
   state.costUSD = agentMeta.costUSD ?? null;
   state.durationMs = agentMeta.durationMs ?? null;
+  state.plan = agentMeta.plan ?? [];
   return state;
 }

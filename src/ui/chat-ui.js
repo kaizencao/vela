@@ -1122,6 +1122,73 @@ export async function createChatView() {
     return det;
   }
 
+  // 计划预览（bridge 的 TodoWrite → plan 事件）：思考块上方的任务清单卡。
+  // 状态 ○ 待办 / ◐ 进行中（品牌色）/ ● 完成；完成不清空——本轮怎么走的，留档可查
+  function agentPlanEl(plan) {
+    if (!Array.isArray(plan) || !plan.length) return null;
+    const det = document.createElement('details');
+    det.className = 'om-plan-card';
+    det.open = true;
+    const sum = document.createElement('summary');
+    const done = plan.filter((e) => e?.status === 'completed').length;
+    sum.textContent = `计划 · ${done}/${plan.length}`;
+    const body = document.createElement('div');
+    body.className = 'om-plan-body';
+    for (const e of plan) {
+      const status = e?.status === 'completed' ? 'completed' : e?.status === 'in_progress' ? 'in_progress' : 'pending';
+      const row = document.createElement('div');
+      row.className = `om-plan-row is-${status}`;
+      const mark = document.createElement('span');
+      mark.className = 'om-plan-mark';
+      mark.textContent = status === 'completed' ? '●' : status === 'in_progress' ? '◐' : '○';
+      const label = document.createElement('span');
+      label.className = 'om-plan-label';
+      // 进行中优先显示 activeForm（CLI 侧给的动作短语，如「正在跑测试」）；其余显示正文
+      label.textContent = (status === 'in_progress' && e.activeForm) ? e.activeForm : String(e?.content || '');
+      label.title = String(e?.content || '');
+      row.append(mark, label);
+      body.appendChild(row);
+    }
+    det.append(sum, body);
+    return det;
+  }
+
+  // 时间线：本轮各步骤的开始时刻 + 耗时流水（tool_call 带 ts 的新版 bridge 才有）。
+  // 旧记录 / LLM 任务步骤没有 ts——全是 --:--:-- 的列表没有意义，不画
+  function agentTimelineEl(steps) {
+    if (!steps.length || !steps.some((s) => s.ts)) return null;
+    const det = document.createElement('details');
+    det.className = 'om-timeline';
+    const sum = document.createElement('summary');
+    sum.textContent = '时间线';
+    const body = document.createElement('div');
+    body.className = 'om-timeline-body';
+    for (const s of steps) {
+      const row = document.createElement('div');
+      row.className = 'om-timeline-row';
+      const t = document.createElement('span');
+      t.className = 'om-timeline-time';
+      t.textContent = s.ts ? new Date(s.ts).toLocaleTimeString('zh-CN', { hour12: false }) : '--:--:--';
+      const icon = document.createElement('span');
+      icon.className = 'om-timeline-icon';
+      icon.appendChild(toolIconEl(s.title));
+      const label = document.createElement('span');
+      label.className = 'om-timeline-label';
+      label.textContent = s.title;
+      label.title = s.title;
+      row.append(t, icon, label);
+      if (s.durationMs != null) {
+        const d = document.createElement('span');
+        d.className = 'om-timeline-dur';
+        d.textContent = formatDur(s.durationMs);
+        row.appendChild(d);
+      }
+      body.appendChild(row);
+    }
+    det.append(sum, body);
+    return det;
+  }
+
   // 工具名：title 前缀（适配器格式「ToolName: 摘要」）
   function toolKey(title) {
     return String(title || '').split(':')[0].trim() || '工具';
@@ -1223,6 +1290,8 @@ export async function createChatView() {
       r.merged = allDone;
       list.appendChild(r.items.length > 1 ? agentBurstEl(r) : agentStepEl(r.items[0]));
     }
+    const tl = agentTimelineEl(steps);
+    if (tl) list.appendChild(tl);
     return list;
   }
 
@@ -1396,6 +1465,93 @@ export async function createChatView() {
     if (plain) el.textContent = text; else el.innerHTML = renderMarkdown(text);
   }
 
+  // ---- 回滚本轮改动（F4/F5）----
+  // 桥每轮 turn 前快照工作区，prompt 响应带 rollbackable 时该轮回答记 meta.agentRollback
+  // （bridge 会话 id）。快照只保留最近一份，按钮只画在对话里最新的一条可回滚轮上；
+  // 回滚成功记 done 落盘 → 按钮消失、系统提示行带还原计数。旧 bridge 无 session.rollback
+  // op（回 bad-op）或快照已不在：toast 说明 + 本界面降级隐藏（不落盘，桥升级后自然恢复）。
+  const rollbackHidden = new Set();
+  function rollbackUiState(item) {
+    const rb = item?.meta?.agentRollback;
+    if (!rb || !rb.rollbackable || rb.done || rollbackHidden.has(item.id)) return null;
+    const conv = conversations.find((c) => c.id === item.conversationId);
+    if (!conv) return null;
+    // 从后往前找最新的「可回滚且未回滚」的轮：不是本轮就不画（旧按钮还原的也是最近那轮）
+    for (let i = conv.items.length - 1; i >= 0; i--) {
+      const it = conv.items[i];
+      if (it.meta?.agentRollback?.rollbackable && !it.meta.agentRollback.done) {
+        return it.id === item.id ? rb : null;
+      }
+    }
+    return null;
+  }
+
+  function rollbackNoteEl(done) {
+    const note = document.createElement('div');
+    note.className = 'om-rollback-note';
+    note.textContent = `已回滚本轮改动：删除新增 ${done.added} 项、还原 ${done.restored} 项。只还原本会话工作区；项目目录与网页操作的改动不受影响。`;
+    return note;
+  }
+
+  function rollbackRowEl(item, rb) {
+    const row = document.createElement('div');
+    row.className = 'om-rollback-row';
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'om-rollback-btn';
+    btn.textContent = '回滚本轮改动';
+    btn.addEventListener('click', () => {
+      // 行内确认（点掉按钮、原地展开说明 + 确认/取消），不用弹窗
+      row.textContent = '';
+      const tip = document.createElement('div');
+      tip.className = 'om-rollback-tip';
+      tip.textContent = '把本会话工作区还原到本轮开始前的快照：删除本轮新增的文件，恢复被修改 / 删除的文件。只还原本会话工作区；项目目录与网页操作的改动不可回滚。';
+      const ok = document.createElement('button');
+      ok.type = 'button';
+      ok.className = 'om-rollback-btn is-confirm';
+      ok.textContent = '确认回滚';
+      ok.addEventListener('click', () => doRollback(item, rb, ok));
+      const no = document.createElement('button');
+      no.type = 'button';
+      no.className = 'om-rollback-btn';
+      no.textContent = '取消';
+      no.addEventListener('click', () => renderMessages());
+      row.append(tip, ok, no);
+      ok.focus();
+    });
+    row.appendChild(btn);
+    return row;
+  }
+
+  async function doRollback(item, rb, btn) {
+    if (btn.disabled) return;
+    btn.disabled = true;
+    try {
+      const r = await agentClient.rollback(rb.sessionId);
+      const done = { added: r?.added ?? 0, restored: r?.restored ?? 0 };
+      const rbMeta = { ...rb, done };
+      const mem = conversations.find((c) => c.id === item.conversationId)?.items.find((i) => i.id === item.id);
+      if (mem) mem.meta = { ...(mem.meta ?? {}), agentRollback: rbMeta };
+      await updateConversation(item.conversationId, (c) => {
+        const it = c.items.find((i) => i.id === item.id);
+        if (it) it.meta = { ...(it.meta ?? {}), agentRollback: rbMeta };
+      });
+      renderMessages();
+      showToast(R.toast, `已回滚本轮改动：删除新增 ${done.added} 项、还原 ${done.restored} 项`);
+    } catch (e) {
+      const code = e?.code || '';
+      const msg = code === 'bad-op' || code === 'protocol-version' ? '当前 bridge 版本太旧，不支持回滚；升级 bridge 后可用'
+        : code === 'turn-busy' ? '上一轮还没结束，等它收场再回滚'
+        : code === 'no-session' ? 'bridge 会话已不在（可能重启过），无法回滚'
+        : code === 'no-snapshot' ? '没有可回滚的快照'
+        : `回滚失败：${e?.message || e}`;
+      showToast(R.toast, msg, 'error');
+      // busy 只是「现在不行」：按钮留着下次再点；其余（旧桥 / 无快照 / 会话没了）降级隐藏
+      if (code !== 'turn-busy') rollbackHidden.add(item.id);
+      renderMessages();
+    }
+  }
+
   function messageEl(item) {
     const wrap = document.createElement('div');
     wrap.className = `om-msg om-msg-${item.type}`;
@@ -1470,8 +1626,10 @@ export async function createChatView() {
     wrap.appendChild(head);
     if (item.meta?.agent) {
       const st = stateFromMeta(item.meta.agent);
+      const plan = agentPlanEl(st.plan);
       const thought = agentThoughtEl(st.thought);
       const steps = agentStepsEl([...st.steps.values()]);
+      if (plan) wrap.appendChild(plan);
       if (thought) wrap.appendChild(thought);
       if (steps) wrap.appendChild(steps);
     }
@@ -1496,6 +1654,9 @@ export async function createChatView() {
       tag.textContent = '已停止';
       wrap.appendChild(tag);
     }
+    // 回滚本轮改动（F4/F5）：done 的画系统提示行（还原计数）；最新一条可回滚轮画按钮
+    if (item.meta?.agentRollback?.done) wrap.appendChild(rollbackNoteEl(item.meta.agentRollback.done));
+    else if (rollbackUiState(item)) wrap.appendChild(rollbackRowEl(item, item.meta.agentRollback));
     // 尾部动作行（对齐 Orca）：复制整条回答的 Markdown 原文；回到本轮提问的位置。
     // 流式期间由 CSS 隐藏（.om-streaming），轮结束 renderMessages 重建后出现
     wrap.appendChild(answerActionsEl(item));
@@ -2018,13 +2179,18 @@ export async function createChatView() {
     // 思考/步骤/审批卡按各自事件到达重建——文本增量帧完全不碰这三块。
     // 步骤整块重建仍是 O(n)，但每轮只发生 ~步骤数次，不再逐 token 触发
     if (agentPending.thought || agentPending.steps || agentPending.meta) {
+      // 重建前记下时间线的展开态：整块重建不把用户手动展开的时间线折回去
+      const tlOpen = liveEl.querySelector('.om-timeline')?.open ?? null;
       liveEl.querySelector('.om-agent-live-top')?.remove();
       const top = document.createElement('div');
       top.className = 'om-agent-live-top';
+      const plan = agentPlanEl(state.plan);
       const thought = agentThoughtEl(state.thought, true);
       const steps = agentStepsEl([...state.steps.values()]);
+      if (plan) top.appendChild(plan);
       if (thought) top.appendChild(thought);
       if (steps) top.appendChild(steps);
+      if (tlOpen != null) { const tl = top.querySelector('.om-timeline'); if (tl) tl.open = tlOpen; }
       if (state.permission) top.appendChild(permissionEl(state.permission));
       // 计时头常驻最顶：过程块插在它后面（轮结束 renderMessages 全量重建时一并消失）
       const anchor = liveEl.querySelector('.om-agent-running');
@@ -2437,6 +2603,8 @@ export async function createChatView() {
     setBusyUi();
 
     let localError = '';
+    let promptRes = null; // session.prompt 的响应：新版 bridge 带 rollbackable（本轮有可回滚快照）
+    let rbAnchor = null; // 回滚锚点（F4/F5）：prompt 被接受且桥带 rollbackable → 记 bridge 会话 id，经 persist 链落盘
     let lastPersist = 0;
     let writeChain = Promise.resolve();
     const persist = () => {
@@ -2448,6 +2616,7 @@ export async function createChatView() {
         mem.error = localError;
         const meta = agentTurn ? turnStateToMeta(agentTurn.state, agentId) : mem.meta?.agent;
         if (meta) mem.meta = { ...(mem.meta ?? {}), agent: meta };
+        if (rbAnchor) mem.meta = { ...(mem.meta ?? {}), agentRollback: rbAnchor };
       }
       writeChain = writeChain.then(() =>
         updateConversation(conv.id, (c) => {
@@ -2457,6 +2626,7 @@ export async function createChatView() {
           it.error = localError;
           const meta = agentTurn ? turnStateToMeta(agentTurn.state, agentId) : it.meta?.agent;
           if (meta) it.meta = { ...(it.meta ?? {}), agent: meta };
+          if (rbAnchor) it.meta = { ...(it.meta ?? {}), agentRollback: rbAnchor };
         }),
       );
       return writeChain;
@@ -2501,6 +2671,10 @@ export async function createChatView() {
       }
     }, 1000);
 
+    // bridge 会话 id 与工作区路径：try 外声明——收尾的回滚锚点（rbAnchor）在 try/catch
+    // 之后还要引用 sessionId，块内声明会 ReferenceError
+    let sessionId = '';
+    let workspacePath = '';
     try {
       await agentClient.ensureReady();
       const syncedKbIds = await syncKbToWorkspace(conv);
@@ -2522,8 +2696,6 @@ export async function createChatView() {
       // 会话 id（s: 前缀），那种不能拿去 resume，直接开新会话
       const canResume = conv.agentId === agentId
         && conv.agentSessionId && !conv.agentSessionId.startsWith('s:');
-      let sessionId = '';
-      let workspacePath = '';
       if (canResume) {
         // bridge 重启后 resume 会返回新的 bridge 会话 id，必须接住再 prompt
         ({ sessionId, workspacePath } = await agentClient.resumeSession({
@@ -2561,7 +2733,7 @@ export async function createChatView() {
         agentTurn.settled = true;
         agentTurn.done();
       } else {
-        await agentClient.prompt(sessionId, buildAgentPrompt(conv, userItem, { workspacePath, syncedIds: syncedKbIds }));
+        promptRes = await agentClient.prompt(sessionId, buildAgentPrompt(conv, userItem, { workspacePath, syncedIds: syncedKbIds }));
         await agentTurn.donePromise;
         agentTurn.settled = true; // 收尾中：迟到的 interrupt 不再覆盖结论
         // 网页上下文已并入本条 prompt（compose 检测 pageCtxSent）：agent 会话有记忆，只注入一次
@@ -2603,6 +2775,14 @@ export async function createChatView() {
         if (agentTurn?.state.agentSessionId) c.agentSessionId = agentTurn.state.agentSessionId;
       }),
     );
+    // 回滚锚点（F4/F5）：prompt 被接受且桥带了快照（rollbackable）→ 记 bridge 会话 id，
+    // 该轮回答底部画「回滚本轮改动」。旧 bridge 响应只有 accepted，rbAnchor 保持 null，
+    // 按钮自然不画。停止的轮也记（快照在发消息前已拍好，停止轮的工作区改动同样可回滚）；
+    // 落盘走 persist 链（内存真值同步与存储写与帧持久化同一条链），就地等它落定
+    if (promptRes?.rollbackable === true && sessionId) {
+      rbAnchor = { sessionId, rollbackable: true };
+      await persist();
+    }
     await writeChain;
     renderBodyInto(bodyEl, agentTurn?.state.content || '');
     clearTimeout(turnLossTimer);

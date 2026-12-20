@@ -434,6 +434,122 @@ details.om-agent-step { display: block; }
 }
 /* 离线消息头部的轮统计（总耗时 · 费用） */
 .om-meta .om-meta-stats { font-variant-numeric: tabular-nums; color: var(--om-text-2); }
+
+/* ---- 计划预览（TodoWrite → plan 事件）：思考块上方的任务清单卡 ---- */
+.om-plan-card {
+  margin: 2px 0 6px;
+  font-size: var(--om-fs-xs);
+  color: var(--om-text-2);
+}
+.om-plan-card summary {
+  cursor: pointer;
+  user-select: none;
+  font-weight: 600;
+  color: var(--om-text-1);
+}
+.om-plan-body {
+  margin-top: 4px;
+  padding-left: 10px;
+  border-left: 2px solid var(--om-border-strong);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.om-plan-row {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  line-height: 1.5;
+}
+.om-plan-mark { flex: none; font-size: 11px; line-height: 1; color: var(--om-text-3); }
+.om-plan-label { white-space: pre-wrap; word-break: break-word; min-width: 0; }
+.om-plan-row.is-in_progress .om-plan-mark,
+.om-plan-row.is-in_progress .om-plan-label { color: var(--om-brand); }
+.om-plan-row.is-completed .om-plan-mark { color: var(--om-ok-fg); }
+.om-plan-row.is-completed .om-plan-label { color: var(--om-text-3); }
+
+/* ---- 时间线（步骤 ts 流水）：样式对齐思考块，行内等宽时刻 + 图标 + 标题 + 耗时 ---- */
+.om-timeline {
+  margin: 6px 0 2px;
+  font-size: var(--om-fs-xs);
+  color: var(--om-text-2);
+}
+.om-timeline summary { cursor: pointer; user-select: none; }
+.om-timeline-body {
+  margin-top: 4px;
+  padding-left: 10px;
+  border-left: 2px solid var(--om-border-strong);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-height: 220px;
+  overflow-y: auto;
+}
+.om-timeline-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  line-height: 1.6;
+}
+.om-timeline-time {
+  flex: none;
+  color: var(--om-text-3);
+  font: var(--om-fs-xs) var(--om-mono), var(--om-font);
+  font-variant-numeric: tabular-nums;
+}
+.om-timeline-icon { flex: none; display: inline-flex; color: var(--om-text-3); }
+.om-timeline-label {
+  flex: 1 1 auto;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.om-timeline-dur {
+  flex: none;
+  color: var(--om-text-3);
+  font-variant-numeric: tabular-nums;
+}
+
+/* ---- 回滚本轮改动：消息底部的次要按钮 / 行内确认 / 完成后的系统提示行 ---- */
+.om-rollback-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin: 6px 0 2px;
+}
+.om-rollback-btn {
+  flex: none;
+  padding: 2px 10px;
+  border-radius: var(--om-radius-full);
+  border: 1px solid var(--om-border);
+  background: var(--om-surface);
+  color: var(--om-text-2);
+  font: 500 var(--om-fs-xs) var(--om-font);
+  cursor: pointer;
+}
+.om-rollback-btn:hover { color: var(--om-text-1); border-color: var(--om-border-strong); }
+.om-rollback-btn:disabled { opacity: 0.5; cursor: default; }
+.om-rollback-btn.is-confirm { color: var(--om-err-fg); border-color: var(--om-err-fg); }
+.om-rollback-tip {
+  flex: 1 1 100%;
+  font-size: var(--om-fs-xs);
+  line-height: 1.5;
+  color: var(--om-text-2);
+  white-space: pre-wrap;
+}
+.om-rollback-note {
+  margin: 6px 0 2px;
+  padding: 6px 10px;
+  border: 1px solid var(--om-border);
+  border-radius: var(--om-radius-sm);
+  background: var(--om-surface);
+  font-size: var(--om-fs-xs);
+  line-height: 1.5;
+  color: var(--om-text-2);
+}
+
 /* Markdown 管道表 */
 .om-md-table {
   border-collapse: collapse;

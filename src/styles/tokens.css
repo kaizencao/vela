@@ -1,39 +1,96 @@
-/* 设计 token：色值/圆角/间距/字号参照本机 Monica 侧边栏实测规格（CDP 计算样式采样），
-   CSS 全部原创。亮色一套定义在 :root，暗色经 prefers-color-scheme 覆盖。 */
+/* 设计 token（第二十四轮「深空船帆」重建）：微冷灰中性阶 + 星图蓝紫强调，状态色各四档。
+   亮色一套定义在 :root，暗色经 prefers-color-scheme 覆盖；暗色层级 = 表面亮度 + 1px 边框，
+   不用阴影表达层级。阶位变量（--om-gray-* / --om-accent-* / 状态四档）是新色板的唯一出处，
+   历史变量名（--om-bg / --om-surface / …）全部保留、映射到阶位上，消费方零迁移。
+   对比度要求（WCAG）：gray-12/gray-1 ≥ 12:1、gray-11/gray-2 ≥ 4.5:1、
+   accent-11/gray-1 ≥ 4.5:1、白/accent-9 ≥ 4.5:1，均已实测达标。 */
 
 :root {
   /* 声明 color-scheme：让原生控件（select 弹层/滚动条）跟随主题，暗色下不再是白底 */
   color-scheme: light;
 
-  /* 品牌 */
-  --om-brand: #6841ea;
-  --om-brand-hover: #5b34d6;
-  --om-brand-active: #4f2bc4;
-  --om-brand-weak: rgba(104, 65, 234, 0.08);
-  --om-brand-weak-2: rgba(104, 65, 234, 0.16);
-  --om-on-brand: #ffffff;
+  /* ---- 中性阶 gray（船帆座星空：微冷灰）1=页面底 → 12=最强文字 ---- */
+  --om-gray-1: #FBFBFD;
+  --om-gray-2: #F5F5F8;
+  --om-gray-3: #EEEEF3;
+  --om-gray-4: #E6E6ED;
+  --om-gray-5: #DDDEE6;
+  --om-gray-6: #D5D6DF;
+  --om-gray-7: #C6C8D4;
+  --om-gray-8: #ADAFBF;
+  --om-gray-9: #888A9C;
+  --om-gray-10: #797B8E;
+  --om-gray-11: #5F6172;
+  --om-gray-12: #1A1B24;
 
-  /* 表面 */
-  --om-bg: #ffffff;
-  --om-surface: #f5f5f5;
-  --om-surface-2: #fafafa;
-  --om-hover: rgba(38, 38, 38, 0.05);
-  --om-border: rgba(79, 89, 102, 0.12);
-  --om-border-strong: rgba(79, 89, 102, 0.24);
+  /* ---- 强调 accent（星图蓝紫）3=弱底 9=主色 10=悬停 11=深文字/链接 12=最强 ---- */
+  --om-accent-3: #EDEFFD;
+  --om-accent-9: #4C5BD5;
+  --om-accent-10: #3F4DC2;
+  --om-accent-11: #3C48B4;
+  --om-accent-12: #272F6E;
+  --om-accent-on: #FFFFFF; /* 实心 accent-9 底上的文字 */
+
+  /* ---- 状态（danger 红 / warn 橙 / ok 绿）3=弱底 7=边框 9=实色 11=文字 ---- */
+  --om-danger-3: #FDF0F0;
+  --om-danger-7: #F2C6C6;
+  --om-danger-9: #D33A3A;
+  --om-danger-11: #B12A2A;
+  --om-warn-3: #FFF7E0;
+  --om-warn-7: #F1D98A;
+  --om-warn-9: #D99A1B;
+  --om-warn-11: #8A5A00;
+  --om-ok-3: #EDF8F0;
+  --om-ok-7: #B5E0C2;
+  --om-ok-9: #2E9E55;
+  --om-ok-11: #1F7A3F;
+
+  /* ---- 历史变量 → 阶位映射 ---- */
+  /* 品牌 */
+  --om-brand: var(--om-accent-9);
+  --om-brand-hover: var(--om-accent-10);
+  --om-brand-active: var(--om-accent-11);
+  --om-brand-weak: rgba(76, 91, 213, 0.08); /* accent-9 @8% */
+  --om-brand-weak-2: rgba(76, 91, 213, 0.16); /* accent-9 @16% */
+  --om-on-brand: var(--om-accent-on);
+
+  /* 表面（亮色层级：底 gray-1，面板 gray-3，次面板 gray-2，悬停 gray-4 实色） */
+  --om-bg: var(--om-gray-1);
+  --om-surface: var(--om-gray-3);
+  --om-surface-2: var(--om-gray-2);
+  --om-hover: var(--om-gray-4);
+  --om-border: var(--om-gray-6);
+  --om-border-strong: var(--om-gray-8);
 
   /* 文字 */
-  --om-text: #262626;
-  --om-text-2: #868692;
-  --om-text-3: #b4b4be;
-  --om-link: #6841ea;
+  --om-text: var(--om-gray-12);
+  --om-text-2: var(--om-gray-11);
+  --om-text-3: var(--om-gray-9);
+  --om-link: var(--om-accent-11);
 
   /* 状态 */
-  --om-err-bg: #fdecec;
-  --om-err-fg: #d93025;
-  --om-ok-fg: #1a9c6b;
+  --om-err-bg: var(--om-danger-3);
+  --om-err-fg: var(--om-danger-11);
+  --om-err-solid: var(--om-danger-9);
+  --om-ok-fg: var(--om-ok-11);
+  --om-ok-bg: var(--om-ok-3);
   /* 警示（橙）：用量 80% / 存储写满这类「要用户行动」的提示，与错误红（自动放行横幅）区分 */
-  --om-warn-bg: #fdf3e4;
-  --om-warn-fg: #b45309;
+  --om-warn-bg: var(--om-warn-3);
+  --om-warn-border: var(--om-warn-7);
+  --om-warn-fg: var(--om-warn-11);
+  --om-warn-solid: var(--om-warn-9);
+
+  /* diff 增删行（亮色：底 = 状态 9 @15%、字 = 状态 11） */
+  --om-diff-add-bg: rgba(46, 158, 85, 0.15); /* ok-9 @15% */
+  --om-diff-add-fg: var(--om-ok-11);
+  --om-diff-del-bg: rgba(211, 58, 58, 0.15); /* danger-9 @15% */
+  --om-diff-del-fg: var(--om-danger-11);
+
+  /* 品牌 logo 渐变（侧栏 logo 底，与 brand.js 的 BRAND_GRADIENT 图标底同源） */
+  --om-logo-grad: linear-gradient(135deg, #7D8CFF, #4638CF);
+
+  /* 焦点环（键盘焦点：一圈底色挖空再一圈品牌色；组件也可直接用 outline 版） */
+  --om-focus-ring: 0 0 0 2px var(--om-bg), 0 0 0 4px var(--om-brand);
 
   /* 尺寸 */
   --om-sidebar-w: 248px;
@@ -48,7 +105,7 @@
   --om-sp-5: 20px;
   --om-sp-6: 24px;
 
-  /* 圆角 */
+  /* 圆角（只留 4 档） */
   --om-radius-sm: 6px;
   --om-radius-md: 12px;
   --om-radius-lg: 16px;
@@ -71,30 +128,79 @@
   :root {
     color-scheme: dark;
 
-    --om-brand: #9880f8;
-    --om-brand-hover: #a795fa;
-    --om-brand-active: #b3a4fb;
-    --om-brand-weak: rgba(152, 128, 248, 0.12);
-    --om-brand-weak-2: rgba(152, 128, 248, 0.22);
-    --om-on-brand: #17131f;
+    /* ---- 中性阶 gray（深空灰蓝）---- */
+    --om-gray-1: #121218;
+    --om-gray-2: #1A1A22;
+    --om-gray-3: #24242E;
+    --om-gray-4: #2C2C38;
+    --om-gray-5: #343441;
+    --om-gray-6: #3D3D4C;
+    --om-gray-7: #4B4B5C;
+    --om-gray-8: #636377;
+    --om-gray-9: #707084;
+    --om-gray-10: #7F7F93;
+    --om-gray-11: #B4B4C4;
+    --om-gray-12: #EBEBF4;
 
-    --om-bg: #202020;
-    --om-surface: #2d2d2f;
-    --om-surface-2: #29292b;
-    --om-hover: rgba(243, 243, 243, 0.06);
-    --om-border: rgba(86, 86, 95, 0.32);
-    --om-border-strong: rgba(86, 86, 95, 0.55);
+    /* ---- 强调 accent ---- */
+    --om-accent-3: #1E2342;
+    --om-accent-9: #8B9AFF;
+    --om-accent-10: #A3B0FF;
+    --om-accent-11: #B7C1FF;
+    --om-accent-12: #D0D7FF;
+    --om-accent-on: #0B0F1E;
 
-    --om-text: #f3f3f3;
-    --om-text-2: #77777e;
-    --om-text-3: #5c5c63;
-    --om-link: #9880f8;
+    /* ---- 状态 ---- */
+    --om-danger-3: #2A1414;
+    --om-danger-7: #6B2525;
+    --om-danger-9: #FF6B6B;
+    --om-danger-11: #FF8A8A;
+    --om-warn-3: #2A2008;
+    --om-warn-7: #6E5516;
+    --om-warn-9: #FFC24B;
+    --om-warn-11: #FFD27A;
+    --om-ok-3: #102418;
+    --om-ok-7: #1F5A36;
+    --om-ok-9: #4FBF77;
+    --om-ok-11: #6FD08F;
 
-    --om-err-bg: rgba(217, 48, 37, 0.16);
-    --om-err-fg: #ff8182;
-    --om-ok-fg: #4cc590;
-    --om-warn-bg: rgba(245, 176, 76, 0.14);
-    --om-warn-fg: #f0a04b;
+    /* ---- 历史变量 → 阶位映射 ---- */
+    --om-brand: var(--om-accent-9);
+    --om-brand-hover: var(--om-accent-10);
+    --om-brand-active: var(--om-accent-11);
+    --om-brand-weak: rgba(139, 154, 255, 0.08); /* accent-9 @8% */
+    --om-brand-weak-2: rgba(139, 154, 255, 0.16); /* accent-9 @16% */
+    --om-on-brand: var(--om-accent-on);
+
+    --om-bg: var(--om-gray-1);
+    --om-surface: var(--om-gray-3);
+    --om-surface-2: var(--om-gray-2);
+    --om-hover: var(--om-gray-4);
+    --om-border: var(--om-gray-6);
+    --om-border-strong: var(--om-gray-8);
+
+    --om-text: var(--om-gray-12);
+    --om-text-2: var(--om-gray-11);
+    --om-text-3: var(--om-gray-9);
+    --om-link: var(--om-accent-11);
+
+    --om-err-bg: var(--om-danger-3);
+    --om-err-fg: var(--om-danger-11);
+    --om-err-solid: var(--om-danger-9);
+    --om-ok-fg: var(--om-ok-11);
+    --om-ok-bg: var(--om-ok-3);
+    --om-warn-bg: var(--om-warn-3);
+    --om-warn-border: var(--om-warn-7);
+    --om-warn-fg: var(--om-warn-11);
+    --om-warn-solid: var(--om-warn-9);
+
+    /* diff 增删行（暗色：字用状态 9 亮档，底同公式 = 9 @15%） */
+    --om-diff-add-bg: rgba(79, 191, 119, 0.15); /* ok-9 @15% */
+    --om-diff-add-fg: var(--om-ok-9);
+    --om-diff-del-bg: rgba(255, 107, 107, 0.15); /* danger-9 @15% */
+    --om-diff-del-fg: var(--om-danger-9);
+
+    --om-logo-grad: linear-gradient(135deg, #7D8CFF, #4638CF);
 
     --om-shadow: 0 4px 16px rgba(0, 0, 0, 0.32);
     --om-shadow-pop: 0 8px 32px rgba(0, 0, 0, 0.48);

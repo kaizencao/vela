@@ -1,14 +1,14 @@
 // 扩展图标生成：assets/icons/icon{16,32,48,128}.png（另可 --preview 出 512 预览图到 dist/）。
-// 图形取自 src/ui/brand.js（船帆 logo 单一来源）：对角渐变圆角方块底 + 白色船帆。
+// 图形取自 src/ui/brand.js（船帆 logo 单一来源）：对角渐变圆角方块底 + 白色船帆（三条路径，全尺寸统一）。
 // 零依赖：路径解析（M/L/C/Z，三次贝塞尔细分成折线）+ 偶奇规则多边形填充 + 4x4 超采样抗锯齿 +
 // 手写 PNG 编码（zlib deflate + CRC32）。
-// 16px 去掉四角星（小尺寸下只剩一两个灰像素，像脏点），并整体放大、下移半格居中。
+// 16px 工具栏图标整体放大、上提半格居中（去星后标识重心偏下）。
 // 运行：node scripts/make-icons.mjs [--preview]
 import { deflateSync } from 'node:zlib';
 import { writeFileSync, mkdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { LOGO_SAIL_MAIN, LOGO_SAIL_JIB, LOGO_HULL, LOGO_STAR, BRAND_GRADIENT } from '../src/ui/brand.js';
+import { LOGO_SAIL_MAIN, LOGO_SAIL_JIB, LOGO_HULL, BRAND_GRADIENT } from '../src/ui/brand.js';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const SIZES = [16, 32, 48, 128];
@@ -61,7 +61,7 @@ function inside(px, py, poly) {
 
 // ---- 渲染 ----
 function render(size) {
-  const paths = size <= 16 ? [LOGO_SAIL_MAIN, LOGO_SAIL_JIB, LOGO_HULL] : [LOGO_SAIL_MAIN, LOGO_SAIL_JIB, LOGO_HULL, LOGO_STAR];
+  const paths = [LOGO_SAIL_MAIN, LOGO_SAIL_JIB, LOGO_HULL];
   const polys = paths.flatMap(parsePath);
   const scale = size <= 16 ? MARK_SCALE_16 : MARK_SCALE;
   const dy = size <= 16 ? -0.6 : 0; // 去星后标识重心偏下，上提居中

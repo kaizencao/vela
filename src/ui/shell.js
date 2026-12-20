@@ -24,32 +24,38 @@ const I = (inner, size = 20) => {
   return svg;
 };
 
+// 线性图标：路径数据取自 Lucide（lucide-static v0.468.0，ISC license，https://lucide.dev），
+// 24 视口 / stroke-width 2 / 圆头圆角与 I() 的默认属性一致，inner path 原样放进来。
+// 键名沿用旧名（trash/regen/gear/doc/close/book/edit/bash/send…），值换成对应 Lucide 图标：
+// trash-2 / rotate-ccw / settings / file-text / x / book-open / pencil / terminal / send-horizontal。
+// 尺寸纪律：按钮图标 20、行内小图标 16（logo 22 是品牌例外）。
 export const ICONS = {
-  menu: '<path d="M4 6h16M4 12h16M4 18h16"/>',
-  plus: '<path d="M12 5v14M5 12h14"/>',
-  trash: '<path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3"/>',
-  regen: '<path d="M3 12a9 9 0 1 0 3-6.7M3 4v5h5"/>',
-  gear: '<circle cx="12" cy="12" r="3.2"/><path d="M12 2.8l1.2 3 3.1-1 1.9 3.2-2.3 2.2 2.3 2.2-1.9 3.2-3.1-1-1.2 3h-0l-1.2-3-3.1 1-1.9-3.2 2.3-2.2-2.3-2.2 1.9-3.2 3.1 1z"/>',
-  send: '<path d="M4.5 12L20 4l-4 16-4.5-6.5L4.5 12z"/><path d="M11.5 13.5L20 4"/>',
-  search: '<circle cx="11" cy="11" r="6.5"/><path d="M16 16l5 5"/>',
-  doc: '<path d="M6 3h8l4 4v14H6z"/><path d="M14 3v4h4M9 12h6M9 16h6"/>',
-  globe: '<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c2.8 2.6 4 5.6 4 9s-1.2 6.4-4 9c-2.8-2.6-4-5.6-4-9s1.2-6.4 4-9z"/>',
-  close: '<path d="M6 6l12 12M18 6L6 18"/>',
+  menu: '<path d="M4 12h16"/><path d="M4 6h16"/><path d="M4 18h16"/>',
+  plus: '<path d="M5 12h14"/><path d="M12 5v14"/>',
+  trash: '<path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/><line x1="10" x2="10" y1="11" y2="17"/><line x1="14" x2="14" y1="11" y2="17"/>',
+  regen: '<path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/>',
+  gear: '<path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/>',
+  send: '<path d="M3.714 3.048a.498.498 0 0 0-.683.627l2.843 7.627a2 2 0 0 1 0 1.396l-2.842 7.627a.498.498 0 0 0 .682.627l18-8.5a.5.5 0 0 0 0-.904z"/><path d="M6 12h16"/>',
+  search: '<circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/>',
+  doc: '<path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/><path d="M10 9H8"/><path d="M16 13H8"/><path d="M16 17H8"/>',
+  globe: '<circle cx="12" cy="12" r="10"/><path d="M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20"/><path d="M2 12h20"/>',
+  close: '<path d="M18 6 6 18"/><path d="m6 6 12 12"/>',
   // 船帆 logo：路径定义在 brand.js（扩展图标生成器同源）
   logo: LOGO_SVG,
-  paperclip: '<path d="M21.4 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/>',
-  book: '<path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20V4H6.5A2.5 2.5 0 0 0 4 6.5v13z"/><path d="M4 19.5A2.5 2.5 0 0 0 6.5 22H20v-5"/>',
-  file: '<path d="M14 3H6v18h12V7z"/><path d="M14 3v4h4"/>',
-  folder: '<path d="M3 7h6l2 2h10v10H3z"/>',
-  edit: '<path d="M12 20h9M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z"/>',
-  download: '<path d="M12 3v12M6 11l6 6 6-6M4 21h16"/>',
-  stop: '<rect x="7" y="7" width="10" height="10" rx="1.5" fill="currentColor" stroke="none"/>',
-  bash: '<path d="M4 17l6-5-6-5"/><path d="M12 19h8"/>',
-  bot: '<rect x="5" y="8" width="14" height="11" rx="2"/><path d="M12 8V4M9 4h6"/><path d="M9 13h.01M15 13h.01"/>',
+  paperclip: '<path d="M13.234 20.252 21 12.3"/><path d="m16 6-8.414 8.586a2 2 0 0 0 0 2.828 2 2 0 0 0 2.828 0l8.414-8.586a4 4 0 0 0 0-5.656 4 4 0 0 0-5.656 0l-8.415 8.585a6 6 0 1 0 8.486 8.486"/>',
+  book: '<path d="M12 7v14"/><path d="M3 18a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h5a4 4 0 0 1 4 4 4 4 0 0 1 4-4h5a1 1 0 0 1 1 1v13a1 1 0 0 1-1 1h-6a3 3 0 0 0-3 3 3 3 0 0 0-3-3z"/>',
+  file: '<path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/>',
+  folder: '<path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/>',
+  edit: '<path d="M21.174 6.812a1 1 0 0 0-3.986-3.987L3.842 16.174a2 2 0 0 0-.5.83l-1.321 4.352a.5.5 0 0 0 .623.622l4.353-1.32a2 2 0 0 0 .83-.497z"/><path d="m15 5 4 4"/>',
+  download: '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" x2="12" y1="15" y2="3"/>',
+  // 唯一填充例外：lucide square 的几何（rx=2）配实心圆角方块，停止按钮在细线图标里更醒目
+  stop: '<rect width="18" height="18" x="3" y="3" rx="2" fill="currentColor" stroke="none"/>',
+  bash: '<polyline points="4 17 10 11 4 5"/><line x1="12" x2="20" y1="19" y2="19"/>',
+  bot: '<path d="M12 8V4H8"/><rect width="16" height="12" x="4" y="8" rx="2"/><path d="M2 14h2"/><path d="M20 14h2"/><path d="M15 13v2"/><path d="M9 13v2"/>',
   wrench: '<path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/>',
-  arrowDown: '<path d="M12 5v13M6 12l6 6 6-6"/>',
-  arrowUp: '<path d="M12 19V6M6 12l6-6 6 6"/>',
-  copy: '<rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V6a2 2 0 0 1 2-2h9"/>',
+  arrowDown: '<path d="M12 5v14"/><path d="m19 12-7 7-7-7"/>',
+  arrowUp: '<path d="m5 12 7-7 7 7"/><path d="M12 19V5"/>',
+  copy: '<rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/>',
 };
 
 function el(tag, cls, children = []) {
@@ -79,7 +85,7 @@ export function buildShell({ variant = 'panel' }) {
   ]);
   logo.href = '#';
 
-  const newBtn = el('button', 'om-new-chat', [I(ICONS.plus, 18), el('span', '', [document.createTextNode('新对话')])]);
+  const newBtn = el('button', 'om-new-chat', [I(ICONS.plus, 20), el('span', '', [document.createTextNode('新对话')])]);
   newBtn.id = 'om-new';
 
   const filter = el('input', 'om-conv-filter');
@@ -90,7 +96,7 @@ export function buildShell({ variant = 'panel' }) {
   const convList = el('nav', 'om-conv-list');
   convList.id = 'om-conv-list';
 
-  const settingsBtn = el('button', 'om-side-settings', [I(ICONS.gear, 18), el('span', '', [document.createTextNode('设置')])]);
+  const settingsBtn = el('button', 'om-side-settings', [I(ICONS.gear, 20), el('span', '', [document.createTextNode('设置')])]);
   settingsBtn.id = 'om-settings';
 
   const sidebar = el('aside', 'om-sidebar', [
@@ -161,7 +167,7 @@ export function buildShell({ variant = 'panel' }) {
   send.id = 'om-send';
 
   // agent 轮运行中显示：停止当前轮。发送按钮保持「发送」——消息进队列，结束后自动发出
-  const stopBtn = el('button', 'om-stop', [I(ICONS.stop, 12), el('span', '', [document.createTextNode('停止')])]);
+  const stopBtn = el('button', 'om-stop', [I(ICONS.stop, 16), el('span', '', [document.createTextNode('停止')])]);
   stopBtn.id = 'om-stop';
   stopBtn.title = '停止当前 agent 轮';
   stopBtn.hidden = true;
@@ -186,7 +192,7 @@ export function buildShell({ variant = 'panel' }) {
   const capacityHint = el('div', 'om-cap-hint', [
     el('span', 'om-cap-hint-text', [document.createTextNode(capacityHintText(80))]),
     (() => {
-      const b = el('button', 'om-cap-hint-close', [I(ICONS.close, 12)]);
+      const b = el('button', 'om-cap-hint-close', [I(ICONS.close, 16)]);
       b.type = 'button';
       b.title = '本次不再提示';
       return b;
@@ -268,7 +274,7 @@ export function buildShell({ variant = 'panel' }) {
   unsavedBanner.hidden = true;
 
   // 跳到最新：流式期间用户上滚翻历史时浮现，点按回到底部并恢复自动跟随
-  const jump = el('button', 'om-jump', [I(ICONS.arrowDown, 13), el('span', '', [document.createTextNode('最新')])]);
+  const jump = el('button', 'om-jump', [I(ICONS.arrowDown, 16), el('span', '', [document.createTextNode('最新')])]);
   jump.id = 'om-jump';
   jump.title = '跳到最新消息';
   jump.hidden = true;

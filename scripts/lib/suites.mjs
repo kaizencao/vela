@@ -27,6 +27,8 @@ export const SUITES = [
   ['bridge claude 选项', ['claude-options.test.js'], { cwd: BRIDGE, offline: true }],
   ['bridge claude 内网红线钩子（地址抽取 / 四种收场 / 180 秒时限 / 撤卡）', ['claude-hook.test.js'], { cwd: BRIDGE, offline: true }],
   ['bridge codex 适配器', ['codex-adapter.test.js'], { cwd: BRIDGE, offline: true }],
+  ['bridge 回滚：快照 / 还原三态 / 超 50MB 跳过 / turn-busy / remove 连带清理', ['rollback.test.js'], { cwd: BRIDGE, offline: true }],
+  ['bridge 计划预览 + 时间线：TodoWrite → plan / ts / 流式丢块兜底 / render 往返', ['plan-timeline.test.js'], { cwd: BRIDGE, offline: true }],
   ['语法检查（全部 ES module）', ['--experimental-vm-modules', 'scripts/check-syntax.mjs'], { offline: true }],
   ['LLM 适配器 / 路由 / 工具循环 单元', ['scripts/test-llm-unit.mjs'], { offline: true }],
   ['本机知识库 / 文件工具 单元', ['scripts/test-kb-unit.mjs'], { offline: true }],
@@ -115,6 +117,7 @@ export const SUITES = [
   ['高亮无色问题人工诊断（真实页 nightlies.apache.org）', ['scripts/diag-hl-real.mjs'], { diag: true }],
   ['二十五轮 UI 截图（审批卡 / 红线卡 / 建议 chips / 会话列表 / 浮窗任务态，亮暗各一套）', ['scripts/diag-r25-shots.mjs'], { diag: true }],
   ['二十六轮暗色 360px 走查截图（旧紫收编后：options / chat 空态与审批卡 / 浮窗任务态 / sel-panel / media）', ['scripts/diag-r26-shots.mjs'], { diag: true }],
+  ['二十七轮走查截图（计划卡亮暗 / 时间线 / 回滚按钮与确认 / 还原提示行 / 旧桥降级真测）', ['scripts/diag-r27-shots.mjs'], { diag: true }],
 ];
 
 // 分组：登记项归属哪条车道。判定顺序即优先级，从特例到一般。

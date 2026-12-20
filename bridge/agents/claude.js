@@ -12,6 +12,11 @@ import { query } from '@anthropic-ai/claude-agent-sdk';
 import { REDLINE_TIMEOUT_MS, REDLINE_TIMEOUT_TEXT } from '../turn.js';
 import { extractPrivateAddresses, REDLINE_REASON } from '../private-address.js';
 
+// 测试缝：真实 query() 会拉起 CLI 子进程；测试用 setQueryForTests 换成假实现，
+// 喂归一化 SDK 消息流走同一个 startTurn（生产路径零感知）。
+let queryImpl = query;
+export function setQueryForTests(fn) { queryImpl = fn; }
+
 // 地址抽取与红线措辞的单一规则源在 ../private-address.js（r23 从本文件迁入：codex 适配器
 // 也要用，经这里 import 会拖进 Claude SDK 依赖）；re-export 保持既有引用不破（claude-hook.test.js 等）。
 export { extractPrivateAddresses, REDLINE_REASON };
@@ -172,6 +177,22 @@ export function baseQueryOptions(session) {
   };
 }
 
+// 计划预览：TodoWrite 工具调用 → plan 事件。纯函数，测试直接喂数据。
+// 只认 todos 数组；条目归一为 {content, status, activeForm?}，status 缺省按 pending。
+export function planEventForTool(name, input) {
+  if (!/^todowrite$/i.test(String(name || ''))) return null;
+  const todos = input?.todos;
+  if (!Array.isArray(todos)) return null;
+  return {
+    kind: 'plan',
+    entries: todos.map((t) => ({
+      content: String(t?.content || ''),
+      status: String(t?.status || 'pending'),
+      ...(t?.activeForm ? { activeForm: String(t.activeForm) } : {}),
+    })),
+  };
+}
+
 export const claudeAdapter = {
   id: 'claude-code',
   name: 'Claude Code',
@@ -236,6 +257,10 @@ export const claudeAdapter = {
     let streamed = 0;
     const toolSeen = new Set();
     const toolT0 = new Map(); // tool_use id -> 开始时间戳，tool_result 到达时算耗时
+    const toolNameById = new Map(); // tool_use id -> 工具名：tool_result 到达时反查（流式丢块兜底用）
+    const planEmitted = new Set(); // 已发过 plan 的 tool_use id：每次 TodoWrite 调用只发一次
+    const toolInputBuf = new Map(); // tool_use id -> input_json_delta 累积（assistant 全量块丢失时的兜底）
+    const streamBlockIds = new Map(); // stream 块序号 -> tool_use id：input_json_delta 只带序号，靠它路由
 
     const options = {
       ...baseQueryOptions(session),
@@ -253,9 +278,20 @@ export const claudeAdapter = {
         : {}),
     };
 
+    // TodoWrite 首次拿到全量 input 时发一次 plan：assistant 全量块优先，
+    // 没到过就用累积的入参分片兜底（防流式丢块）。成功即清缓冲。
+    const tryEmitPlan = (id, name, input) => {
+      if (planEmitted.has(id)) return;
+      const ev = planEventForTool(name, input);
+      if (!ev) return;
+      planEmitted.add(id);
+      toolInputBuf.delete(id);
+      emit(ev);
+    };
+
     const hung = new Promise((resolve) => { hungResolve = resolve; });
     try {
-      const it = query({ prompt: text, options })[Symbol.asyncIterator]();
+      const it = queryImpl({ prompt: text, options })[Symbol.asyncIterator]();
       while (true) {
         // 逐条 race：abort 宽限超时后 hung 落定 → 放弃卡死的循环，走下方强制收场
         const r = await Promise.race([it.next(), hung]);
@@ -277,14 +313,23 @@ export const claudeAdapter = {
                 emit({ kind: 'message_chunk', text: ev.delta.text });
               } else if (ev.delta.type === 'thinking_delta' && ev.delta.thinking) {
                 emit({ kind: 'thought_chunk', text: ev.delta.thinking });
+              } else if (ev.delta.type === 'input_json_delta' && ev.delta.partial_json) {
+                // 工具入参分片累积：assistant 全量块丢失时，tool_result 前用它兜底还原计划
+                const id = streamBlockIds.get(ev.index);
+                if (id != null) toolInputBuf.set(id, (toolInputBuf.get(id) || '') + ev.delta.partial_json);
               }
+            } else if (ev.type === 'message_start') {
+              streamBlockIds.clear(); // 块序号按消息重排：新消息开始清掉上一条的映射
             } else if (ev.type === 'content_block_start' && ev.content_block?.type === 'tool_use') {
               const id = ev.content_block.id;
+              streamBlockIds.set(ev.index, id);
+              toolNameById.set(id, ev.content_block.name || '');
               if (!toolSeen.has(id)) {
                 toolSeen.add(id);
-                toolT0.set(id, Date.now());
+                const t0 = Date.now();
+                toolT0.set(id, t0);
                 // parent_tool_use_id 非空 = 子智能体内部的工具调用，前端按它归组
-                emit({ kind: 'tool_call', id, title: toolTitle(ev.content_block.name, {}), parentId: message.parent_tool_use_id || '' });
+                emit({ kind: 'tool_call', id, title: toolTitle(ev.content_block.name, {}), ts: t0, parentId: message.parent_tool_use_id || '' });
               }
             }
             break;
@@ -295,13 +340,17 @@ export const claudeAdapter = {
             for (const block of message.message?.content ?? []) {
               if (block.type !== 'tool_use') continue;
               const input = block.input ?? {};
+              toolNameById.set(block.id, block.name || '');
               if (!toolSeen.has(block.id)) {
                 toolSeen.add(block.id);
-                toolT0.set(block.id, Date.now());
-                emit({ kind: 'tool_call', id: block.id, title: toolTitle(block.name, input), detail: formatToolInput(input), parentId: message.parent_tool_use_id || '' });
+                const t0 = Date.now();
+                toolT0.set(block.id, t0);
+                emit({ kind: 'tool_call', id: block.id, title: toolTitle(block.name, input), detail: formatToolInput(input), ts: t0, parentId: message.parent_tool_use_id || '' });
               } else {
                 emit({ kind: 'tool_call_update', id: block.id, title: toolTitle(block.name, input), detail: formatToolInput(input) });
               }
+              // 计划预览：TodoWrite 首次拿到全量 input 在这里发（此后 tool_result 兜底不会再发）
+              tryEmitPlan(block.id, block.name, input);
             }
             break;
           }
@@ -317,6 +366,9 @@ export const claudeAdapter = {
                   result: formatToolResult(block.content),
                   ...(t0 != null ? { durationMs: Date.now() - t0 } : {}),
                 });
+                // 防流式丢块：assistant 全量块没到过时，TodoWrite 靠累积的入参分片在这里补发计划
+                const rname = toolNameById.get(block.tool_use_id);
+                if (rname) tryEmitPlan(block.tool_use_id, rname, parseJsonOrNull(toolInputBuf.get(block.tool_use_id)));
               }
             }
             break;
@@ -357,6 +409,12 @@ export const claudeAdapter = {
 function toolTitle(name, input) {
   const detail = summarizeInput(input);
   return detail ? `${name}: ${detail}` : `${name}`;
+}
+
+// 入参分片累积串 → JSON（不成形/为空返回 null，兜底路径静默放弃）
+function parseJsonOrNull(s) {
+  if (!s) return null;
+  try { return JSON.parse(s); } catch { return null; }
 }
 
 // 审批卡与工具行的单行摘要：挑最有辨识度的字段，截 120 字符

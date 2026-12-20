@@ -16,7 +16,7 @@ export const REDLINE_TIMEOUT_TEXT = '用户未在时限内决定，已按拒绝�
 export function createHub() {
   const sessions = new Map();
 
-  function create({ agentId, cwd = '', contextDirs = [], permissionMode = 'default', model = '' }) {
+  function create({ agentId, cwd = '', contextDirs = [], permissionMode = 'default', model = '', workspaceId = '', cwdBase = '', workspacePath = '' }) {
     const session = {
       id: `s:${randomUUID()}`,
       agentId,
@@ -24,6 +24,9 @@ export function createHub() {
       contextDirs: [...contextDirs],
       permissionMode,
       model,
+      workspaceId, // 回滚定位：快照 / 还原按它找工作区（conv:UUID）
+      cwdBase, // 工作区根的上级（空 = 默认 baseDir）
+      workspacePath, // 解析后的工作区绝对路径
       agentSessionId: '', // 首个 turn 后由适配器回填（session_info 事件）
       busy: false,
       abort: null, // 当前 turn 的 AbortController

@@ -9,7 +9,7 @@ import { stat, lstat, readdir, mkdir, writeFile, readFile, realpath } from 'node
 import { resolve, dirname, join, relative, isAbsolute } from 'node:path';
 import { WebSocketServer } from 'ws';
 import { getAdapter, listAgents } from './agents/registry.js';
-import { expandTilde, resolveWorkspaceRoot, removeWorkspaceRoot, sanitizeRelPath, createUploadManager } from './workspace.js';
+import { expandTilde, resolveWorkspaceRoot, removeWorkspaceRoot, sanitizeRelPath, createUploadManager, snapshotWorkspaceRoot, restoreWorkspaceFromSnapshot } from './workspace.js';
 import { knownExtensionIds } from './known-extensions.js';
 
 // 协议版本：握手时扩展带 v（缺失按 1 = 老扩展），显式 <1 或 >2 拒。
@@ -178,6 +178,18 @@ export function startServer({ port, token, hub, bridgeVersion, onShutdown }) {
       }
       case 'session.prompt':
         return runTurn(params);
+      case 'session.rollback': {
+        // 回滚本轮改动：按该会话最近的工作区快照还原（新增删除、修改/删除恢复）。
+        // busy 拒绝（turn-busy）；没有工作区 / 没有快照按 no-snapshot——前端按钮降级隐藏。
+        const session = hub.get(params.sessionId);
+        if (!session) throw err('no-session', '会话不存在');
+        if (session.busy) throw err('turn-busy', '上一轮还没结束，等它收场再回滚');
+        if (!session.workspaceId || !session.cwdBase) throw err('no-snapshot', '该会话没有可回滚的工作区');
+        const r = restoreWorkspaceFromSnapshot({ cwdBase: session.cwdBase, workspaceId: session.workspaceId });
+        // 事件照发（订阅方即时可见）；请求/响应里的计数才是前端落系统提示行的权威值
+        hub.emit(session, { kind: 'workspace_restored', restored: { added: r.added, restored: r.restored } });
+        return { ok: true, added: r.added, restored: r.restored };
+      }
       case 'session.cancel': {
         const session = hub.get(params.sessionId);
         if (!session) throw err('no-session', '会话不存在');
@@ -397,18 +409,29 @@ export function startServer({ port, token, hub, bridgeVersion, onShutdown }) {
       cwd = p;
       if (workspacePath && !contextDirs.includes(workspacePath)) contextDirs.push(workspacePath);
     }
-    return { cwd, contextDirs, workspacePath };
+    return { cwd, contextDirs, workspacePath, workspaceId: String(params.workspaceId || ''), cwdBase: String(params.cwdBase || '') };
   }
 
-  // prompt 即开 turn：busy 守卫 → abort 接线 → 适配器跑完自动落 busy=false。
-  // 适配器保证发 turn_end，busy 复位不依赖调用方。
-  function runTurn({ sessionId, text }) {
+  // prompt 即开 turn：busy 守卫 → 轮前快照（回滚用，失败不拦发送）→ abort 接线 →
+  // 适配器跑完自动落 busy=false。适配器保证发 turn_end，busy 复位不依赖调用方。
+  // 响应带 rollbackable: true（有可回滚快照）——旧前端忽略该字段；前端据此画「回滚本轮改动」。
+  async function runTurn({ sessionId, text }) {
     const session = hub.get(sessionId);
     if (!session) throw err('no-session', '会话不存在');
     if (session.busy) throw err('busy', '上一轮还没结束');
     const adapter = getAdapter(session.agentId);
     if (!adapter) throw err('unknown-agent', `未知 agent: ${session.agentId}`);
     if (!text || !String(text).trim()) throw err('bad-params', '消息为空');
+
+    // 轮前快照：会话带工作区（conv 形状 id）才做；快照任何失败只降级为「本轮不可回滚」，
+    // 不拦消息发送。同步 fs 操作，无 await 间隙，busy 守卫不受影响。
+    let rollbackable = false;
+    if (session.workspaceId && session.cwdBase) {
+      try {
+        const snap = snapshotWorkspaceRoot({ cwdBase: session.cwdBase, workspaceId: session.workspaceId, turnKey: String(Date.now()) });
+        rollbackable = !snap.skipped;
+      } catch { /* 快照失败：本轮不可回滚，照常发消息 */ }
+    }
 
     const abort = new AbortController();
     session.abort = abort;
@@ -423,7 +446,7 @@ export function startServer({ port, token, hub, bridgeVersion, onShutdown }) {
         session.busy = false;
         session.abort = null;
       });
-    return { accepted: true };
+    return { accepted: true, ...(rollbackable ? { rollbackable: true } : {}) };
   }
 
   return new Promise((resolve, reject) => {

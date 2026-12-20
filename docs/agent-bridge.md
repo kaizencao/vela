@@ -82,7 +82,8 @@ agents.list  {}                                        → {agents: [{id, name, 
 models.list  {agentId}                                 → {models: [modelId, ...]}
 session.new  {agentId, cwdBase, workspaceId, contextDirs[], permissionMode, projectDir, model} → {sessionId, cwd, workspacePath}
 session.resume {agentId, agentSessionId, cwdBase, workspaceId, contextDirs[], permissionMode, projectDir, model} → {sessionId, cwd, workspacePath}
-session.prompt {sessionId, text}                       → {accepted}（事件走 event 流）
+session.prompt {sessionId, text}                       → {accepted, rollbackable?}（事件走 event 流；rollbackable:true = 本轮 turn 前已对工作区快照成功，session.rollback 可回滚）
+session.rollback {sessionId}                           → {ok, added, restored}（按最近快照还原该会话工作区：本轮新增删除、修改/删除恢复；added/restored 是两类计数；无快照报 no-snapshot、busy 报 turn-busy；成功后快照即清）
 session.cancel {sessionId}                             → {ok}
 permission.respond {sessionId, requestId, outcome: 'allow'|'deny'} → {ok}
 fs.check     {path, root?}                             → {exists, isDirectory, size?, mtimeMs?, isSymlink}
@@ -115,6 +116,7 @@ bridge.shutdown {}                                     → {ok}（回 ok 后关�
 - `fs.list` 供知识库面板浏览本机目录：跳过 `.`/`$` 开头的隐藏与系统项，symlink 按 stat 结果归类，目录优先、字母序排序，超 1000 条截断（`truncated:true`）。Windows 盘根之上无父目录，在盘根额外列出所有存在的盘符作目录项并钉在列表最前（`localeCompare` 把 `:` 当可忽略标点，混排会被埋掉），跨盘浏览不被困在启动盘；盘符探测并行做且单盘 250ms 超时、结果缓存 60s——断连的网络映射盘/空读卡器单次 stat 可阻塞数秒，串行探测会拖住整个盘根列表，探测超时的盘不列出但仍可经路径跳转直达。symlink 归类（stat 目标）也并行做。读不到的路径报 `bad-path`。扩展页无本机 fs 权限，这是勾选真实路径零拷贝引用的唯一入口；面板头部另有路径跳转框，粘贴绝对路径回车直达。
 - `fs.write` 会话导出等一次性小文件写入：`path` 为绝对/~ 路径，或走与 upload 一致的工作区三元组 `cwdBase+workspaceId+relPath`（relPath 过 `sanitizeRelPath`）。内容为 UTF-8 文本，上限 10MiB（超限报 `too-large`），父目录自动创建，同名文件直接覆盖。
 - `workspace.remove` 删除 `expandTilde(cwdBase || 默认)/<workspaceId>`（id 校验与映射规则同 `resolveWorkspaceRoot`），目录不存在返回 `{removed:false}`，幂等。
+- 轮级快照与回滚（0.8.0）：`session.prompt` 在开 turn 前把会话工作区整棵快照到同级 `<workspaceRoot>.snap/<毫秒时间戳>/`（workspaceId 必须是 conv:UUID 形状，与 `workspace.remove` 同一校验），同一工作区只保留最近一个快照；文件总量 > 50MB 放弃快照（响应不带 `rollbackable`，该轮不可回滚，旧快照原样保留）；工作区尚不存在也建空快照（本轮新建文件回滚时全部删除）。`session.rollback` 按最近快照还原（现在有、快照里没有的删除并计 `added`；快照里有的放回并计 `restored`），成功后清快照目录；快照与工作区一起被 `workspace.remove` 清理。快照失败不拦消息发送（降级为该轮不可回滚）。还原路径逐段校验（与 `sanitizeRelPath` 同族：拒 `..` / 分隔符 / 空字节），符号链接不回放。
 
 bridge → 客户端，事件帧统一：
 
@@ -128,9 +130,10 @@ bridge → 客户端，事件帧统一：
 ```
 {kind:'message_chunk', text}                    文本增量
 {kind:'thought_chunk', text}                    思考增量
-{kind:'tool_call', id, title, kind, detail, parentId?}     工具调用开始（kind: read|edit|execute|...；detail: 完整输入键值行，≤1200 字符，assistant 消息回填补发；parentId: SDK 消息的 parent_tool_use_id，非空=子智能体内部的工具调用，前端按它折叠到对应 Task 步骤下）
+{kind:'tool_call', id, title, kind, detail, ts?, parentId?}     工具调用开始（kind: read|edit|execute|...；detail: 完整输入键值行，≤1200 字符，assistant 消息回填补发；ts: 工具开始时刻 Date.now()（0.8.0 起，时间线用；旧事件无此字段前端显示 --:--:--）；parentId: SDK 消息的 parent_tool_use_id，非空=子智能体内部的工具调用，前端按它折叠到对应 Task 步骤下）
 {kind:'tool_call_update', id, status, title?, detail?, result?, summary?, durationMs?}  状态: pending|in_progress|completed|failed；result: 工具结果文本 ≤2500 字符，failed 带结果时红点；durationMs: 工具开始到结果的耗时（适配器按 tool_call/tool_result 时间戳差计算）。扩展侧在 turn_end 把遗留 in_progress 定格为 cancelled（仅 UI 态，协议无此事件）
-{kind:'plan', entries:[{content, status}]}
+{kind:'plan', entries:[{content, status, activeForm?}]}   计划预览（TodoWrite → plan，0.8.0 起）：entries 与工具入参的 todos 同构，activeForm 是 CLI 给的动作短语（进行中的行优先显示）；每次 TodoWrite 调用只发一次，assistant 全量块丢失时在 tool_result 前用流式入参分片兜底
+{kind:'workspace_restored', restored:{added, restored}}   工作区已按快照还原（session.rollback 之后；计数与响应一致，订阅方即时可见）
 {kind:'permission_request', requestId, title, detail}   暂停该 turn，等 permission.respond
                                                 可选 redLine:true + matched:[地址] + reason（第十六轮起，claude 适配器在自动放行档的内网红线审批；旧前端不认识这些字段照普通卡画）
 {kind:'permission_settled', requestId, outcome:'deny', reason:'timeout'|'aborted', message?}   桥侧主动收场红线审批时补发（仅 redLine 审批有）：timeout = 180 秒未决定自动拒绝（message 是给用户看的文案）、aborted = 本轮停止 / session.cancel 撤下等待中的卡；用户 respond 的收场不发（点卡的前端自己已撤）
@@ -149,7 +152,8 @@ bridge → 客户端，事件帧统一：
 | options.cwd / 附加目录 | spawn cwd；`additionalDirectories: contextDirs` |
 | 续聊（记忆） | `options.resume: agentSessionId`（init 事件里的 `session_id`） |
 | 增量文本 | `stream_event` → `content_block_delta`（text_delta / thinking_delta） |
-| 工具调用 | assistant 消息 `tool_use` 块 → `tool_call`；对应 `tool_result` → `tool_call_update`。消息的 `parent_tool_use_id` 透传为 `parentId`（子智能体归组），两侧时间戳差透传为 `durationMs`（每步耗时） |
+| 工具调用 | assistant 消息 `tool_use` 块 → `tool_call`（带 `ts` 开始时刻）；对应 `tool_result` → `tool_call_update`。消息的 `parent_tool_use_id` 透传为 `parentId`（子智能体归组），两侧时间戳差透传为 `durationMs`（每步耗时） |
+| 计划预览 | `tool_use` 名为 `TodoWrite`（大小写不敏感）且 `input.todos` 是数组 → 首次拿到全量 input 时发一次 `plan`（entries 与 todos 同构）；流式 `input_json_delta` 分片累积，assistant 全量块丢失时在 `tool_result` 前兜底还原 |
 | 权限审批 | `options.canUseTool` 回调 → 发 `permission_request`、挂起等待 → 回 `{behavior:'allow'/'deny'}`；30 分钟无响应按 deny |
 | 内网红线（自动放行档） | `permissionMode:'bypassPermissions'` 时 `canUseTool` 不再被调用（CLI 跳过一切询问），改挂 **PreToolUse 钩子**（`options.hooks`，matcher `'*'`、SDK 侧超时 300 秒；钩子不受权限档影响，第十四轮实验验证）：`extractPrivateAddresses` 从工具参数抽本机 / 内网地址（网址形参数整判 + 命令文字抽取，判定用与扩展侧逐字节相同的 `bridge/private-address.js`），没有命中返回空对象（对 CLI 不可见）；命中走既有审批管线发 `permission_request`（带 `redLine/matched/reason`），允许→`permissionDecision:'allow'`，拒绝 / 180 秒未决定（桥侧 `REDLINE_TIMEOUT_MS` 先于 SDK 超时）/ 本轮停止→`deny` 并带对应理由。每步审批档不挂钩子（`canUseTool` 本来就在问）。已知局限：拼接写法（`127.0.0.1` 拆在两个参数里）、hosts 别名内网域名（`http://wiki/` 这种不带点内网名只在带网页协议头的整值里认）、经公网网址 302 跳进内网（跳转发生在工具执行期）都拦不住——钩子只看参数本身 |
 | 取消 | `AbortController` → `options.abortController`，SDK 负责杀子进程；**abort 宽限收场**：SDK 不公开 pid、杀不干净时（Windows 偶发，进程树挂着守护进程）generator 永不返回，abort 后 5s（`ABORT_GRACE_MS`）放弃等待循环、强制发 `turn_end(cancelled)` 并复位 busy，防止「上一轮还没结束」永久卡死 |

@@ -203,6 +203,8 @@ function createClient() {
     resumeSession(params) { return client._request('session.resume', params); },
     prompt(sessionId, text) { return client._request('session.prompt', { sessionId, text }); },
     cancel(sessionId) { return client._request('session.cancel', { sessionId }); },
+    // 回滚本轮改动：按 bridge 侧最近的工作区快照还原。旧 bridge 无此 op，回 bad-op 由调用方降级
+    rollback(sessionId) { return client._request('session.rollback', { sessionId }); },
     respondPermission(sessionId, requestId, outcome) {
       return client._request('permission.respond', { sessionId, requestId, outcome });
     },

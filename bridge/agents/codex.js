@@ -2,6 +2,9 @@
 // 链路：initialize → thread/start（新会话）| thread/resume（续聊）→ turn/start，
 // 通知归一化到 vela 事件词汇表；服务端审批请求（item/*/requestApproval 等）
 // 转 onPermission，用户应答后按 codex 的 decision 词汇回写。
+// 自动放行档（r23）：approvalPolicy 用 untrusted（非白名单动作逐个发审批请求），
+// 桥侧红线门先扫本机 / 内网地址——无命中自动批、命中才问用户（与 claude 的
+// PreToolUse 钩子同等体验）；approvalPolicy:'never' 是「沙箱全开、从不审批」，已废。
 // codex 线程持久化在 CODEX_HOME，跨进程 resume 续聊（协议实测 0.162.x）。
 // 未知 method / 通知一律丢弃，CLI 迭代快，容错优先。
 
@@ -9,6 +12,7 @@ import { execFile, spawn } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { extractPrivateAddresses, REDLINE_REASON } from '../private-address.js';
 
 const PROBE_TIMEOUT_MS = 3000;
 const REQUEST_TIMEOUT_MS = 20000;
@@ -71,10 +75,13 @@ function killTree(child) {
 
 // vela 权限模式 → codex sandbox + approvalPolicy。
 // default/acceptEdits：工作区可写、按需审批（codex 的 on-request 本就只对
-// 沙箱外/高危动作发审批，acceptEdits 语义近似）；bypassPermissions：全放行。
+// 沙箱外/高危动作发审批，acceptEdits 语义近似）。
+// bypassPermissions（r23）：沙箱全开 + untrusted——非白名单动作逐个发审批请求，
+// 桥侧红线门自动放行扫不到本机/内网地址的、命中才问用户（「每条命令都来问、
+// 桥自动点允许、只把命中内网的转给用户」）；旧值 never 等于从不发请求，桥侧拦不住任何操作。
 export function codexPolicy(permissionMode) {
   if (permissionMode === 'bypassPermissions') {
-    return { sandbox: 'danger-full-access', approvalPolicy: 'never' };
+    return { sandbox: 'danger-full-access', approvalPolicy: 'untrusted' };
   }
   return { sandbox: 'workspace-write', approvalPolicy: 'on-request' };
 }
@@ -334,32 +341,48 @@ export const codexAdapter = {
     const onServerRequest = async (m) => {
       const p = m.params ?? {};
       const ask = (title, detail) => onPermission({ title, detail: capLine(detail, 400) });
+      // 自动放行档的红线门（r23，与 claude.js 的 PreToolUse 钩子同等体验）：审批请求的
+      // 明细里扫不到本机 / 内网地址 → 自动放行（不调 onPermission，不打扰用户；操作本身
+      // 照常可见——item/started 的 tool_call 事件照发）；扫到 → 红线审批走既有管线
+      // （事件带 redLine/matched/reason，前端画红线卡），allow 放行、deny/timeout/aborted
+      // 都按拒绝落地；本轮已停止（signal.aborted）后到达的直接按拒绝。超时 / 中止的计时
+      // 与收场全在 turn.js 的审批管线里（红线 180 秒超时=deny、abort 撤卡），这里不新造计时器。
+      // 非 bypass 档不走扫描：每条都问用户（原行为，一字不动）。
+      const gateAsk = async (title, detail) => {
+        if (session.permissionMode !== 'bypassPermissions') return ask(title, detail);
+        if (signal.aborted) return 'deny';
+        const matched = extractPrivateAddresses(detail);
+        if (!matched.length) return 'allow';
+        const outcome = await Promise.resolve()
+          .then(() => onPermission({ title, detail: capLine(detail, 400), redLine: true, matched, reason: REDLINE_REASON }))
+          .catch(() => 'deny'); // 审批管线自身出错：按拒绝收口，不打断这轮也不悄悄放行
+        return outcome === 'allow' ? 'allow' : 'deny';
+      };
       try {
         switch (m.method) {
           case 'item/commandExecution/requestApproval': {
-            const decision = await ask('运行命令', `${p.command ?? ''}${p.cwd ? `\n（目录 ${p.cwd}）` : ''}`) === 'allow' ? 'accept' : 'decline';
-            respond(m.id, { decision });
+            const detail = `${p.command ?? ''}${p.cwd ? `\n（目录 ${p.cwd}）` : ''}`;
+            respond(m.id, { decision: await gateAsk('运行命令', detail) === 'allow' ? 'accept' : 'decline' });
             break;
           }
           case 'item/fileChange/requestApproval': {
             const item = items.get(p.itemId);
-            const paths = (item?.changes ?? []).map((c) => c.path).join('\n');
-            const decision = await ask('修改文件', paths || p.reason || 'codex 请求写入文件') === 'allow' ? 'accept' : 'decline';
-            respond(m.id, { decision });
+            const detail = (item?.changes ?? []).map((c) => c.path).join('\n') || p.reason || 'codex 请求写入文件';
+            respond(m.id, { decision: await gateAsk('修改文件', detail) === 'allow' ? 'accept' : 'decline' });
             break;
           }
           case 'item/permissions/requestApproval': {
             // GrantedPermissionProfile 与请求的 RequestPermissionProfile 同形：
-            // 允许 = 原样回批；拒绝 = 全空画像（字段可空，codex 视为未授予）
-            const allow = await ask('扩展权限', `${p.reason ?? ''}\n${safeJson(p.permissions) || 'codex 请求额外文件/网络权限'}`) === 'allow';
+            // 允许 = 原样回批（bypass 档扫描无命中的自动放行同此）；拒绝 = 全空画像（字段可空，codex 视为未授予）
+            const detail = `${p.reason ?? ''}\n${safeJson(p.permissions) || 'codex 请求额外文件/网络权限'}`;
+            const allow = await gateAsk('扩展权限', detail) === 'allow';
             respond(m.id, allow ? { permissions: p.permissions ?? {}, scope: 'turn' } : { permissions: { fileSystem: null, network: null }, scope: 'turn' });
             break;
           }
           case 'execCommandApproval': // 旧版审批协议，decision 词汇不同
           case 'applyPatchApproval': {
-            const detail = Array.isArray(p.command) ? p.command.join(' ') : (p.fileChanges ? Object.keys(p.fileChanges).join('\n') : '');
-            const decision = await ask('运行命令', detail || 'codex 请求执行命令') === 'allow' ? 'approved' : 'denied';
-            respond(m.id, { decision });
+            const raw = Array.isArray(p.command) ? p.command.join(' ') : (p.fileChanges ? Object.keys(p.fileChanges).join('\n') : '');
+            respond(m.id, { decision: await gateAsk('运行命令', raw || 'codex 请求执行命令') === 'allow' ? 'approved' : 'denied' });
             break;
           }
           case 'mcpServer/elicitation/request':

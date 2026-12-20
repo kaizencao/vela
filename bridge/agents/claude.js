@@ -10,7 +10,11 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { query } from '@anthropic-ai/claude-agent-sdk';
 import { REDLINE_TIMEOUT_MS, REDLINE_TIMEOUT_TEXT } from '../turn.js';
-import { isPrivateAddress } from '../private-address.js';
+import { extractPrivateAddresses, REDLINE_REASON } from '../private-address.js';
+
+// 地址抽取与红线措辞的单一规则源在 ../private-address.js（r23 从本文件迁入：codex 适配器
+// 也要用，经这里 import 会拖进 Claude SDK 依赖）；re-export 保持既有引用不破（claude-hook.test.js 等）。
+export { extractPrivateAddresses, REDLINE_REASON };
 
 const PROBE_TIMEOUT_MS = 3000;
 // abort 后等 SDK 循环自行退出的宽限：超时说明 CLI 进程树没杀干净（for await 永不返回），
@@ -89,68 +93,12 @@ export const TAB_DISCIPLINE_HINT = [
 // 钩子的 SDK 匹配器超时（秒）。桥侧 180 秒先到，这里只是 CLI 侧的兜底上限
 export const REDLINE_HOOK_TIMEOUT_SEC = 300;
 
-// 红线卡上的原因一句（第 3 类红线的既有措辞，src/perm/redline.js 同源）
-export const REDLINE_REASON = '这个地址是本机或内网地址，可能连到你电脑或内网里的服务，建议你确认后再执行。';
-
 // 各收场结论下钩子给 CLI 的拒绝理由（permissionDecisionReason）。allow 的理由在钩子工厂里
 export const REDLINE_DENY_MESSAGES = {
   deny: '用户在 Vela 中拒绝了该操作',
   timeout: REDLINE_TIMEOUT_TEXT, // 用户未在时限内决定，已按拒绝处理
   aborted: '用户在 Vela 中停止了本轮，操作未执行',
 };
-
-// 值像地址的参数名：整个值直接交给 isPrivateAddress 判（判不出来再做文字抽取，宁可多问）
-const ADDRESS_KEY_RE = /^(url|uri|host|hostname|endpoint|origin|domain|server|address|target|base|baseurl|base_url|href|link|cwd)$/i;
-
-// 从一串文字里抽候选地址。刻意不抽 //host/share 斜杠写法——命令文字里注释、sed 表达式里
-// 的「//」太常见，宁可少问这一种（整个值像地址的参数仍会整判，isPrivateAddress 自己认它）
-const CANDIDATE_RES = [
-  /[a-z][a-z0-9+.-]*:\/\/[^\s'"`<>\\]+/gi,      // 带协议头的网址
-  /\\\\[^\s'"`\\]+(?:\\[^\s'"`\\]+)*/g,          // Windows 共享路径 \\主机\共享
-  /\[[0-9a-f]{0,4}(?::[0-9a-f]{0,4})+\]/gi,      // 方括号 IPv6（[::1]、[fe80::1]）
-  /\b(?:\d{1,3}\.){3}\d{1,3}(?::\d{1,5})?\b/g,   // 点分 IPv4（可带端口）
-  /\blocalhost(?::\d{1,5})?\b/gi,                // localhost（可带端口）
-  /(?<![\w:.\[])(?:[0-9a-f]{1,4})?::(?:[0-9a-f]{1,4})(?::[0-9a-f]{0,4}){0,6}/gi, // 裸 IPv6（::1、fe80::1；:: 前的组一并抽，方括号里的留给上一条）
-];
-
-/**
- * 从工具参数里找出本机 / 内网地址（去重后的命中原文）。找不出命中返回空数组 = 这一步放行。
- * 嵌套对象 / 数组照走（深度 4）；字符串值一律做文字抽取，地址形参数再把整个值判一遍。
- * 候选上限 200、命中上限 50——超限不静默全收，也不影响「要问」这个结论本身。
- */
-export function extractPrivateAddresses(input) {
-  const seen = new Set();
-  const matched = [];
-  let candidates = 0;
-  const push = (cand) => {
-    const s = String(cand).trim();
-    if (!s || seen.has(s)) return;
-    seen.add(s);
-    if (++candidates > 200) return;
-    if (!isPrivateAddress(s)) return;
-    // 同一个地址的不同写法只留最完整的一条：网址 http://192.168.1.10/ 里再抽出的裸 IP
-    // 192.168.1.10 是它的片段，不重复列；反过来新候选更长时把已有的短条目顶掉
-    if (matched.some((m) => m.includes(s))) return;
-    const rest = matched.filter((m) => !s.includes(m));
-    matched.length = 0;
-    matched.push(...rest, s);
-    if (matched.length > 50) matched.length = 50;
-  };
-  const walk = (value, depth) => {
-    if (value == null) return;
-    if (typeof value === 'string') {
-      for (const re of CANDIDATE_RES) for (const m of value.matchAll(re)) push(m[0]);
-      return;
-    }
-    if (depth >= 4 || typeof value !== 'object') return;
-    for (const [k, v] of Object.entries(value)) {
-      if (ADDRESS_KEY_RE.test(k) && typeof v === 'string') push(v); // 地址形参数：整个值判一遍
-      walk(v, depth + 1);
-    }
-  };
-  walk(input, 0);
-  return matched;
-}
 
 // 要不要挂内网红线钩子：只有 Claude Code + 自动放行。本文件就是 Claude Code 适配器，
 // agent 不用判；每步审批 / 默认档靠 canUseTool，不重复挂

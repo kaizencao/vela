@@ -97,6 +97,10 @@ jobs:
           }
           "VELA_CHROME=$chrome" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           Write-Host "VELA_CHROME=$chrome"
+      # 浏览器道不跑离线组，而「打包产物高亮」要解包 dist zip、
+      # 「设置页启停按钮」要往 dist/ 写验收截图（目录不存在会 ENOENT）——先打一次包
+      - name: 打包扩展（产物给打包产物高亮 / 验收截图用）
+        run: node scripts/package.mjs
       - name: 跑浏览器 e2e
         run: node scripts/test-all.mjs --e2e
       # 与离线道同一纪律：测试跑完工作区必须干净（Windows 用 pwsh 判）

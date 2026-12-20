@@ -80,7 +80,8 @@ test('旧紫族全库禁入：src/ 递归无 #5A32E0/#6841EA/#5A35D0/#5931D1 及
 test('options 三件 + A 档三页 + chat.css 零十六进制色字面量（色值唯一出处 tokens.css）', () => {
   const hits = [];
   for (const rel of HEX_FILES) {
-    const text = readFileSync(join(SRC, rel.replaceAll('/', '\\')), 'utf8');
+    // 路径一律 join(SRC, rel)：rel 用 /，join 在两侧平台都接受（别转 \\，Linux 上不是分隔符）
+    const text = readFileSync(join(SRC, rel), 'utf8');
     const allow = new Set(HEX_EXEMPTS[rel] || []);
     text.split('\n').forEach((line, i) => {
       for (const m of line.matchAll(new RegExp(HEX_RE.source, 'g'))) {
@@ -94,7 +95,7 @@ test('options 三件 + A 档三页 + chat.css 零十六进制色字面量（色�
 
 test('A 档三页各自 link styles/tokens.css', () => {
   for (const rel of A_PAGES) {
-    const text = readFileSync(join(SRC, rel.replaceAll('/', '\\')), 'utf8');
+    const text = readFileSync(join(SRC, rel), 'utf8');
     assert.ok(text.includes('styles/tokens.css'), `${rel} 缺少 <link rel="stylesheet" href="../styles/tokens.css">`);
   }
 });

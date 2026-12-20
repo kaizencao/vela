@@ -336,7 +336,7 @@
         :host { all: initial; }
         .ball {
           width: 44px; height: 44px; border-radius: 50%;
-          background: #6841ea; cursor: pointer; position: relative;
+          background: #4C5BD5; cursor: pointer; position: relative; /* = --om-brand(accent-9 亮档) */
           box-shadow: 0 4px 16px rgba(0,0,0,.24);
           display: flex; align-items: center; justify-content: center;
           font: 600 11px/1 system-ui, sans-serif; color: #fff;
@@ -360,13 +360,13 @@
           padding: 9px 14px; font: inherit; color: inherit; cursor: pointer;
         }
         .menu button:hover { background: #f5f5f5; }
-        .menu button.on { color: #6841ea; font-weight: 600; }
+        .menu button.on { color: #4C5BD5; font-weight: 600; } /* = --om-brand(accent-9 亮档) */
         .menu hr { border: none; border-top: 1px solid rgba(79,89,102,.12); margin: 0; }
         @media (prefers-color-scheme: dark) {
           .menu { background: #2d2d2f; color: #f3f3f3; }
           .menu button:hover { background: rgba(243,243,243,.06); }
           .menu hr { border-top-color: rgba(86,86,95,.32); }
-          .menu button.on { color: #9880f8; }
+          .menu button.on { color: #8B9AFF; } /* = --om-brand(accent-9 暗档) */
         }
       </style>
       <div class="ball" part="ball">
@@ -411,7 +411,7 @@
     document.addEventListener('click', () => menu.classList.remove('open'), true);
     state.ball = {
       host, root, ball, label, ringFg, menu, btnBi, btnIm,
-      purple: purple || '#6841ea',
+      purple: purple || '#4C5BD5', /* = --om-brand(accent-9 亮档) */
     };
     syncMenu();
     setBallState('loading');

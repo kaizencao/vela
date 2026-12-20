@@ -308,11 +308,11 @@
           :host { all: initial; }
           button {
             all: initial; display: block; width: 32px; height: 32px; border-radius: 50%;
-            background: #6841EA; color: #fff; cursor: pointer;
+            background: #4C5BD5; color: #fff; cursor: pointer; /* = --om-brand(accent-9 亮档) */
             box-shadow: 0 2px 10px rgba(20,10,60,.45), 0 0 0 2px rgba(255,255,255,.85);
             animation: om-hover-in .15s ease;
           }
-          button:hover { background: #5b35d1; }
+          button:hover { background: #3F4DC2; } /* = --om-brand-hover(accent-10 亮档) */
           button svg { margin: 7.5px; display: block; }
           @keyframes om-hover-in { from { transform: scale(.6); opacity: 0; } }
           @media (prefers-color-scheme: dark) { button { box-shadow: 0 2px 10px rgba(0,0,0,.5), 0 0 0 2px rgba(0,0,0,.6); } }
@@ -793,8 +793,8 @@
         .om-ball {
           position: relative;
           width: 40px; height: 40px; border-radius: 50%; border: none; cursor: grab;
-          background: #6841ea; color: #fff; display: flex; align-items: center; justify-content: center;
-          box-shadow: 0 4px 14px rgba(68,44,180,.36); padding: 0;
+          background: #4C5BD5; color: #fff; display: flex; align-items: center; justify-content: center; /* = --om-brand(accent-9 亮档) */
+          box-shadow: 0 4px 14px rgba(76,91,213,.36); padding: 0; /* accent-9 @36% */
           transition: transform .12s ease;
           user-select: none; -webkit-user-select: none;
         }
@@ -803,22 +803,22 @@
         .om-ball.hide { display: none; }
         /* 形态即状态（二十五轮）：任务在跑 / 等审批时球轻微呼吸——不看角标也从形态读出「有活」 */
         .om-ball.task-run { animation: om-ball-breathe 2.4s ease-in-out infinite; }
-        @keyframes om-ball-breathe { 50% { transform: scale(1.08); box-shadow: 0 4px 18px rgba(68,44,180,.5); } }
+        @keyframes om-ball-breathe { 50% { transform: scale(1.08); box-shadow: 0 4px 18px rgba(76,91,213,.5); } } /* accent-9 @50% */
         .act {
           position: relative;
           width: 36px; height: 36px; border-radius: 50%; border: none; cursor: pointer;
-          background: #212227; color: #fff; display: flex; align-items: center; justify-content: center;
+          background: #24242E; color: #fff; display: flex; align-items: center; justify-content: center; /* = --om-gray-3 暗档(表面) */
           box-shadow: 0 3px 10px rgba(0,0,0,.26); padding: 0;
           transition: transform .12s ease, background .12s ease;
           user-select: none; -webkit-user-select: none;
         }
-        .act:hover { transform: scale(1.06); background: #2c2d33; }
+        .act:hover { transform: scale(1.06); background: #2C2C38; } /* = --om-gray-4 暗档(悬停) */
         .act:active { transform: scale(.96); }
         .pill {
           position: relative; border: none; cursor: pointer; padding: 0;
-          height: 38px; border-radius: 19px; background: #6841ea; color: #fff;
+          height: 38px; border-radius: 19px; background: #4C5BD5; color: #fff; /* = --om-brand(accent-9 亮档) */
           display: flex; align-items: center; gap: 6px; padding: 0 12px 0 7px;
-          box-shadow: 0 4px 14px rgba(68,44,180,.36);
+          box-shadow: 0 4px 14px rgba(76,91,213,.36); /* accent-9 @36% */
           font: 600 12px/1 system-ui, "Segoe UI", sans-serif;
           /* 形态即状态（二十五轮）：padding 也在过渡里——等审批时右 padding 加宽轻微展开 */
           transition: transform .12s ease, padding .25s ease;
@@ -827,28 +827,28 @@
         .pill:hover { transform: scale(1.04); }
         .pill.task-await { padding-right: 18px; }
         .pill .logo {
-          width: 25px; height: 25px; border-radius: 50%; background: #fff; color: #5a32e0;
+          width: 25px; height: 25px; border-radius: 50%; background: #fff; color: #4C5BD5; /* = --om-brand(accent-9 亮档) */
           display: flex; align-items: center; justify-content: center; flex: none;
         }
         .dismiss {
           position: absolute; top: -6px; left: -6px; width: 16px; height: 16px;
           border-radius: 50%; cursor: pointer;
-          background: #3a3b41; color: #fff; display: flex; align-items: center; justify-content: center;
+          background: #343441; color: #fff; display: flex; align-items: center; justify-content: center; /* = --om-gray-5 暗档 */
           box-shadow: 0 2px 6px rgba(0,0,0,.3);
         }
-        .dismiss:hover { background: #55565e; }
+        .dismiss:hover { background: #4B4B5C; } /* = --om-gray-7 暗档 */
         .pause {
           position: absolute; top: -6px; right: -6px; width: 16px; height: 16px;
           border-radius: 50%; cursor: pointer;
-          background: #3a3b41; color: #fff; display: flex; align-items: center; justify-content: center;
+          background: #343441; color: #fff; display: flex; align-items: center; justify-content: center; /* = --om-gray-5 暗档 */
           box-shadow: 0 2px 6px rgba(0,0,0,.3);
         }
-        .pause:hover { background: #b3261e; }
+        .pause:hover { background: #D33A3A; } /* = --om-err-solid(danger-9 亮档) */
         .pill.dragging { cursor: grabbing; transition: none; }
         /* 暂停确认卡：点 ⏸ 先说明作用再执行（光靠 title 悬停提示没人看得懂） */
         .om-w-confirm {
           position: absolute; right: 46px; top: 50%; transform: translateY(-50%);
-          width: 218px; background: #212227; color: #fff; border-radius: 12px;
+          width: 218px; background: #24242E; color: #fff; border-radius: 12px; /* = --om-gray-3 暗档(表面) */
           padding: 12px 14px; box-shadow: 0 10px 32px rgba(0,0,0,.38);
           font: 12px/1.5 system-ui, "Segoe UI", sans-serif;
           animation: om-pop-in .15s ease;
@@ -861,13 +861,13 @@
           border: none; border-radius: 7px; padding: 5px 12px; cursor: pointer;
           font: 600 12px/1.4 system-ui, sans-serif; color: #fff;
         }
-        .om-w-confirm-ok { background: #b3261e; }
-        .om-w-confirm-ok:hover { background: #c93a30; }
-        .om-w-confirm-no { background: #3a3b41; }
-        .om-w-confirm-no:hover { background: #55565e; }
+        .om-w-confirm-ok { background: #D33A3A; } /* = --om-err-solid(danger-9 亮档) */
+        .om-w-confirm-ok:hover { background: #B12A2A; } /* = danger-11 亮档 */
+        .om-w-confirm-no { background: #343441; } /* = --om-gray-5 暗档 */
+        .om-w-confirm-no:hover { background: #4B4B5C; } /* = --om-gray-7 暗档 */
         .om-w-hint {
           position: absolute; right: 44px; top: 50%; transform: translateY(-50%);
-          background: #212227; color: #fff; font: 12px/1.4 system-ui, sans-serif;
+          background: #24242E; color: #fff; font: 12px/1.4 system-ui, sans-serif; /* = --om-gray-3 暗档(表面) */
           padding: 7px 11px; border-radius: 8px; white-space: nowrap;
           opacity: 0; pointer-events: none; transition: opacity .15s;
         }
@@ -875,16 +875,16 @@
         .om-w-gear {
           position: absolute; left: -28px; top: 50%; transform: translateY(-50%);
           width: 24px; height: 24px; border-radius: 50%; cursor: pointer;
-          background: #212227; color: #fff; display: flex; align-items: center; justify-content: center;
+          background: #24242E; color: #fff; display: flex; align-items: center; justify-content: center; /* = --om-gray-3 暗档(表面) */
           box-shadow: 0 2px 8px rgba(0,0,0,.3);
           opacity: 0; pointer-events: none; transition: opacity .12s ease;
         }
         .om-w-gear.show { opacity: 1; pointer-events: auto; }
-        .om-w-gear:hover { background: #2c2d33; }
+        .om-w-gear:hover { background: #2C2C38; } /* = --om-gray-4 暗档(悬停) */
         @media (prefers-color-scheme: dark) { .om-w-gear { background: #2d2d2f; } .om-w-gear:hover { background: #3a3a3d; } }
         .om-w-pop {
           position: absolute; right: 46px; width: 248px;
-          background: #212227; color: #fff; border-radius: 12px;
+          background: #24242E; color: #fff; border-radius: 12px; /* = --om-gray-3 暗档(表面) */
           padding: 12px 14px 10px; box-shadow: 0 10px 32px rgba(0,0,0,.38);
           font: 12px/1.5 system-ui, "Segoe UI", sans-serif;
           display: flex; flex-direction: column; gap: 9px;
@@ -896,14 +896,14 @@
         .om-w-pop-x:hover { opacity: 1; }
         .om-w-pop label { display: flex; flex-direction: column; gap: 4px; color: rgba(255,255,255,.82); }
         .om-w-pop select {
-          background: #2c2d33; color: #fff; border: 1px solid rgba(255,255,255,.14);
+          background: #2C2C38; color: #fff; border: 1px solid rgba(255,255,255,.14); /* = --om-gray-4 暗档(悬停) */
           border-radius: 7px; padding: 6px 8px; font: 12px/1.4 system-ui, sans-serif;
           max-width: 100%;
         }
-        .om-w-pop select:focus { outline: 1px solid #7d5af0; }
+        .om-w-pop select:focus { outline: 1px solid #4C5BD5; } /* = --om-brand(accent-9 亮档) */
         .om-w-more {
           align-self: flex-start; background: none; border: none; cursor: pointer;
-          color: #a88ff2; font: 12px/1.4 system-ui, sans-serif; padding: 0;
+          color: #B7C1FF; font: 12px/1.4 system-ui, sans-serif; padding: 0; /* = --om-link(accent-11 暗档，浮窗常暗底) */
         }
         .om-w-more:hover { text-decoration: underline; }
         .om-w-pop-note { color: rgba(255,255,255,.45); font-size: 11px; }
@@ -911,16 +911,16 @@
           .act { background: #2d2d2f; }
           .act:hover { background: #3a3a3d; }
         }
-        /* 激活态（Monica 式）：一次性动作运行中紫色高亮；翻译按钮开关态紫色 + 角标对勾 */
-        .act.active, .act.tx-on { background: #6841ea; }
-        .act.active:hover, .act.tx-on:hover { background: #7d5af0; }
+        /* 激活态（Monica 式）：一次性动作运行中品牌色高亮；翻译按钮开关态品牌色 + 角标对勾 */
+        .act.active, .act.tx-on { background: #4C5BD5; } /* = --om-brand(accent-9 亮档) */
+        .act.active:hover, .act.tx-on:hover { background: #3F4DC2; } /* = --om-brand-hover(accent-10 亮档) */
         .act.tx-on::after {
           content: '✓'; position: absolute; right: -3px; bottom: -3px;
           width: 15px; height: 15px; border-radius: 50%;
-          background: #fff; color: #6841ea; font: 700 10px/15px system-ui, sans-serif;
+          background: #fff; color: #4C5BD5; font: 700 10px/15px system-ui, sans-serif; /* = --om-brand(accent-9 亮档) */
           text-align: center; box-shadow: 0 1px 4px rgba(0,0,0,.3);
         }
-        .pill.on { background: #5a35d0; box-shadow: 0 6px 18px rgba(68,44,180,.55); }
+        .pill.on { background: #3F4DC2; box-shadow: 0 6px 18px rgba(63,77,194,.55); } /* = --om-brand-hover(accent-10 亮档)，阴影配 accent-10 */
         /* 卡片任务角标（syncTaskBadge）：任务在跑（绿点呼吸）/ 完成未看（橙点常亮）。
            球挂右上角；胶囊挂右下角——右上是「暂停本页」钮、左上是「隐藏浮窗」钮，别摞一起 */
         .om-task-badge {

@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>思维导图 · Vela</title>
+<link rel="stylesheet" href="../styles/tokens.css">
 <style>
   :root { color-scheme: light dark; }
   * { box-sizing: border-box; }
@@ -11,35 +12,26 @@
   body {
     margin: 0; display: flex; flex-direction: column;
     font: 14px/1.5 system-ui, "Segoe UI", sans-serif;
-    background: #f6f6f8; color: #1f2024;
+    background: var(--om-bg); color: var(--om-text);
   }
-  @media (prefers-color-scheme: dark) { body { background: #17181c; color: #e6e6ea; } }
 
   header {
     display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
-    padding: 8px 14px; background: #fff; border-bottom: 1px solid #e4e4ea;
+    padding: 8px 14px; background: var(--om-surface-2); border-bottom: 1px solid var(--om-border);
   }
-  @media (prefers-color-scheme: dark) { header { background: #1e1f24; border-color: #2c2d33; } }
   #om-mm-title { font-weight: 600; max-width: 34vw; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .om-mm-status { color: #6b6d78; font-size: 12.5px; }
-  .om-mm-status.om-mm-err { color: #d5484f; }
-  @media (prefers-color-scheme: dark) { .om-mm-status { color: #9a9ca8; } }
+  .om-mm-status { color: var(--om-text-2); font-size: 12.5px; }
+  .om-mm-status.om-mm-err { color: var(--om-err-fg); }
   .om-mm-spacer { flex: 1; }
   header button {
-    border: 1px solid #d9dae2; background: #fff; color: inherit; border-radius: 6px;
+    border: 1px solid var(--om-border); background: var(--om-bg); color: inherit; border-radius: 6px;
     padding: 5px 12px; font: 12.5px/1 inherit; cursor: pointer;
   }
-  header button:hover:not(:disabled) { border-color: #6841EA; color: #6841EA; }
+  header button:hover:not(:disabled) { border-color: var(--om-brand); color: var(--om-brand); }
   header button:disabled { opacity: .45; cursor: default; }
-  header button.om-mm-primary { background: #6841EA; border-color: #6841EA; color: #fff; }
-  header button.om-mm-primary:hover:not(:disabled) { color: #fff; opacity: .9; }
-  #om-mm-stop { border-color: #d5484f; color: #d5484f; }
-  @media (prefers-color-scheme: dark) {
-    header button { background: #26272c; border-color: #3a3b42; }
-    header button:hover:not(:disabled) { border-color: #9880F8; color: #9880F8; }
-    header button.om-mm-primary { background: #6841EA; color: #fff; }
-    header button.om-mm-primary:hover:not(:disabled) { color: #fff; opacity: .9; }
-  }
+  header button.om-mm-primary { background: var(--om-brand); border-color: var(--om-brand); color: var(--om-on-brand); }
+  header button.om-mm-primary:hover:not(:disabled) { color: var(--om-on-brand); opacity: .9; }
+  #om-mm-stop { border-color: var(--om-err-fg); color: var(--om-err-fg); }
 
   main { flex: 1; min-height: 0; display: flex; }
   #om-mm-svg { flex: 1; display: block; touch-action: none; cursor: grab; }
@@ -52,76 +44,71 @@
   }
   #om-mm-input[hidden], #om-mm-editor[hidden] { display: none; }
   .om-mm-card {
-    width: min(680px, 100%); background: #fff; border: 1px solid #e4e4ea;
+    width: min(680px, 100%); background: var(--om-surface-2); border: 1px solid var(--om-border);
     border-radius: 12px; padding: 18px 20px;
   }
-  @media (prefers-color-scheme: dark) { .om-mm-card { background: #1e1f24; border-color: #2c2d33; } }
   .om-mm-card h2 { margin: 0 0 8px; font-size: 15px; }
-  .om-mm-hint { margin: 0 0 12px; color: #6b6d78; font-size: 12.5px; }
-  @media (prefers-color-scheme: dark) { .om-mm-hint { color: #9a9ca8; } }
+  .om-mm-hint { margin: 0 0 12px; color: var(--om-text-2); font-size: 12.5px; }
   .om-mm-card input, .om-mm-card textarea {
-    width: 100%; margin-bottom: 10px; padding: 8px 10px; border: 1px solid #d9dae2;
+    width: 100%; margin-bottom: 10px; padding: 8px 10px; border: 1px solid var(--om-border);
     border-radius: 8px; background: inherit; color: inherit; font: inherit;
   }
   .om-mm-card textarea { resize: vertical; min-height: 120px; }
-  .om-mm-card input:focus, .om-mm-card textarea:focus { outline: 2px solid #6841EA33; border-color: #6841EA; }
-  .om-mm-err { color: #d5484f; font-size: 12.5px; }
+  .om-mm-card input:focus, .om-mm-card textarea:focus { outline: 2px solid var(--om-brand-weak-2); border-color: var(--om-brand); }
+  .om-mm-err { color: var(--om-err-fg); font-size: 12.5px; }
   .om-mm-btn {
-    border: 1px solid #d9dae2; background: #fff; color: inherit; border-radius: 6px;
+    border: 1px solid var(--om-border); background: var(--om-bg); color: inherit; border-radius: 6px;
     padding: 6px 14px; font: 13px/1 inherit; cursor: pointer;
   }
-  .om-mm-btn.om-mm-primary { background: #6841EA; border-color: #6841EA; color: #fff; }
-  .om-mm-btn:hover:not(:disabled) { border-color: #6841EA; color: #6841EA; }
-  .om-mm-btn.om-mm-primary:hover:not(:disabled) { color: #fff; opacity: .9; }
+  .om-mm-btn.om-mm-primary { background: var(--om-brand); border-color: var(--om-brand); color: var(--om-on-brand); }
+  .om-mm-btn:hover:not(:disabled) { border-color: var(--om-brand); color: var(--om-brand); }
+  .om-mm-btn.om-mm-primary:hover:not(:disabled) { color: var(--om-on-brand); opacity: .9; }
   .om-mm-btn:disabled { opacity: .45; cursor: default; }
-  @media (prefers-color-scheme: dark) { .om-mm-btn { background: #26272c; border-color: #3a3b42; } }
   .om-mm-btn-row { display: flex; gap: 8px; flex-wrap: wrap; }
 
   /* 本页高亮素材卡：逐段预览 + 单段删除（生成始终由用户显式点击） */
   #om-mm-mat-list { list-style: none; margin: 0 0 12px; padding: 0; max-height: 264px; overflow: auto; }
-  #om-mm-mat-list li { display: flex; align-items: flex-start; gap: 8px; padding: 7px 0; border-bottom: 1px solid #eceef2; }
-  @media (prefers-color-scheme: dark) { #om-mm-mat-list li { border-color: #2c2d33; } }
+  #om-mm-mat-list li { display: flex; align-items: flex-start; gap: 8px; padding: 7px 0; border-bottom: 1px solid var(--om-border); }
   #om-mm-mat-list .om-mm-m-text {
     flex: 1; min-width: 0; font-size: 13px; line-height: 1.45;
     display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
   }
   #om-mm-mat-list button {
-    border: none; background: none; color: #d5484f; cursor: pointer;
+    border: none; background: none; color: var(--om-err-fg); cursor: pointer;
     font-size: 15px; line-height: 1; padding: 2px 7px; border-radius: 4px; flex: none;
   }
-  #om-mm-mat-list button:hover { background: rgba(213, 72, 95, .12); }
-  #om-mm-mat-list .om-mm-empty { color: #6b6d78; border: none; padding: 6px 0; }
+  #om-mm-mat-list button:hover { background: var(--om-err-bg); }
+  #om-mm-mat-list .om-mm-empty { color: var(--om-text-2); border: none; padding: 6px 0; }
 
   /* 双击节点就地改名：浮层按节点当前屏幕矩形摆放（跟随平移缩放后的实际位置） */
   #om-mm-rename { position: fixed; z-index: 10; }
   #om-mm-rename input {
     font: 13px system-ui, "Segoe UI", sans-serif; padding: 4px 8px; min-width: 80px;
-    border: 2px solid #6841EA; border-radius: 7px; outline: none; background: #fff; color: #1f2024;
+    border: 2px solid var(--om-brand); border-radius: 7px; outline: none; background: var(--om-surface-2); color: var(--om-text);
   }
-  @media (prefers-color-scheme: dark) { #om-mm-rename input { background: #26272c; color: #e6e6ea; } }
 
   #om-mm-history { list-style: none; margin: 0; padding: 0; }
   #om-mm-history li {
     display: flex; align-items: center; gap: 10px; padding: 8px 0;
-    border-bottom: 1px solid #eceef2;
+    border-bottom: 1px solid var(--om-border);
   }
-  @media (prefers-color-scheme: dark) { #om-mm-history li { border-color: #2c2d33; } }
   #om-mm-history .om-mm-h-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  #om-mm-history .om-mm-h-meta { color: #6b6d78; font-size: 12px; white-space: nowrap; }
+  #om-mm-history .om-mm-h-meta { color: var(--om-text-2); font-size: 12px; white-space: nowrap; }
   #om-mm-history button {
-    border: 1px solid #d9dae2; background: none; color: #6841EA; border-radius: 6px;
+    border: 1px solid var(--om-border); background: none; color: var(--om-link); border-radius: 6px;
     padding: 3px 10px; font-size: 12.5px; cursor: pointer;
   }
-  #om-mm-history button:hover { border-color: #6841EA; }
-  #om-mm-history .om-mm-empty { color: #6b6d78; padding: 8px 0; }
+  #om-mm-history button:hover { border-color: var(--om-brand); }
+  #om-mm-history .om-mm-empty { color: var(--om-text-2); padding: 8px 0; }
 
-  /* SVG 节点：text 用 currentColor，配色走内联（分支色随树分配） */
+  /* SVG 节点：text 用 currentColor，配色走内联（分支色随树分配）。
+     ROOT 底色是画布常量（不随明暗切换），其上文字用常量白 */
   .om-mm-node text { fill: currentColor; font: 13px system-ui, "Segoe UI", sans-serif; }
-  .om-mm-node.om-mm-root text { fill: #fff; font-weight: 600; font-size: 14px; }
+  .om-mm-node.om-mm-root text { fill: rgba(255, 255, 255, 1); font-weight: 600; font-size: 14px; }
   .om-mm-node.om-mm-branch text { font-weight: 600; }
   /* 出处角标（〔片段n〕/〔§小节名〕）：小字灰色，不抢主体注意力 */
-  .om-mm-node tspan.om-mm-ref { font: 11px system-ui, "Segoe UI", sans-serif; fill: #8f91a0; }
-  .om-mm-node.om-mm-root tspan.om-mm-ref { fill: #cfcedd; }
+  .om-mm-node tspan.om-mm-ref { font: 11px system-ui, "Segoe UI", sans-serif; fill: var(--om-text-3); }
+  .om-mm-node.om-mm-root tspan.om-mm-ref { fill: rgba(255, 255, 255, 0.78); }
   .om-mm-node.om-mm-foldable { cursor: pointer; }
   .om-mm-node.om-mm-foldable:hover rect { filter: brightness(.96); }
 </style>

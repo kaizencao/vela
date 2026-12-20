@@ -45,7 +45,7 @@ html, body {
   min-width: 0;
 }
 /* 品牌标识：与扩展图标同款（对角渐变圆角方块 + 白色船帆），见 src/ui/brand.js */
-.om-logo svg { color: #fff; flex: none; background: var(--om-logo-grad); border-radius: var(--om-radius-sm); padding: 3px; box-shadow: 0 1px 3px rgba(90, 50, 224, 0.35); }
+.om-logo svg { color: #fff; flex: none; background: var(--om-logo-grad); border-radius: var(--om-radius-sm); padding: 3px; box-shadow: var(--om-logo-shadow); }
 .om-new-chat {
   display: flex;
   align-items: center;
@@ -635,7 +635,7 @@ details.om-perm-detail > summary:focus-visible { outline: var(--om-focus-ring); 
   border-radius: var(--om-radius-sm);
   background: var(--om-logo-grad);
   color: #fff;
-  box-shadow: 0 1px 3px rgba(90, 50, 224, 0.35);
+  box-shadow: var(--om-logo-shadow);
 }
 .om-msg-answer .om-meta {
   display: flex;
@@ -1214,7 +1214,7 @@ details.om-perm-detail > summary:focus-visible { outline: var(--om-focus-ring); 
 /* ===================== 空会话建议 chips（二十五轮） ===================== */
 /* 点击只填输入框不自动发送；文案引擎无关。引导卡在场时不出现（同一位置） */
 .om-suggest { margin: var(--om-sp-4) 0 var(--om-sp-2); }
-.om-suggest-label { font: 600 var(--om-fs-xs) var(--om-font); color: var(--om-text-3); margin-bottom: var(--om-sp-2); }
+.om-suggest-label { font: 600 var(--om-fs-xs) var(--om-font); color: var(--om-text-2); margin-bottom: var(--om-sp-2); } /* 对比度修补：text-3 在暗底 2.95 → text-2 亮 5.28 / 暗 7.51 */
 .om-suggest-row { display: flex; flex-wrap: wrap; gap: var(--om-sp-2); }
 .om-suggest-chip {
   border: 1px solid var(--om-border-strong);

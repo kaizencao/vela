@@ -955,6 +955,16 @@ details.om-perm-detail > summary:focus-visible { outline: var(--om-focus-ring); 
   color: var(--om-brand);
   background: var(--om-surface-2);
 }
+/* 整页长图进行中：品牌紫描边 + 呼吸动画，点击 = 取消 */
+.om-composer-bar .om-icon-btn.om-fp-busy {
+  color: var(--om-brand);
+  border-color: var(--om-brand);
+  animation: om-fp-pulse 1.2s ease-in-out infinite;
+}
+@keyframes om-fp-pulse {
+  0%, 100% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--om-brand) 45%, transparent); }
+  50% { box-shadow: 0 0 0 4px color-mix(in srgb, var(--om-brand) 12%, transparent); }
+}
 .om-input-card.om-dragover { border-color: var(--om-brand); }
 .om-attach-row {
   display: flex;

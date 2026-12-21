@@ -6,6 +6,8 @@ import { DRAFT_KEY, DRAFT_MAX_PAGES, PAGE_CTX_MAX, pageKeyOf, addItem, removeIte
 import { isPdfUrl, pdfNameFromUrl } from '../page/pdf-doc.js';
 import { pageToMarkdown } from '../content/injected.js';
 import { openOrFocusChatTab, rememberChatTab } from './chat-tab.js';
+import { sendOffscreen, withOffscreenLease } from './offscreen-lease.js';
+import { initFullpage, queuedCapture } from './fullpage.js';
 
 const MENU_ROOT = 'om-root';
 const MENU_CHAT_TAB = 'om-chat-tab';
@@ -147,10 +149,11 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   }
   if (msg?.type === 'om:capture-visible-tab') {
     // 高亮像素终验用：内容脚本无截屏权限，由 SW 截来源窗口的可见标签页回传 dataUrl。
-    // host_permissions <all_urls> 已覆盖 captureVisibleTab 所需授权
-    chrome.tabs.captureVisibleTab(sender?.tab?.windowId, { format: 'png' }, (dataUrl) => {
-      sendResponse(chrome.runtime.lastError ? { ok: false } : { ok: true, dataUrl });
-    });
+    // host_permissions <all_urls> 已覆盖 captureVisibleTab 所需授权。
+    // 三十一轮起走全局限频队列（captureVisibleTab 限 2 次/秒）：空闲时零延迟，回执形态不变
+    queuedCapture(sender?.tab?.windowId)
+      .then((dataUrl) => sendResponse({ ok: true, dataUrl }))
+      .catch(() => sendResponse({ ok: false }));
     return true; // 异步 sendResponse
   }
   if (msg?.type === 'om:widget-action') {
@@ -350,35 +353,6 @@ function mdFilename(title) {
   return `${safe || 'page'}.md`;
 }
 
-async function ensureOffscreen() {
-  const contexts = await chrome.runtime.getContexts({ contextTypes: ['OFFSCREEN_DOCUMENT'] });
-  if (contexts.length) return;
-  await chrome.offscreen.createDocument({
-    url: 'src/page/offscreen.html',
-    reasons: ['BLOBS'],
-    justification: '把网页 Markdown 经 Blob 落盘下载（SW 不能 createObjectURL）',
-  });
-}
-
-// 在途下载计数：归零后延时关文档，避免连续下载每次都建/关一轮（createDocument 有冷启动开销）
-let offscreenBusy = 0;
-
-// createDocument 返回时离屏模块脚本可能还没挂上 onMessage（报 Receiving end does not exist）：
-// 轮询重发直到送达（上限约 3s）。只对「未送达」类错误重试——「message port closed」说明已送达
-// 只是没等到回执，重发会触发第二次下载，直接抛给上层按失败处理。
-async function sendOffscreen(msg) {
-  for (let i = 0; i < 12; i++) {
-    try {
-      return await chrome.runtime.sendMessage(msg);
-    } catch (e) {
-      const text = e?.message || String(e);
-      if (!/Receiving end does not exist/i.test(text)) throw e;
-      await new Promise((r) => setTimeout(r, 250));
-    }
-  }
-  throw new Error('离屏文档未就绪');
-}
-
 // 离屏锚点点击后立即回执；落定由 SW 查 downloads 记录确认（blob URL 精确匹配），250ms × 120 ≈ 30s
 async function waitDownloadDone(url) {
   for (let i = 0; i < 120; i++) {
@@ -393,25 +367,17 @@ async function waitDownloadDone(url) {
 }
 
 async function downloadViaOffscreen(content, filename) {
-  await ensureOffscreen();
-  offscreenBusy += 1;
-  try {
-    return await Promise.race([
+  // 共享租约（offscreen-lease.js，三十一轮起下载与截图任务共用一份在途计数 + 延时关闭）
+  return withOffscreenLease(() =>
+    Promise.race([
       (async () => {
         const res = await sendOffscreen({ type: 'om:offscreen-download', content, filename });
         if (!res?.ok) return res ?? { ok: false, error: '离屏文档无回执' };
         return waitDownloadDone(res.url);
       })(),
       new Promise((r) => setTimeout(() => r({ ok: false, error: '下载超时' }), 30000)),
-    ]);
-  } catch (e) {
-    return { ok: false, error: e?.message || String(e) };
-  } finally {
-    offscreenBusy -= 1;
-    setTimeout(() => {
-      if (offscreenBusy <= 0) chrome.offscreen.closeDocument().catch(() => { /* 已关或不存在 */ });
-    }, 15000);
-  }
+    ]).catch((e) => ({ ok: false, error: e?.message || String(e) })),
+  );
 }
 
 // 入口（右键菜单 / 浮窗「下载 MD」钮）都汇到这里。不可注入或空内容返回 { ok:false }：
@@ -493,3 +459,8 @@ chrome.commands.onCommand.addListener((command) => {
   }
   // _execute_action（Ctrl+M）与工具栏图标同走 action.onClicked：开关本页聊天卡
 });
+
+// 整页长图编排（三十一轮）：fp.* 端口协议 / 任务注册表 / captureVisibleTab 限频队列都在
+// fullpage.js；SW 本体只挂初始化，r30 既有职责（菜单 / pendingTask / 浮窗路由）不动。
+// 放在文件末尾：既有监听器先注册（Node 单测按注册序取 W.on.message[0]，取的是聊天页记账）
+initFullpage();

@@ -36,7 +36,7 @@ import { shouldShowSite, shouldShowSiteAllow, settingsSiteHash, toastSiteStored,
 import { plainDetailEl, redlineCardEl } from './perm-card.js';
 import { createCommandPalette, nextOptionValue } from './command-palette.js';
 import { buildQuoteBlock, clipChipText } from './selection-ref.js';
-import { compressShot, withoutStaleShots, shotFileName, fileToBase64Data } from './screenshot-qa.js';
+import { compressShot, withoutStaleShots, shotFileName, fileToBase64Data, dataUrlToFile } from './screenshot-qa.js';
 import { createFsTools, discoverSkills, fsSystemPrompt } from '../llm/fs-tools.js';
 import { putHandle, putSnapshot, deleteHandle, loadRoots, ensurePermission } from '../kb/store.js';
 import { readFileHandle, LIMITS, fmtSize } from '../kb/files.js';
@@ -2970,6 +2970,7 @@ export async function createChatView() {
         turnImages.push({ kind: 'image', mime: p.file.type, name: p.name, data });
       }
       pendingAttachments = [];
+      sendSeq++; // composer 即刻清空：在途截图落定守卫以此为据（见 captureScreenshotQuestion / fpCommit）
       renderAttachRow();
       if (selQuote) { selQuote = ''; renderCtxRow(); }
       R.input.value = '';
@@ -3013,6 +3014,7 @@ export async function createChatView() {
           attachments.push({ name: p.name, path: r.path, relPath: 'uploads/' + r.name });
         }
         pendingAttachments = [];
+        sendSeq++; // 同上：agent 附件上传成功后的清空也递增
         renderAttachRow();
         if (selQuote) { selQuote = ''; renderCtxRow(); } // 引用 chip 同附件：上传成功才清，失败保留重试
         R.input.value = '';
@@ -3112,6 +3114,7 @@ export async function createChatView() {
   // ---- 附件（本条消息）：回形针 / 拖放 / 粘贴，发送时上传工作区 uploads/ ----
   const MAX_ATTACH_BYTES = 100 * 1024 * 1024;
   let pendingAttachments = []; // {file, name, size}
+  let sendSeq = 0; // send() 清空 composer 时递增：异步完成的截图凭开始时的快照判断「点下按钮后用户是否已发送」，迟到即弃
 
   function renderAttachRow() {
     R.attachRow.innerHTML = '';
@@ -4133,6 +4136,7 @@ export async function createChatView() {
       showToast(R.toast, OCCUPANCY_TOAST_BLOCKED, 'error');
       return;
     }
+    const seq0 = sendSeq; // 点下按钮那一刻的发送代数：发送会清空 composer，在途截图据此判断要不要落回
     let res = null;
     try {
       // 扩展重载后旧页面的 runtime 已失效，sendMessage 同步抛错——按不支持收场
@@ -4149,10 +4153,130 @@ export async function createChatView() {
       showToast(R.toast, '截图太大，请重试', 'error');
       return;
     }
+    // 落定守卫：r31 起 captureVisibleTab 走限频队列，截图可能在用户点发送之后才落定——
+    // 那张截图属于已发出那一轮之前的意图，悄悄丢弃不加回输入框（追问不带旧图）；
+    // 其余占位（流式 / 翻译中 / 被他窗占用）提示后保留原附件
+    if (seq0 !== sendSeq) return;
+    if (streaming || preparing || translating || convWriteBlocked(currentId)) {
+      showToast(R.toast, '截图已完成，但当前不能添加附件，已保留原附件', 'error');
+      return;
+    }
     pendingAttachments = withoutStaleShots(pendingAttachments);
     addPendingFiles([shot.file]);
   }
   R.shotBtn.addEventListener('click', () => { captureScreenshotQuestion(); });
+
+  // F4 入口（三十一轮「整页长图」）：逐屏滚动 + captureVisibleTab + 离屏拼接一张 JPEG，
+  // 完成后挂成附件 chip（覆盖旧截图 chip，与 r30 同管线）。协议：fp.* 端口（SW 编排，
+  // 限频采集在 SW、滚动量测在页面驱动、拼接在离屏文档）。进行中再点一次 = 取消；
+  // Esc 也取消。任何失败都保留旧草稿与旧附件（含非截图附件），toast 说明原因
+  const FP_TOASTS = {
+    restricted: '当前页面不支持整页截图，请切换到普通网页',
+    file: '请先允许 Vela 访问文件网址',
+    pdf: 'PDF 查看器暂不支持整页截图，可尝试截取当前屏',
+    'chat-front': '请切回目标网页，从侧栏或页内卡启动整页截图',
+    ambiguous: '无法确定完整正文区域，请改截当前屏',
+    'too-tall': '页面过长，未生成长图，请改截当前屏',
+    unstable: '页面内容仍在变化，请加载完成后重试',
+    cancelled: '已取消整页截图',
+    switched: '页面已切换，整页截图已停止',
+    resized: '页面尺寸已变化，请重新截图',
+    'too-big': '长图太大，请缩小页面后重试或截取当前屏',
+    interrupted: '整页截图已中断，请重试',
+    busy: '已有整页截图在进行中',
+  };
+  let fpJob = null; // { jobId, port }
+
+  function fpBusyUi(on) {
+    R.fpBtn.classList.toggle('om-fp-busy', on);
+    R.fpBtn.title = on ? '整页长图：进行中，点击或按 Esc 取消' : '整页长图';
+  }
+
+  function fpFinish(code, ok) {
+    if (!fpJob) return;
+    const job = fpJob;
+    fpJob = null;
+    try { job.port.disconnect(); } catch { /* 已断 */ }
+    fpBusyUi(false);
+    if (ok) showToast(R.toast, '整页长图已加入输入框', 'success');
+    else showToast(R.toast, FP_TOASTS[code] || FP_TOASTS.interrupted, code === 'cancelled' ? 'info' : 'error');
+  }
+
+  function fpCancel() {
+    if (!fpJob) return;
+    try { fpJob.port.postMessage({ type: 'fp:cancel', jobId: fpJob.jobId }); } catch { /* 已断 */ }
+  }
+
+  async function fpCommit(res, seq0) {
+    // 落定守卫：采集期间用户可能已发送（sendSeq 已递增、composer 已清空——长图属已发出那轮
+    // 之前的意图，悄悄丢弃不加回输入框）、或已开始流式 / 翻译 / 被他窗占用——都不落附件，
+    // 旧草稿与旧附件原样保留
+    if (seq0 !== undefined && seq0 !== sendSeq) return;
+    if (streaming || preparing || translating || convWriteBlocked(currentId)) {
+      showToast(R.toast, '长图已完成，但当前不能添加附件，已保留原附件', 'error');
+      return;
+    }
+    const file = dataUrlToFile(res.dataUrl, shotFileName(new Date()));
+    if (!file) {
+      showToast(R.toast, '长图处理失败，请重试', 'error');
+      return;
+    }
+    pendingAttachments = withoutStaleShots(pendingAttachments);
+    addPendingFiles([file]);
+  }
+
+  async function captureFullpageQuestion() {
+    if (fpJob) { fpCancel(); return; } // 进行中再点 = 取消
+    if (streaming || preparing || translating) {
+      showToast(R.toast, '请等待当前回复完成', 'error');
+      return;
+    }
+    if (convWriteBlocked(currentId)) {
+      showToast(R.toast, OCCUPANCY_TOAST_BLOCKED, 'error');
+      return;
+    }
+    const jobId = `fp-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+    let port;
+    try {
+      port = chrome.runtime.connect({ name: 'om-fp' });
+    } catch {
+      showToast(R.toast, FP_TOASTS.interrupted, 'error'); // 扩展重载后旧页面 runtime 失效
+      return;
+    }
+    // 原生侧边栏 / 独立聊天页要告诉 SW 哪个窗口；页内聊天卡 SW 自己按宿主标签页定位
+    let windowId = null;
+    if (!isCard) {
+      try { const w = await chrome.windows.getCurrent(); windowId = w?.id ?? null; } catch { windowId = null; }
+    }
+    const job = { jobId, port, seq0: sendSeq }; // 开始采集那一刻的发送代数，落定时比对（见 fpCommit）
+    fpJob = job;
+    fpBusyUi(true);
+    showToast(R.toast, '正在截取整页长图…', 'info', true);
+    port.onMessage.addListener((msg) => {
+      if (msg?.jobId !== jobId) return;
+      if (msg.type === 'fp:progress') {
+        showToast(R.toast, `整页长图 ${msg.done}/${msg.total}`, 'info', true);
+        return;
+      }
+      if (msg.type === 'fp:done') {
+        if (msg.ok && msg.dataUrl) {
+          fpFinish(null, true);
+          fpCommit(msg, job.seq0);
+        } else {
+          fpFinish(msg.code, false);
+        }
+      }
+    });
+    port.onDisconnect.addListener(() => {
+      if (fpJob === job) fpFinish('interrupted', false); // SW 重启 / 端口断
+    });
+    port.postMessage({ type: 'fp:start', jobId, windowId });
+  }
+  R.fpBtn.addEventListener('click', () => { captureFullpageQuestion(); });
+  // Esc 取消（capture 层：比命令面板等 Esc 处理先走；任务不在跑时无副作用）
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && fpJob) fpCancel();
+  }, true);
 
   // 只挂到「还没说过话」的会话：进行中的会话不悄悄换上下文
   function attachPageCtx(conv) {

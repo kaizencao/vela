@@ -1328,6 +1328,18 @@
         }
         return;
       }
+      // 聊天卡引用选中文字（二十九轮）：卡里点「引用选中」时一次性读取主文档选区回传。
+      // 不监听 selectionchange / mouseup（划词通路是 selection-popup 的领地）；点击发生在
+      // 卡 iframe 里，主文档选区不会被清（实测：跨 frame 点击不动本 frame 的选区）。
+      // 只认聊天卡自己的窗口；无选中回空串，卡侧据此提示「先在网页上选中文字」
+      if (d?.type === 'om:card-sel') {
+        if (ev.source === cardFrame()) {
+          let text = '';
+          try { text = String(window.getSelection()?.toString() || ''); } catch { /* 页面环境异常按空选中 */ }
+          try { ev.source.postMessage({ type: 'om:card-sel-res', text }, '*'); } catch { /* 卡已关 */ }
+        }
+        return;
+      }
       // 聊天卡上报的当前会话：存 sessionStorage（按标签页隔离），重开卡时恢复本标签页上次会话
       if (d?.type === 'om:card-conv') {
         if (ev.source === cardFrame()) {

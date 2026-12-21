@@ -165,7 +165,27 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       .catch(() => sendResponse({ ok: false }));
     return true; // 异步 sendResponse
   }
+  if (msg?.type === 'om:get-selection') {
+    // 侧栏 / 独立聊天页「引用选中文字」（二十九轮）：读活动标签页的选中文本。
+    // 注入不了（chrome:// / 扩展页 / PDF 等）按空选中收口，卡侧据此统一提示
+    readActiveTabSelection()
+      .then((text) => sendResponse({ ok: true, text }))
+      .catch(() => sendResponse({ ok: true, text: '' }));
+    return true; // 异步 sendResponse（MV3 口径：不 return true 回执发不回去）
+  }
 });
+
+// 活动标签页选中文本：一次性注入（world 默认、主 frame——iframe 内选中不支持，PRD 裁剪项）。
+// 纯文本过 sendResponse、进聊天页的文本节点，无 HTML 注入面；不新增权限（scripting 已有）
+async function readActiveTabSelection() {
+  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+  if (!tab?.id) return '';
+  const [res] = await chrome.scripting.executeScript({
+    target: { tabId: tab.id },
+    func: () => String(window.getSelection()?.toString() || ''),
+  });
+  return String(res?.result || '');
+}
 
 // 高亮 → 本页思维导图素材库（omMindmapInbox，按页 key 聚合）。只写 storage 属路由职责，
 // 不碰网络；页来源以 sender 标签页为准（页 key 不可信内容拼不出来）。条目清空即删，

@@ -243,7 +243,7 @@ html, body {
 }
 .om-top-spacer { flex: 1 1 auto; }
 .om-perm-select {
-  flex: 0 1 auto; /* 窄面板里允许收缩，别把发送按钮挤出卡片 */
+  flex: 0 0 auto; /* 不再收缩（r32）：收缩会把选项文字压没只剩箭头；放不下就整行换行 */
   min-width: 0;
   max-width: 42%;
   height: 30px;
@@ -719,6 +719,24 @@ details.om-perm-detail > summary:focus-visible { outline: var(--om-focus-ring); 
 .om-messages { flex: 1 1 auto; overflow-y: auto; padding: var(--om-sp-4) var(--om-sp-3); }
 .om-msg-column { max-width: var(--om-content-max); margin: 0 auto; }
 .om-msg { margin-bottom: var(--om-sp-4); }
+/* 新消息进场（r32）：淡入 + 轻微上移，≤200ms，纯 transform/opacity 合成器属性。
+   只对最新两条生效——切换会话 / 流式落定都是整列重建，不收口会整屏历史重放 */
+@keyframes om-msg-in {
+  from { opacity: 0; transform: translateY(6px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+.om-msg:nth-last-child(-n+2) { animation: om-msg-in 180ms ease-out; }
+/* 审批卡 / 权限步骤块进场（r32）：同款更短的淡入。收在最新两条消息里，历史重建不重放 */
+.om-msg:nth-last-child(-n+2) .om-perm { animation: om-perm-in 160ms ease-out; }
+@keyframes om-perm-in {
+  from { opacity: 0; transform: translateY(4px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+/* 系统「减弱动态效果」：本轮新增动画全部退化为无动画（光标保持常亮，不闪不呼吸） */
+@media (prefers-reduced-motion: reduce) {
+  .om-msg:nth-last-child(-n+2),
+  .om-msg:nth-last-child(-n+2) .om-perm { animation: none; }
+}
 
 .om-msg-question {
   display: flex;
@@ -776,9 +794,13 @@ details.om-perm-detail > summary:focus-visible { outline: var(--om-focus-ring); 
   background: var(--om-brand);
   vertical-align: -2px;
   margin-left: 2px;
-  animation: om-blink 0.9s steps(2) infinite;
+  animation: om-cursor-breathe 1.2s ease-in-out infinite; /* r32：硬闪烁改呼吸，更「活着」 */
 }
-@keyframes om-blink { 50% { opacity: 0; } }
+@keyframes om-cursor-breathe { 50% { opacity: 0.25; } }
+/* 光标降级须排在本条基础规则之后才赢下层叠（r32 实测：放在前面会被同特异性的基础规则盖回） */
+@media (prefers-reduced-motion: reduce) {
+  .om-msg-answer.om-streaming .om-body::after { animation: none; opacity: 1; }
+}
 
 /* 回答尾部动作行：复制 Markdown / 回到该问题（流式期间隐藏） */
 .om-msg-actions { display: flex; gap: 4px; margin-top: 4px; }
@@ -890,9 +912,12 @@ details.om-perm-detail > summary:focus-visible { outline: var(--om-focus-ring); 
   transition: border-color 0.12s;
   container-type: inline-size; /* 窄面板按容器宽隐藏提示文字，给下拉和发送按钮让位 */
 }
-/* 提示内容与输入框占位符重复：宽度不够时整条隐藏即可 */
-@container (max-width: 460px) {
+/* 提示内容与输入框占位符重复：宽度不够时整条隐藏即可。
+   r32 起选择框不再收缩，中段宽度会先被挤压成几个字的碎条，隐藏阈值相应放宽 */
+@container (max-width: 620px) {
   .om-composer-hint { display: none; }
+  /* 换行后末行只剩发送/停止按钮时靠右（space-between 对孤行项是左对齐） */
+  .om-send, .om-stop { margin-left: auto; }
 }
 .om-input-card:focus-within { border-color: var(--om-brand); }
 .om-input {
@@ -911,7 +936,9 @@ details.om-perm-detail > summary:focus-visible { outline: var(--om-focus-ring); 
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: var(--om-sp-2);
+  flex-wrap: wrap; /* 窄面板整行放不下时换行，而不是把选择框挤成看不清的一条缝（r32） */
+  column-gap: var(--om-sp-2);
+  row-gap: 6px;
   margin-top: 4px;
 }
 .om-composer-hint { flex: 1 1 auto; font-size: var(--om-fs-xs); color: var(--om-text-3); min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }

@@ -788,11 +788,11 @@
       <style>
         :host { all: initial; }
         /* 默认收起为悬浮球：动作列（.stack）隐藏，.om-ball 可见；展开后互换位置 */
-        .stack { display: none; flex-direction: column; align-items: center; gap: 8px; }
+        .stack { display: none; flex-direction: column; align-items: center; gap: 6px; }
         .stack.open { display: flex; animation: om-pop-in .15s ease; }
         .om-ball {
           position: relative;
-          width: 40px; height: 40px; border-radius: 50%; border: none; cursor: grab;
+          width: 34px; height: 34px; border-radius: 50%; border: none; cursor: grab;
           background: #4C5BD5; color: #fff; display: flex; align-items: center; justify-content: center; /* = --om-brand(accent-9 亮档) */
           box-shadow: 0 4px 14px rgba(76,91,213,.36); padding: 0; /* accent-9 @36% */
           transition: transform .12s ease;
@@ -806,7 +806,7 @@
         @keyframes om-ball-breathe { 50% { transform: scale(1.08); box-shadow: 0 4px 18px rgba(76,91,213,.5); } } /* accent-9 @50% */
         .act {
           position: relative;
-          width: 36px; height: 36px; border-radius: 50%; border: none; cursor: pointer;
+          width: 32px; height: 32px; border-radius: 50%; border: none; cursor: pointer;
           background: #24242E; color: #fff; display: flex; align-items: center; justify-content: center; /* = --om-gray-3 暗档(表面) */
           box-shadow: 0 3px 10px rgba(0,0,0,.26); padding: 0;
           transition: transform .12s ease, background .12s ease;
@@ -816,8 +816,8 @@
         .act:active { transform: scale(.96); }
         .pill {
           position: relative; border: none; cursor: pointer; padding: 0;
-          height: 38px; border-radius: 19px; background: #4C5BD5; color: #fff; /* = --om-brand(accent-9 亮档) */
-          display: flex; align-items: center; gap: 6px; padding: 0 12px 0 7px;
+          height: 34px; border-radius: 17px; background: #4C5BD5; color: #fff; /* = --om-brand(accent-9 亮档) */
+          display: flex; align-items: center; gap: 5px; padding: 0 10px 0 6px;
           box-shadow: 0 4px 14px rgba(76,91,213,.36); /* accent-9 @36% */
           font: 600 12px/1 system-ui, "Segoe UI", sans-serif;
           /* 形态即状态（二十五轮）：padding 也在过渡里——等审批时右 padding 加宽轻微展开 */
@@ -827,18 +827,18 @@
         .pill:hover { transform: scale(1.04); }
         .pill.task-await { padding-right: 18px; }
         .pill .logo {
-          width: 25px; height: 25px; border-radius: 50%; background: #fff; color: #4C5BD5; /* = --om-brand(accent-9 亮档) */
+          width: 21px; height: 21px; border-radius: 50%; background: #fff; color: #4C5BD5; /* = --om-brand(accent-9 亮档) */
           display: flex; align-items: center; justify-content: center; flex: none;
         }
         .dismiss {
-          position: absolute; top: -6px; left: -6px; width: 16px; height: 16px;
+          position: absolute; top: -5px; left: -5px; width: 14px; height: 14px;
           border-radius: 50%; cursor: pointer;
           background: #343441; color: #fff; display: flex; align-items: center; justify-content: center; /* = --om-gray-5 暗档 */
           box-shadow: 0 2px 6px rgba(0,0,0,.3);
         }
         .dismiss:hover { background: #4B4B5C; } /* = --om-gray-7 暗档 */
         .pause {
-          position: absolute; top: -6px; right: -6px; width: 16px; height: 16px;
+          position: absolute; top: -5px; right: -5px; width: 14px; height: 14px;
           border-radius: 50%; cursor: pointer;
           background: #343441; color: #fff; display: flex; align-items: center; justify-content: center; /* = --om-gray-5 暗档 */
           box-shadow: 0 2px 6px rgba(0,0,0,.3);
@@ -847,14 +847,14 @@
         .pill.dragging { cursor: grabbing; transition: none; }
         /* 暂停确认卡：点 ⏸ 先说明作用再执行（光靠 title 悬停提示没人看得懂） */
         .om-w-confirm {
-          position: absolute; right: 46px; top: 50%; transform: translateY(-50%);
-          width: 218px; background: #24242E; color: #fff; border-radius: 12px; /* = --om-gray-3 暗档(表面) */
-          padding: 12px 14px; box-shadow: 0 10px 32px rgba(0,0,0,.38);
+          position: absolute; right: 40px; top: 50%; transform: translateY(-50%);
+          width: 200px; background: #24242E; color: #fff; border-radius: 12px; /* = --om-gray-3 暗档(表面) */
+          padding: 10px 12px; box-shadow: 0 10px 32px rgba(0,0,0,.38);
           font: 12px/1.5 system-ui, "Segoe UI", sans-serif;
           animation: om-pop-in .15s ease;
         }
         .om-w-confirm[hidden] { display: none; }
-        .om-w-confirm-title { font-weight: 600; font-size: 13px; margin-bottom: 5px; }
+        .om-w-confirm-title { font-weight: 600; font-size: 12px; margin-bottom: 5px; }
         .om-w-confirm-body { color: rgba(255,255,255,.78); margin-bottom: 10px; }
         .om-w-confirm-btns { display: flex; gap: 8px; justify-content: flex-end; }
         .om-w-confirm-btns button {
@@ -866,15 +866,15 @@
         .om-w-confirm-no { background: #343441; } /* = --om-gray-5 暗档 */
         .om-w-confirm-no:hover { background: #4B4B5C; } /* = --om-gray-7 暗档 */
         .om-w-hint {
-          position: absolute; right: 44px; top: 50%; transform: translateY(-50%);
+          position: absolute; right: 40px; top: 50%; transform: translateY(-50%);
           background: #24242E; color: #fff; font: 12px/1.4 system-ui, sans-serif; /* = --om-gray-3 暗档(表面) */
-          padding: 7px 11px; border-radius: 8px; white-space: nowrap;
+          padding: 6px 10px; border-radius: 8px; white-space: nowrap;
           opacity: 0; pointer-events: none; transition: opacity .15s;
         }
         .om-w-hint.show { opacity: 1; }
         .om-w-gear {
-          position: absolute; left: -28px; top: 50%; transform: translateY(-50%);
-          width: 24px; height: 24px; border-radius: 50%; cursor: pointer;
+          position: absolute; left: -25px; top: 50%; transform: translateY(-50%);
+          width: 22px; height: 22px; border-radius: 50%; cursor: pointer;
           background: #24242E; color: #fff; display: flex; align-items: center; justify-content: center; /* = --om-gray-3 暗档(表面) */
           box-shadow: 0 2px 8px rgba(0,0,0,.3);
           opacity: 0; pointer-events: none; transition: opacity .12s ease;
@@ -883,15 +883,15 @@
         .om-w-gear:hover { background: #2C2C38; } /* = --om-gray-4 暗档(悬停) */
         @media (prefers-color-scheme: dark) { .om-w-gear { background: #2d2d2f; } .om-w-gear:hover { background: #3a3a3d; } }
         .om-w-pop {
-          position: absolute; right: 46px; width: 248px;
+          position: absolute; right: 40px; width: 200px;
           background: #24242E; color: #fff; border-radius: 12px; /* = --om-gray-3 暗档(表面) */
-          padding: 12px 14px 10px; box-shadow: 0 10px 32px rgba(0,0,0,.38);
+          padding: 10px 12px 8px; box-shadow: 0 10px 32px rgba(0,0,0,.38);
           font: 12px/1.5 system-ui, "Segoe UI", sans-serif;
-          display: flex; flex-direction: column; gap: 9px;
+          display: flex; flex-direction: column; gap: 7px;
           animation: om-pop-in .15s ease;
         }
         @keyframes om-pop-in { from { transform: translateX(8px); opacity: 0; } }
-        .om-w-pop-title { font-weight: 600; font-size: 13px; display: flex; justify-content: space-between; align-items: center; }
+        .om-w-pop-title { font-weight: 600; font-size: 12px; display: flex; justify-content: space-between; align-items: center; }
         .om-w-pop-x { cursor: pointer; font-size: 16px; line-height: 1; padding: 0 2px; opacity: .7; }
         .om-w-pop-x:hover { opacity: 1; }
         .om-w-pop label { display: flex; flex-direction: column; gap: 4px; color: rgba(255,255,255,.82); }
@@ -963,16 +963,16 @@
           <button class="om-w-confirm-no">取消</button>
         </div>
       </div>`;
-    root.querySelector('[data-act="page-summary"]').appendChild(svg('doc', 17));
-    root.querySelector('[data-act="translate-page"]').appendChild(svg('translate', 17));
-    root.querySelector('[data-act="quick-action"]').appendChild(svg('explain', 17));
-    root.querySelector('[data-act="mindmap"]').appendChild(svg('mind', 17));
-    root.querySelector('[data-act="read-series"]').appendChild(svg('pages', 17));
-    root.querySelector('[data-act="download-md"]').appendChild(svg('download', 17));
-    root.querySelector('.pill .logo').appendChild(svg('logo', 16));
+    root.querySelector('[data-act="page-summary"]').appendChild(svg('doc', 16));
+    root.querySelector('[data-act="translate-page"]').appendChild(svg('translate', 16));
+    root.querySelector('[data-act="quick-action"]').appendChild(svg('explain', 16));
+    root.querySelector('[data-act="mindmap"]').appendChild(svg('mind', 16));
+    root.querySelector('[data-act="read-series"]').appendChild(svg('pages', 16));
+    root.querySelector('[data-act="download-md"]').appendChild(svg('download', 16));
+    root.querySelector('.pill .logo').appendChild(svg('logo', 14));
     root.querySelector('.dismiss').appendChild(svg('close', 9));
     root.querySelector('.pause').appendChild(svg('pause', 9));
-    root.querySelector('.om-ball').appendChild(svg('logo', 20));
+    root.querySelector('.om-ball').appendChild(svg('logo', 17));
     pillEl = root.querySelector('.pill');
     // 任务角标（见 syncTaskBadge）：球与胶囊各一颗，卡片经 om:card-task 驱动亮灭
     cardTaskBadges = [root.querySelector('.om-ball'), pillEl].map((el) => {
@@ -982,7 +982,7 @@
       return b;
     });
 
-    // 悬浮球 ↔ 动作列互换：注入后默认收起（球 40×40，占位从整列缩到一颗球）。
+    // 悬浮球 ↔ 动作列互换：注入后默认收起（球 34×34，占位从整列缩到一颗球）。
     // 悬停 180ms 展开（略过快速划过），移开 300ms 收起；点球立即展开（触屏兜底）。
     // 聊天卡开着或翻译设置弹层开着时常开——胶囊关卡入口 / 弹层关闭钮都在列侧，收掉就够不着了；
     // 点击 host 外收起（pin 时不收）。
@@ -1029,7 +1029,7 @@
     let dragClickSuppressed = false;
     let dragging = false, dragFromPill = false, dragMoved = false, dragStartY = 0, dragAnchor = 0;
     // 记忆锚点 = 收起态（悬浮球）的中心 y（px）；null = 默认态（CSS 38%，未固化）。
-    // 可停范围随形态变：球只有 40px 高，中心离上下沿留 60 就够；展开后的动作列高约 300px，
+    // 可停范围随形态变：球只有 34px 高，中心离上下沿留 60 就够；展开后的动作列高约 260px，
     // 按球的范围放会让半截列（含胶囊——展开态唯一的拖动手柄）掉出视口，再也拖不回来。
     // 所以落位一律按「当前形态」夹取：球停在底部时展开，整列上移进视口，收起后球回原位
     const EDGE = 60;       // 球态：球心距视口上下沿的最小距离（沿用旧值，存量记忆位置无需迁移）
@@ -1112,6 +1112,9 @@
       if (!dragMoved) return;
       dragClickSuppressed = true;
       setTimeout(() => { dragClickSuppressed = false; }, 0);
+      // 拖动收尾作废悬停展开定时器：球缩到 34px 后拖动逐步（20px/步）会离开/重进球，
+      // 最后一次进入重挂的 180ms 定时器若不清，松手后半拍弹出动作列（拖动不该展开）
+      clearTimeout(ballShowT);
       // 拖动途中 mouseleave 被吞：松手时指针已离开 host 才安排收起（在列上松手保持展开）
       if (dragFromPill && !host.contains(e.target)) {
         ballHideT = setTimeout(() => { if (!stackPinned()) setStack(false); }, 300);

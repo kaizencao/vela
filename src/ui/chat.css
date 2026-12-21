@@ -991,6 +991,11 @@ details.om-perm-detail > summary:focus-visible { outline: var(--om-focus-ring); 
 }
 .om-attach-chip button:hover { color: var(--om-text); }
 
+/* 引用选中文字 chip（二十九轮）：与网页上下文 chip 同排复用 om-attach-chip；
+   引用文本可到 40 字，窄卡里靠省略号收（flex 项默认 min-width 不为 0，不放开收不动） */
+.om-attach-chip.om-selref-chip { min-width: 0; }
+.om-selref-chip .om-chip-name { min-width: 0; max-width: 240px; }
+
 /* 知识库弹层：锚在 composer 上方 */
 .om-kb-pop {
   position: absolute;

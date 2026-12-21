@@ -35,6 +35,7 @@ import { siteKey } from '../perm/decide.js';
 import { shouldShowSite, shouldShowSiteAllow, settingsSiteHash, toastSiteStored, toastSiteFull, toastSiteSaveFailed, siteAllowNote } from './perm-card-logic.js';
 import { plainDetailEl, redlineCardEl } from './perm-card.js';
 import { createCommandPalette, nextOptionValue } from './command-palette.js';
+import { buildQuoteBlock, clipChipText } from './selection-ref.js';
 import { createFsTools, discoverSkills, fsSystemPrompt } from '../llm/fs-tools.js';
 import { putHandle, putSnapshot, deleteHandle, loadRoots, ensurePermission } from '../kb/store.js';
 import { readFileHandle, LIMITS, fmtSize } from '../kb/files.js';
@@ -2926,10 +2927,16 @@ export async function createChatView() {
       showToast(R.toast, 'LLM 引擎会话不支持附件，请新建 Agent 引擎对话再发', 'error');
       return;
     }
+    // 引用选中内容（二十九轮）拼进本条消息：只发生在用户亲手 send() 的这一刻——
+    // 总结 / 翻译 / 连读等 sendPrepared 调用方不带引用。拼接先行（快照出 quotedText），
+    // chip 在各自路径里清（都要在 await 整轮收尾之前——sendPrepared 等整轮结束，
+    // agent 轮几分钟很常见，不先清「发送后清空」就拖到轮末）
+    const quotedText = buildQuoteBlock(selQuote, text);
     if (!pending.length) {
+      if (selQuote) { selQuote = ''; renderCtxRow(); }
       R.input.value = '';
       autoGrow();
-      await sendPrepared(text);
+      await sendPrepared(quotedText);
       return;
     }
     // 带附件：先确保会话存在（工作区 id = 会话 id，先建会话再上传）→ 逐个上传 → 成功后才清输入。
@@ -2964,10 +2971,11 @@ export async function createChatView() {
         }
         pendingAttachments = [];
         renderAttachRow();
+        if (selQuote) { selQuote = ''; renderCtxRow(); } // 引用 chip 同附件：上传成功才清，失败保留重试
         R.input.value = '';
         autoGrow();
         await sendPrepared(
-          text,
+          quotedText,
           { attachments },
           text ? '' : (pending.length === 1 ? pending[0].name : `附件消息（${pending.length} 个文件）`),
         );
@@ -3965,6 +3973,8 @@ export async function createChatView() {
   function renderCtxRow() {
     const ctx = conversations.find((c) => c.id === currentId)?.pageCtx;
     ctxRow.innerHTML = '';
+    // 引用选中 chip（二十九轮）：与网页上下文 chip 同 row 并列，无引用时不画
+    if (selQuote) ctxRow.appendChild(quoteChipEl());
     if (!ctx) return;
     const chip = document.createElement('div');
     chip.className = 'om-attach-chip';
@@ -3988,6 +3998,85 @@ export async function createChatView() {
     chip.appendChild(rm);
     ctxRow.appendChild(chip);
   }
+
+  // ---- 引用选中文字（二十九轮）：选中即上下文 ----
+  // 点击按钮时一次性读取当前页选区，挂成输入框上方的引用 chip，随下一条消息以
+  // 【引用选中内容】块拼进消息文本（buildQuoteBlock，发送处在 send()）。红线：
+  // 不新增任何 selectionchange / mouseup / keyup 全局监听——划词通路是 selection-popup
+  // 的领地，本功能只做点击时读取；页面没选中就轻提示，不产生空 chip。
+  let selQuote = ''; // 当前引用文本（'' = 无）；新读取覆盖旧的，发送后清空
+  function quoteChipEl() {
+    const chip = document.createElement('div');
+    chip.className = 'om-attach-chip om-selref-chip';
+    chip.appendChild(svgIcon('quote', 12));
+    const name = document.createElement('span');
+    name.className = 'om-chip-name';
+    name.textContent = clipChipText(selQuote);
+    chip.appendChild(name);
+    chip.title = selQuote; // 悬停看全文（chip 上只显示截断）
+    const rm = document.createElement('button');
+    rm.type = 'button';
+    rm.title = '移除引用';
+    rm.textContent = '×';
+    rm.addEventListener('click', () => {
+      selQuote = '';
+      renderCtxRow();
+    });
+    chip.appendChild(rm);
+    return chip;
+  }
+
+  // 卡宿主回应通道：widget 在页面上下文读到选区后 postMessage 回来。只认 parent
+  //（widget 在宿主页），一次性回调；请求超时 / 页面无浮窗（被暂停等）按空选中落定
+  let selResWaiter = null;
+  if (window.parent !== window) {
+    window.addEventListener('message', (ev) => {
+      if (ev.source !== window.parent || ev.data?.type !== 'om:card-sel-res') return;
+      const w = selResWaiter;
+      selResWaiter = null;
+      w?.(typeof ev.data?.text === 'string' ? ev.data.text : '');
+    });
+  }
+  function askHostSelection() {
+    return new Promise((resolve) => {
+      let done = false;
+      const finish = (v) => { if (!done) { done = true; clearTimeout(timer); selResWaiter = null; resolve(v); } };
+      const timer = setTimeout(() => finish(''), 800); // 宿主没回也不悬挂：按空选中收场
+      selResWaiter = finish;
+      try { parent.postMessage({ type: 'om:card-sel' }, '*'); } catch { finish(''); } // 上下文失效按空选中
+    });
+  }
+
+  // F1 入口：点击触发读取，不做实时禁用（不监听 selectionchange）。流式 / 准备期 /
+  // 翻译中 / 他窗占用期间不新增（F3），提示口径与翻译等页面功能一致
+  async function captureSelectionQuote() {
+    if (streaming || preparing || translating) {
+      showToast(R.toast, '请等待当前回复完成', 'error');
+      return;
+    }
+    if (convWriteBlocked(currentId)) {
+      showToast(R.toast, OCCUPANCY_TOAST_BLOCKED, 'error');
+      return;
+    }
+    let raw = '';
+    if (isCard) raw = await askHostSelection();
+    else {
+      // 侧栏 / 独立聊天页：SW 在活动标签页 executeScript 读选区。扩展重载后旧页面的
+      // runtime 已失效，sendMessage 同步抛错 / 永不回调——按空选中收场，不把异常漏给用户
+      try {
+        const res = await chrome.runtime.sendMessage({ type: 'om:get-selection' });
+        raw = typeof res?.text === 'string' ? res.text : '';
+      } catch { raw = ''; }
+    }
+    const sel = String(raw || '').trim();
+    if (!sel) {
+      showToast(R.toast, '先在网页上选中文字');
+      return;
+    }
+    selQuote = sel; // 截断在显示（clipChipText）与发送（buildQuoteBlock）各按各的口径做
+    renderCtxRow();
+  }
+  R.selRefBtn.addEventListener('click', () => { captureSelectionQuote(); });
 
   // 只挂到「还没说过话」的会话：进行中的会话不悄悄换上下文
   function attachPageCtx(conv) {

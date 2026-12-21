@@ -60,6 +60,8 @@ export const ICONS = {
   // 二十五轮增补：triangle-alert（红线卡警示，lucide triangle-alert）与 message（会话列表 LLM 会话，lucide message-square）
   'triangle-alert': '<path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 20h16a2 2 0 0 0 1.73-2Z"/><path d="M12 9v4"/><path d="M12 17h.01"/>',
   message: '<path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>',
+  // 二十九轮增补：quote（「引用选中文字」入口按钮，lucide quote）
+  quote: '<path d="M16 3a2 2 0 0 0-2 2v6a2 2 0 0 0 2 2 1 1 0 0 1 1 1v1a2 2 0 0 1-2 2 1 1 0 0 0-1 1v2a1 1 0 0 0 1 1 6 6 0 0 0 6-6V5a2 2 0 0 0-2-2z"/><path d="M5 3a2 2 0 0 0-2 2v6a2 2 0 0 0 2 2 1 1 0 0 1 1 1v1a2 2 0 0 1-2 2 1 1 0 0 0-1 1v2a1 1 0 0 0 1 1 6 6 0 0 0 6-6V5a2 2 0 0 0-2-2z"/>',
 };
 
 function el(tag, cls, children = []) {
@@ -165,6 +167,9 @@ export function buildShell({ variant = 'panel' }) {
   // 附件（回形针）与知识库（书）入口在 composer 左侧；待发附件 chips 在输入框上方
   const attachBtn = iconBtn('om-attach', 'paperclip', '附件（文件/图片/音视频）');
   const kbBtn = iconBtn('om-kb', 'book', '知识库（本对话）');
+  // 引用选中文字（二十九轮）：点击时一次性读当前页选区（不监听 selectionchange），
+  // 读到就挂成输入框上方的引用 chip，随下一条消息以引用块发送
+  const selRefBtn = iconBtn('om-selref', 'quote', '引用选中文字提问');
   const attachRow = el('div', 'om-attach-row');
 
   const send = el('button', 'om-send', [I(ICONS.send, 16), el('span', 'om-send-text', [document.createTextNode('发送')])]);
@@ -212,6 +217,7 @@ export function buildShell({ variant = 'panel' }) {
       input,
       el('div', 'om-composer-bar', [
         attachBtn,
+        selRefBtn,
         kbBtn,
         permSelect,
         agentModel,
@@ -295,7 +301,7 @@ export function buildShell({ variant = 'panel' }) {
     topbar, menuBtn, topSettingsBtn,
     messages, column,
     composer, input, send, stop: stopBtn, jump,
-    attachBtn, kbBtn, attachRow,
+    attachBtn, selRefBtn, kbBtn, attachRow,
     model, engine, agentSelect, permSelect, agentModel,
     bypassBanner, bypassConfirm, bypassTitle, bypassLines, bypassCancel, bypassOk,
     occupancyBanner,

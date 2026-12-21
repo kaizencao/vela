@@ -36,6 +36,7 @@ import { shouldShowSite, shouldShowSiteAllow, settingsSiteHash, toastSiteStored,
 import { plainDetailEl, redlineCardEl } from './perm-card.js';
 import { createCommandPalette, nextOptionValue } from './command-palette.js';
 import { buildQuoteBlock, clipChipText } from './selection-ref.js';
+import { compressShot, withoutStaleShots, shotFileName, fileToBase64Data } from './screenshot-qa.js';
 import { createFsTools, discoverSkills, fsSystemPrompt } from '../llm/fs-tools.js';
 import { putHandle, putSnapshot, deleteHandle, loadRoots, ensurePermission } from '../kb/store.js';
 import { readFileHandle, LIMITS, fmtSize } from '../kb/files.js';
@@ -1905,6 +1906,13 @@ export async function createChatView() {
         const lastUser = [...history].reverse().find((m) => m.role === 'user');
         if (lastUser) lastUser.attachments = kb.attachments;
       }
+      // 截图 / 图片附件（三十轮）：同 PDF 附件挂最近一条 user 消息随当轮请求走
+      //（不能挂 system——anthropic 适配器会整体丢弃 system 消息）。base64 只进请求，
+      // 不落 storage；追问不带图（每轮只挂本轮发来的图片）
+      if (opts.turnImages?.length) {
+        const lastUser = [...history].reverse().find((m) => m.role === 'user');
+        if (lastUser) lastUser.attachments = [...(lastUser.attachments || []), ...opts.turnImages];
+      }
     }
 
     conv.llmProviderId = sel.providerId;
@@ -2816,8 +2824,10 @@ export async function createChatView() {
     }
   }
 
-  // 组装一条用户消息并跑回复。meta：{kind,url,title} 附着在消息上渲染来源 chip。
-  async function sendPreparedInner(text, meta = undefined, title = '') {
+  // 组装一条用户消息并跑回复。meta：{kind,url,title} 附着在消息上渲染来源 chip；
+  // turnOpts：LLM 轮的额外参数（截图问答的 {turnImages}，runAssistantTurn 里挂最近一条
+  // user 消息随请求走），agent 轮不用
+  async function sendPreparedInner(text, meta = undefined, title = '', turnOpts = undefined) {
     let conv = conversations.find((c) => c.id === currentId);
     if (!conv) {
       conv = newConv(title || makeTitle(text));
@@ -2844,7 +2854,7 @@ export async function createChatView() {
         return;
       }
       if (currentEngine() === 'agent') await runAgentTurn(conv, userItem, selectedAgent());
-      else await runAssistantTurn(conv, userItem, selectedLlm());
+      else await runAssistantTurn(conv, userItem, selectedLlm(), turnOpts);
     } finally {
       hb.release(); // 任务结束（完成 / 出错 / 停止 / 入队）立即清占用键，不等 15 秒过期
     }
@@ -2923,9 +2933,15 @@ export async function createChatView() {
     if (convWriteBlocked(currentId)) return; // 占用下不发送（界面禁用只是第一道）
     if (!ensureEngine()) return;
     await ensureKbAccess(conversations.find((c) => c.id === currentId));
+    // LLM 引擎带附件的口径（三十轮起放宽）：问答引擎且全部是图片附件 → 放行（截图问答
+    // 走这条，base64 直进当轮消息）；含非图片文件或任务引擎仍按原口径拦下——任务轮消息
+    // 轨迹要回传续跑，base64 附件会被剥掉，图片到不了下一轮
     if (pending.length && currentEngine() !== 'agent') {
-      showToast(R.toast, 'LLM 引擎会话不支持附件，请新建 Agent 引擎对话再发', 'error');
-      return;
+      const imagesOk = currentEngine() === 'llm' && pending.every((p) => p.file?.type && String(p.file.type).startsWith('image/'));
+      if (!imagesOk) {
+        showToast(R.toast, 'LLM 引擎会话不支持附件，请新建 Agent 引擎对话再发', 'error');
+        return;
+      }
     }
     // 引用选中内容（二十九轮）拼进本条消息：只发生在用户亲手 send() 的这一刻——
     // 总结 / 翻译 / 连读等 sendPrepared 调用方不带引用。拼接先行（快照出 quotedText），
@@ -2937,6 +2953,33 @@ export async function createChatView() {
       R.input.value = '';
       autoGrow();
       await sendPrepared(quotedText);
+      return;
+    }
+    // 图片附件（三十轮「截图提问」的发送路径）：问答引擎 + 全图片时转 base64 直接进当轮
+    // LLM 请求（openai image_url / anthropic image 块，媒体面板同款），不上传工作区。
+    // meta.attachments 只留 {name, size} 供气泡 chip 渲染；base64 不落 storage（任务轮
+    // 轨迹剥附件同款纪律）。读取失败整体拦下，chips 原地保留可重试
+    if (currentEngine() !== 'agent') {
+      const turnImages = [];
+      for (const p of pending) {
+        const data = await fileToBase64Data(p.file);
+        if (!data) {
+          showToast(R.toast, `${p.name} 读取失败，请重试`, 'error');
+          return;
+        }
+        turnImages.push({ kind: 'image', mime: p.file.type, name: p.name, data });
+      }
+      pendingAttachments = [];
+      renderAttachRow();
+      if (selQuote) { selQuote = ''; renderCtxRow(); }
+      R.input.value = '';
+      autoGrow();
+      await sendPrepared(
+        quotedText,
+        { attachments: pending.map((p) => ({ name: p.name, size: p.size })) },
+        text ? '' : (pending.length === 1 ? pending[0].name : `图片消息（${pending.length} 张图片）`),
+        { turnImages },
+      );
       return;
     }
     // 带附件：先确保会话存在（工作区 id = 会话 id，先建会话再上传）→ 逐个上传 → 成功后才清输入。
@@ -4077,6 +4120,39 @@ export async function createChatView() {
     renderCtxRow();
   }
   R.selRefBtn.addEventListener('click', () => { captureSelectionQuote(); });
+
+  // F2 入口（三十轮「截图提问」）：SW 截当前可视区（captureVisibleTab）→ 压缩 → 挂成
+  // 附件 chip。守卫口径与引用选中一致；受限页（chrome:// 等）截图失败 / 压缩后仍超 2MB
+  // 都给可见提示，不静默。已有截图 chip 时覆盖替换（只留最新一张），其他附件不受影响
+  async function captureScreenshotQuestion() {
+    if (streaming || preparing || translating) {
+      showToast(R.toast, '请等待当前回复完成', 'error');
+      return;
+    }
+    if (convWriteBlocked(currentId)) {
+      showToast(R.toast, OCCUPANCY_TOAST_BLOCKED, 'error');
+      return;
+    }
+    let res = null;
+    try {
+      // 扩展重载后旧页面的 runtime 已失效，sendMessage 同步抛错——按不支持收场
+      res = await chrome.runtime.sendMessage({ type: 'om:capture-visible-tab' });
+    } catch {
+      res = null;
+    }
+    if (!res?.ok || !res.dataUrl) {
+      showToast(R.toast, '当前页面不支持截图', 'error');
+      return;
+    }
+    const shot = await compressShot(res.dataUrl, shotFileName(new Date()));
+    if (!shot) {
+      showToast(R.toast, '截图太大，请重试', 'error');
+      return;
+    }
+    pendingAttachments = withoutStaleShots(pendingAttachments);
+    addPendingFiles([shot.file]);
+  }
+  R.shotBtn.addEventListener('click', () => { captureScreenshotQuestion(); });
 
   // 只挂到「还没说过话」的会话：进行中的会话不悄悄换上下文
   function attachPageCtx(conv) {

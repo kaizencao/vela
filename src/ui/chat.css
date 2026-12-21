@@ -1495,3 +1495,90 @@ details.om-perm-detail > summary:focus-visible { outline: var(--om-focus-ring); 
   font-weight: 600;
 }
 .om-bypass-actions .om-bypass-ok:hover { background: var(--om-err-fg); filter: brightness(0.94); }
+
+/* ⌘K 命令面板（第二十八轮）：全屏遮罩 + 顶部居中面板。层级与自动放行确认框同级（40）——
+   两者互斥（确认层开着面板不呼出），不会叠；深浅色全走 token 自动成立，零十六进制 */
+.om-cmdk-mask {
+  position: fixed;
+  inset: 0;
+  z-index: 40;
+  background: rgba(0, 0, 0, 0.32);
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  padding: 10vh var(--om-sp-4) var(--om-sp-4);
+}
+.om-cmdk-mask[hidden] { display: none; }
+.om-cmdk-panel {
+  background: var(--om-bg);
+  color: var(--om-text);
+  border: 1px solid var(--om-border);
+  border-radius: var(--om-radius-md);
+  box-shadow: var(--om-shadow-pop);
+  width: 100%;
+  max-width: 520px;
+  max-height: 70vh;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.om-cmdk-input {
+  flex: none;
+  border: none;
+  outline: none;
+  background: transparent;
+  color: var(--om-text);
+  font: var(--om-fs-md) var(--om-font);
+  padding: var(--om-sp-3) var(--om-sp-4);
+  border-bottom: 1px solid var(--om-border);
+}
+.om-cmdk-input::placeholder { color: var(--om-text-3); }
+.om-cmdk-list { flex: 1 1 auto; overflow: auto; padding: var(--om-sp-2); }
+.om-cmdk-sec {
+  font: 600 var(--om-fs-xs) var(--om-font);
+  color: var(--om-text-3);
+  padding: var(--om-sp-2) var(--om-sp-2) var(--om-sp-1);
+}
+.om-cmdk-item {
+  display: flex;
+  align-items: center;
+  gap: var(--om-sp-2);
+  padding: var(--om-sp-2);
+  border-radius: var(--om-radius-sm);
+  cursor: pointer;
+  color: var(--om-text);
+  font: var(--om-fs-sm) var(--om-font);
+}
+.om-cmdk-item:hover { background: var(--om-hover); }
+.om-cmdk-item.om-selected { background: var(--om-hover); }
+.om-cmdk-item-icon { flex: none; display: flex; color: var(--om-text-3); }
+.om-cmdk-item.om-selected .om-cmdk-item-icon { color: var(--om-brand); }
+.om-cmdk-item-label {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.om-cmdk-item-badge {
+  flex: none;
+  font: var(--om-fs-xs) var(--om-font);
+  color: var(--om-text-3);
+  border: 1px solid var(--om-border);
+  border-radius: var(--om-radius-full);
+  padding: 1px 8px;
+}
+.om-cmdk-item.om-selected .om-cmdk-item-badge { color: var(--om-brand); border-color: var(--om-brand-weak-2); }
+.om-cmdk-empty {
+  font: var(--om-fs-sm) var(--om-font);
+  color: var(--om-text-2);
+  text-align: center;
+  padding: var(--om-sp-5) var(--om-sp-3);
+}
+.om-cmdk-hint {
+  flex: none;
+  border-top: 1px solid var(--om-border);
+  font: var(--om-fs-xs) var(--om-font);
+  color: var(--om-text-3);
+  padding: var(--om-sp-2) var(--om-sp-4);
+}

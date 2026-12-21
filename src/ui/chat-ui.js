@@ -34,6 +34,7 @@ import { createOccupancyWatch, OCCUPANCY_TOAST_BLOCKED, OCCUPANCY_TOAST_TASK } f
 import { siteKey } from '../perm/decide.js';
 import { shouldShowSite, shouldShowSiteAllow, settingsSiteHash, toastSiteStored, toastSiteFull, toastSiteSaveFailed, siteAllowNote } from './perm-card-logic.js';
 import { plainDetailEl, redlineCardEl } from './perm-card.js';
+import { createCommandPalette, nextOptionValue } from './command-palette.js';
 import { createFsTools, discoverSkills, fsSystemPrompt } from '../llm/fs-tools.js';
 import { putHandle, putSnapshot, deleteHandle, loadRoots, ensurePermission } from '../kb/store.js';
 import { readFileHandle, LIMITS, fmtSize } from '../kb/files.js';
@@ -903,6 +904,7 @@ export async function createChatView() {
       renderConvList();
     };
     input.addEventListener('keydown', (e) => {
+      // stopPropagation 顺带让 document 级 Ctrl+K 收不到：重命名进行中命令面板不呼出
       e.stopPropagation();
       if (e.key === 'Enter') { e.preventDefault(); commit(true); }
       else if (e.key === 'Escape') { e.preventDefault(); commit(false); }
@@ -4846,6 +4848,67 @@ export async function createChatView() {
     // 尽力清掉本视图持有的占用键（15 秒过期是兜底，主动清让别的界面立刻解除只读）。
     // fire-and-forget：销毁路径里不能 await
     occupancy.releaseAll();
+  });
+
+  // ---- ⌘K 命令面板（第二十八轮）：一次呼出、输入即过滤、回车执行。动作注册表全路由
+  // 既有 handler（不新建业务逻辑）；面板是覆盖层——呼出 / 过滤 / 关闭不重画消息区
+  // （流式期间重画会清审批卡）。互斥：bypass 确认层开着时不呼出；Esc 分层自然成立——
+  // 面板开着时面板侧吞 Esc 先关面板，关闭后这里不拦，确认层的既有 Esc 处理照常工作
+  const paletteActions = [
+    { label: '新对话', icon: 'plus', run: () => R.newBtn.click() }, // 侧栏「新对话」同一 handler（流式守卫在里面）
+    {
+      label: '切换引擎', icon: 'bot', run: () => {
+        // 与顶栏引擎下拉手动切换完全同路径：循环下一档 + 派发 change（流式 / 占用 /
+        // 未配供应商等守卫都在既有 change 处理器里）
+        const values = [...R.engine.options].map((o) => o.value);
+        R.engine.value = nextOptionValue(values, R.engine.value);
+        R.engine.dispatchEvent(new Event('change'));
+      },
+    },
+    {
+      label: '切换权限档', icon: 'triangle-alert', run: () => {
+        // 与权限下拉同路径：循环下一档 + change。选到「自动放行」时既有 change 处理器
+        // 自己弹确认框（面板此时已先关）——不绕过确认
+        const values = [...R.permSelect.options].map((o) => o.value);
+        R.permSelect.value = nextOptionValue(values, R.permSelect.value);
+        R.permSelect.dispatchEvent(new Event('change'));
+      },
+    },
+    { label: '导出当前对话', icon: 'download', run: () => openExportPop() }, // 顶栏导出钮同一处理
+    { label: '打开设置', icon: 'gear', run: () => openSettings() }, // settingsBtn 同一函数
+    // 「管理网站规则」同走 openSettings；#site= 需要具体网站名而面板没有站点语境，
+    // 改用设置页网站规则面板的容器锚点（options.html#om-site-card，原生片段定位滚到面板）
+    { label: '打开网站规则页', icon: 'globe', run: () => openSettings('#om-site-card') },
+    // 与右键菜单「打开独立聊天页」（SW MENU_CHAT_TAB）同一 URL 直开
+    { label: '打开独立聊天页', icon: 'message', run: () => chrome.tabs.create({ url: chrome.runtime.getURL('src/chatpage/chat.html') }) },
+    { label: '跳到最新', icon: 'arrowDown', run: () => R.jump.click() }, // 「最新」浮钮同一 handler
+  ];
+  // 会话切换：与 om-conv-item 点击同一语义（renderConvList 冻结不重构，这里按同一顺序
+  // 接线；流式期间不切换与列表点击一致——面板本身不打断流式，只有显式执行的既有行为才可能）
+  const switchConvFromPalette = (convId) => {
+    if (streaming) return;
+    currentId = convId;
+    renderConvList();
+    renderMessages();
+    syncEngineUi();
+    closeDrawer();
+  };
+  const palette = createCommandPalette({
+    getActions: () => paletteActions,
+    getConvs: () => conversations,
+    currentId: () => currentId,
+    isBlocked: () => !R.bypassConfirm.hidden,
+    switchConv: switchConvFromPalette,
+    icon: (name) => svgIcon(name, 16),
+    onFocusComposer: () => R.input.focus(),
+  });
+  // document 级 Ctrl+K / Cmd+K：命中即 toggle。composer 聚焦时同样呼出（composer 的
+  // keydown 只拦 Enter，Ctrl+K 冒泡到这里）；重命名输入 stopPropagation 天然不呼出
+  document.addEventListener('keydown', (e) => {
+    if (!((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'k')) return;
+    e.preventDefault();
+    if (!R.bypassConfirm.hidden) return; // 自动放行确认开着：Ctrl+K 不呼出（互斥）
+    palette.toggle();
   });
 
   return { renderMessages, renderConvList, renderModelOptions };

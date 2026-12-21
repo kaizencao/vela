@@ -36,6 +36,7 @@ export const SUITES = [
   ['思维导图大纲 / 导出 纯函数 单元', ['scripts/test-mindmap-unit.mjs'], { offline: true }],
   ['连续阅读链接跟随 / prompt 单元', ['scripts/test-read-unit.mjs'], { offline: true }],
   ['工具栏图标路由 / 独立聊天页复用 单元', ['scripts/test-chat-tab-unit.mjs'], { offline: true }],
+  ['⌘K 命令面板纯函数：匹配 / 排序 / 循环取档 / 分节 单元', ['scripts/test-command-palette-unit.mjs'], { offline: true }],
   ['权限判定层：网站归一 / 审批判定 / 红线识别 / 敏感输入框 / 网站规则 纯函数 单元', ['scripts/test-perm-unit.mjs'], { offline: true }],
   ['权限闸门接线：红线卡文字 / 工具循环四种结论 / 自动接受编辑 单元', ['scripts/test-perm-runtime-unit.mjs'], { offline: true }],
   ['审批卡按网站放开：网站行 / 做了会怎样 / 总是允许落定 单元', ['scripts/test-perm-card-unit.mjs'], { offline: true }],
@@ -82,6 +83,7 @@ export const SUITES = [
   ['聊天卡按页绑定会话 + 关页停跑（mock LLM）', ['scripts/verify-card-page-bind.mjs']],
   ['收起聊天卡不杀任务 + 任务角标（mock LLM）', ['scripts/verify-card-collapse-keep.mjs']],
   ['超长消息渲染截断（mock LLM）', ['scripts/verify-render-clamp.mjs']],
+  ['⌘K 命令面板：呼出 / 过滤 / 键盘导航 / 动作执行 / 会话切换 / 流式不重画（mock LLM）', ['scripts/verify-command-palette.mjs']],
   ['PDF 标签页总结管线（mock LLM）', ['scripts/verify-pdf-doc.mjs']],
   ['LLM 任务循环点击采集 + 同页链接拦截（mock LLM）', ['scripts/verify-extract.mjs']],
   // 红线组全跑约 11 分钟（第 13 节的页面往返计时测量占大头），300 秒必截断：单独放宽到 900 秒。

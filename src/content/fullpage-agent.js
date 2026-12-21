@@ -1,0 +1,357 @@
+// 三十一轮「整页滚动截图长图」页面侧驱动（fpDriver）。
+// 经 chrome.scripting.executeScript({ target:{tabId, documentIds:[docId]}, func: fpDriver,
+// args:[op, arg], world:'ISOLATED' }) 逐 op 注入——只序列化函数本体，所以本文件导出的
+// fpDriver 必须**自包含**：一切辅助逻辑内联进函数体，不许引用模块级常量或 import。
+// 状态挂在 window.__omFp（ISOLATED world 与页面 JS 隔离，与浮窗等内容脚本同域互不干扰）。
+// 判定规则（预算 / 滚动面 / 吸附条）不在 driver 里做：driver 只量测，决定权在
+// fullpage-core.js（offscreen 侧 import 单一来源），保证「规则只留一份」。
+
+// op 一览：
+//   prepare          量测滚动面与几何、采内滚动容器 / 吸附条事实，关平滑滚动 / snap，
+//                    装 Esc / 滚轮 / 触摸 / 导航键取消监听，记初始滚动位；已有活动状态回 busy
+//   step {target}    滚到目标行（已在位则跳过，兼作复量），稳定判定（2 rAF + 两次采样
+//                    ≤1px + DOM 静默 ≥150ms + 视口内无待载图 ×2 轮）后回报实际几何
+//   capturePre       隐藏 Vela UI（记录原值）、2 rAF 后复量吸附条与身份（href / 滚动位 /
+//                    视口高 / DPR）——SW 拿它当采集前基线
+//   capturePost      复读身份并还原 Vela UI——SW 比对基线判切页 / 用户滚动 / 缩放
+//   restore          逆序还原内联样式（只还原仍是我们的值）、回滚滚动位、摘监听、清状态
+
+export async function fpDriver(op, arg) {
+  const S = () => window.__omFp;
+
+  // ---- 内部工具（全部内联，见文件头说明）----
+
+  const touchTimer = () => {
+    const s = S();
+    if (!s) return;
+    if (s.timer) clearTimeout(s.timer);
+    // 12 秒无 op 视为编排方已死：自愈还原，防页面停在半途（摘改样式 / 挂监听）
+    s.timer = setTimeout(() => {
+      try { restoreAll(true); } catch { /* 尽力 */ }
+    }, 12000);
+  };
+
+  const markCancelled = (why) => {
+    const s = S();
+    if (s && !s.cancelled) s.cancelled = why;
+  };
+
+  // Vela 自己的浮层（隐藏后截屏才不带球 / 胶囊 / 卡片）；与 widget.js 的宿主 id 清单一致
+  const VELA_HIDE_IDS = [
+    'om-widget-host', 'om-card-host', 'om-tx-runner-host', 'om-media-hover',
+    'om-media-pop', 'om-sel-host', 'om-sel-panel-host', 'om-sel-cbtn-host',
+    'om-sel-hlbtn-host', 'om-mm-collect-toast',
+  ];
+
+  const isVelaUi = (el) => {
+    for (let n = el; n; n = n.parentElement) {
+      const id = n.id ? String(n.id) : '';
+      if (id.startsWith('om-')) return true;
+    }
+    return false;
+  };
+
+  const hideVelaUi = () => {
+    const s = S();
+    s.hidden = [];
+    for (const id of VELA_HIDE_IDS) {
+      const el = document.getElementById(id);
+      if (!el) continue;
+      s.hidden.push({ id, prev: el.style.display || '' });
+      el.style.display = 'none';
+    }
+  };
+
+  const showVelaUi = () => {
+    const s = S();
+    if (!s || !s.hidden) return;
+    // 逆序还原；只还原仍是我们的值（页面中途改过就不碰）
+    for (let i = s.hidden.length - 1; i >= 0; i--) {
+      const rec = s.hidden[i];
+      const el = document.getElementById(rec.id);
+      if (el && el.style.display === 'none') el.style.display = rec.prev;
+    }
+    s.hidden = null;
+  };
+
+  const rafs = (n) => new Promise((res) => {
+    let left = Math.max(1, n | 0);
+    const tick = () => { if (--left <= 0) res(); else requestAnimationFrame(tick); };
+    requestAnimationFrame(tick);
+  });
+
+  const sleep = (ms) => new Promise((res) => setTimeout(res, ms));
+
+  const sampleTop = () => {
+    const se = document.scrollingElement || document.documentElement;
+    return { top: se.scrollTop, v: window.innerHeight, href: location.href, dpr: window.devicePixelRatio };
+  };
+
+  // 量测吸附元素（fixed / sticky 且当前在视口内、可见、非 Vela UI、无已收的祖先）。
+  // 返回 [{mode:'top'|'bottom'|'other', w, h}]；判定交给 core（classifySticky）
+  const measureStickies = () => {
+    const iw = window.innerWidth;
+    const ih = window.innerHeight;
+    const taken = [];
+    const out = [];
+    const all = document.querySelectorAll('body *');
+    const cap = Math.min(all.length, 6000);
+    for (let i = 0; i < cap; i++) {
+      const el = all[i];
+      const r = el.getBoundingClientRect();
+      if (r.bottom < -4 || r.top > ih + 4 || r.right < -4 || r.left > iw + 4) continue; // 不在视口
+      if (r.width < 4 || r.height < 4) continue;
+      const cs = getComputedStyle(el);
+      const pos = cs.position;
+      if (pos !== 'fixed' && pos !== 'sticky') continue;
+      const op = parseFloat(cs.opacity || '1');
+      if (cs.visibility === 'hidden' || cs.display === 'none' || (Number.isFinite(op) && op < 0.05)) continue;
+      if (isVelaUi(el)) continue;
+      let nested = false;
+      for (const t of taken) { if (t.contains(el)) { nested = true; break; } }
+      if (nested) continue;
+      taken.push(el);
+      const mode = r.top <= 2 ? 'top' : (r.bottom >= ih - 2 ? 'bottom' : 'other');
+      out.push({ mode, w: Math.round(r.width), h: Math.round(r.height) });
+    }
+    return out;
+  };
+
+  // 量测内滚动容器候选（overflow-y auto/scroll、真可滚、占视口面积 ≥35% 的嫌疑名单，
+  // 判定交给 core 的 pickSurface）。先按包围盒面积粗筛再查 computed style，控住开销
+  const measureInners = () => {
+    const iw = window.innerWidth;
+    const ih = window.innerHeight;
+    const doc = document.documentElement;
+    const minArea = iw * ih * 0.35;
+    const out = [];
+    const nodes = document.querySelectorAll('div,section,main,article,nav,aside,ul,ol,table,form,fieldset,figure,dialog');
+    const cap = Math.min(nodes.length, 4000);
+    for (let i = 0; i < cap; i++) {
+      const el = nodes[i];
+      if (el === doc || el === document.body) continue;
+      const r = el.getBoundingClientRect();
+      if (r.width < 40 || r.height < 40) continue;
+      if (r.width * r.height < minArea) continue;
+      if (el.isContentEditable) { out.push({ oy: 'auto', sh: 0, ch: 0, w: r.width, h: r.height, editable: true }); continue; }
+      if (isVelaUi(el)) { out.push({ oy: 'auto', sh: 0, ch: 0, w: r.width, h: r.height, vela: true }); continue; }
+      const cs = getComputedStyle(el);
+      const oy = cs.overflowY;
+      if (oy !== 'auto' && oy !== 'scroll' && oy !== 'overlay') continue;
+      out.push({ oy, sh: el.scrollHeight, ch: el.clientHeight, w: Math.round(r.width), h: Math.round(r.height) });
+    }
+    return out;
+  };
+
+  // 稳定判定：连续 2 rAF、两次滚动位采样差 ≤1px、DOM 静默 ≥150ms、视口内无待载图；
+  // 预算 2 秒，稳定后复量一次（第二轮）防抖。返回实际滚动位与最新几何
+  const waitSettle = async () => {
+    const s = S();
+    let mo = null;
+    let lastMut = performance.now();
+    try {
+      mo = new MutationObserver(() => { lastMut = performance.now(); });
+      mo.observe(document.documentElement, { childList: true, subtree: true, attributes: true });
+    } catch { /* 观察失败按静默算 */ }
+    try {
+      const deadline = performance.now() + 2000;
+      let prevTop = null;
+      // 两轮：先等第一轮稳定，复量后若滚动位又变了再等一轮
+      for (let round = 0; round < 2; round++) {
+        for (;;) {
+          await rafs(2);
+          const t1 = sampleTop();
+          await rafs(2);
+          const t2 = sampleTop();
+          const imgsPending = (() => {
+            try {
+              for (const img of document.images) {
+                if (!img.complete) {
+                  const r = img.getBoundingClientRect();
+                  if (r.bottom > 0 && r.top < window.innerHeight && r.right > 0 && r.left < window.innerWidth) return true;
+                }
+              }
+            } catch { /* 尽力 */ }
+            return false;
+          })();
+          const still = prevTop == null || Math.abs(t1.top - prevTop) <= 1;
+          prevTop = t1.top;
+          const quiet = performance.now() - lastMut >= 150;
+          if (still && Math.abs(t1.top - t2.top) <= 1 && quiet && !imgsPending) break;
+          if (performance.now() > deadline) break; // 预算到点：按当前实测走（ capturePre 还会复核）
+          await sleep(60);
+        }
+        await rafs(2);
+        const again = sampleTop();
+        if (Math.abs(again.top - prevTop) <= 1) break; // 复量一致：真稳了
+        prevTop = again.top;
+      }
+    } finally {
+      try { mo && mo.disconnect(); } catch { /* 尽力 */ }
+    }
+    return sampleTop();
+  };
+
+  const restoreAll = (expired) => {
+    const s = S();
+    if (!s) return;
+    if (s.timer) { clearTimeout(s.timer); s.timer = null; }
+    // 内联样式逆序还原，只还原仍是我们的值
+    for (let i = (s.styles || []).length - 1; i >= 0; i--) {
+      const rec = s.styles[i];
+      if (rec.el && rec.prop && rec.el.style && rec.el.style.getPropertyValue(rec.prop) === rec.val) {
+        if (rec.prev) rec.el.style.setProperty(rec.prop, rec.prev);
+        else rec.el.style.removeProperty(rec.prop);
+      }
+    }
+    s.styles = [];
+    // 还原后 style 属性成了空壳（style=""）就整个摘掉——还原要还原到「没动过」的样子
+    for (const el of [document.documentElement, document.body]) {
+      if (el && el.getAttribute && el.getAttribute('style') === '') el.removeAttribute('style');
+    }
+    // 取消监听
+    for (const rec of (s.listeners || [])) { try { rec.t.removeEventListener(rec.type, rec.fn, true); } catch { /* 尽力 */ } }
+    s.listeners = [];
+    // 滚动位还原（best-effort）
+    try {
+      const se = document.scrollingElement || document.documentElement;
+      if (typeof s.scroll0 === 'number') se.scrollTop = s.scroll0;
+    } catch { /* 尽力 */ }
+    s.expired = !!expired;
+  };
+
+  // ---- op 分发 ----
+
+  if (op === 'prepare') {
+    const old = S();
+    // 已过期 / 已取消的残状态允许新任务接管（旧编排方已经死了或马上要 restore）
+    if (old && !old.expired && !old.cancelled) return { ok: false, code: 'busy' };
+    if (old && old.timer) { try { clearTimeout(old.timer); } catch { /* 尽力 */ } }
+    const se = document.scrollingElement || document.documentElement;
+    const doc = document.documentElement;
+    const token = Math.random().toString(36).slice(2) + Date.now().toString(36);
+    const s = {
+      token, scroll0: se.scrollTop, styles: [], listeners: [], hidden: null,
+      cancelled: null, expired: false, timer: null,
+    };
+    window.__omFp = s;
+    // 关平滑滚动 / snap（记原值，restore 时还原）
+    const pin = (el, prop, val) => {
+      if (!el) return;
+      s.styles.push({ el, prop, val, prev: el.style.getPropertyValue(prop) || '' });
+      el.style.setProperty(prop, val);
+    };
+    pin(document.documentElement, 'scroll-behavior', 'auto');
+    pin(document.documentElement, 'scroll-snap-type', 'none');
+    pin(document.body, 'scroll-snap-type', 'none');
+    pin(document.documentElement, 'overscroll-behavior', 'none');
+    // 取消监听（capture 层；Esc 是显式取消，滚动类是「用户接管」）
+    const onKey = (e) => {
+      if (e.key === 'Escape') markCancelled('esc');
+      else if (['PageUp', 'PageDown', 'Home', 'End', ' ', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(e.key)) markCancelled('user');
+    };
+    const onWheel = () => markCancelled('user');
+    const onTouch = () => markCancelled('user');
+    window.addEventListener('keydown', onKey, true);
+    window.addEventListener('wheel', onWheel, { capture: true, passive: true });
+    window.addEventListener('touchstart', onTouch, { capture: true, passive: true });
+    s.listeners = [
+      { t: window, type: 'keydown', fn: onKey },
+      { t: window, type: 'wheel', fn: onWheel },
+      { t: window, type: 'touchstart', fn: onTouch },
+    ];
+    // 页面销毁前尽力还原（fire-and-forget）
+    window.addEventListener('pagehide', () => { try { restoreAll(false); } catch { /* 尽力 */ } }, { once: true });
+    touchTimer();
+    const geom = {
+      W: doc.clientWidth, // 文档 CSS 宽（不含滚动条）——算输出宽 / 行比例 k 用
+      winW: window.innerWidth, // 视口 CSS 宽（含滚动条）——位图宽/CSS 宽 = sx 校准用
+      scrollW: doc.scrollWidth,
+      H: Math.max(se.scrollHeight, doc.scrollHeight),
+      V: window.innerHeight,
+      innerW: doc.clientWidth,
+      innerH: window.innerHeight,
+      dpr: window.devicePixelRatio,
+      href: location.href,
+      token,
+      scroll0: s.scroll0,
+    };
+    // 事实采集失败按 ambiguous 收口（判定在 core）
+    let inners = [];
+    let stickies = [];
+    try { inners = measureInners(); } catch { inners = null; }
+    try { stickies = measureStickies(); } catch { stickies = null; }
+    if (inners == null || stickies == null) return { ok: false, code: 'ambiguous' };
+    return { ok: true, geom, inners, stickies };
+  }
+
+  // restore 不吃 cancelled / expired 闸门——它就是取消与超时的页面还原本身，
+  // 用户在页面里滚了滚轮 / 按了键触发的本地取消（不经 SW），编排方的收尾 restore
+  // 若也被拒，滚动位和内联样式就卡到 12 秒 touchTimer 过期才自愈
+  if (op === 'restore') {
+    touchTimer();
+    restoreAll(false);
+    delete window.__omFp;
+    return { ok: true };
+  }
+
+  const s = S();
+  if (!s) return { ok: false, code: 'gone' }; // 状态没了（SW 重启后清理 / 页面刷新）
+  if (s.expired) return { ok: false, code: 'expired' };
+  if (s.cancelled) return { ok: false, code: 'cancelled', why: s.cancelled };
+
+  if (op === 'step') {
+    touchTimer();
+    const se = document.scrollingElement || document.documentElement;
+    const target = Number(arg && arg.target);
+    if (!Number.isFinite(target) || target < 0) return { ok: false, code: 'bad-target' };
+    if (Math.abs(se.scrollTop - target) > 0.5) {
+      try { se.scrollTop = target; } catch { return { ok: false, code: 'unstable' }; }
+    }
+    const t = await waitSettle();
+    if (s.cancelled) return { ok: false, code: 'cancelled', why: s.cancelled };
+    const doc = document.documentElement;
+    return {
+      ok: true,
+      a: t.top,
+      H: Math.max(se.scrollHeight, doc.scrollHeight),
+      V: t.v,
+      W: doc.clientWidth,
+      winW: window.innerWidth,
+      dpr: t.dpr,
+      href: t.href,
+      token: s.token,
+    };
+  }
+
+  if (op === 'capturePre') {
+    touchTimer();
+    hideVelaUi();
+    await rafs(2);
+    const t = sampleTop();
+    const stickies = measureStickies();
+    const doc = document.documentElement;
+    if (s.cancelled) { showVelaUi(); return { ok: false, code: 'cancelled', why: s.cancelled }; }
+    return {
+      ok: true,
+      stickies,
+      href: t.href,
+      a: t.top,
+      layoutV: t.v,
+      W: doc.clientWidth,
+      winW: window.innerWidth,
+      dpr: t.dpr,
+      token: s.token,
+    };
+  }
+
+  if (op === 'capturePost') {
+    touchTimer();
+    const t = sampleTop();
+    const doc = document.documentElement;
+    showVelaUi();
+    return { ok: true, href: t.href, a: t.top, layoutV: t.v, W: doc.clientWidth, dpr: t.dpr, token: s.token };
+  }
+
+  return { ok: false, code: 'bad-op' };
+}

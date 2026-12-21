@@ -64,6 +64,8 @@ export const ICONS = {
   quote: '<path d="M16 3a2 2 0 0 0-2 2v6a2 2 0 0 0 2 2 1 1 0 0 1 1 1v1a2 2 0 0 1-2 2 1 1 0 0 0-1 1v2a1 1 0 0 0 1 1 6 6 0 0 0 6-6V5a2 2 0 0 0-2-2z"/><path d="M5 3a2 2 0 0 0-2 2v6a2 2 0 0 0 2 2 1 1 0 0 1 1 1v1a2 2 0 0 1-2 2 1 1 0 0 0-1 1v2a1 1 0 0 0 1 1 6 6 0 0 0 6-6V5a2 2 0 0 0-2-2z"/>',
   // 三十轮增补：camera（「截图提问」入口按钮，lucide camera）
   camera: '<path d="M14.5 4h-5L7 7H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-3l-2.5-3z"/><circle cx="12" cy="13" r="3"/>',
+  // 三十一轮增补：gallery-vertical-end（「整页长图」入口按钮，lucide gallery-vertical-end）
+  galleryVerticalEnd: '<path d="M3 4h18"/><path d="M3 8h18"/><rect x="3" y="12" width="18" height="8" rx="1"/>',
 };
 
 function el(tag, cls, children = []) {
@@ -174,6 +176,7 @@ export function buildShell({ variant = 'panel' }) {
   const selRefBtn = iconBtn('om-selref', 'quote', '引用选中文字提问');
   // 截图提问（三十轮）：截当前可视区 → 压缩 → 挂成附件 chip，随下一条消息发送
   const shotBtn = iconBtn('om-shot-btn', 'camera', '截图提问');
+  const fpBtn = iconBtn('om-fp-btn', 'galleryVerticalEnd', '整页长图');
   const attachRow = el('div', 'om-attach-row');
 
   const send = el('button', 'om-send', [I(ICONS.send, 16), el('span', 'om-send-text', [document.createTextNode('发送')])]);
@@ -223,6 +226,7 @@ export function buildShell({ variant = 'panel' }) {
         attachBtn,
         selRefBtn,
         shotBtn,
+        fpBtn,
         kbBtn,
         permSelect,
         agentModel,
@@ -306,7 +310,7 @@ export function buildShell({ variant = 'panel' }) {
     topbar, menuBtn, topSettingsBtn,
     messages, column,
     composer, input, send, stop: stopBtn, jump,
-    attachBtn, selRefBtn, shotBtn, kbBtn, attachRow,
+    attachBtn, selRefBtn, shotBtn, fpBtn, kbBtn, attachRow,
     model, engine, agentSelect, permSelect, agentModel,
     bypassBanner, bypassConfirm, bypassTitle, bypassLines, bypassCancel, bypassOk,
     occupancyBanner,

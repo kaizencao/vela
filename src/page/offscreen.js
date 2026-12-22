@@ -60,6 +60,23 @@ function decodePng(dataUrl) {
   return fetch(dataUrl).then((r) => r.blob()).then((b) => createImageBitmap(b));
 }
 
+// r34 内滚模式：整窗位图裁到容器可视盒（CSS rect × dpr）。rect 为 null（root 模式）原样
+// 返回；裁出的是 canvas，没有 .close()——调用侧的 bmp.close() 全部带 try/catch，不炸
+function cropToRect(raw, rect, dpr) {
+  if (!rect) return raw;
+  const x = Math.max(0, Math.round(rect.x * dpr));
+  const y = Math.max(0, Math.round(rect.y * dpr));
+  const w = Math.min(raw.width - x, Math.max(1, Math.round(rect.w * dpr)));
+  const h = Math.min(raw.height - y, Math.max(1, Math.round(rect.h * dpr)));
+  if (w < 1 || h < 1) throw Object.assign(new Error('resized'), { code: 'resized' });
+  const c = document.createElement('canvas');
+  c.width = w;
+  c.height = h;
+  c.getContext('2d').drawImage(raw, x, y, w, h, 0, 0, w, h);
+  try { raw.close(); } catch { /* ImageBitmap 才有 close；canvas 没有 */ }
+  return c;
+}
+
 // 位图某横带（device 行 [y0,y1)）的灰度采样：3 列 × ≤40 行，供相邻帧重叠比对
 async function sampleBand(bmp, y0, y1) {
   const h = Math.max(1, Math.round(y1 - y0));
@@ -125,6 +142,15 @@ async function runLoop(st) {
   const est0 = estimateOutput({ W: geom.W, H, sx: geom.dpr });
   if (est0.code) return { ok: false, code: est0.code };
 
+  // r34 内滚主容器模式：geom.rect 是容器可视盒（CSS px，窗口视口坐标）。每帧位图是
+  // 整窗截图，先裁到容器可视区再进下游——裁完的位图宽高 = 容器 clientWidth/Height × dpr，
+  // sy = bmp.height / V 等公式按容器坐标基自然成立，下游（条带绘制 / 重叠比对 / 预算）
+  // 一行不改。rect 每帧从 capturePre 现读（容器挪位跟着走），prepare 的只当兜底
+  const innerRect0 = geom.mode === 'inner' && geom.rect
+    && Number.isFinite(geom.rect.x) && Number.isFinite(geom.rect.y)
+    && Number.isFinite(geom.rect.w) && geom.rect.w > 0 && Number.isFinite(geom.rect.h) && geom.rect.h > 0
+    ? geom.rect : null;
+
   const t0 = Date.now();
   let work = newCanvas(est0.w, est0.h, true);
   let k = est0.k;
@@ -167,11 +193,25 @@ async function runLoop(st) {
     if (Math.abs(post.result.a - pre.result.a) > 1 || post.result.layoutV !== pre.result.layoutV) {
       throw Object.assign(new Error('resized'), { code: 'resized' });
     }
+    // r34 内滚模式：容器可视盒以 capturePre 现读为准（采集那一刻的状态）；
+    // pre/post 盒子挪位超 1px = 采集期间页面在动，位图与量测对不上，按 resized 收口
+    let rectC = null;
+    if (innerRect0) {
+      const p = pre.result.rect;
+      if (!p || !(p.w > 0) || !(p.h > 0)) throw Object.assign(new Error('resized'), { code: 'resized' });
+      const q = post.result.rect;
+      if (!q || Math.abs(p.x - q.x) > 1 || Math.abs(p.y - q.y) > 1
+        || Math.abs(p.w - q.w) > 1 || Math.abs(p.h - q.h) > 1) {
+        throw Object.assign(new Error('resized'), { code: 'resized' });
+      }
+      rectC = p;
+    }
     let bmp = await decodePng(cap.dataUrl);
     try {
       if (!scaleOk(bmp.width, stepR.result.winW, stepR.result.dpr)) {
         throw Object.assign(new Error('resized'), { code: 'resized' });
       }
+      bmp = cropToRect(bmp, rectC, stepR.result.dpr);
       const sy = bmp.height / stepR.result.V;
       const clipTop = stickyBandPx(stick.topPx, frameCount - 1 < 0 ? 0 : frameCount - 1);
       const clip = frameClip({
@@ -202,6 +242,7 @@ async function runLoop(st) {
           if (!scaleOk(bmp.width, stepR.result.winW, stepR.result.dpr)) {
             throw Object.assign(new Error('resized'), { code: 'resized' });
           }
+          bmp = cropToRect(bmp, rectC, stepR.result.dpr);
           const cur2 = await sampleBand(bmp, Math.max(0, (b0 - a) * sy), Math.max(1, (b1 - a) * sy));
           if (!overlapMatch(prevSamples, cur2)) {
             const d = sampleDiff(prevSamples, cur2);

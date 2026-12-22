@@ -25,8 +25,12 @@ export const FP_OVERLAP = { ratio: 0.15, min: 64, max: 192 };
 export const FP_MAX_WORKING_BYTES = 256 * 1024 * 1024;
 // 稳定判定：连续 2 个 rAF、两次采样误差 ≤1 CSS px、DOM 变更静默 ≥150ms、视口内无待载图
 export const FP_SETTLE = { rafs: 2, tolPx: 1, quietMs: 150, budgetMs: 2000, rounds: 2 };
-// 内滚动容器判定（r31 拒绝阈值）：overflow-y auto/scroll、可滚 >2px、占视口面积 ≥35%
+// 内滚动容器判定：overflow-y auto/scroll、可滚 >2px、占视口面积 ≥35%（r34 起为主容器
+// 资格线，不再一刀切拒绝）
 export const FP_INNER_MIN_AREA = 0.35;
+// 嵌套可滚区检测下限（r34）：主容器内实际可滚的后代占视口面积 ≥4% 才算「嵌套多滚」，
+// 更小的次滚区（代码块 / 小面板）不当嵌套看——行为与 r31 的放行口径一致
+export const FP_INNER_NEST_MIN_AREA = 0.04;
 // 可裁剪吸附条判定：贴顶/贴底、宽 ≥60% 视口、高 ≤200px；其余吸附元素按 ambiguous 拒绝
 export const FP_STICKY = { wRatio: 0.6, maxPx: 200 };
 // 重叠区比对：灰度采样平均绝对差 ≤12 视为画面未变（超过先原位重试一次，再失败按 unstable）
@@ -157,11 +161,21 @@ export function stickyBandPx(topPx, frameIndex) {
   return frameIndex > 0 ? Math.round(p) : 0;
 }
 
-// 滚动面判定（r31：只支持 window 滚动面）。facts 由 driver 采集：
+// 滚动面判定（r34：window 滚动面 + 内滚主容器两种）。facts 由 driver 采集：
 //   { scrollW, docW, docH, docV, innerW, innerH,
-//     inners: [{ oy:'auto'|'scroll'|'overlay'|其他, sh, ch, w, h, editable, vela }] }
-// 横向溢出（scrollW > docW + 2）→ ambiguous；存在非根可滚容器（可滚 >2px、面积 ≥35%
-// 视口、不可编辑、非 Vela UI）→ ambiguous（r32 再支持）。通过返回 { ok: true }
+//     inners: [{ oy:'auto'|'scroll'|'overlay'|其他, sh, ch, w, h, editable?, vela?,
+//                idx?, pa? }] }
+// idx 是 driver 侧候选序号（SW 拿它调驱动的 base op 定滚动基），pa 是最近候选祖先的
+// idx（-1 = 无候选祖先；缺省按无祖先算）。
+// 返回：
+//   { ok: true }                       —— root 滚动面（无合格主容器；小滚区放行，同 r31）
+//   { ok: true, mode:'inner', idx }    —— 内滚主容器（最大可滚容器启发式，面积占优者）
+//   { ok: false, code }                —— 'ambiguous'（事实残缺）/ 'h-scroll'（横向溢出，
+//                                          r34 从 ambiguous 细分）/ 'nested-scroll'
+//                                          （主容器嵌套多滚，r34 细分）
+// 主容器资格：实际可滚（sh−ch > 2px）、面积 ≥ FP_INNER_MIN_AREA×视口、不可编辑、非 Vela
+// UI；同面积取文档序靠前（driver 按文档序上报）。嵌套检测：主容器的候选祖先链上有实际
+// 可滚区，或主容器内含面积 ≥ FP_INNER_NEST_MIN_AREA×视口的实际可滚后代。
 export function pickSurface(facts) {
   const f = facts || {};
   const n = (x) => Number(x);
@@ -173,17 +187,52 @@ export function pickSurface(facts) {
   if (![docW, docH, docV, iw, ih].every(Number.isFinite) || docW <= 0 || docH <= 0 || docV <= 0 || iw <= 0 || ih <= 0) {
     return { ok: false, code: 'ambiguous' };
   }
-  if (n(f.scrollW) > docW + 2) return { ok: false, code: 'ambiguous' }; // 横向溢出
-  for (const c of Array.isArray(f.inners) ? f.inners : []) {
-    if (!c || c.editable || c.vela) continue;
-    const oy = String(c.oy || '');
-    if (oy !== 'auto' && oy !== 'scroll' && oy !== 'overlay') continue;
-    if (n(c.sh) - n(c.ch) <= 2) continue; // 实际不可滚：静态大容器放行
-    const area = n(c.w) * n(c.h);
-    if (!Number.isFinite(area) || area < iw * ih * FP_INNER_MIN_AREA) continue;
-    return { ok: false, code: 'ambiguous' }; // 主滚动面是内滚动容器：r31 不支持
+  if (n(f.scrollW) > docW + 2) return { ok: false, code: 'h-scroll' }; // 横向溢出
+  const vpArea = iw * ih;
+  const entries = (Array.isArray(f.inners) ? f.inners : []).map((c, i) => {
+    const e = c && typeof c === 'object' ? c : {};
+    const w = n(e.w);
+    const h = n(e.h);
+    const area = Number.isFinite(w) && Number.isFinite(h) && w > 0 && h > 0 ? w * h : 0;
+    const oy = String(e.oy || '');
+    const idx = Number(n(e.idx));
+    const pa = Number(n(e.pa));
+    return {
+      idx: Number.isFinite(idx) ? idx : i,
+      pa: Number.isFinite(pa) ? pa : -1,
+      // 实际可滚（>2px）且 overflow-y 可滚：static 大容器照旧放行
+      scrollable: (oy === 'auto' || oy === 'scroll' || oy === 'overlay') && n(e.sh) - n(e.ch) > 2,
+      area,
+      skip: !!e.editable || !!e.vela,
+    };
+  });
+  const nestMin = vpArea * FP_INNER_NEST_MIN_AREA;
+  const isNesty = (e) => !e.skip && e.scrollable && e.area >= nestMin;
+  const chain = (startIdx) => {
+    const out = [];
+    const seen = new Set();
+    let cur = startIdx;
+    while (Number.isFinite(cur) && cur >= 0 && !seen.has(cur)) {
+      seen.add(cur);
+      const e = entries.find((x) => x.idx === cur);
+      if (!e) break;
+      out.push(e);
+      cur = e.pa;
+    }
+    return out;
+  };
+  // 主容器资格名单（可滚、面积占视口 ≥35%、非编辑 / Vela）；无 → root 滚动面
+  const eligible = entries.filter((e) => !e.skip && e.scrollable && e.area >= vpArea * FP_INNER_MIN_AREA);
+  if (!eligible.length) return { ok: true };
+  let win = eligible[0];
+  for (const e of eligible) if (e.area > win.area) win = e;
+  // 嵌套多滚容器：主容器自己还套在另一滚区里，或内部还有够大的实际可滚区
+  if (chain(win.pa).some(isNesty)) return { ok: false, code: 'nested-scroll' };
+  for (const e of entries) {
+    if (e === win || !isNesty(e)) continue;
+    if (chain(e.pa).some((x) => x.idx === win.idx)) return { ok: false, code: 'nested-scroll' };
   }
-  return { ok: true };
+  return { ok: true, mode: 'inner', idx: win.idx };
 }
 
 // ---- 帧裁剪（拼接条带的唯一算式）----

@@ -2969,6 +2969,7 @@ export async function createChatView() {
         }
         turnImages.push({ kind: 'image', mime: p.file.type, name: p.name, data });
       }
+      for (const p of pendingAttachments) releaseThumbUrl(p); // 缩略图 objectURL 随清空释放
       pendingAttachments = [];
       sendSeq++; // composer 即刻清空：在途截图落定守卫以此为据（见 captureScreenshotQuestion / fpCommit）
       renderAttachRow();
@@ -3013,6 +3014,7 @@ export async function createChatView() {
           });
           attachments.push({ name: p.name, path: r.path, relPath: 'uploads/' + r.name });
         }
+        for (const p of pendingAttachments) releaseThumbUrl(p); // 缩略图 objectURL 随清空释放
         pendingAttachments = [];
         sendSeq++; // 同上：agent 附件上传成功后的清空也递增
         renderAttachRow();
@@ -3113,15 +3115,77 @@ export async function createChatView() {
 
   // ---- 附件（本条消息）：回形针 / 拖放 / 粘贴，发送时上传工作区 uploads/ ----
   const MAX_ATTACH_BYTES = 100 * 1024 * 1024;
-  let pendingAttachments = []; // {file, name, size}
+  let pendingAttachments = []; // {file, name, size, thumbUrl?}（thumbUrl：图片附件的本地预览 objectURL，惰性建）
   let sendSeq = 0; // send() 清空 composer 时递增：异步完成的截图凭开始时的快照判断「点下按钮后用户是否已发送」，迟到即弃
+
+  // 图片附件缩略图（三十四轮任务 B）：File 已在手，本地 objectURL 直出（不重压缩）。
+  // 惰性创建、失败记 null——chip 退回纯文件图标形态，不挡发送
+  function ensureThumbUrl(p) {
+    if (!p || !p.file || !String(p.file.type || '').startsWith('image/')) return null;
+    if (p.thumbUrl !== undefined) return p.thumbUrl;
+    try {
+      p.thumbUrl = URL.createObjectURL(p.file);
+    } catch {
+      p.thumbUrl = null;
+    }
+    return p.thumbUrl;
+  }
+
+  // 释放缩略图 objectURL（移除 chip / 发送清空 / 截图顶替的时机都要放，防内存滞留）。
+  // 预览 lightbox 若正开着同一张图：图已加载完成，revoke 不影响已上屏的显示
+  function releaseThumbUrl(p) {
+    if (p && p.thumbUrl) {
+      try { URL.revokeObjectURL(p.thumbUrl); } catch { /* 尽力 */ }
+    }
+    if (p) p.thumbUrl = null;
+  }
+
+  // 图片放大预览（三十四轮任务 B）：轻量 lightbox（点图不关、点背板 / Esc 关）。
+  // Esc 用捕获层并停传播——整页截图进行中按 Esc 是取消长图，预览开着时 Esc 只该关预览
+  let lightboxEl = null;
+  const lightboxOpen = () => !!lightboxEl;
+  function closeImgLightbox() {
+    if (!lightboxEl) return;
+    const el = lightboxEl;
+    lightboxEl = null;
+    el.remove();
+  }
+  function openImgLightbox(src, name) {
+    closeImgLightbox();
+    const box = document.createElement('div');
+    box.className = 'om-img-lightbox';
+    const img = document.createElement('img');
+    img.src = src;
+    if (name) img.alt = name;
+    box.appendChild(img);
+    box.addEventListener('click', (e) => { if (e.target === box) closeImgLightbox(); });
+    document.body.appendChild(box);
+    lightboxEl = box;
+  }
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && lightboxEl) {
+      e.stopPropagation();
+      closeImgLightbox();
+    }
+  }, true);
 
   function renderAttachRow() {
     R.attachRow.innerHTML = '';
     pendingAttachments.forEach((p, i) => {
       const chip = document.createElement('div');
       chip.className = 'om-attach-chip';
-      chip.appendChild(svgIcon('file', 12));
+      const thumb = ensureThumbUrl(p);
+      if (thumb) {
+        // 图片附件：chip 前端放本地缩略图（36px 高圆角），点开放大预览；文件图标省略
+        const img = document.createElement('img');
+        img.className = 'om-chip-thumb';
+        img.src = thumb;
+        img.alt = '';
+        img.addEventListener('click', () => openImgLightbox(thumb, p.name));
+        chip.appendChild(img);
+      } else {
+        chip.appendChild(svgIcon('file', 12));
+      }
       const name = document.createElement('span');
       name.className = 'om-chip-name';
       name.textContent = p.name;
@@ -3131,6 +3195,7 @@ export async function createChatView() {
       del.textContent = '×';
       del.title = '移除';
       del.addEventListener('click', () => {
+        releaseThumbUrl(pendingAttachments[i]);
         pendingAttachments.splice(i, 1);
         renderAttachRow();
       });
@@ -4161,7 +4226,9 @@ export async function createChatView() {
       showToast(R.toast, '截图已完成，但当前不能添加附件，已保留原附件', 'error');
       return;
     }
-    pendingAttachments = withoutStaleShots(pendingAttachments);
+    const keptShots = withoutStaleShots(pendingAttachments);
+    for (const p of pendingAttachments) if (!keptShots.includes(p)) releaseThumbUrl(p); // 被顶掉的旧截图释放缩略图
+    pendingAttachments = keptShots;
     addPendingFiles([shot.file]);
   }
   R.shotBtn.addEventListener('click', () => { captureScreenshotQuestion(); });
@@ -4176,6 +4243,8 @@ export async function createChatView() {
     pdf: 'PDF 查看器暂不支持整页截图，可尝试截取当前屏',
     'chat-front': '请切回目标网页，从侧栏或页内卡启动整页截图',
     ambiguous: '无法确定完整正文区域，请改截当前屏',
+    'h-scroll': '页面横向超宽，暂不支持整页长图，请改截当前屏',
+    'nested-scroll': '页面里有多层滚动区域，暂不支持整页长图，请改截当前屏',
     'too-tall': '页面过长，未生成长图，请改截当前屏',
     unstable: '页面内容仍在变化，请加载完成后重试',
     cancelled: '已取消整页截图',
@@ -4221,7 +4290,9 @@ export async function createChatView() {
       showToast(R.toast, '长图处理失败，请重试', 'error');
       return;
     }
-    pendingAttachments = withoutStaleShots(pendingAttachments);
+    const keptShots = withoutStaleShots(pendingAttachments);
+    for (const p of pendingAttachments) if (!keptShots.includes(p)) releaseThumbUrl(p); // 被顶掉的旧截图释放缩略图
+    pendingAttachments = keptShots;
     addPendingFiles([file]);
   }
 
@@ -4273,9 +4344,10 @@ export async function createChatView() {
     port.postMessage({ type: 'fp:start', jobId, windowId });
   }
   R.fpBtn.addEventListener('click', () => { captureFullpageQuestion(); });
-  // Esc 取消（capture 层：比命令面板等 Esc 处理先走；任务不在跑时无副作用）
+  // Esc 取消（capture 层：比命令面板等 Esc 处理先走；任务不在跑时无副作用）。
+  // 图片预览 lightbox 开着时 Esc 归预览（它自己的捕获层监听已停传播，这里双保险）
   document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape' && fpJob) fpCancel();
+    if (e.key === 'Escape' && !lightboxOpen() && fpJob) fpCancel();
   }, true);
 
   // 只挂到「还没说过话」的会话：进行中的会话不悄悄换上下文

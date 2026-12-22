@@ -8,7 +8,7 @@ import assert from 'node:assert/strict';
 import {
   FP_MAX_OUT_ROWS, FP_MAX_OUT_PIXELS, FP_MAX_FRAMES, FP_MAX_MS,
   FP_MAX_FRAME_PNG_CHARS, FP_CAPTURE_INTERVAL_MS, FP_MAX_WORKING_BYTES,
-  FP_SETTLE, FP_INNER_MIN_AREA, FP_STICKY, FP_OVERLAP_TOL,
+  FP_SETTLE, FP_INNER_MIN_AREA, FP_INNER_NEST_MIN_AREA, FP_STICKY, FP_OVERLAP_TOL,
   outWidth, rowScale, absRow, destSpan, checkBudget, estimateOutput,
   overlapPx, planStep, estimateWorkingSet,
   classifySticky, stickyBandPx, pickSurface,
@@ -27,6 +27,7 @@ test('预算常量钉值', () => {
   assert.equal(FP_MAX_WORKING_BYTES, 256 * 1024 * 1024);
   assert.deepEqual(FP_SETTLE, { rafs: 2, tolPx: 1, quietMs: 150, budgetMs: 2000, rounds: 2 });
   assert.equal(FP_INNER_MIN_AREA, 0.35);
+  assert.equal(FP_INNER_NEST_MIN_AREA, 0.04);
   assert.deepEqual(FP_STICKY, { wRatio: 0.6, maxPx: 200 });
   assert.equal(FP_OVERLAP_TOL, 12);
   // 与 r30 附件管线共享同一组压缩钉值（单一定义点）
@@ -200,28 +201,56 @@ test('stickyBandPx：首帧不裁、第 1 帧起裁', () => {
   assert.equal(stickyBandPx(NaN, 3), 0);
 });
 
-test('pickSurface：window 滚动面放行；横向溢出 / 大内滚动容器拒绝', () => {
+test('pickSurface：root 放行；内滚主容器 / 横向溢出分码（r34）', () => {
   const base = { scrollW: 1200, docW: 1200, docH: 5000, docV: 800, innerW: 1200, innerH: 800, inners: [] };
   assert.deepEqual(pickSurface(base), { ok: true });
   // 静态大 div（overflow auto 但不可滚）放行
   assert.deepEqual(pickSurface({ ...base, inners: [{ oy: 'auto', sh: 600, ch: 600, w: 1200, h: 700 }] }), { ok: true });
-  // 大且真可滚的内滚动容器 → ambiguous（r32 才支持）
-  assert.equal(pickSurface({ ...base, inners: [{ oy: 'auto', sh: 5000, ch: 600, w: 1200, h: 700 }] }).code, 'ambiguous');
-  // 小滚动容器（<35% 视口面积）放行
+  // 大且真可滚的内滚动容器 → 内滚主容器（r34 起支持；idx 是驱动候选序号）
+  assert.deepEqual(pickSurface({ ...base, inners: [{ oy: 'auto', sh: 5000, ch: 600, w: 1200, h: 700 }] }), { ok: true, mode: 'inner', idx: 0 });
+  // 小滚动容器（<35% 视口面积）放行（root 模式，r31 口径不变）
   assert.deepEqual(pickSurface({ ...base, inners: [{ oy: 'scroll', sh: 5000, ch: 400, w: 300, h: 200 }] }), { ok: true });
   // 可编辑区 / Vela UI 的滚动容器不算
   assert.deepEqual(pickSurface({ ...base, inners: [{ oy: 'auto', sh: 9999, ch: 100, w: 1200, h: 700, editable: true }] }), { ok: true });
   assert.deepEqual(pickSurface({ ...base, inners: [{ oy: 'auto', sh: 9999, ch: 100, w: 1200, h: 700, vela: true }] }), { ok: true });
-  // 横向溢出 → ambiguous
-  assert.equal(pickSurface({ ...base, scrollW: 2400 }).code, 'ambiguous');
+  // 横向溢出 → h-scroll（r34 从 ambiguous 细分出的新码，文案按场景细化）
+  assert.equal(pickSurface({ ...base, scrollW: 2400 }).code, 'h-scroll');
   // 恰好在阈值上（≤2px 溢出）放行
   assert.deepEqual(pickSurface({ ...base, scrollW: 1202 }), { ok: true });
-  // 面积 ≥35% 视口判拒绝：h=280 恰在阈值上（1200×280 = 35%×960000）→ ambiguous；小一点放行
-  assert.equal(pickSurface({ ...base, inners: [{ oy: 'auto', sh: 5000, ch: 100, w: 1200, h: 280 }] }).code, 'ambiguous');
+  // 面积 ≥35% 视口判主容器：h=280 恰在阈值上（1200×280 = 35%×960000）→ inner；小一点 root
+  assert.deepEqual(pickSurface({ ...base, inners: [{ oy: 'auto', sh: 5000, ch: 100, w: 1200, h: 280 }] }), { ok: true, mode: 'inner', idx: 0 });
   assert.deepEqual(pickSurface({ ...base, inners: [{ oy: 'auto', sh: 5000, ch: 100, w: 1200, h: 279 }] }), { ok: true });
   // 事实残缺按最保守拒绝
   assert.equal(pickSurface({ ...base, docW: 0 }).code, 'ambiguous');
   assert.equal(pickSurface(null).code, 'ambiguous');
+});
+
+test('pickSurface：嵌套多滚拒绝；两个合格主容器取面积大；idx/pa 缺省', () => {
+  const base = { scrollW: 1200, docW: 1200, docH: 5000, docV: 800, innerW: 1200, innerH: 800 };
+  // 主容器（1200×700）内嵌 ≥4% 视口面积（38400）的可滚区 → nested-scroll
+  const inner = { oy: 'auto', sh: 5000, ch: 600, w: 1200, h: 700, idx: 0, pa: -1 };
+  const sub = { oy: 'auto', sh: 3000, ch: 200, w: 600, h: 300, idx: 1, pa: 0 }; // 180000 ≥ 38400
+  assert.equal(pickSurface({ ...base, inners: [inner, sub] }).code, 'nested-scroll');
+  // 主容器套在可滚祖先里（外层也是合格主容器但更小）→ nested-scroll
+  const outer = { oy: 'auto', sh: 4000, ch: 400, w: 1000, h: 500, idx: 0, pa: -1 }; // 500000
+  const main = { oy: 'auto', sh: 3000, ch: 300, w: 1200, h: 700, idx: 1, pa: 0 }; // 840000 赢家
+  assert.equal(pickSurface({ ...base, inners: [outer, main] }).code, 'nested-scroll');
+  // 小于 4% 视口面积的次滚区不当嵌套（640×59=37760 < 38400）→ 照常 inner
+  const tiny = { oy: 'auto', sh: 2000, ch: 100, w: 640, h: 59, idx: 1, pa: 0 };
+  assert.deepEqual(pickSurface({ ...base, inners: [{ ...inner }, tiny] }), { ok: true, mode: 'inner', idx: 0 });
+  // skip（Vela UI / 可编辑）的可滚后代不算嵌套
+  const velaSub = { oy: 'auto', sh: 3000, ch: 200, w: 600, h: 300, idx: 1, pa: 0, vela: true };
+  assert.deepEqual(pickSurface({ ...base, inners: [{ ...inner }, velaSub] }), { ok: true, mode: 'inner', idx: 0 });
+  const editSub = { oy: 'auto', sh: 3000, ch: 200, w: 600, h: 300, idx: 1, pa: 0, editable: true };
+  assert.deepEqual(pickSurface({ ...base, inners: [{ ...inner }, editSub] }), { ok: true, mode: 'inner', idx: 0 });
+  // 两个不相交的合格主容器：取面积大的
+  const a = { oy: 'auto', sh: 4000, ch: 300, w: 800, h: 600, idx: 0, pa: -1 }; // 480000
+  const b = { oy: 'auto', sh: 4000, ch: 300, w: 1200, h: 500, idx: 1, pa: -1 }; // 600000 赢家
+  assert.deepEqual(pickSurface({ ...base, inners: [a, b] }), { ok: true, mode: 'inner', idx: 1 });
+  // idx 缺省按数组序、pa 缺省按无祖先算（老 driver 事实也判得动）
+  const n1 = { oy: 'auto', sh: 4000, ch: 300, w: 900, h: 600 };
+  const n2 = { oy: 'auto', sh: 4000, ch: 300, w: 1200, h: 700 };
+  assert.deepEqual(pickSurface({ ...base, inners: [n1, n2] }), { ok: true, mode: 'inner', idx: 1 });
 });
 
 test('sampleColumns / sampleDiff / overlapMatch', () => {

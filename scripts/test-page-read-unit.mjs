@@ -61,8 +61,9 @@ test('受限页错误文案含页面地址（PRD F6）', () => {
   assert.ok(restrictedPageMessage('').includes('（地址未知）'));
 });
 
-test('helloCaps：caps 加法协商（桥 parseCaps 只认 pageReadV1 === true）', () => {
-  assert.deepEqual(helloCaps(), { pageReadV1: true });
+test('helloCaps：caps 加法协商（桥 parseCaps 只认 === true 的已知字段）', () => {
+  // r35：pageShotV1 是加法字段（helloCaps 增项，桥 parseCaps 增 shot），pageReadV1 原样
+  assert.deepEqual(helloCaps(), { pageReadV1: true, pageShotV1: true });
   assert.equal(PAGE_READ_CAP, 'pageReadV1');
   assert.equal(BRIDGE_CAP, PAGE_READ_CAP, '扩展与桥的 cap 拼写一致');
   // 协议版本语义不变（红线 5：hello 现有字段与 v=2 语义不动，caps 是加法字段）

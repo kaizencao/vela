@@ -1,0 +1,85 @@
+// agent 读页自动降级链（r35）扩展侧单元测试（node:test，不开浏览器）：
+//   src/agent/protocol.js     helloCaps 带 pageShotV1（与 PAGE_READ_CAP 同文件同法上报）
+//   双份一致                  PAGE_SHOT_CAP / PAGE_SHOT_OP / 阈值常量 桥/扩展拼写与值一致
+//   接线结构钉                client.js page.shot 分支（SW 截图 + 扩展页压缩）/ SW om:shot-active-page
+//                            处理端（tabId 定位、活动核对、queuedCapture、不压缩）/ 压缩函数复用
+//                            screenshot-qa.js 纯函数不改其文件（红线：只许 import 复用）
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import { helloCaps, PAGE_READ_CAP, PAGE_SHOT_CAP, EXT_PROTOCOL_VERSION } from '../src/agent/protocol.js';
+import {
+  PAGE_READ_CAP as BRIDGE_READ_CAP, PAGE_SHOT_CAP as BRIDGE_SHOT_CAP,
+  PAGE_SHOT_OP as BRIDGE_SHOT_OP, PAGE_SHOT_TRIGGER_MIN as BRIDGE_TRIGGER_MIN,
+} from '../bridge/agents/page-tool.js';
+
+const root = fileURLToPath(new URL('..', import.meta.url));
+const read = (p) => readFileSync(`${root}${p}`, 'utf8');
+
+test('helloCaps：pageShotV1 加法协商（pageReadV1 不动，新增字段）', () => {
+  assert.deepEqual(helloCaps(), { pageReadV1: true, pageShotV1: true });
+  assert.equal(PAGE_READ_CAP, 'pageReadV1');
+  assert.equal(PAGE_SHOT_CAP, 'pageShotV1');
+  assert.equal(PAGE_SHOT_CAP, BRIDGE_SHOT_CAP, '扩展与桥的 shot cap 拼写一致');
+  assert.equal(PAGE_READ_CAP, BRIDGE_READ_CAP);
+  // 协议版本语义不变（v=2 双侧不动，caps 是加法字段）
+  assert.equal(EXT_PROTOCOL_VERSION, 2);
+});
+
+test('桥侧常量钉值：op 名 / 阈值（本文件钉桥侧唯一真源，扩展侧无重复常量）', () => {
+  assert.equal(BRIDGE_SHOT_OP, 'page.shot');
+  assert.equal(BRIDGE_TRIGGER_MIN, 200);
+});
+
+test('接线结构钉：client.js page.shot 分支（SW 截图 + 本页压缩）', () => {
+  const client = read('src/agent/client.js');
+  // 反向请求分支：page.shot 先行，page.read 既有分支原样
+  assert.ok(client.includes("if (m.op === 'page.shot')"));
+  assert.ok(client.includes("m.op !== 'page.read'"));
+  assert.ok(client.includes("type: 'om:shot-active-page'"));
+  // 压缩复用 r30 阶梯纯函数（只 import 复用，不复制实现）
+  assert.ok(client.includes("import { compressShot, fileToBase64Data } from '../ui/screenshot-qa.js'"));
+  assert.ok(client.includes('compressShot('));
+  assert.ok(client.includes('fileToBase64Data('));
+  // 回执裸 base64（无 data: 前缀），bytes 透传
+  assert.ok(client.includes("return { data, bytes: file.size }"));
+  // SW 错误码透传（tab-gone / tab-inactive 原样上抛给应答帧）
+  assert.ok(client.includes("code: resp.error?.code || 'ext-error'"));
+});
+
+test('接线结构钉：SW om:shot-active-page 处理端（定位 / 活动核对 / 限频队列 / 不压缩）', () => {
+  const sw = read('src/background/service-worker.js');
+  assert.ok(sw.includes("msg?.type === 'om:shot-active-page'"));
+  assert.ok(sw.includes('shotActivePageForAgent'));
+  assert.ok(sw.includes("e.code = 'tab-gone'"));
+  assert.ok(sw.includes("e.code = 'tab-inactive'"));
+  assert.ok(sw.includes('tab.active !== true || !tab.windowId'));
+  assert.ok(sw.includes('queuedCapture(tab.windowId)'));
+  // 压缩不得搬进 SW（SW 无 Image/canvas）：SW 源码不出现压缩函数与 canvas
+  assert.ok(!sw.includes('compressShot'));
+  assert.ok(!sw.includes('getContext'));
+});
+
+test('压缩函数来源不被改动：screenshot-qa.js 保持 r30/r34 钉过的纯函数实现', () => {
+  // 红线：只许 import 复用，不许改其纯函数行为——这里钉阶梯参数与函数体关键串仍在
+  const qa = read('src/ui/screenshot-qa.js');
+  assert.ok(qa.includes('export const SHOT_MAX_WIDTH = 1280'));
+  assert.ok(qa.includes('export const JPEG_QUALITY = 0.85'));
+  assert.ok(qa.includes('export const SHOT_MAX_BYTES = 2 * 1024 * 1024'));
+  assert.ok(qa.includes('export const QUALITY_LADDER = [JPEG_QUALITY, 0.7, 0.5]'));
+  assert.ok(qa.includes('ctx.drawImage(img, 0, 0, dims.width, dims.height)'));
+  assert.ok(qa.includes("canvas.toDataURL('image/jpeg', q)"));
+});
+
+test('桥侧 handler 关键串（触发判定 / 降级文案 / image block 拼装）', () => {
+  const pageTool = read('bridge/agents/page-tool.js');
+  assert.ok(pageTool.includes("requestExt(PAGE_SHOT_OP, { tabId })"));
+  assert.ok(pageTool.includes('t.text.trim().length >= PAGE_SHOT_TRIGGER_MIN'));
+  assert.ok(pageTool.includes('page?.truncated === true || t.truncated'));
+  assert.ok(pageTool.includes("{ type: 'image', data: shot.data, mimeType: 'image/jpeg' }"));
+  assert.ok(pageTool.includes('扩展版本较旧，无法自动截图'));
+  assert.ok(pageTool.includes('已自动截屏辅助识别'));
+  // 工具描述披露兜底（模型可预期图文混合结果）
+  assert.ok(pageTool.includes('If the visible text turns out to be very short'));
+});

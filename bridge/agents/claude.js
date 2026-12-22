@@ -458,12 +458,13 @@ function formatToolInput(input) {
   return capLine(lines.join('\n'), 1200);
 }
 
-// 步骤详情的工具结果：content 为字符串或 [{type:'text',text}] 块数组，截 2500 字符
+// 步骤详情的工具结果：content 为字符串或块数组——text 块取文本；image 块（r35 读页自动
+// 截图兜底）换占位符，base64 大块不进 UI；其余块 JSON 化，整体截 2500 字符
 function formatToolResult(content) {
   let text = '';
   if (typeof content === 'string') text = content;
   else if (Array.isArray(content)) {
-    text = content.map((b) => (typeof b === 'string' ? b : b?.type === 'text' ? (b.text ?? '') : JSON.stringify(b))).join('\n');
+    text = content.map((b) => (typeof b === 'string' ? b : b?.type === 'text' ? (b.text ?? '') : b?.type === 'image' ? '[图片]' : JSON.stringify(b))).join('\n');
   } else if (content != null) text = JSON.stringify(content);
   return capLine(text.trim(), 2500);
 }

@@ -12,9 +12,12 @@ export const EXT_PROTOCOL_VERSION = 2;
 // 拼写与 bridge/agents/page-tool.js 的 PAGE_READ_CAP 共用这一份（单测钉两边一致）。
 export const PAGE_READ_CAP = 'pageReadV1';
 
+// r35 读页自动兜底截图能力（page.shot 反向 op）：同样加法协商，拼写与桥共用这一份
+export const PAGE_SHOT_CAP = 'pageShotV1';
+
 // hello 的 caps 参数：不碰 DOM / chrome.*，Node 单测直接 import
 export function helloCaps() {
-  return { [PAGE_READ_CAP]: true };
+  return { [PAGE_READ_CAP]: true, [PAGE_SHOT_CAP]: true };
 }
 
 // 返回错误文案（空串 = 匹配）。bridgeV 是 hello 响应里的 v 字段（可能缺失 / 非数字）。

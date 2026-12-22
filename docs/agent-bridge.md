@@ -101,7 +101,7 @@ bridge.shutdown {}                                     → {ok}（回 ok 后关�
 ```
 
 - `hello` 的 `v`（协议版本，现 2）：缺失按 1 处理（老扩展继续可用）；显式 <1 或 >2 拒（回 `protocol-version` 错误帧后断开）。token 纪律：token 只发给认得的 ID——无 token 走自动配对（响应下发当前 token），带 token 且不匹配拒绝（`auth-failed`，不再无条件回显）。
-- `hello` 的 `caps`（0.9.0 起加法字段）：扩展上报能力对象（现 `{'pageReadV1': true}`），bridge 原样记在连接上（`ws.extCaps`），不校验、不回显；缺字段 = 老扩展，能力不存在。旧 bridge 不认识该字段自然忽略，不受影响。能力判定每轮开 turn 时按当次连接的 caps 现算（`parseCaps` → `{pageRead}`），不随会话定格——扩展能力升级即开即用。
+- `hello` 的 `caps`（0.9.0 起加法字段）：扩展上报能力对象（现 `{'pageReadV1': true, 'pageShotV1': true}`），bridge 原样记在连接上（`ws.extCaps`），不校验、不回显；缺字段 = 老扩展，能力不存在。旧 bridge 不认识该字段自然忽略，不受影响。能力判定每轮开 turn 时按当次连接的 caps 现算（`parseCaps` → `{pageRead, shot}`），不随会话定格——扩展能力升级即开即用。
 - `root`（PS-6，fs.* 可选）：请求路径 realpath 后必须落在 `root` 的 realpath 之内，否则报 `{code:'outside-root'}`；符号链接 realpath 解析后出界同样拒；目标尚不存在（fs.write 新文件）按最深已存在祖先判界。root 缺省行为不变（设置页手动浏览路径不受限）。root 来自扩展的 KB 条目配置，AI 只能改请求路径——root 正是防 AI 改路径的。
 
 - `bridge.shutdown`：设置页「停止 bridge」按钮。服务端先回 ok 响应再关 `wss`/`httpServer` 并退出（100ms 延时保证响应帧发出）；客户端发出后应预期断连，不当作错误。bridge 启动时在 Windows 注册 `vela-bridge://` URL 协议（`HKCU\Software\Classes`，幂等覆盖），设置页「启动」按钮导航 `vela-bridge://launch` 由 `launcher.vbs` 拉起进程（端口已占用时新实例自行退出，幂等）；`VELA_NO_PROTOCOL_REGISTER=1` 跳过注册。
@@ -135,7 +135,8 @@ agent 适配器在 turn 中需要读当前活动标签页时，经同一条 WS �
 ```
 
 - `page.read {mode:'meta'}` → `{url, title, tabId}`（只读元数据，不注入页面）；`page.read {mode:'full', tabId?}` → `{url, title, tabId, text, truncated}`（正文，扩展侧已按 50000 codepoint 截断并带 `truncated` 标注，bridge 侧再校验一次截断，代理对安全）。`tabId` 来自 meta 回执——确认后读的必须是用户确认过的那个标签页，不漂移到当前活动页。
-- `id` 是连接内递增的 `q<n>`；扩展不认识的 op 回错误不执行。桥侧等响应默认 12 秒超时（`PAGE_READ_TIMEOUT_MS`），超时 / 连接断开 / 扩展报错都抛成模型可读的中文错误（工具结果 isError）。
+- `page.shot {tabId?}`（0.10.0，读页兜底）→ `{dataUrl}`——扩展侧 `chrome.tabs.get(tabId)` 校验目标仍在且 `active === true`（用户切走了报 `tab-inactive`，已关闭报 `tab-gone`，不截错页），再经 `captureVisibleTab` 全局限频队列截可见区回 PNG dataUrl；压缩不在 SW（无 canvas），由扩展页上下文按截图问答同款阶梯压缩成 JPEG（≤1280 宽、≤2MB）。只读工具的自动兜底，不发审批——确认语义属读页工具本身，每调用仍恰一次。
+- `id` 是连接内递增的 `q<n>`；扩展不认识的 op 回错误不执行。桥侧等响应默认 12 秒超时（`PAGE_READ_TIMEOUT_MS`，page.shot 同一上限），超时 / 连接断开 / 扩展报错都抛成模型可读的中文错误（工具结果 isError）。
 - 受限页（chrome://、about:blank、WebStore 等）由扩展侧返回含页面地址的明确错误（`restricted-page`），绝不静默返回空正文。
 - 兼容性：不认识 `{type:'request'}` 的旧扩展忽略该帧（落进既有 op 分发查不到、静默丢弃）；旧 bridge 不发该帧，双向均安全。
 
@@ -169,7 +170,7 @@ agent 适配器在 turn 中需要读当前活动标签页时，经同一条 WS �
 | 工具调用 | assistant 消息 `tool_use` 块 → `tool_call`（带 `ts` 开始时刻）；对应 `tool_result` → `tool_call_update`。消息的 `parent_tool_use_id` 透传为 `parentId`（子智能体归组），两侧时间戳差透传为 `durationMs`（每步耗时） |
 | 计划预览 | `tool_use` 名为 `TodoWrite`（大小写不敏感）且 `input.todos` 是数组 → 首次拿到全量 input 时发一次 `plan`（entries 与 todos 同构）；流式 `input_json_delta` 分片累积，assistant 全量块丢失时在 `tool_result` 前兜底还原 |
 | 权限审批 | `options.canUseTool` 回调 → 发 `permission_request`、挂起等待 → 回 `{behavior:'allow'/'deny'}`；30 分钟无响应按 deny |
-| SDK MCP 读页工具（0.9.0） | 扩展 hello 上报 `pageReadV1` 才挂 `createSdkMcpServer` 进程内工具 `read_current_page`（完整名 `mcp__vela-page__read_current_page`）。**`mcpServers` 必须按 server 名作 key 的记录**（`{'vela-page': server}`）：真实 CLI 探针实证传数组时完整名变成 `mcp__<数组下标>__<工具>`（`mcp__0__…`），按名比对全部落空。`strictMcpConfig:true` 只认 options.mcpServers，不吃宿主机器的 .mcp.json / settings / 插件 MCP 配置。确认在工具 handler 内置管线做：先 `page.read` meta 取目标地址 → `onPermission` 恰问一次（审批卡展示真实目标 URL）→ 允许后 `page.read` full（钉 meta 的 tabId）→ 50000 codepoint 截断 → 中文格式化返回；拒绝返回明确中文错误（isError）。`canUseTool` 对该完整名直接放行防双重询问（探针实证 canUseTool 覆盖 SDK MCP 工具名；bypass 档 CLI 不调 canUseTool 且 PreToolUse 钩子对 MCP 名照常生效，三档都恰好一次）。旧扩展（无 caps）不挂载，工具对模型不存在 |
+| SDK MCP 读页工具（0.9.0） | 扩展 hello 上报 `pageReadV1` 才挂 `createSdkMcpServer` 进程内工具 `read_current_page`（完整名 `mcp__vela-page__read_current_page`）。**`mcpServers` 必须按 server 名作 key 的记录**（`{'vela-page': server}`）：真实 CLI 探针实证传数组时完整名变成 `mcp__<数组下标>__<工具>`（`mcp__0__…`），按名比对全部落空。`strictMcpConfig:true` 只认 options.mcpServers，不吃宿主机器的 .mcp.json / settings / 插件 MCP 配置。确认在工具 handler 内置管线做：先 `page.read` meta 取目标地址 → `onPermission` 恰问一次（审批卡展示真实目标 URL）→ 允许后 `page.read` full（钉 meta 的 tabId）→ 50000 codepoint 截断 → 中文格式化返回；拒绝返回明确中文错误（isError）。`canUseTool` 对该完整名直接放行防双重询问（探针实证 canUseTool 覆盖 SDK MCP 工具名；bypass 档 CLI 不调 canUseTool 且 PreToolUse 钩子对 MCP 名照常生效，三档都恰好一次）。旧扩展（无 caps）不挂载，工具对模型不存在。**截图兜底（0.10.0）**：正文 trim 后不足 200 字符且未被截断时（画布 / 图表 / 纯图页），经 `page.shot` 自动截活动标签可见区，JPEG 以 MCP image block（探针实证 SDK 支持 `{type:'image'}` 内容块）附进工具结果并附中文说明——不再发审批；旧扩展（无 `pageShotV1`）纯文本注明无法自动截图；截屏失败（切走 / 已关 / 超时）只附失败原因，文本回答照常返回 |
 | 内网红线（自动放行档） | `permissionMode:'bypassPermissions'` 时 `canUseTool` 不再被调用（CLI 跳过一切询问），改挂 **PreToolUse 钩子**（`options.hooks`，matcher `'*'`、SDK 侧超时 300 秒；钩子不受权限档影响，第十四轮实验验证）：`extractPrivateAddresses` 从工具参数抽本机 / 内网地址（网址形参数整判 + 命令文字抽取，判定用与扩展侧逐字节相同的 `bridge/private-address.js`），没有命中返回空对象（对 CLI 不可见）；命中走既有审批管线发 `permission_request`（带 `redLine/matched/reason`），允许→`permissionDecision:'allow'`，拒绝 / 180 秒未决定（桥侧 `REDLINE_TIMEOUT_MS` 先于 SDK 超时）/ 本轮停止→`deny` 并带对应理由。每步审批档不挂钩子（`canUseTool` 本来就在问）。已知局限：拼接写法（`127.0.0.1` 拆在两个参数里）、hosts 别名内网域名（`http://wiki/` 这种不带点内网名只在带网页协议头的整值里认）、经公网网址 302 跳进内网（跳转发生在工具执行期）都拦不住——钩子只看参数本身 |
 | 取消 | `AbortController` → `options.abortController`，SDK 负责杀子进程；**abort 宽限收场**：SDK 不公开 pid、杀不干净时（Windows 偶发，进程树挂着守护进程）generator 永不返回，abort 后 5s（`ABORT_GRACE_MS`）放弃等待循环、强制发 `turn_end(cancelled)` 并复位 busy，防止「上一轮还没结束」永久卡死 |
 | 权限模式 | `permissionMode`：'default' / 'acceptEdits' / 'bypassPermissions'，来自 `session.new` 参数，默认 'default' |

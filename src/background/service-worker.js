@@ -186,6 +186,17 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       .catch((e) => sendResponse({ ok: false, error: { code: e?.code || 'ext-error', message: e?.message || String(e) } }));
     return true; // 异步 sendResponse
   }
+  if (msg?.type === 'om:shot-active-page') {
+    // agent 读页自动兜底截图（r35）：桥反向请求 page.shot 的执行端。按确认时的 tabId 定位
+    // 标签页并核对仍是其所在窗口的活动标签（captureVisibleTab 只能截窗口可见标签，用户
+    // 切走必截错页，宁可放弃），经既有全局限频队列取原始 PNG dataUrl 回执——压缩在
+    // client.js 所在扩展页上下文做（SW 无 Image/canvas）。兜底只发生在已确认允许的读页
+    // 调用内部，受限页走不到这里（full 读在受限页早已明确报错）。
+    shotActivePageForAgent(msg?.params || {})
+      .then((result) => sendResponse({ ok: true, result }))
+      .catch((e) => sendResponse({ ok: false, error: { code: e?.code || 'ext-error', message: e?.message || String(e) } }));
+    return true; // 异步 sendResponse
+  }
 });
 
 // 活动标签页选中文本：一次性注入（world 默认、主 frame——iframe 内选中不支持，PRD 裁剪项）。
@@ -255,6 +266,37 @@ async function readActivePageForAgent(params = {}) {
   }
   const t = truncateCodepoints(text, PAGE_READ_MAX_CODEPOINTS);
   return { url, title, tabId: tab.id, text: t.text, truncated: t.truncated };
+}
+
+// agent 读页自动兜底截图（r35）：page.shot 反向请求的实现端。tabId 与 r33 读页同源
+//（meta 回执、确认卡展示的那页）；标签页已关报 tab-gone，用户切走（不再 active 或所在
+// 窗口丢失）报 tab-inactive——captureVisibleTab 截的是「所在窗口的活动标签」，切走必
+// 截错页，宁可放弃让桥侧转降级文本。截图只取可见区像素，走既有全局限频队列
+async function shotActivePageForAgent(params = {}) {
+  let tab;
+  if (params.tabId != null) {
+    try {
+      tab = await chrome.tabs.get(Number(params.tabId));
+    } catch {
+      const e = new Error('目标标签页已关闭或不存在');
+      e.code = 'tab-gone';
+      throw e;
+    }
+  } else {
+    [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+    if (!tab?.id) {
+      const e = new Error('没有找到活动标签页');
+      e.code = 'no-tab';
+      throw e;
+    }
+  }
+  if (tab.active !== true || !tab.windowId) {
+    const e = new Error('目标标签页已不在前台（用户切走了），为免截错页放弃自动截图');
+    e.code = 'tab-inactive';
+    throw e;
+  }
+  const dataUrl = await queuedCapture(tab.windowId);
+  return { dataUrl };
 }
 
 // 高亮 → 本页思维导图素材库（omMindmapInbox，按页 key 聚合）。只写 storage 属路由职责，

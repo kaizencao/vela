@@ -10,6 +10,7 @@ const CONNECT_TIMEOUT_MS = 10000;
 import { loadSettings, saveSettings } from '../llm/store.js';
 import { isCtxInvalid } from '../util/ctx-guard.js';
 import { EXT_PROTOCOL_VERSION, protocolMismatch, helloCaps } from './protocol.js';
+import { compressShot, fileToBase64Data } from '../ui/screenshot-qa.js';
 
 let singleton = null;
 
@@ -181,23 +182,30 @@ function createClient() {
       else pending.reject(Object.assign(new Error(m.error?.message || 'bridge 错误'), { code: m.error?.code }));
     },
 
-    // 桥→扩展反向请求的应答：只认 page.read（读页），转发给 SW（executeScript 读活动
-    // 标签页在后台做，页面上下文不参与）。不认识的 op 回明确错误；应答帧发不出去时
-    // 静默放弃（桥侧 12 秒超时兜底 reject，工具层转成给模型的明确报错）。
+    // 桥→扩展反向请求的应答：page.read（读页）转发给 SW（executeScript 读活动标签页在
+    // 后台做，页面上下文不参与）；page.shot（r35 读页自动兜底截图）同样先到 SW 截活动
+    // 窗口可见区（原始 PNG dataUrl），压缩在本扩展页上下文做——SW 无 Image/canvas，
+    // 复用 r30 阶梯（screenshot-qa.js 纯函数：≤1280 宽 / JPEG 0.85→0.7→0.5 / ≤2MB），
+    // 回 {data(裸 base64), bytes}。不认识的 op 回明确错误；应答帧发不出去时静默放弃
+    //（桥侧 12 秒超时兜底 reject，工具层转成给模型的明确报错）。
     async _handleRequest(m) {
       let ok = true;
       let result = {};
       let error = null;
       try {
-        if (m.op !== 'page.read') throw new Error(`扩展不支持的操作: ${m.op}`);
-        const resp = await chrome.runtime.sendMessage({ type: 'om:read-active-page', params: m.params ?? {} });
-        // SW 刚被回收 / 消息没送达：sendMessage reject 落 catch；回执不成形同样按错误收
-        if (!resp || typeof resp !== 'object') throw new Error('后台没有回应页面读取（service worker 可能刚被回收）');
-        if (resp.ok === false) {
-          ok = false;
-          error = resp.error || { code: 'ext-error', message: '页面读取失败' };
-        } else {
-          result = resp.result ?? {};
+        if (m.op === 'page.shot') {
+          result = await shotForAgent(m.params ?? {});
+        } else if (m.op !== 'page.read') throw new Error(`扩展不支持的操作: ${m.op}`);
+        else {
+          const resp = await chrome.runtime.sendMessage({ type: 'om:read-active-page', params: m.params ?? {} });
+          // SW 刚被回收 / 消息没送达：sendMessage reject 落 catch；回执不成形同样按错误收
+          if (!resp || typeof resp !== 'object') throw new Error('后台没有回应页面读取（service worker 可能刚被回收）');
+          if (resp.ok === false) {
+            ok = false;
+            error = resp.error || { code: 'ext-error', message: '页面读取失败' };
+          } else {
+            result = resp.result ?? {};
+          }
         }
       } catch (e) {
         ok = false;
@@ -308,4 +316,21 @@ function u8ToBase64(u8) {
     bin += String.fromCharCode.apply(null, u8.subarray(i, i + 0x8000));
   }
   return btoa(bin);
+}
+
+// r35 读页自动兜底截图：SW 按确认时的 tabId 核活动态后经 queuedCapture 截该窗口
+// 可见区（原始 PNG dataUrl），这里在本扩展页上下文压缩成 JPEG（≤1280 宽 / ≤2MB，
+// r30 阶梯纯函数）。返回 {data(裸 base64 无 data: 前缀), bytes}；tab-gone / tab-inactive
+// 等 SW 错误原样上抛（带 code），由应答帧统一按 ok:false 回给桥，工具层转降级文本
+async function shotForAgent(params) {
+  const resp = await chrome.runtime.sendMessage({ type: 'om:shot-active-page', params });
+  if (!resp || typeof resp !== 'object') throw new Error('后台没有回应页面截图（service worker 可能刚被回收）');
+  if (resp.ok === false) {
+    throw Object.assign(new Error(resp.error?.message || '页面截图失败'), { code: resp.error?.code || 'ext-error' });
+  }
+  const file = await compressShot(String(resp.result?.dataUrl || ''), 'agent-page-shot.jpg');
+  if (!file) throw new Error('截图压缩失败（页面画面太大或扩展页画布不可用）');
+  const data = await fileToBase64Data(file.file);
+  if (!data) throw new Error('截图编码失败');
+  return { data, bytes: file.size };
 }

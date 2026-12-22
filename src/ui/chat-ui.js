@@ -1757,7 +1757,8 @@ export async function createChatView() {
     return card;
   }
 
-  // 空会话建议 chips（二十五轮）：点击只填输入框（autoGrow + 聚焦）不自动发送；
+  // 空会话建议 chips（二十五轮引入，三十六轮起点击即发送）：填入后走与发送按钮 / Enter
+  // 完全同一条 send() 链——上下文 chip、附件、站点规则、流式与占用守卫全在链上，不复制发送逻辑。
   // 文案与真实能力对齐——有页面上下文给页面向，没有给通用向。引导卡在场时不出（同一位置两套会挤）
   function suggestChipsEl(conv) {
     const box = document.createElement('div');
@@ -1781,6 +1782,7 @@ export async function createChatView() {
         R.input.value = text;
         autoGrow();
         R.input.focus();
+        send(); // 点击即发送。守卫拦下时 send() 不清输入框，文本原地保留——等同旧「只填不发」当兜底回填
       });
       row.appendChild(chip);
     }
@@ -4191,15 +4193,20 @@ export async function createChatView() {
 
   // F2 入口（三十轮「截图提问」）：SW 截当前可视区（captureVisibleTab）→ 压缩 → 挂成
   // 附件 chip。守卫口径与引用选中一致；受限页（chrome:// 等）截图失败 / 压缩后仍超 2MB
-  // 都给可见提示，不静默。已有截图 chip 时覆盖替换（只留最新一张），其他附件不受影响
-  async function captureScreenshotQuestion() {
+  // 都给可见提示，不静默。已有截图 chip 时覆盖替换（只留最新一张），其他附件不受影响。
+  // 三十六轮起支持 quiet 模式（整页长图拒绝自动补截专用）：失败不弹自己的 toast、改返回
+  // 状态串由调用方统一措辞；按钮路径（不传参）行为与提示一字不变。
+  // 返回：true = chip 已挂上；'busy' = 当前不能添加；'unsupported' = 页面不支持截图；
+  //       'too-big' = 压缩后仍超限；'stale' = 期间已发送（落定守卫口径，静默丢弃）
+  async function captureScreenshotQuestion(opts = {}) {
+    const quiet = !!opts.quiet;
     if (streaming || preparing || translating) {
-      showToast(R.toast, '请等待当前回复完成', 'error');
-      return;
+      if (!quiet) showToast(R.toast, '请等待当前回复完成', 'error');
+      return 'busy';
     }
     if (convWriteBlocked(currentId)) {
-      showToast(R.toast, OCCUPANCY_TOAST_BLOCKED, 'error');
-      return;
+      if (!quiet) showToast(R.toast, OCCUPANCY_TOAST_BLOCKED, 'error');
+      return 'busy';
     }
     const seq0 = sendSeq; // 点下按钮那一刻的发送代数：发送会清空 composer，在途截图据此判断要不要落回
     let res = null;
@@ -4210,26 +4217,27 @@ export async function createChatView() {
       res = null;
     }
     if (!res?.ok || !res.dataUrl) {
-      showToast(R.toast, '当前页面不支持截图', 'error');
-      return;
+      if (!quiet) showToast(R.toast, '当前页面不支持截图', 'error');
+      return 'unsupported';
     }
     const shot = await compressShot(res.dataUrl, shotFileName(new Date()));
     if (!shot) {
-      showToast(R.toast, '截图太大，请重试', 'error');
-      return;
+      if (!quiet) showToast(R.toast, '截图太大，请重试', 'error');
+      return 'too-big';
     }
     // 落定守卫：r31 起 captureVisibleTab 走限频队列，截图可能在用户点发送之后才落定——
     // 那张截图属于已发出那一轮之前的意图，悄悄丢弃不加回输入框（追问不带旧图）；
     // 其余占位（流式 / 翻译中 / 被他窗占用）提示后保留原附件
-    if (seq0 !== sendSeq) return;
+    if (seq0 !== sendSeq) return 'stale';
     if (streaming || preparing || translating || convWriteBlocked(currentId)) {
-      showToast(R.toast, '截图已完成，但当前不能添加附件，已保留原附件', 'error');
-      return;
+      if (!quiet) showToast(R.toast, '截图已完成，但当前不能添加附件，已保留原附件', 'error');
+      return 'busy';
     }
     const keptShots = withoutStaleShots(pendingAttachments);
     for (const p of pendingAttachments) if (!keptShots.includes(p)) releaseThumbUrl(p); // 被顶掉的旧截图释放缩略图
     pendingAttachments = keptShots;
     addPendingFiles([shot.file]);
+    return true;
   }
   R.shotBtn.addEventListener('click', () => { captureScreenshotQuestion(); });
 
@@ -4242,10 +4250,10 @@ export async function createChatView() {
     file: '请先允许 Vela 访问文件网址',
     pdf: 'PDF 查看器暂不支持整页截图，可尝试截取当前屏',
     'chat-front': '请切回目标网页，从侧栏或页内卡启动整页截图',
-    ambiguous: '无法确定完整正文区域，请改截当前屏',
-    'h-scroll': '页面横向超宽，暂不支持整页长图，请改截当前屏',
-    'nested-scroll': '页面里有多层滚动区域，暂不支持整页长图，请改截当前屏',
-    'too-tall': '页面过长，未生成长图，请改截当前屏',
+    ambiguous: '无法确定完整正文区域，已自动改截当前屏',
+    'h-scroll': '页面横向超宽，暂不支持整页长图，已自动改截当前屏',
+    'nested-scroll': '页面里有多层滚动区域，暂不支持整页长图，已自动改截当前屏',
+    'too-tall': '页面过长，未生成长图，已自动改截当前屏',
     unstable: '页面内容仍在变化，请加载完成后重试',
     cancelled: '已取消整页截图',
     switched: '页面已切换，整页截图已停止',
@@ -4255,6 +4263,29 @@ export async function createChatView() {
     busy: '已有整页截图在进行中',
   };
   let fpJob = null; // { jobId, port }
+
+  // 四条「已自动改截当前屏」拒绝码（三十六轮）：不再把操作甩回用户——收尾弹 toast 的同时
+  // 自动补一张当前屏截图。补截调用点在 captureFullpageQuestion 的流式 / 占用守卫之后
+  //（fpFinish 只从任务收尾到达，不绕守卫）；只挂 chip 不发消息，问题仍由用户输入
+  const FP_AUTO_SHOT_CODES = new Set(['ambiguous', 'h-scroll', 'nested-scroll', 'too-tall']);
+  // 自动补截失败（受限页 / 压缩仍超限等）时的说明：toast 换回「请改截当前屏」口径并注明
+  // 无法自动截图，不吞错
+  const FP_AUTO_SHOT_FAIL = {
+    unsupported: '当前页面不支持自动截图，请改截当前屏',
+    'too-big': '当前屏截图太大没能自动加入，请改截当前屏',
+    busy: '当前回复还没完成，没能自动加图，稍后可手动截当前屏',
+  };
+
+  // 长图拒绝后的自动补截：quiet 复用「截图提问」整条管线（captureVisibleTab → 压缩 →
+  // 覆盖挂 chip），成功即 toast 文案成立（「已自动改截当前屏」）；失败把 toast 换回
+  // 「请改截当前屏」口径并注明原因；期间用户已发送的按 r31 落定守卫口径静默丢弃
+  async function autoShotAfterFullpageFail(code) {
+    const got = await captureScreenshotQuestion({ quiet: true });
+    if (got === true || got === 'stale') return;
+    const reason = String(FP_TOASTS[code] || '').replace('，已自动改截当前屏', '');
+    const note = FP_AUTO_SHOT_FAIL[got] || '自动截取当前屏没有完成，请改截当前屏';
+    showToast(R.toast, reason ? `${reason}，${note}` : note, 'error');
+  }
 
   function fpBusyUi(on) {
     R.fpBtn.classList.toggle('om-fp-busy', on);
@@ -4269,6 +4300,8 @@ export async function createChatView() {
     fpBusyUi(false);
     if (ok) showToast(R.toast, '整页长图已加入输入框', 'success');
     else showToast(R.toast, FP_TOASTS[code] || FP_TOASTS.interrupted, code === 'cancelled' ? 'info' : 'error');
+    // 三十六轮：四条拒绝码不止于提示——同一分支里自动补截当前屏（位于流式守卫之后）
+    if (!ok && FP_AUTO_SHOT_CODES.has(code)) autoShotAfterFullpageFail(code);
   }
 
   function fpCancel() {

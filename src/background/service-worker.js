@@ -130,6 +130,47 @@ async function closeCardsInAllTabs() {
   } catch { /* 标签查询失败忽略 */ }
 }
 
+// 三十六轮任务三：单屏截图藏 Vela UI。om:capture-visible-tab 与 shotActivePageForAgent
+// 两条路径此前裸调 queuedCapture，聊天面板 / 悬浮球会被烤进截图还遮住正文。清单与
+// src/content/fullpage-agent.js 的 VELA_HIDE_IDS 语义同源（SW 不能 import 内容模块，只能
+// 复制，改清单两处同步，test-page-shot-unit 钉两份逐项一致）；隐藏前记原 display，
+// 恢复只还原仍是「none」的（页面中途改过的不碰），try/finally 必恢复
+const VELA_HIDE_IDS = [
+  'om-widget-host', 'om-card-host', 'om-tx-runner-host', 'om-media-hover',
+  'om-media-pop', 'om-sel-host', 'om-sel-panel-host', 'om-sel-cbtn-host',
+  'om-sel-hlbtn-host', 'om-mm-collect-toast',
+];
+const hideVelaUiInTab = (tabId) => chrome.scripting.executeScript({
+  target: { tabId },
+  func: (ids) => {
+    const recs = [];
+    for (const id of ids) {
+      const el = document.getElementById(id);
+      if (!el || el.style.display === 'none') continue;
+      recs.push({ id, prev: el.style.display || '' });
+      el.style.display = 'none';
+    }
+    return recs;
+  },
+  args: [VELA_HIDE_IDS],
+}).then((r) => ((r && r[0] && r[0].result) || [])).catch(() => []);
+const restoreVelaUiInTab = (tabId, recs) => chrome.scripting.executeScript({
+  target: { tabId },
+  func: (list) => {
+    for (const rec of list || []) {
+      const el = rec && rec.id ? document.getElementById(rec.id) : null;
+      if (el && el.style.display === 'none') el.style.display = rec.prev || '';
+    }
+    return true;
+  },
+  args: [recs],
+}).catch(() => {});
+// 截一张图：截前整帧藏 Vela 浮层、截完恢复（藏隐失败不挡截图本身，恢复尽力而为）
+const withVelaUiHidden = async (tabId, capture) => {
+  const recs = tabId != null ? await hideVelaUiInTab(tabId) : [];
+  try { return await capture(); } finally { if (tabId != null) await restoreVelaUiInTab(tabId, recs); }
+};
+
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg?.type === 'om:refresh-menus') {
     rebuildMenus();
@@ -152,7 +193,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     // 高亮像素终验用：内容脚本无截屏权限，由 SW 截来源窗口的可见标签页回传 dataUrl。
     // host_permissions <all_urls> 已覆盖 captureVisibleTab 所需授权。
     // 三十一轮起走全局限频队列（captureVisibleTab 限 2 次/秒）：空闲时零延迟，回执形态不变
-    queuedCapture(sender?.tab?.windowId)
+    // 三十六轮：截前整帧藏 Vela 自身浮层（球 / 胶囊 / 卡），截完原值恢复
+    withVelaUiHidden(sender?.tab?.id, () => queuedCapture(sender?.tab?.windowId))
       .then((dataUrl) => sendResponse({ ok: true, dataUrl }))
       .catch(() => sendResponse({ ok: false }));
     return true; // 异步 sendResponse
@@ -295,7 +337,8 @@ async function shotActivePageForAgent(params = {}) {
     e.code = 'tab-inactive';
     throw e;
   }
-  const dataUrl = await queuedCapture(tab.windowId);
+  // 三十六轮：同 om:capture-visible-tab，截前藏 Vela 浮层、截完恢复
+  const dataUrl = await withVelaUiHidden(tab.id, () => queuedCapture(tab.windowId));
   return { dataUrl };
 }
 

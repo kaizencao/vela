@@ -68,13 +68,31 @@ export async function fpDriver(op, arg) {
   const showVelaUi = () => {
     const s = S();
     if (!s || !s.hidden) return;
-    // 逆序还原；只还原仍是我们的值（页面中途改过就不碰）
+    // 逆序还原；只还原仍是我们的值（页面中途改过就不碰）。记录两种：{id,prev}（Vela
+    // 浮层）与 {q,prev}（r36 任务四按标记隐藏的吸附元素，恢复时按选择器找回）
     for (let i = s.hidden.length - 1; i >= 0; i--) {
       const rec = s.hidden[i];
-      const el = document.getElementById(rec.id);
+      const el = rec.id ? document.getElementById(rec.id)
+        : (rec.q ? document.querySelector(rec.q) : null);
       if (el && el.style.display === 'none') el.style.display = rec.prev;
     }
     s.hidden = null;
+  };
+
+  // r36 任务四：ambiguous 改隐藏口径——按判定层带回的标记清单整帧隐藏吸附元素。
+  // 与 hideVelaUi 共用同一条 s.hidden（capturePost 的 showVelaUi 一并还原、恢复原值）
+  const hideStickies = (tags) => {
+    if (!Array.isArray(tags) || !tags.length) return;
+    const s = S();
+    if (!s) return;
+    if (!s.hidden) s.hidden = [];
+    const want = new Set(tags.map((t) => String(t)));
+    for (const el of document.querySelectorAll('[data-om-fp-sticky]')) {
+      const v = el.getAttribute('data-om-fp-sticky') || '';
+      if (!want.has(v) || el.style.display === 'none') continue;
+      s.hidden.push({ q: '[data-om-fp-sticky="' + v + '"]', prev: el.style.display || '' });
+      el.style.display = 'none';
+    }
   };
 
   const rafs = (n) => new Promise((res) => {
@@ -137,7 +155,11 @@ export async function fpDriver(op, arg) {
       if (nested) continue;
       taken.push(el);
       const mode = r.top <= by0 + 2 ? 'top' : (r.bottom >= by1 - 2 ? 'bottom' : 'other');
-      out.push({ mode, w: Math.round(r.width), h: Math.round(r.height) });
+      // r36 任务四：给吸附元素打标记（量测序号），判定层判不动时按标记整帧隐藏。
+      // 每次量测重打（覆盖旧值）；收尾 restoreAll 摘除
+      const tag = String(out.length);
+      try { el.setAttribute('data-om-fp-sticky', tag); } catch { /* 尽力 */ }
+      out.push({ mode, w: Math.round(r.width), h: Math.round(r.height), tag });
     }
     return out;
   };
@@ -275,6 +297,14 @@ export async function fpDriver(op, arg) {
       else {
         const se = document.scrollingElement || document.documentElement;
         if (typeof s.scroll0 === 'number') se.scrollTop = s.scroll0;
+      }
+    } catch { /* 尽力 */ }
+    // r36 任务四：吸附标记是任务期属性，收尾一并摘掉（成功 / 取消 / 超时都走这里）。
+    // 只摘驱动打的纯数字标记——body 上的 data-om-fp-sticky="顶高,底高" 是采集桩的配置
+    // 约定（verify-fullpage-qa 的桩按它画条），不是标记，不能动
+    try {
+      for (const el of document.querySelectorAll('[data-om-fp-sticky]')) {
+        if (el !== document.body && /^\d+$/.test(el.getAttribute('data-om-fp-sticky') || '')) el.removeAttribute('data-om-fp-sticky');
       }
     } catch { /* 尽力 */ }
     s.expired = !!expired;
@@ -432,6 +462,7 @@ export async function fpDriver(op, arg) {
   if (op === 'capturePre') {
     touchTimer();
     hideVelaUi();
+    hideStickies(arg && arg.hide); // r36 任务四：隐藏清单由 SW 判定层转传（arg.hide）
     await rafs(2);
     const t = sampleTop();
     const box = s.base ? contentBox(s.base) : null;

@@ -145,10 +145,13 @@ try {
   await chat.evaluate(`document.querySelector('.om-suggest')?.scrollIntoView({ block: 'center', behavior: 'instant' })`);
   await sleep(250);
   await shotBoth(chat, '3-empty-chips', { activateId: chat.targetId });
-  // chips 只填不发送的验证（诊断输出，不作为断言门槛）
-  const filled = await chat.evaluate(`(() => { const c = [...document.querySelectorAll('.om-suggest-chip')][0]; c.click(); return document.getElementById('om-input').value; })()`);
-  console.log('chips 点击后输入框 = ' + JSON.stringify(filled));
-  await chat.evaluate(`document.getElementById('om-input').value = ''`);
+  // chips 点击即发送的验证（三十六轮起；诊断输出，不作为断言门槛）：点击后用户消息立现、mock LLM 收到请求
+  const chipText0 = await chat.evaluate(`(() => { const c = [...document.querySelectorAll('.om-suggest-chip')][0]; const t = c.textContent; c.click(); return t; })()`);
+  const nReqChips = mock.requests.length;
+  await waitFor(async () => mock.requests.length > nReqChips, { timeout: 8000, interval: 120 }).catch(() => null);
+  const qShown = await chat.evaluate(`(() => { const q = [...document.querySelectorAll('.om-msg-question .om-body')].at(-1); return q ? q.textContent : ''; })()`);
+  console.log('chips 点击即发送：用户消息 = ' + JSON.stringify(qShown) + '（chip 文案 ' + JSON.stringify(chipText0) + '），mock 收到请求 = ' + (mock.requests.length > nReqChips));
+  await waitFor(() => chat.evaluate(`!document.getElementById('om-send').classList.contains('om-streaming')`), { timeout: 20000, interval: 150 }).catch(() => null);
   // 会话列表：把侧栏滚到顶（列表从新到旧）
   await chat.evaluate(`document.querySelector('.om-conv-list')?.scrollTo?.(0, 0)`);
   await sleep(250);

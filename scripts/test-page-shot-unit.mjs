@@ -61,6 +61,28 @@ test('接线结构钉：SW om:shot-active-page 处理端（定位 / 活动核对
   assert.ok(!sw.includes('getContext'));
 });
 
+test('接线结构钉：单屏截图藏 Vela UI（r36 任务三）——两条裸调路径包藏隐、清单与长图同源', () => {
+  const sw = read('src/background/service-worker.js');
+  // om:capture-visible-tab 与 shotActivePageForAgent 都经 withVelaUiHidden（try/finally 必恢复）
+  assert.ok(sw.includes('withVelaUiHidden(sender?.tab?.id, () => queuedCapture(sender?.tab?.windowId))'));
+  assert.ok(sw.includes('withVelaUiHidden(tab.id, () => queuedCapture(tab.windowId))'));
+  assert.ok(sw.includes('finally'));
+  // 藏隐 / 恢复在 SW 内用 scripting.executeScript（SW 不能 import 内容模块）
+  assert.ok(sw.includes('const hideVelaUiInTab'));
+  assert.ok(sw.includes('const restoreVelaUiInTab'));
+  assert.ok(sw.includes('chrome.scripting.executeScript'));
+  // 清单与 fullpage-agent.js 的 VELA_HIDE_IDS 逐项一致（语义同源，改清单两处同步）
+  const pull = (src) => {
+    const m = src.match(/const VELA_HIDE_IDS = \[([^\]]*)\]/);
+    assert.ok(m, 'VELA_HIDE_IDS 清单存在');
+    return [...m[1].matchAll(/'([^']+)'/g)].map((x) => x[1]);
+  };
+  const swIds = pull(sw);
+  const agentIds = pull(read('src/content/fullpage-agent.js'));
+  assert.ok(swIds.length >= 5, `清单非空（${swIds.length} 项）`);
+  assert.deepEqual(swIds, agentIds);
+});
+
 test('压缩函数来源不被改动：screenshot-qa.js 保持 r30/r34 钉过的纯函数实现', () => {
   // 红线：只许 import 复用，不许改其纯函数行为——这里钉阶梯参数与函数体关键串仍在
   const qa = read('src/ui/screenshot-qa.js');

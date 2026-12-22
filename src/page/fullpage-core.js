@@ -132,25 +132,37 @@ export function estimateWorkingSet({ w, h, bmpW, bmpH }) {
 
 // ---- 吸附元素与滚动面判定（driver 采集事实，这里纯判定）----
 
-// 吸附条分类：list 为 driver 量得的吸附元素 [{mode:'top'|'bottom', w, h}]（已滤掉不可见 /
-// 零尺寸的）。宽 ≥60% 视口、高 ≤200px 的贴顶/贴底条可裁剪（帧内裁掉）；其余一律
-// ambiguous 拒绝（居中弹层、侧边悬浮钮等无法可靠裁剪，r31 保守处理）。
-// 返回 { ok: true, topPx, bottomPx } 或 { ok: false, code: 'ambiguous' }
+// 吸附条分类：list 为 driver 量得的吸附元素 [{mode:'top'|'bottom', w, h, tag?}]（已滤掉
+// 不可见 / 零尺寸的；tag 是驱动的 data-om-fp-sticky 标记序号，r36 任务四起带）。宽 ≥60%
+// 视口、高 ≤200px 的贴顶/贴底条可裁剪（帧内裁掉）。r36 任务四：判不动的条目不再一律
+// 拒绝——全部条目都带标记时改给隐藏清单（capturePre 整帧隐藏、长图不含它们，复刻
+// Flink 文档站的全高 fixed 侧栏由此出图）；隐藏模式下不裁剪，可裁条也一并藏（清单收
+// 全部条目）。有任一条目没标记（合成清单 / 旧驱动）就照旧纯拒绝——只藏一半会把条目
+// 漏进帧里。返回 { ok:true, topPx, bottomPx }（无 hide 字段）或
+// { ok:false, code:'ambiguous', hide?: [tag…] }
 export function classifySticky(list, innerW) {
   const iw = Number(innerW);
   if (!Number.isFinite(iw) || iw <= 0) return { ok: false, code: 'ambiguous' };
   let topPx = 0;
   let bottomPx = 0;
+  const hide = [];
+  let bad = false;
+  let untagged = 0;
   for (const it of Array.isArray(list) ? list : []) {
-    if (!it || it.mode !== 'top' && it.mode !== 'bottom') return { ok: false, code: 'ambiguous' };
+    const tag = it && it.tag;
+    if (typeof tag === 'string' && tag) hide.push(tag);
+    else if (Number.isFinite(tag)) hide.push(String(tag));
+    else untagged += 1;
+    if (!it || it.mode !== 'top' && it.mode !== 'bottom') { bad = true; continue; }
     const w = Number(it.w);
     const h = Number(it.h);
     if (!Number.isFinite(w) || !Number.isFinite(h) || w <= 0 || h <= 0) continue;
-    if (w < iw * FP_STICKY.wRatio || h > FP_STICKY.maxPx) return { ok: false, code: 'ambiguous' };
+    if (w < iw * FP_STICKY.wRatio || h > FP_STICKY.maxPx) { bad = true; continue; }
     if (it.mode === 'top') topPx = Math.max(topPx, Math.round(h));
     else bottomPx = Math.max(bottomPx, Math.round(h));
   }
-  return { ok: true, topPx, bottomPx };
+  if (!bad) return { ok: true, topPx, bottomPx };
+  return hide.length && !untagged ? { ok: false, code: 'ambiguous', hide } : { ok: false, code: 'ambiguous' };
 }
 
 // 帧内顶部裁剪行：第 0 帧吸附条在自然位置（就是文档顶部的内容），整帧照画；

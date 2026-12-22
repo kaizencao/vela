@@ -359,7 +359,11 @@ async function dispatchOp(job, msg) {
       return { ok: false, code: 'interrupted' };
     }
   }
-  const r = await driverCall(job, msg.op, msg.arg, { pin: msg.op !== 'prepare' });
+  // r36 任务四：隐藏清单转传——capturePre 的 arg 换成带 hide，驱动按标记整帧隐藏
+  const opArg = msg.op === 'capturePre' && Array.isArray(job.stickyHide) && job.stickyHide.length
+    ? { hide: job.stickyHide }
+    : msg.arg;
+  const r = await driverCall(job, msg.op, opArg, { pin: msg.op !== 'prepare' });
   if (!r.ok) return { ok: false, code: r.code };
   const res = r.result;
   if (!res || typeof res !== 'object' || res.ok !== true) {
@@ -393,13 +397,18 @@ async function dispatchOp(job, msg) {
       stickies = bres.stickies;
     }
     const stick = surf.ok ? classifySticky(stickies, geom.innerW) : surf;
-    const est = surf.ok && stick.ok ? estimateOutput({ W: geom.W, H: geom.H, sx: geom.dpr }) : { code: surf.code || stick.code };
-    if (!surf.ok || !stick.ok || est.code) {
+    // r36 任务四：带标记的 ambiguous 改隐藏口径——清单转存任务，capturePre 经驱动整帧
+    // 隐藏吸附元素（隐藏模式下无裁剪带，topPx/bottomPx 归零）；量测失败 / 没标记照旧拒绝
+    const stickyHide = surf.ok && !stick.ok && Array.isArray(stick.hide) && stick.hide.length ? stick.hide : null;
+    const proceedSticky = surf.ok && (stick.ok || stickyHide != null);
+    const est = proceedSticky ? estimateOutput({ W: geom.W, H: geom.H, sx: geom.dpr }) : { code: surf.code || stick.code };
+    if (!proceedSticky || est.code) {
       await driverCall(job, 'restore', null, { pin: false });
-      const code = !surf.ok ? surf.code : (!stick.ok ? stick.code : est.code);
+      const code = !surf.ok ? surf.code : (!stick.ok && stickyHide == null ? stick.code : est.code);
       return { ok: false, code: code || 'ambiguous' };
     }
-    job.sticky = { topPx: stick.topPx, bottomPx: stick.bottomPx };
+    job.sticky = { topPx: stick.ok ? stick.topPx : 0, bottomPx: stick.ok ? stick.bottomPx : 0 };
+    job.stickyHide = stickyHide;
     return { ok: true, geom, sticky: job.sticky };
   }
   if (msg.op === 'restore') {

@@ -193,6 +193,35 @@ test('classifySticky：宽贴顶/贴底可裁，窄条 / 高条 / 居中浮层�
   assert.equal(classifySticky([], 0).code, 'ambiguous');
 });
 
+test('classifySticky：带标记的 ambiguous 返回隐藏清单（r36 任务四，全高侧栏改隐藏）', () => {
+  const iw = 1200;
+  // 全高 fixed 侧栏（复刻 Flink 文档站 256×625）：超 200px 上限，但带标记 → 给隐藏清单
+  const side = classifySticky([
+    { mode: 'top', w: 256, h: 625, tag: '0' },
+    { mode: 'other', w: 256, h: 625, tag: '1' },
+  ], iw);
+  assert.deepEqual(side, { ok: false, code: 'ambiguous', hide: ['0', '1'] });
+  // 混有可裁条也不挑：隐藏模式下不裁剪，清单收全部条目
+  const mixed = classifySticky([
+    { mode: 'top', w: 1200, h: 56, tag: 'a' },
+    { mode: 'top', w: 300, h: 40, tag: 'b' },
+  ], iw);
+  assert.deepEqual(mixed, { ok: false, code: 'ambiguous', hide: ['a', 'b'] });
+  // 全部可裁且全带标记 → 照旧 ok 分支（带裁剪），无 hide 字段
+  assert.deepEqual(classifySticky([{ mode: 'top', w: 1200, h: 56, tag: 't' }], iw), { ok: true, topPx: 56, bottomPx: 0 });
+  // 数字 tag 也收（驱动侧按量测序号打标）
+  assert.deepEqual(classifySticky([{ mode: 'top', w: 1200, h: 400, tag: 2 }], iw), { ok: false, code: 'ambiguous', hide: ['2'] });
+  // 无标记的老形状（合成清单 / 旧驱动）照旧纯拒绝
+  assert.deepEqual(classifySticky([{ mode: 'top', w: 1200, h: 400 }], iw), { ok: false, code: 'ambiguous' });
+  // 半带标记不给清单（只藏一半会漏帧）
+  assert.deepEqual(classifySticky([
+    { mode: 'top', w: 1200, h: 400, tag: 'x' },
+    { mode: 'top', w: 1200, h: 400 },
+  ], iw), { ok: false, code: 'ambiguous' });
+  // 量测失败（innerW 非法）照旧拒绝且无清单
+  assert.deepEqual(classifySticky([{ mode: 'top', w: 1200, h: 400, tag: 'x' }], 0), { ok: false, code: 'ambiguous' });
+});
+
 test('stickyBandPx：首帧不裁、第 1 帧起裁', () => {
   assert.equal(stickyBandPx(56, 0), 0);
   assert.equal(stickyBandPx(56, 1), 56);

@@ -372,13 +372,27 @@ async function dispatchOp(job, msg) {
   }
   if (msg.op === 'prepare') {
     job.docId = r.documentId || job.docId;
-    const geom = res.geom || {};
+    const geom0 = res.geom || {};
     // 判定全走 core（单一来源）；拒绝时先还原页面再回码
     const surf = pickSurface({
-      scrollW: geom.scrollW, docW: geom.W, docH: geom.H, docV: geom.V,
-      innerW: geom.innerW, innerH: geom.innerH, inners: res.inners,
+      scrollW: geom0.scrollW, docW: geom0.W, docH: geom0.H, docV: geom0.V,
+      innerW: geom0.innerW, innerH: geom0.innerH, inners: res.inners,
     });
-    const stick = surf.ok ? classifySticky(res.stickies, geom.innerW) : surf;
+    // r34：主滚动面是内滚容器 → 向驱动要 base op 换到容器坐标基（几何 / 吸附条 /
+    // 之后每帧的滚动量测都以容器为准）；失败按 ambiguous 收口
+    let geom = geom0;
+    let stickies = res.stickies;
+    if (surf.ok && surf.mode === 'inner') {
+      const b = await driverCall(job, 'base', { idx: surf.idx });
+      const bres = b.ok ? b.result : null;
+      if (!bres || bres.ok !== true || !bres.geom) {
+        await driverCall(job, 'restore', null, { pin: false });
+        return { ok: false, code: 'ambiguous' };
+      }
+      geom = bres.geom;
+      stickies = bres.stickies;
+    }
+    const stick = surf.ok ? classifySticky(stickies, geom.innerW) : surf;
     const est = surf.ok && stick.ok ? estimateOutput({ W: geom.W, H: geom.H, sx: geom.dpr }) : { code: surf.code || stick.code };
     if (!surf.ok || !stick.ok || est.code) {
       await driverCall(job, 'restore', null, { pin: false });

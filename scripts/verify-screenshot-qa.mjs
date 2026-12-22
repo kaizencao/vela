@@ -4,6 +4,8 @@
 //      真截当前可视区 → 压缩 → composer 出现 screenshot-<HHmmss>.jpg 附件 chip
 //   2. 覆盖替换：再点一次仍只有一张截图 chip（新顶旧，其他附件不受影响）
 //   3. × 移除
+//   3b. 图片附件 chip 缩略图（r34 任务 B）：image/* 带 blob: 缩略图、非图片不变；
+//       点缩略图开放大预览（lightbox），Esc / 点背板关闭
 //   4. 发送：mock LLM 收到的 user 消息 content 是 [text 块 + image_url 块]（data:image/jpeg;
 //      base64），气泡附件行带 screenshot-*.jpg；追问一轮不带图（base64 不落轨迹）；
 //      落盘消息只存 {name,size}，无 base64
@@ -135,6 +137,46 @@ try {
   // ---- 3. × 移除 ----
   await removeChip(card);
   check('点 × 移除：chip 消失', (await composerChips(card)) === 0);
+
+  // ---- 3b. 图片附件 chip 缩略图 + 放大预览（三十四轮任务 B）----
+  // notes.txt（非图片）不出现缩略图；pic.png（image/*）出现 blob: 缩略图（约 36px 高）；
+  // 点缩略图开 lightbox，Esc / 点背板都能关；结束时移除两个 chip 不挡第 4 段发送
+  await card.evaluate(`(() => {
+    const dt = new DataTransfer();
+    dt.items.add(new File(['hello notes'], 'notes.txt', { type: 'text/plain' }));
+    const bytes = Uint8Array.from(atob('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII='), (c) => c.charCodeAt(0));
+    dt.items.add(new File([bytes], 'pic.png', { type: 'image/png' }));
+    document.querySelector('.om-input-card').dispatchEvent(new DragEvent('drop', { dataTransfer: dt, bubbles: true }));
+    return 1;
+  })()`);
+  await waitFor(async () => (await card.evaluate(`[...document.querySelectorAll('.om-input-card .om-attach-chip .om-chip-name')].map((s) => s.textContent).join(',')`)) === 'notes.txt,pic.png', { timeout: 5000, interval: 150 });
+  const thumbInfo = JSON.parse(await card.evaluate(`(() => {
+    const chips = [...document.querySelectorAll('.om-input-card .om-attach-chip')];
+    const byName = (n) => chips.find((x) => (x.querySelector('.om-chip-name')?.textContent || '') === n);
+    const t = byName('notes.txt')?.querySelector('.om-chip-thumb') || null;
+    const img = byName('pic.png')?.querySelector('.om-chip-thumb') || null;
+    return JSON.stringify({ notesThumb: !!t, picThumb: !!img, picSrc: img ? img.src.slice(0, 5) : '', picH: img ? Math.round(img.getBoundingClientRect().height) : 0 });
+  })()`));
+  check('非图片 chip（notes.txt）：无缩略图（纯文件图标形态不变）', thumbInfo.notesThumb === false, JSON.stringify(thumbInfo));
+  check('图片 chip（pic.png）：带本地 objectURL 缩略图（约 36px 高）', thumbInfo.picThumb === true && thumbInfo.picSrc === 'blob:' && thumbInfo.picH >= 20 && thumbInfo.picH <= 48, JSON.stringify(thumbInfo));
+  const lightboxNow = () => card.evaluate(`(() => { const b = document.querySelector('.om-img-lightbox'); const i = b?.querySelector('img') || null; return JSON.stringify({ open: !!b, src: i ? i.src.slice(0, 5) : '', alt: i?.alt || '' }); })()`);
+  await card.evaluate(`(() => { const chips = [...document.querySelectorAll('.om-input-card .om-attach-chip')]; const c = chips.find((x) => (x.querySelector('.om-chip-name')?.textContent || '') === 'pic.png'); c.querySelector('.om-chip-thumb').click(); return 1; })()`);
+  await waitFor(async () => (await lightboxNow()).open === true, { timeout: 4000, interval: 100 });
+  const lb1 = JSON.parse(await lightboxNow());
+  check('点缩略图：放大预览打开，图源同一个本地 objectURL、alt 带文件名', lb1.open && lb1.src === 'blob:' && lb1.alt === 'pic.png', JSON.stringify(lb1));
+  const escInfo = await card.evaluate(`(() => { const had = !!document.querySelector('.om-img-lightbox'); document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); const now = !!document.querySelector('.om-img-lightbox'); return JSON.stringify({ had, now }); })()`);
+  check('Esc：放大预览关闭', JSON.parse(escInfo).had === true && JSON.parse(escInfo).now === false, escInfo);
+  await card.evaluate(`(() => { const chips = [...document.querySelectorAll('.om-input-card .om-attach-chip')]; const c = chips.find((x) => (x.querySelector('.om-chip-name')?.textContent || '') === 'pic.png'); c.querySelector('.om-chip-thumb').click(); return 1; })()`);
+  await waitFor(async () => (await lightboxNow()).open === true, { timeout: 4000, interval: 100 });
+  const bdInfo = await card.evaluate(`(() => { const b = document.querySelector('.om-img-lightbox'); const had = !!b; if (b) b.click(); const now = !!document.querySelector('.om-img-lightbox'); return JSON.stringify({ had, now }); })()`);
+  check('点背板：放大预览关闭', JSON.parse(bdInfo).had === true && JSON.parse(bdInfo).now === false, bdInfo);
+  await shot(tab, 'r34-attach-thumb.png'); // 截图：chip 缩略图形态（notes.txt 图标 vs pic.png 缩略图）
+  // 逐个移除两个 chip（一次一个：del 闭包按序号删，连点旧节点会错位），恢复 composer 干净
+  await card.evaluate(`(() => { const chips = [...document.querySelectorAll('.om-input-card .om-attach-chip')]; const c = chips.find((x) => (x.querySelector('.om-chip-name')?.textContent || '') === 'pic.png'); c.querySelector('button')?.click(); return 1; })()`);
+  await waitFor(async () => !(await card.evaluate(`[...document.querySelectorAll('.om-input-card .om-attach-chip .om-chip-name')].map((s) => s.textContent).includes('pic.png')`)), { timeout: 4000, interval: 150 });
+  await card.evaluate(`(() => { const chips = [...document.querySelectorAll('.om-input-card .om-attach-chip')]; const c = chips.find((x) => (x.querySelector('.om-chip-name')?.textContent || '') === 'notes.txt'); c.querySelector('button')?.click(); return 1; })()`);
+  await waitFor(async () => !(await card.evaluate(`[...document.querySelectorAll('.om-input-card .om-attach-chip .om-chip-name')].map((s) => s.textContent).includes('notes.txt')`)), { timeout: 4000, interval: 150 });
+  check('3b 收尾：两个测试 chip 都已移除', !(await card.evaluate(`[...document.querySelectorAll('.om-input-card .om-attach-chip .om-chip-name')].map((s) => s.textContent).some((n) => n === 'pic.png' || n === 'notes.txt')`)));
 
   // ---- 4. 发送：mock 收到 text + image_url 两 part；气泡附件行；落盘无 base64 ----
   await card.evaluate(`document.getElementById('om-shot-btn').click()`);

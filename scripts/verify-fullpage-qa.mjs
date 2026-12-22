@@ -12,7 +12,9 @@
 //   5. 未点发送 mock LLM 零请求；发送仅当轮带图（image_url part）；追问纯文本；落盘无 base64
 //   6. chrome://version 受限页拒绝 toast 正确且无新 chip
 //   7. 下载任务与采集任务共存（offscreen 双租约：长图任务在跑时下载照常落盘）
-//   + 内滚动容器 ambiguous 拒绝 / PDF 预检 / chat-front / busy / 进行中再点=取消
+//   + 内滚动容器主面（r34）：/inner 静态容器成功出图像素断言、/vinner 虚拟行渲染（容器内
+//     吸顶条 + Esc 取消容器还原 + 幂等重试）、/vgrow 到底复量续拍生长到全高、/nested
+//     嵌套多滚拒绝、/hscroll 横向超宽拒绝（细分码文案）/ PDF 预检 / chat-front / busy / 进行中再点=取消
 // 用法：node scripts/verify-fullpage-qa.mjs
 import { createServer } from 'node:http';
 import { mkdirSync, writeFileSync, readdirSync, readFileSync, rmSync } from 'node:fs';
@@ -43,17 +45,77 @@ const shot = async (sess, name) => {
 // 色带由采集桩按文档行画（页面本体只是几何：正确的高度 / 可选吸附条 / 可选内滚动容器）。
 // 文字藏在 overflow:hidden 定高容器里：几何不变（scrollHeight 精确等于 height），
 // 但「下载为 Markdown」共存场景能从页面提取到非空正文
-const page = ({ height = 900, sticky = '', inner = false, title = 'FP' }) => `<!doctype html><html><head><meta charset="utf-8"><title>${title} 长图测试</title><style>body{margin:0}</style></head><body${sticky ? ` data-om-fp-sticky="${sticky}"` : ''}>
+const page = ({ height = 900, sticky = '', title = 'FP' }) => `<!doctype html><html><head><meta charset="utf-8"><title>${title} 长图测试</title><style>body{margin:0}</style></head><body${sticky ? ` data-om-fp-sticky="${sticky}"` : ''}>
 ${sticky ? `<div style="position:sticky;top:0;height:${Number(sticky.split(',')[0])}px;background:#111;color:#fff;font:20px sans-serif">吸顶条</div>` : ''}
-${inner ? `<div id="box" style="height:50vh;overflow-y:auto;border:1px solid #999"><div style="height:400vh">内滚动内容（这个容器不该被当滚动面）</div></div><p>底部说明文字。</p>` : `<div style="height:${height}px;overflow:hidden"><h1>${title} 长图测试页</h1><p>FP-MD 这段正文供下载为 Markdown 的共存场景提取，色带由采集桩按文档行合成，与页面内容无关。</p></div>`}
+<div style="height:${height}px;overflow:hidden"><h1>${title} 长图测试页</h1><p>FP-MD 这段正文供下载为 Markdown 的共存场景提取，色带由采集桩按文档行合成，与页面内容无关。</p></div>
 </body></html>`;
+
+// 容器页工厂（r34：主滚动面是内滚容器 #box，data-om-fp-virtual 告诉采集桩按容器裁剪）。
+//   stickyH  容器内吸顶条高度 px（data-om-fp-sticky 让桩把条画在容器顶）
+//   mode     tall=静态超高 3600px ｜ rows=虚拟行渲染（滚动重写 DOM，spacer 4800）
+//            ｜ grow=spacer 近底生长 2400→4800 ｜ nested=拒绝样（box 内嵌 ≥4% 可滚区）
+//   rail     视口下部 180×250 小滚动栏（面积 <4% 视口：不参与判定、不挡采集——r31 口径）
+const ROWS_SCRIPT = `(() => {
+  const box = document.getElementById('box'), sp = document.getElementById('vspacer');
+  const ROWH = 40, TOTAL = 120;
+  sp.style.height = (TOTAL * ROWH) + 'px';
+  const render = () => {
+    const v0 = box.scrollTop - sp.offsetTop, v1 = v0 + box.clientHeight;
+    const i0 = Math.max(0, Math.floor(v0 / ROWH) - 2);
+    const i1 = Math.min(TOTAL - 1, Math.ceil(v1 / ROWH) + 2);
+    const frag = document.createDocumentFragment();
+    for (let i = i0; i <= i1; i++) {
+      const d = document.createElement('div');
+      d.className = 'vrow';
+      d.style.top = (i * ROWH) + 'px';
+      d.style.height = ROWH + 'px';
+      d.textContent = '虚拟行 ' + i;
+      frag.appendChild(d);
+    }
+    sp.textContent = '';
+    sp.appendChild(frag);
+  };
+  box.addEventListener('scroll', render);
+  render();
+})();`;
+const GROW_SCRIPT = `(() => {
+  const box = document.getElementById('box'), sp = document.getElementById('vspacer');
+  sp.style.height = '2400px';
+  box.addEventListener('scroll', () => {
+    const h = parseInt(sp.style.height, 10) || 0;
+    if (h < 4800 && box.scrollTop + box.clientHeight >= box.scrollHeight - 600) {
+      sp.style.height = Math.min(4800, h + 1200) + 'px';
+    }
+  });
+})();`;
+const boxPage = ({ stickyH = 0, mode = 'tall', rail = false, sub = false, title = 'FP' }) => {
+  const spacerH = mode === 'tall' ? 3600 : (mode === 'rows' ? 4800 : (mode === 'grow' ? 2400 : 1200));
+  return `<!doctype html><html><head><meta charset="utf-8"><title>${title} 长图测试</title><style>
+body{margin:0}
+#box{height:50vh;overflow-y:auto;border:1px solid #999;background:#fff;position:relative}
+.vhsticky{position:sticky;top:0;height:${stickyH}px;background:#222;color:#fff;font:16px sans-serif}
+.vrow{position:absolute;left:0;right:0;font:14px/40px sans-serif;color:#333;white-space:nowrap}
+#rail{position:fixed;left:0;top:calc(50vh + 40px);width:180px;height:250px;overflow-y:auto;border:1px solid #bbb;background:#fafafa}
+</style></head>
+<body data-om-fp-virtual="box"${stickyH ? ` data-om-fp-sticky="${stickyH},0"` : ''}>
+<div id="box">${stickyH ? '<div class="vhsticky">容器内吸顶条</div>' : ''}${sub ? '<div id="sub" style="width:400px;height:400px;overflow-y:auto;border:1px solid #b66"><div style="height:2400px">嵌套滚动区（≥4% 视口面积 → 该页应被拒）</div></div>' : ''}<div id="vspacer" style="position:relative;height:${spacerH}px"></div></div>
+<p style="margin:8px">容器外的普通文档流文字（不该进长图）。</p>
+${rail ? '<div id="rail"><div style="height:2000px">小滚动栏（面积 &lt;4% 视口，不参与判定）</div></div>' : ''}
+${mode === 'rows' ? `<script>${ROWS_SCRIPT}</script>` : ''}${mode === 'grow' ? `<script>${GROW_SCRIPT}</script>` : ''}
+</body></html>`;
+};
+const hscrollPage = () => `<!doctype html><html><head><meta charset="utf-8"><title>FP HScroll 长图测试</title><style>body{margin:0}</style></head><body><div style="width:2600px;height:1200px;background:repeating-linear-gradient(90deg,#eee 0 100px,#ddd 100px 200px)">横向超宽内容（scrollW &gt; docW+2 → h-scroll 拒绝）</div></body></html>`;
 
 const web = createServer((q, r) => {
   const path = (q.url || '/').split('?')[0];
   const serve = (html) => { r.writeHead(200, { 'content-type': 'text/html; charset=utf-8' }); r.end(html); };
   if (path === '/long') serve(page({ height: 2600, title: 'FP Long' }));
   else if (path === '/sticky') serve(page({ height: 2600, sticky: '64,0', title: 'FP Sticky' }));
-  else if (path === '/inner') serve(page({ inner: true, title: 'FP Inner' }));
+  else if (path === '/inner') serve(boxPage({ mode: 'tall', title: 'FP Inner' }));
+  else if (path === '/vinner') serve(boxPage({ stickyH: 48, mode: 'rows', rail: true, title: 'FP VInner' }));
+  else if (path === '/vgrow') serve(boxPage({ stickyH: 48, mode: 'grow', title: 'FP VGrow' }));
+  else if (path === '/nested') serve(boxPage({ mode: 'nested', sub: true, title: 'FP Nested' }));
+  else if (path === '/hscroll') serve(hscrollPage());
   else if (path === '/toolong') serve(page({ height: 20600, title: 'FP TooLong' }));
   else if (path === '/short') serve(page({ height: 1300, title: 'FP Short' }));
   else if (path === '/doc.pdf') serve(page({ height: 600, title: 'FP Pdf' })); // URL 以 .pdf 结尾即触发预检
@@ -66,6 +128,9 @@ const FOLLOWUP = 'FPF2 上一条的布局再展开讲讲';
 const mock = await startMockLlm({ respond: () => ({ text: 'mock 回答：长图收到，按色带概括如下。' }) });
 
 // ---- 采集桩：按真实 scrollY 合成视口位图（编号色带 + 分隔条 + 可选吸附条覆盖）----
+// r34：data-om-fp-virtual 指定的容器页走容器分支——位图先白铺整窗，再裁到容器可视盒
+//（与离屏 cropToRect 同一套 rect 算法：rect + border → clientWidth/Height），色带按容器
+// scrollTop 定位、吸顶条画在容器顶，与驱动的容器坐标基一致
 function fpStubCapture(windowId, opts, cb) {
   (async () => {
     const [t] = await chrome.tabs.query({ active: true, windowId });
@@ -79,10 +144,43 @@ function fpStubCapture(windowId, opts, cb) {
         const c = document.createElement('canvas'); c.width = bw; c.height = bh;
         const ctx = c.getContext('2d');
         const sxb = bw / winW;
-        const sy = window.scrollY;
         const PAL = [[228, 64, 58], [24, 160, 88], [56, 90, 214], [214, 150, 24], [150, 60, 200], [20, 170, 180]];
         const BH = 600, SEP = 2;
+        const cfg = document.body.getAttribute('data-om-fp-sticky') || '';
+        const boxEl = document.body.getAttribute('data-om-fp-virtual') ? document.getElementById(document.body.getAttribute('data-om-fp-virtual')) : null;
         ctx.fillStyle = '#ffffff'; ctx.fillRect(0, 0, bw, bh);
+        if (boxEl) {
+          const r = boxEl.getBoundingClientRect();
+          const cs = getComputedStyle(boxEl);
+          const bx = Math.round((r.left + (parseFloat(cs.borderLeftWidth) || 0)) * sxb);
+          const by = Math.round((r.top + (parseFloat(cs.borderTopWidth) || 0)) * sxb);
+          const bw2 = Math.max(1, Math.round(boxEl.clientWidth * sxb));
+          const bh2 = Math.max(1, Math.round(boxEl.clientHeight * sxb));
+          const sTop = boxEl.scrollTop;
+          ctx.save();
+          ctx.beginPath();
+          ctx.rect(bx, by, bw2, bh2);
+          ctx.clip();
+          const first = Math.max(0, Math.floor(sTop / BH) - 1), last = Math.floor((sTop + boxEl.clientHeight) / BH) + 1;
+          for (let b = first; b <= last; b++) {
+            const col = PAL[b % PAL.length];
+            const Y0 = Math.max(by, by + Math.round((b * BH - sTop) * sxb)), Y1 = Math.min(by + bh2, by + Math.round(((b + 1) * BH - sTop) * sxb));
+            if (Y1 > Y0) { ctx.fillStyle = 'rgb(' + col.join(',') + ')'; ctx.fillRect(bx, Y0, bw2, Y1 - Y0); }
+            if (b > 0) {
+              const S0 = Math.max(by, by + Math.round((b * BH - sTop) * sxb)), S1 = Math.min(by + bh2, by + Math.round((b * BH + SEP - sTop) * sxb));
+              if (S1 > S0) { ctx.fillStyle = '#000000'; ctx.fillRect(bx, S0, bw2, S1 - S0); }
+            }
+          }
+          if (cfg) {
+            const ht = Math.round(Number(cfg.split(',')[0] || 0) * sxb);
+            const hb = Math.round(Number(cfg.split(',')[1] || 0) * sxb);
+            if (ht > 0) { ctx.fillStyle = '#111111'; ctx.fillRect(bx, by, bw2, ht); }
+            if (hb > 0) { ctx.fillStyle = '#333333'; ctx.fillRect(bx, by + bh2 - hb, bw2, hb); }
+          }
+          ctx.restore();
+          return c.toDataURL('image/png');
+        }
+        const sy = window.scrollY;
         const first = Math.max(0, Math.floor(sy / BH) - 1), last = Math.floor((sy + V) / BH) + 1;
         for (let b = first; b <= last; b++) {
           const col = PAL[b % PAL.length];
@@ -93,7 +191,6 @@ function fpStubCapture(windowId, opts, cb) {
             if (S1 > S0) { ctx.fillStyle = '#000000'; ctx.fillRect(0, S0, bw, S1 - S0); }
           }
         }
-        const cfg = document.body.getAttribute('data-om-fp-sticky');
         if (cfg) {
           const ht = Math.round(Number(cfg.split(',')[0] || 0) * dpr);
           const hb = Math.round(Number(cfg.split(',')[1] || 0) * dpr);
@@ -226,6 +323,13 @@ try {
     return s;
   };
   const geomOf = (sess) => sess.evaluate(`JSON.stringify({ W: document.documentElement.clientWidth, H: document.documentElement.scrollHeight })`);
+  // 容器页（r34）：滚动基是 #box——几何与滚动位都从容器上读
+  const geomOfBox = (sess) => sess.evaluate(`(() => { const b = document.getElementById('box'); return JSON.stringify({ W: b.clientWidth, H: b.scrollHeight, V: b.clientHeight }); })()`);
+  const boxScrollTop = (sess) => sess.evaluate(`document.getElementById('box') ? document.getElementById('box').scrollTop : -1`);
+  const waitBoxScrolled = async (sess) => {
+    const ok = await waitFor(async () => Number(await boxScrollTop(sess)) > 50, { timeout: 8000, interval: 80 });
+    if (!ok) throw new Error('容器任务没有滚动起来（可能根本没开跑）');
+  };
 
   // ============ A. 真实链路冒烟（不装桩）：/short 两屏，真 captureVisibleTab ============
   const tabShort = await browser.openTab(`${BASE}/short`, { wait: 2000 });
@@ -365,15 +469,96 @@ try {
   check('超长拒绝：准备阶段即拒，页面未被滚动', Number(await scrollY(tabToolong)) === 0);
   cardT.close();
 
-  // ============ H. 内滚动容器 → ambiguous 拒绝 ============
+  // ============ H. 内滚动容器主面（r34 起支持）：静态内滚页成功出图 + 像素断言 ============
   const tabInner = await browser.openTab(`${BASE}/inner`, { wait: 2000 });
   await tabInner.send('Page.bringToFront');
   await sleep(400);
   const cardInner = await openCard(`${BASE}/inner`);
+  await installStub();
   await cardInner.evaluate(`document.getElementById('om-fp-btn').click()`);
-  await waitToast(cardInner, /无法确定完整正文区域，请改截当前屏/);
-  check('内滚动容器拒绝：无 chip、页面还原', (await shotChips(cardInner)) === 0 && Number(await scrollY(tabInner)) === 0);
+  await waitChip(cardInner, 60000);
+  const geomI = JSON.parse(await geomOfBox(tabInner));
+  offs = await offSession();
+  const dI = JSON.parse(await offs.evaluate(fpTestExpr('[]')));
+  const ysI = []; for (let y = 4; y < dI.dims.h; y += 53) ysI.push(y);
+  const sI = JSON.parse(await offs.evaluate(fpTestExpr(JSON.stringify(ysI))));
+  assertPixels('内滚容器长图', sI, { W: geomI.W, H: geomI.H, dpr: Number(await tabInner.evaluate(`window.devicePixelRatio`) || 1) });
+  await offs.close();
+  check('内滚容器：滚动基在容器（宿主窗口没被滚动）', Number(await scrollY(tabInner)) === 0);
+  await removeShotChip(cardInner);
   cardInner.close();
+
+  // ============ H2. 嵌套多滚容器拒绝（主容器内再嵌 ≥4% 视口面积的可滚区）============
+  const tabNested = await browser.openTab(`${BASE}/nested`, { wait: 2000 });
+  await tabNested.send('Page.bringToFront');
+  await sleep(400);
+  const cardNested = await openCard(`${BASE}/nested`);
+  await cardNested.evaluate(`document.getElementById('om-fp-btn').click()`);
+  await waitToast(cardNested, /页面里有多层滚动区域，暂不支持整页长图，请改截当前屏/);
+  check('嵌套滚动拒绝：无 chip、页面未被滚动', (await shotChips(cardNested)) === 0 && Number(await scrollY(tabNested)) === 0
+    && Number(await boxScrollTop(tabNested)) === 0);
+  cardNested.close();
+
+  // ============ H3. 横向溢出拒绝（scrollW > docW+2 → h-scroll 细分码）============
+  const tabHs = await browser.openTab(`${BASE}/hscroll`, { wait: 2000 });
+  await tabHs.send('Page.bringToFront');
+  await sleep(400);
+  const cardHs = await openCard(`${BASE}/hscroll`);
+  await cardHs.evaluate(`document.getElementById('om-fp-btn').click()`);
+  await waitToast(cardHs, /页面横向超宽，暂不支持整页长图，请改截当前屏/);
+  check('横向超宽拒绝：无 chip、页面未被滚动', (await shotChips(cardHs)) === 0 && Number(await scrollY(tabHs)) === 0);
+  cardHs.close();
+
+  // ============ H4. 虚拟渲染容器（/vinner）：容器内吸顶条 + Esc 取消还原 + 幂等重试像素断言 ============
+  const tabV = await browser.openTab(`${BASE}/vinner`, { wait: 2000 });
+  await tabV.send('Page.bringToFront');
+  await sleep(400);
+  const cardV = await openCard(`${BASE}/vinner`);
+  await installStub();
+  await cardV.evaluate(`document.getElementById('om-fp-btn').click()`);
+  await waitBoxScrolled(tabV);
+  await cardV.evaluate(`document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`);
+  await waitToast(cardV, /已取消整页截图/);
+  await waitFor(async () => Number(await boxScrollTop(tabV)) === 0, { timeout: 8000, interval: 100 });
+  const boxStyleV = await tabV.evaluate(`document.getElementById('box').getAttribute('style') || ''`);
+  check('容器 Esc 取消：容器滚动位回 0、容器内联样式还原（无残留 pin）',
+    Number(await boxScrollTop(tabV)) === 0 && !boxStyleV.includes('scroll-behavior') && !boxStyleV.includes('overscroll-behavior') && !boxStyleV.includes('scroll-snap'),
+    boxStyleV);
+  check('容器 Esc 取消：无 chip', (await shotChips(cardV)) === 0);
+  // 幂等重试：同页再来一次，出图 + 全量像素断言（虚拟行滚动重写 DOM 不碍拼接）
+  await cardV.evaluate(`document.getElementById('om-fp-btn').click()`);
+  await waitChip(cardV, 60000);
+  const geomV = JSON.parse(await geomOfBox(tabV));
+  offs = await offSession();
+  const dV = JSON.parse(await offs.evaluate(fpTestExpr('[]')));
+  const ysV = []; for (let y = 4; y < dV.dims.h; y += 53) ysV.push(y);
+  const sV = JSON.parse(await offs.evaluate(fpTestExpr(JSON.stringify(ysV))));
+  assertPixels('虚拟渲染容器长图', sV, { W: geomV.W, H: geomV.H, dpr: Number(await tabV.evaluate(`window.devicePixelRatio`) || 1), skipTop: 50 });
+  const headV = sV.pts.find(([x, y]) => y === 4);
+  check('容器内吸顶条：首帧保留在容器顶（一次，深色条）', !!headV && Math.abs(headV[2][0] - 17) <= 10 && Math.abs(headV[2][1] - 17) <= 10 && Math.abs(headV[2][2] - 17) <= 10, JSON.stringify(headV));
+  await offs.close();
+  check('虚拟渲染容器：滚动基在容器（宿主窗口没被滚动）', Number(await scrollY(tabV)) === 0);
+  await shot(tabV, 'r34-fp-vinner.png');
+  await removeShotChip(cardV);
+  cardV.close();
+
+  // ============ H5. 内容生长容器（/vgrow）：spacer 2400→4800，到底复量续拍到全高 ============
+  // 走 section N 的离屏直连端口法（sidepanel 同路径）：fp:done 自带 frames 字段，能数到底复量续拍的帧数
+  const tabG = await browser.openTab(`${BASE}/vgrow`, { wait: 2000 });
+  await tabG.send('Page.bringToFront');
+  await sleep(500);
+  await installStub();
+  const widG = await browser.sw().then(async (s) => { const r = await s.evaluate(`new Promise((res) => chrome.windows.getLastFocused((w) => res(w && w.id)))`); s.close(); return r; });
+  offs = await offSession();
+  const doneG = JSON.parse(await offs.evaluate(`(async () => { const port = chrome.runtime.connect({ name: 'om-fp' }); const done = new Promise((res) => port.onMessage.addListener((m) => { if (m && m.type === 'fp:done') res(m); })); port.postMessage({ type: 'fp:start', jobId: 'fp-e2e-grow1', windowId: ${JSON.stringify(widG)} }); const m = await done; return JSON.stringify({ ok: m.ok, code: m.code, w: m.w, h: m.h, frames: m.frames }); })()`));
+  check('内容生长：fp:done ok', doneG.ok === true, JSON.stringify(doneG));
+  check('内容生长：到底复量续拍，帧数 ≥4（2400 起步长到 4800 至少多拍两段）', doneG.frames >= 4, JSON.stringify(doneG));
+  const geomG = JSON.parse(await geomOfBox(tabG));
+  check('内容生长：容器 spacer 已长到全高（48 + 4800）', geomG.H === 48 + 4800, JSON.stringify(geomG));
+  const dG = JSON.parse(await offs.evaluate(fpTestExpr('[]')));
+  check('内容生长：成品高 ≈ D(生长后全高)，不裁尾', Math.abs(dG.dims.h - Math.round((dG.dims.w / geomG.W) * geomG.H)) <= 6, `h=${dG.dims.h} geom=${JSON.stringify(geomG)} done=${JSON.stringify(doneG)}`);
+  await offs.close();
+  check('内容生长：滚动基在容器（宿主窗口没被滚动）', Number(await scrollY(tabG)) === 0);
 
   // ============ I. 吸附条页面：裁剪拼接像素断言 ============
   const tabSticky = await browser.openTab(`${BASE}/sticky`, { wait: 2000 });

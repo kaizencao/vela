@@ -1027,6 +1027,37 @@ details.om-perm-detail > summary:focus-visible { outline: var(--om-focus-ring); 
   line-height: 1;
 }
 .om-attach-chip button:hover { color: var(--om-text); }
+/* 图片附件缩略图（三十四轮任务 B）：chip 前端的本地预览（objectURL 直出，不重压缩）。
+   cover + 顶部对齐：长条截图正好露出顶带；加载完成前垫一层底色防跳白 */
+.om-attach-chip .om-chip-thumb {
+  height: 36px;
+  width: 44px;
+  object-fit: cover;
+  object-position: center top;
+  border-radius: 8px;
+  cursor: zoom-in;
+  display: block;
+  background: var(--om-surface-2);
+}
+
+/* 附件图片放大预览（三十四轮任务 B）：全屏轻量 lightbox，点背板 / Esc 关、点图不关 */
+.om-img-lightbox {
+  position: fixed;
+  inset: 0;
+  z-index: 200;
+  background: rgb(0 0 0 / 0.72);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: zoom-out;
+}
+.om-img-lightbox img {
+  max-width: 92vw;
+  max-height: 92vh;
+  border-radius: 8px;
+  background: #fff;
+  box-shadow: 0 12px 40px rgb(0 0 0 / 0.35);
+}
 
 /* 引用选中文字 chip（二十九轮）：与网页上下文 chip 同排复用 om-attach-chip；
    引用文本可到 40 字，窄卡里靠省略号收（flex 项默认 min-width 不为 0，不放开收不动） */

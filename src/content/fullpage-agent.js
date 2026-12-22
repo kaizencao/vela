@@ -9,11 +9,14 @@
 // op 一览：
 //   prepare          量测滚动面与几何、采内滚动容器 / 吸附条事实，关平滑滚动 / snap，
 //                    装 Esc / 滚轮 / 触摸 / 导航键取消监听，记初始滚动位；已有活动状态回 busy
+//   base {idx}       （r34）定滚动基：从 prepare 采到的内滚容器候选里按 idx 取元素，
+//                    关容器自身的平滑滚动 / snap，记初始滚动位，按容器坐标基量测几何
+//                    （视口 = 容器可视区）并复量吸附条；元素已不在文档回 bad-surface
 //   step {target}    滚到目标行（已在位则跳过，兼作复量），稳定判定（2 rAF + 两次采样
 //                    ≤1px + DOM 静默 ≥150ms + 视口内无待载图 ×2 轮）后回报实际几何
 //   capturePre       隐藏 Vela UI（记录原值）、2 rAF 后复量吸附条与身份（href / 滚动位 /
-//                    视口高 / DPR）——SW 拿它当采集前基线
-//   capturePost      复读身份并还原 Vela UI——SW 比对基线判切页 / 用户滚动 / 缩放
+//                    视口高 / DPR；内滚模式带容器可视盒 rect）——SW 拿它当采集前基线
+//   capturePost      复读身份（含 rect）并还原 Vela UI——SW 比对基线判切页 / 用户滚动 / 缩放
 //   restore          逆序还原内联样式（只还原仍是我们的值）、回滚滚动位、摘监听、清状态
 
 export async function fpDriver(op, arg) {
@@ -82,16 +85,38 @@ export async function fpDriver(op, arg) {
 
   const sleep = (ms) => new Promise((res) => setTimeout(res, ms));
 
+  // 采样当前滚动位（r34：定了容器基就按容器量——视口 = 容器可视区）
   const sampleTop = () => {
+    const s = S();
+    const b = s && s.base;
     const se = document.scrollingElement || document.documentElement;
-    return { top: se.scrollTop, v: window.innerHeight, href: location.href, dpr: window.devicePixelRatio };
+    return {
+      top: b ? b.scrollTop : se.scrollTop,
+      v: b ? b.clientHeight : window.innerHeight,
+      href: location.href,
+      dpr: window.devicePixelRatio,
+    };
+  };
+
+  // 容器可视盒（padding box）：rect 含边框，可视内容区要从左上角各让一条边框，
+  // 宽高用 clientWidth / clientHeight（不含滚动条）。CSS px，窗口视口坐标
+  const contentBox = (el) => {
+    const r = el.getBoundingClientRect();
+    const cs = getComputedStyle(el);
+    const bl = parseFloat(cs.borderLeftWidth) || 0;
+    const bt = parseFloat(cs.borderTopWidth) || 0;
+    return { x: r.left + bl, y: r.top + bt, w: el.clientWidth, h: el.clientHeight };
   };
 
   // 量测吸附元素（fixed / sticky 且当前在视口内、可见、非 Vela UI、无已收的祖先）。
+  // box 缺省 = 窗口视口；内滚模式传容器可视盒（吸附条按容器边缘判顶 / 底）。
   // 返回 [{mode:'top'|'bottom'|'other', w, h}]；判定交给 core（classifySticky）
-  const measureStickies = () => {
-    const iw = window.innerWidth;
-    const ih = window.innerHeight;
+  const measureStickies = (box) => {
+    const b = box || { x: 0, y: 0, w: window.innerWidth, h: window.innerHeight };
+    const bx0 = b.x;
+    const by0 = b.y;
+    const bx1 = b.x + b.w;
+    const by1 = b.y + b.h;
     const taken = [];
     const out = [];
     const all = document.querySelectorAll('body *');
@@ -99,7 +124,7 @@ export async function fpDriver(op, arg) {
     for (let i = 0; i < cap; i++) {
       const el = all[i];
       const r = el.getBoundingClientRect();
-      if (r.bottom < -4 || r.top > ih + 4 || r.right < -4 || r.left > iw + 4) continue; // 不在视口
+      if (r.bottom < by0 - 4 || r.top > by1 + 4 || r.right < bx0 - 4 || r.left > bx1 + 4) continue; // 不在视口
       if (r.width < 4 || r.height < 4) continue;
       const cs = getComputedStyle(el);
       const pos = cs.position;
@@ -111,36 +136,63 @@ export async function fpDriver(op, arg) {
       for (const t of taken) { if (t.contains(el)) { nested = true; break; } }
       if (nested) continue;
       taken.push(el);
-      const mode = r.top <= 2 ? 'top' : (r.bottom >= ih - 2 ? 'bottom' : 'other');
+      const mode = r.top <= by0 + 2 ? 'top' : (r.bottom >= by1 - 2 ? 'bottom' : 'other');
       out.push({ mode, w: Math.round(r.width), h: Math.round(r.height) });
     }
     return out;
   };
 
-  // 量测内滚动容器候选（overflow-y auto/scroll、真可滚、占视口面积 ≥35% 的嫌疑名单，
-  // 判定交给 core 的 pickSurface）。先按包围盒面积粗筛再查 computed style，控住开销
+  // 量测内滚动容器候选。两类都要（判定交给 core 的 pickSurface）：
+  //   大候选 —— 占视口面积 ≥35% 的容器（含可编辑 / Vela UI 的，标 skip 让判定层绕开）；
+  //   小滚区 —— 实际可滚且面积 ≥4% 视口的容器（主容器嵌套检测的事实来源）。
+  // 返回 { list, els }：list 是可序列化条目（带 idx 候选序号与 pa 最近已收祖先序号），
+  // els 是平行数组存元素本体（**不序列化**，留驱动侧给 base op 定滚动基）。
+  // 先按包围盒面积粗筛再查 computed style，控住开销；pa 用文档序祖先栈维护（O(n)）
   const measureInners = () => {
     const iw = window.innerWidth;
     const ih = window.innerHeight;
     const doc = document.documentElement;
     const minArea = iw * ih * 0.35;
-    const out = [];
+    const nestArea = iw * ih * 0.04;
+    const list = [];
+    const els = [];
+    const stack = []; // 已收录元素栈（文档序），栈顶 = 最近已收录祖先
     const nodes = document.querySelectorAll('div,section,main,article,nav,aside,ul,ol,table,form,fieldset,figure,dialog');
     const cap = Math.min(nodes.length, 4000);
     for (let i = 0; i < cap; i++) {
       const el = nodes[i];
       if (el === doc || el === document.body) continue;
+      while (stack.length && !stack[stack.length - 1].el.contains(el)) stack.pop();
+      const pa = stack.length ? stack[stack.length - 1].idx : -1;
       const r = el.getBoundingClientRect();
       if (r.width < 40 || r.height < 40) continue;
-      if (r.width * r.height < minArea) continue;
-      if (el.isContentEditable) { out.push({ oy: 'auto', sh: 0, ch: 0, w: r.width, h: r.height, editable: true }); continue; }
-      if (isVelaUi(el)) { out.push({ oy: 'auto', sh: 0, ch: 0, w: r.width, h: r.height, vela: true }); continue; }
-      const cs = getComputedStyle(el);
-      const oy = cs.overflowY;
-      if (oy !== 'auto' && oy !== 'scroll' && oy !== 'overlay') continue;
-      out.push({ oy, sh: el.scrollHeight, ch: el.clientHeight, w: Math.round(r.width), h: Math.round(r.height) });
+      const area = r.width * r.height;
+      let rec = null;
+      if (el.isContentEditable) {
+        if (area >= minArea) rec = { oy: 'auto', sh: 0, ch: 0, w: Math.round(r.width), h: Math.round(r.height), editable: true };
+      } else if (isVelaUi(el)) {
+        if (area >= minArea) rec = { oy: 'auto', sh: 0, ch: 0, w: Math.round(r.width), h: Math.round(r.height), vela: true };
+      } else {
+        const cs = getComputedStyle(el);
+        const oy = cs.overflowY;
+        if (oy === 'auto' || oy === 'scroll' || oy === 'overlay') {
+          const sh = el.scrollHeight;
+          const ch = el.clientHeight;
+          const scrollable = sh - ch > 2;
+          if (area >= minArea || (scrollable && area >= nestArea)) {
+            rec = { oy, sh, ch, w: Math.round(r.width), h: Math.round(r.height) };
+          }
+        }
+      }
+      if (rec) {
+        rec.idx = list.length;
+        rec.pa = pa;
+        stack.push({ el, idx: rec.idx });
+        list.push(rec);
+        els.push(el);
+      }
     }
-    return out;
+    return { list, els };
   };
 
   // 稳定判定：连续 2 rAF、两次滚动位采样差 ≤1px、DOM 静默 ≥150ms、视口内无待载图；
@@ -165,10 +217,15 @@ export async function fpDriver(op, arg) {
           const t2 = sampleTop();
           const imgsPending = (() => {
             try {
+              const b = s.base ? contentBox(s.base) : null;
+              const vx = b ? b.x : 0;
+              const vy = b ? b.y : 0;
+              const vw = b ? b.w : window.innerWidth;
+              const vh = b ? b.h : window.innerHeight;
               for (const img of document.images) {
                 if (!img.complete) {
                   const r = img.getBoundingClientRect();
-                  if (r.bottom > 0 && r.top < window.innerHeight && r.right > 0 && r.left < window.innerWidth) return true;
+                  if (r.bottom > vy && r.top < vy + vh && r.right > vx && r.left < vx + vw) return true;
                 }
               }
             } catch { /* 尽力 */ }
@@ -212,12 +269,23 @@ export async function fpDriver(op, arg) {
     // 取消监听
     for (const rec of (s.listeners || [])) { try { rec.t.removeEventListener(rec.type, rec.fn, true); } catch { /* 尽力 */ } }
     s.listeners = [];
-    // 滚动位还原（best-effort）
+    // 滚动位还原（best-effort；内滚模式回到容器自己的初始滚动位）
     try {
-      const se = document.scrollingElement || document.documentElement;
-      if (typeof s.scroll0 === 'number') se.scrollTop = s.scroll0;
+      if (s.base && typeof s.scroll0 === 'number') s.base.scrollTop = s.scroll0;
+      else {
+        const se = document.scrollingElement || document.documentElement;
+        if (typeof s.scroll0 === 'number') se.scrollTop = s.scroll0;
+      }
     } catch { /* 尽力 */ }
     s.expired = !!expired;
+  };
+
+  // 内联样式钉住（记原值，restore 时还原）。prepare 关文档级平滑滚动 / snap，
+  // base op 关容器自身的（r34）——两处共用
+  const pinStyle = (s, el, prop, val) => {
+    if (!el) return;
+    s.styles.push({ el, prop, val, prev: el.style.getPropertyValue(prop) || '' });
+    el.style.setProperty(prop, val);
   };
 
   // ---- op 分发 ----
@@ -232,19 +300,14 @@ export async function fpDriver(op, arg) {
     const token = Math.random().toString(36).slice(2) + Date.now().toString(36);
     const s = {
       token, scroll0: se.scrollTop, styles: [], listeners: [], hidden: null,
-      cancelled: null, expired: false, timer: null,
+      cancelled: null, expired: false, timer: null, base: null, innerEls: null,
     };
     window.__omFp = s;
     // 关平滑滚动 / snap（记原值，restore 时还原）
-    const pin = (el, prop, val) => {
-      if (!el) return;
-      s.styles.push({ el, prop, val, prev: el.style.getPropertyValue(prop) || '' });
-      el.style.setProperty(prop, val);
-    };
-    pin(document.documentElement, 'scroll-behavior', 'auto');
-    pin(document.documentElement, 'scroll-snap-type', 'none');
-    pin(document.body, 'scroll-snap-type', 'none');
-    pin(document.documentElement, 'overscroll-behavior', 'none');
+    pinStyle(s, document.documentElement, 'scroll-behavior', 'auto');
+    pinStyle(s, document.documentElement, 'scroll-snap-type', 'none');
+    pinStyle(s, document.body, 'scroll-snap-type', 'none');
+    pinStyle(s, document.documentElement, 'overscroll-behavior', 'none');
     // 取消监听（capture 层；Esc 是显式取消，滚动类是「用户接管」）
     const onKey = (e) => {
       if (e.key === 'Escape') markCancelled('esc');
@@ -279,10 +342,50 @@ export async function fpDriver(op, arg) {
     // 事实采集失败按 ambiguous 收口（判定在 core）
     let inners = [];
     let stickies = [];
-    try { inners = measureInners(); } catch { inners = null; }
+    try {
+      const mi = measureInners();
+      inners = mi.list;
+      s.innerEls = mi.els; // 元素本体留在驱动侧，base op 按 idx 取
+    } catch { inners = null; }
     try { stickies = measureStickies(); } catch { stickies = null; }
     if (inners == null || stickies == null) return { ok: false, code: 'ambiguous' };
     return { ok: true, geom, inners, stickies };
+  }
+
+  // r34：定滚动基。SW 判定为主容器后调；驱动按 prepare 采到的候选 idx 取元素，
+  // 之后的 step / 采样 / 量测全部以容器为坐标基。失败回 bad-surface（SW 按 ambiguous 收口）
+  if (op === 'base') {
+    touchTimer();
+    const s = S();
+    const idx = Number(arg && arg.idx);
+    const el = Number.isFinite(idx) ? (s.innerEls || [])[idx] : null;
+    if (!el || !el.isConnected) return { ok: false, code: 'bad-surface' };
+    s.base = el;
+    s.scroll0 = el.scrollTop;
+    // 关容器自身的平滑滚动 / snap / 橡皮筋（记原值，restore 时还原）
+    pinStyle(s, el, 'scroll-behavior', 'auto');
+    pinStyle(s, el, 'scroll-snap-type', 'none');
+    pinStyle(s, el, 'overscroll-behavior', 'none');
+    const box = contentBox(el);
+    const geom = {
+      mode: 'inner',
+      rect: box, // 容器可视盒（CSS px，窗口视口坐标）——离屏按它裁位图
+      W: el.clientWidth, // 容器 CSS 宽（不含滚动条）——算输出宽 / 行比例 k 用
+      winW: window.innerWidth, // 视口 CSS 宽（含滚动条）——位图宽/CSS 宽 = sx 校准用
+      scrollW: el.scrollWidth,
+      H: el.scrollHeight, // 每帧 step 会重读（虚拟渲染内容长高）
+      V: el.clientHeight,
+      innerW: el.clientWidth,
+      innerH: window.innerHeight,
+      dpr: window.devicePixelRatio,
+      href: location.href,
+      token: s.token,
+      scroll0: s.scroll0,
+    };
+    let stickies = [];
+    try { stickies = measureStickies(box); } catch { stickies = null; }
+    if (stickies == null) return { ok: false, code: 'ambiguous' };
+    return { ok: true, geom, stickies };
   }
 
   // restore 不吃 cancelled / expired 闸门——它就是取消与超时的页面还原本身，
@@ -305,8 +408,9 @@ export async function fpDriver(op, arg) {
     const se = document.scrollingElement || document.documentElement;
     const target = Number(arg && arg.target);
     if (!Number.isFinite(target) || target < 0) return { ok: false, code: 'bad-target' };
-    if (Math.abs(se.scrollTop - target) > 0.5) {
-      try { se.scrollTop = target; } catch { return { ok: false, code: 'unstable' }; }
+    const base = s.base || se;
+    if (Math.abs(base.scrollTop - target) > 0.5) {
+      try { base.scrollTop = target; } catch { return { ok: false, code: 'unstable' }; }
     }
     const t = await waitSettle();
     if (s.cancelled) return { ok: false, code: 'cancelled', why: s.cancelled };
@@ -314,9 +418,10 @@ export async function fpDriver(op, arg) {
     return {
       ok: true,
       a: t.top,
-      H: Math.max(se.scrollHeight, doc.scrollHeight),
+      // H 每帧现读：虚拟渲染的容器 scrollHeight 随渲染行数长高
+      H: s.base ? s.base.scrollHeight : Math.max(se.scrollHeight, doc.scrollHeight),
       V: t.v,
-      W: doc.clientWidth,
+      W: s.base ? s.base.clientWidth : doc.clientWidth,
       winW: window.innerWidth,
       dpr: t.dpr,
       href: t.href,
@@ -329,16 +434,18 @@ export async function fpDriver(op, arg) {
     hideVelaUi();
     await rafs(2);
     const t = sampleTop();
-    const stickies = measureStickies();
+    const box = s.base ? contentBox(s.base) : null;
+    const stickies = measureStickies(box);
     const doc = document.documentElement;
     if (s.cancelled) { showVelaUi(); return { ok: false, code: 'cancelled', why: s.cancelled }; }
     return {
       ok: true,
       stickies,
+      rect: box || null, // 内滚模式：容器可视盒（离屏按它裁位图；root 模式为 null）
       href: t.href,
       a: t.top,
       layoutV: t.v,
-      W: doc.clientWidth,
+      W: s.base ? s.base.clientWidth : doc.clientWidth,
       winW: window.innerWidth,
       dpr: t.dpr,
       token: s.token,
@@ -348,9 +455,19 @@ export async function fpDriver(op, arg) {
   if (op === 'capturePost') {
     touchTimer();
     const t = sampleTop();
+    const box = s.base ? contentBox(s.base) : null;
     const doc = document.documentElement;
     showVelaUi();
-    return { ok: true, href: t.href, a: t.top, layoutV: t.v, W: doc.clientWidth, dpr: t.dpr, token: s.token };
+    return {
+      ok: true,
+      rect: box || null, // 与 capturePre 的 rect 比对：容器在采集期间挪位 / 缩放 → resized
+      href: t.href,
+      a: t.top,
+      layoutV: t.v,
+      W: s.base ? s.base.clientWidth : doc.clientWidth,
+      dpr: t.dpr,
+      token: s.token,
+    };
   }
 
   return { ok: false, code: 'bad-op' };

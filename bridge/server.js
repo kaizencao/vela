@@ -11,6 +11,7 @@ import { WebSocketServer } from 'ws';
 import { getAdapter, listAgents } from './agents/registry.js';
 import { expandTilde, resolveWorkspaceRoot, removeWorkspaceRoot, sanitizeRelPath, createUploadManager, snapshotWorkspaceRoot, restoreWorkspaceFromSnapshot } from './workspace.js';
 import { knownExtensionIds } from './known-extensions.js';
+import { parseCaps, PAGE_READ_TIMEOUT_MS } from './agents/page-tool.js';
 
 // 协议版本：握手时扩展带 v（缺失按 1 = 老扩展），显式 <1 或 >2 拒。
 // 2 = PS-6 收紧后的协议（来源白名单 / token 纪律 / 事件按会话投递 / fs root 约束）；
@@ -76,6 +77,18 @@ export function startServer({ port, token, hub, bridgeVersion, onShutdown }) {
     ws.ownedSessions = new Set();
     ws.subSessions = new Set();
 
+    // 桥→扩展反向请求（r33 读页）：id 配对表 + 自增序号。旧扩展不上报 caps、也不发
+    // 无 op 的应答帧——配对表只增不减直到超时清理，对旧客户端零影响。
+    ws.extSeq = 0;
+    ws.extPending = new Map();
+    ws.on('close', () => {
+      for (const p of ws.extPending.values()) {
+        clearTimeout(p.timer);
+        p.reject(new Error('与扩展的连接已断开'));
+      }
+      ws.extPending.clear();
+    });
+
     ws.on('message', async (raw) => {
       let msg;
       try {
@@ -105,7 +118,26 @@ export function startServer({ port, token, hub, bridgeVersion, onShutdown }) {
           return;
         }
         authed = true;
+        // caps 加法协商（r33）：hello 参数里的扩展能力标记，旧扩展不带 → 全按不支持算。
+        // 只存不解（解析语义在 parseCaps 单测里钉），工具层据此决定挂不挂读页能力。
+        ws.extCaps = msg.params?.caps;
         send(ws, { id: msg.id, ok: true, result: { v: PROTOCOL_VERSION, bridgeVersion, ...(matched ? {} : { token }) } });
+        return;
+      }
+      // 桥→扩展反向请求的应答帧（无 op、id 是 extPending 里的 q<n>）：落在配对表就结算，
+      // 没落在（超时后迟到的应答）静默丢弃。旧扩展永远不发无 op 的帧，不走这里。
+      if (!msg.op) {
+        const pending = msg.id != null ? ws.extPending.get(String(msg.id)) : null;
+        if (pending) {
+          ws.extPending.delete(String(msg.id));
+          clearTimeout(pending.timer);
+          if (msg.ok) pending.resolve(msg.result ?? {});
+          else {
+            const e = new Error(msg.error?.message || '扩展处理页面读取失败');
+            e.code = msg.error?.code || 'ext-error';
+            pending.reject(e);
+          }
+        }
         return;
       }
       try {
@@ -123,6 +155,21 @@ export function startServer({ port, token, hub, bridgeVersion, onShutdown }) {
 
   function send(ws, obj) {
     if (ws.readyState === ws.OPEN) ws.send(JSON.stringify(obj));
+  }
+
+  // 桥→扩展反向请求（r33 读页 page.read）：id 用 q<n> 前缀（区别于扩展→桥的客户端自增 id），
+  // 超时兜底 reject（扩展页可能已关 / 连接断开）。超时错误文案给模型看的——要能转述。
+  function requestExt(ws, op, params = {}, timeoutMs = PAGE_READ_TIMEOUT_MS) {
+    if (!ws || ws.readyState !== ws.OPEN) return Promise.reject(new Error('与扩展的连接已断开，无法读取页面'));
+    const id = `q${++ws.extSeq}`;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        ws.extPending.delete(id);
+        reject(new Error(`扩展没有在 ${Math.round(timeoutMs / 1000)} 秒内回应页面读取（页面可能关闭或无响应），请向用户说明后改用会话里已有的信息回答`));
+      }, timeoutMs);
+      ws.extPending.set(id, { resolve, reject, timer });
+      send(ws, { type: 'request', id, op, params });
+    });
   }
 
   // 事件按会话投递：只发给拥有该会话的连接（创建它的）和显式订阅了该会话的连接
@@ -177,7 +224,7 @@ export function startServer({ port, token, hub, bridgeVersion, onShutdown }) {
         return { sessionId: session.id, cwd: session.cwd, workspacePath: dirs.workspacePath };
       }
       case 'session.prompt':
-        return runTurn(params);
+        return runTurn(params, ws);
       case 'session.rollback': {
         // 回滚本轮改动：按该会话最近的工作区快照还原（新增删除、修改/删除恢复）。
         // busy 拒绝（turn-busy）；没有工作区 / 没有快照按 no-snapshot——前端按钮降级隐藏。
@@ -415,7 +462,7 @@ export function startServer({ port, token, hub, bridgeVersion, onShutdown }) {
   // prompt 即开 turn：busy 守卫 → 轮前快照（回滚用，失败不拦发送）→ abort 接线 →
   // 适配器跑完自动落 busy=false。适配器保证发 turn_end，busy 复位不依赖调用方。
   // 响应带 rollbackable: true（有可回滚快照）——旧前端忽略该字段；前端据此画「回滚本轮改动」。
-  async function runTurn({ sessionId, text }) {
+  async function runTurn({ sessionId, text }, ws) {
     const session = hub.get(sessionId);
     if (!session) throw err('no-session', '会话不存在');
     if (session.busy) throw err('busy', '上一轮还没结束');
@@ -441,6 +488,11 @@ export function startServer({ port, token, hub, bridgeVersion, onShutdown }) {
         emit: (event) => hub.emit(session, event),
         signal: abort.signal,
         onPermission: (req) => hub.requestPermission(session, req),
+        // r33 读页：桥→扩展反向请求通道（用带来本轮 prompt 的这条连接——它刚说过话，
+        // 一定活着）+ hello caps 协商结果（parseCaps 归一，旧扩展无 caps → {pageRead:false}
+        // → 工具不挂载，模型自然不会调；挂了但 caps 缺失的极端路径由工具层自报不可用兜底）。
+        requestExt: (op, params) => requestExt(ws, op, params),
+        caps: parseCaps(ws.extCaps),
       })
       .finally(() => {
         session.busy = false;

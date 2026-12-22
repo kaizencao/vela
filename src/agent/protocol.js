@@ -7,6 +7,16 @@
 
 export const EXT_PROTOCOL_VERSION = 2;
 
+// hello 参数里的能力标记（r33 读页加法协商）：桥 parseCaps 只认 pageReadV1 === true，
+// 旧桥不认识 caps 字段整个忽略（不崩）；旧扩展不发 caps → 桥按不支持算，读页工具自报不可用。
+// 拼写与 bridge/agents/page-tool.js 的 PAGE_READ_CAP 共用这一份（单测钉两边一致）。
+export const PAGE_READ_CAP = 'pageReadV1';
+
+// hello 的 caps 参数：不碰 DOM / chrome.*，Node 单测直接 import
+export function helloCaps() {
+  return { [PAGE_READ_CAP]: true };
+}
+
 // 返回错误文案（空串 = 匹配）。bridgeV 是 hello 响应里的 v 字段（可能缺失 / 非数字）。
 export function protocolMismatch(extV = EXT_PROTOCOL_VERSION, bridgeV) {
   const bv = bridgeV === undefined || bridgeV === null || bridgeV === '' ? 1 : Number(bridgeV);

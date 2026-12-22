@@ -29,6 +29,8 @@ export const SUITES = [
   ['bridge codex 适配器', ['codex-adapter.test.js'], { cwd: BRIDGE, offline: true }],
   ['bridge 回滚：快照 / 还原三态 / 超 50MB 跳过 / turn-busy / remove 连带清理', ['rollback.test.js'], { cwd: BRIDGE, offline: true }],
   ['bridge 计划预览 + 时间线：TodoWrite → plan / ts / 流式丢块兜底 / render 往返', ['plan-timeline.test.js'], { cwd: BRIDGE, offline: true }],
+  ['bridge 读页工具单元：截断（代理对安全）/ caps 三态 / 格式化 / handler 全路径 / MCP 形状', ['page-tool.test.js'], { cwd: BRIDGE, offline: true }],
+  ['bridge 读页 turn 集成（假 query）：恰一次确认 / 反向通道 / 旧扩展不挂载 / bypass 单问', ['readpage-turn.test.js'], { cwd: BRIDGE, offline: true }],
   ['语法检查（全部 ES module）', ['--experimental-vm-modules', 'scripts/check-syntax.mjs'], { offline: true }],
   ['LLM 适配器 / 路由 / 工具循环 单元', ['scripts/test-llm-unit.mjs'], { offline: true }],
   ['本机知识库 / 文件工具 单元', ['scripts/test-kb-unit.mjs'], { offline: true }],
@@ -45,6 +47,7 @@ export const SUITES = [
   ['审批卡按网站放开：网站行 / 做了会怎样 / 总是允许落定 单元', ['scripts/test-perm-card-unit.mjs'], { offline: true }],
   ['自动放行：生效档位 / session 键名 / 确认框与提示文案 / 设置归一 单元', ['scripts/test-perm-mode-unit.mjs'], { offline: true }],
   ['敏感输入框脱敏：识别规则 / 遮罩视图 / 四个取值出口嵌入一致性 单元', ['scripts/test-sensitive-input.mjs'], { offline: true }],
+  ['agent 读页扩展侧单元：受限页判定 / 截断孪生同源 / hello caps / 接线结构钉', ['scripts/test-page-read-unit.mjs'], { offline: true }],
   ['会话分键存储：差量写 / 单键原子 / 旧表迁移与自愈 单元', ['scripts/test-storage-unit.mjs'], { offline: true }],
   ['多窗口占用：心跳 / 过期边界 / 自排除 / 降级与守卫接线 单元', ['scripts/test-occupancy-unit.mjs'], { offline: true }],
   ['容量提示与写满处理：常量钉值 / 未保存标记 / 逐条隔离与基线回归 / 接线与结构钉 单元', ['scripts/test-capacity-unit.mjs'], { offline: true }],
@@ -103,6 +106,7 @@ export const SUITES = [
   ['多窗口占用提示：双聊天页只读与解除（mock LLM）', ['scripts/verify-occupancy.mjs']],
   ['容量提示与写满处理：横幅 / 自动重试 / 存储占用面板（mock LLM）', ['scripts/verify-capacity.mjs']],
   ['备份全部会话 / 从备份恢复 e2e（设置页，下载捕获）', ['scripts/verify-backup-restore.mjs']],
+  ['agent 读页工具：审批卡恰一次确认 / 拒绝可续聊 / hello caps / 真实 SW 读正文（mock bridge）', ['scripts/verify-readpage.mjs']],
 
   // ---- 浏览器组：需要 bridge 在线（入口确认 127.0.0.1:39217，不在线就拉起本仓库 bridge）----
   ['知识库同步到 Agent 工作区（bridge）', ['scripts/verify-kb-agent-sync.mjs'], { bridge: true }],
@@ -120,6 +124,7 @@ export const SUITES = [
   ['真实供应商整页翻译', ['scripts/verify-translate-real.mjs'], { realLlm: true }],
   ['真实供应商 LLM 问答 + 任务模式', ['scripts/verify-llm-real.mjs'], { realLlm: true }],
   ['bridge 真实 claude turn', ['live-check.js'], { cwd: BRIDGE, realLlm: true, bridge: false }],
+  ['读页真实探针：canUseTool 覆盖 MCP / bypass 钩子生效 / 三档恰一次确认', ['readpage-probe.mjs'], { cwd: BRIDGE, realLlm: true, bridge: false, timeoutSec: 900 }],
 
   // ---- 人工诊断用：默认 / --offline / --e2e 都不跑，只进 --list ----
   ['高亮无色问题人工诊断（真实页 nightlies.apache.org）', ['scripts/diag-hl-real.mjs'], { diag: true }],

@@ -9,7 +9,7 @@ const CONNECT_TIMEOUT_MS = 10000;
 
 import { loadSettings, saveSettings } from '../llm/store.js';
 import { isCtxInvalid } from '../util/ctx-guard.js';
-import { EXT_PROTOCOL_VERSION, protocolMismatch } from './protocol.js';
+import { EXT_PROTOCOL_VERSION, protocolMismatch, helloCaps } from './protocol.js';
 
 let singleton = null;
 
@@ -91,7 +91,7 @@ function createClient() {
         const connectTimer = setTimeout(() => { try { ws.close(); } catch { /* 已关 */ } }, CONNECT_TIMEOUT_MS);
         ws.onopen = () => {
           clearTimeout(connectTimer);
-          client._request('hello', { token: client._token, v: EXT_PROTOCOL_VERSION })
+          client._request('hello', { token: client._token, v: EXT_PROTOCOL_VERSION, caps: helloCaps() })
             .then((res) => {
               // 协议版本检查（PS-6）：bridge 返回的 v 与扩展协议比对，缺失按 1（老 bridge）。
               // 不匹配明确报错并断开——不静默降级，让用户知道该更新哪一头。
@@ -167,12 +167,47 @@ function createClient() {
         for (const fn of [...client.eventListeners]) safeCall(fn, m);
         return;
       }
+      if (m.type === 'request') {
+        // 桥→扩展反向请求（r33 读页）：旧扩展没有这个分支，帧落到下面 _pending 查不到
+        // 直接忽略——桥侧超时兜底。这里应答后桥侧按 id 结算配对表。
+        client._handleRequest(m).catch(() => {});
+        return;
+      }
       const pending = m.id ? client._pending.get(m.id) : null;
       if (!pending) return;
       clearTimeout(pending.timer);
       client._pending.delete(m.id);
       if (m.ok) pending.resolve(m.result);
       else pending.reject(Object.assign(new Error(m.error?.message || 'bridge 错误'), { code: m.error?.code }));
+    },
+
+    // 桥→扩展反向请求的应答：只认 page.read（读页），转发给 SW（executeScript 读活动
+    // 标签页在后台做，页面上下文不参与）。不认识的 op 回明确错误；应答帧发不出去时
+    // 静默放弃（桥侧 12 秒超时兜底 reject，工具层转成给模型的明确报错）。
+    async _handleRequest(m) {
+      let ok = true;
+      let result = {};
+      let error = null;
+      try {
+        if (m.op !== 'page.read') throw new Error(`扩展不支持的操作: ${m.op}`);
+        const resp = await chrome.runtime.sendMessage({ type: 'om:read-active-page', params: m.params ?? {} });
+        // SW 刚被回收 / 消息没送达：sendMessage reject 落 catch；回执不成形同样按错误收
+        if (!resp || typeof resp !== 'object') throw new Error('后台没有回应页面读取（service worker 可能刚被回收）');
+        if (resp.ok === false) {
+          ok = false;
+          error = resp.error || { code: 'ext-error', message: '页面读取失败' };
+        } else {
+          result = resp.result ?? {};
+        }
+      } catch (e) {
+        ok = false;
+        error = { code: e?.code || 'ext-error', message: e?.message || String(e) };
+      }
+      const ws = client._ws;
+      if (!ws || ws.readyState !== WebSocket.OPEN) return;
+      try {
+        ws.send(JSON.stringify(ok ? { id: m.id, ok: true, result } : { id: m.id, ok: false, error }));
+      } catch { /* 连接正在断开：桥侧超时兜底 */ }
     },
 
     _rejectAll(message) {

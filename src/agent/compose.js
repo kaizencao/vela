@@ -25,14 +25,23 @@ export function buildAgentPrompt(conv, userItem, opts = {}) {
   const ref = (relPath) => (absolute ? `${opts.workspacePath}/${relPath}` : relPath);
   const blocks = [];
   // 网页上下文（页内聊天卡提炼的宿主页正文）：agent 会话有记忆，只在首条 prompt 注入一次
-  // （chat-ui 在 prompt 送达后置 conv.pageCtxSent）
+  // （chat-ui 在 prompt 送达后置 conv.pageCtxSent）。r33 F8 身份澄清：about:blank /
+  // 不可达页或没提炼出正文时不产出「有正文」的假象，title/url/text 语义说破。
   if (conv?.pageCtx && !conv.pageCtxSent) {
     const ctx = conv.pageCtx;
-    blocks.unshift(
-      `当前网页上下文（用户正在浏览的页面正文，回答问题的背景参考，无关时忽略）：\n`
-      + `网页标题：${ctx.title || '（无标题）'}\n网页地址：${ctx.url || '（未知）'}\n\n`
-      + String(ctx.text || '').slice(0, 6000),
-    );
+    const url = String(ctx.url || '');
+    const raw = String(ctx.text || '');
+    if (raw.trim()) {
+      blocks.unshift(
+        `当前网页上下文（用户正在浏览的页面正文，回答问题的背景参考，无关时忽略）：\n`
+        + `网页标题：${ctx.title || '（无标题）'}\n网页地址：${url || '（未知）'}\n\n`
+        + raw.slice(0, 6000),
+      );
+    } else if (!url || /^about:/i.test(url)) {
+      blocks.unshift('宿主页面上下文：聊天卡所在页面是空白页 / 框架页（about:blank 一类），地址与正文都不可得，没有可用的网页上下文。');
+    } else {
+      blocks.unshift(`当前网页上下文（背景参考）：\n网页标题：${ctx.title || '（无标题）'}\n网页地址：${url}\n（本次没有提取到页面正文——如用户的问题依赖页面内容，请向用户说明或请他提供要点。）`);
+    }
   }
   if (kbUploads.length) {
     blocks.push((absolute

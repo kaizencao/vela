@@ -8,6 +8,7 @@ import { pageToMarkdown } from '../content/injected.js';
 import { openOrFocusChatTab, rememberChatTab } from './chat-tab.js';
 import { sendOffscreen, withOffscreenLease } from './offscreen-lease.js';
 import { initFullpage, queuedCapture } from './fullpage.js';
+import { isRestrictedPageUrl, restrictedPageMessage, truncateCodepoints, PAGE_READ_MAX_CODEPOINTS } from '../agent/page-read.js';
 
 const MENU_ROOT = 'om-root';
 const MENU_CHAT_TAB = 'om-chat-tab';
@@ -176,6 +177,15 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       .catch(() => sendResponse({ ok: true, text: '' }));
     return true; // 异步 sendResponse（MV3 口径：不 return true 回执发不回去）
   }
+  if (msg?.type === 'om:read-active-page') {
+    // agent 读页（r33）：桥反向请求 page.read 的执行端（client.js 从 WS 帧转发过来）。
+    // meta=取活动标签页 {url,title,tabId}（审批卡展示用，只读元数据不注入）；full=注入
+    // 读正文，扩展侧先按 50k codepoint 截断（桥侧复核同款截断）。受限页明确报错含地址。
+    readActivePageForAgent(msg?.params || {})
+      .then((result) => sendResponse({ ok: true, result }))
+      .catch((e) => sendResponse({ ok: false, error: { code: e?.code || 'ext-error', message: e?.message || String(e) } }));
+    return true; // 异步 sendResponse
+  }
 });
 
 // 活动标签页选中文本：一次性注入（world 默认、主 frame——iframe 内选中不支持，PRD 裁剪项）。
@@ -188,6 +198,63 @@ async function readActiveTabSelection() {
     func: () => String(window.getSelection()?.toString() || ''),
   });
   return String(res?.result || '');
+}
+
+// agent 读页（r33）：page.read 反向请求的实现端。meta 只读标签页元数据（url/title/tabId，
+// 审批卡展示用，不注入）；full 注入读 document.body.innerText，8 秒预算（PRD 非功能项），
+// 50k codepoint 截断（src/agent/page-read.js 纯函数，桥侧同款复核）。params.tabId 带回时按
+// 它读（确认间隙用户切走读错页的防护），标签页已关报明确错误。不新增权限：scripting 既有，
+// url/title 可见性靠 <all_urls> host 权限——chrome:// 等受限页拿不到（undefined），按受限报错。
+const READPAGE_EXEC_BUDGET_MS = 8000;
+async function readActivePageForAgent(params = {}) {
+  let tab;
+  if (params.tabId != null) {
+    try {
+      tab = await chrome.tabs.get(Number(params.tabId));
+    } catch {
+      const e = new Error('目标标签页已关闭或不存在');
+      e.code = 'tab-gone';
+      throw e;
+    }
+  } else {
+    [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+    if (!tab?.id) {
+      const e = new Error('没有找到活动标签页');
+      e.code = 'no-tab';
+      throw e;
+    }
+  }
+  const url = String(tab.url || '');
+  const title = String(tab.title || '');
+  if (params.mode === 'meta') return { url, title, tabId: tab.id };
+  if (isRestrictedPageUrl(url)) {
+    const e = new Error(restrictedPageMessage(url));
+    e.code = 'restricted-page';
+    throw e;
+  }
+  let text;
+  try {
+    const exec = chrome.scripting.executeScript({
+      target: { tabId: tab.id },
+      func: () => String(document.body?.innerText || document.documentElement?.innerText || ''),
+    });
+    const [res] = await Promise.race([
+      exec,
+      new Promise((_, rej) => setTimeout(() => {
+        const err = new Error('读取页面正文超时（页面可能没有响应）');
+        err.code = 'exec-timeout';
+        rej(err);
+      }, READPAGE_EXEC_BUDGET_MS)),
+    ]);
+    text = String(res?.result || '');
+  } catch (e) {
+    if (e?.code) throw e;
+    const err = new Error(`无法注入页面读取（页面不允许扩展访问）：${e?.message || e}`);
+    err.code = 'inject-failed';
+    throw err;
+  }
+  const t = truncateCodepoints(text, PAGE_READ_MAX_CODEPOINTS);
+  return { url, title, tabId: tab.id, text: t.text, truncated: t.truncated };
 }
 
 // 高亮 → 本页思维导图素材库（omMindmapInbox，按页 key 聚合）。只写 storage 属路由职责，

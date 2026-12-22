@@ -11,6 +11,7 @@ import { join } from 'node:path';
 import { query } from '@anthropic-ai/claude-agent-sdk';
 import { REDLINE_TIMEOUT_MS, REDLINE_TIMEOUT_TEXT } from '../turn.js';
 import { extractPrivateAddresses, REDLINE_REASON } from '../private-address.js';
+import { PAGE_SERVER_NAME, PAGE_TOOL_FULL_NAME, createPageReadMcpServer } from './page-tool.js';
 
 // 测试缝：真实 query() 会拉起 CLI 子进程；测试用 setQueryForTests 换成假实现，
 // 喂归一化 SDK 消息流走同一个 startTurn（生产路径零感知）。
@@ -242,7 +243,7 @@ export const claudeAdapter = {
 
   // 跑一个 turn：文本增量、思考增量、工具调用、审批、结果全部经 emit 出去。
   // 结束保证发 turn_end（含 abort 宽限超时的强制收场）；signal 已中止时 stopReason='cancelled'。
-  async startTurn(session, text, { emit, signal, onPermission }) {
+  async startTurn(session, text, { emit, signal, onPermission, requestExt, caps }) {
     const abort = new AbortController();
     let ended = false;
     const endTurn = (ev) => { if (ended) return; ended = true; emit(ev); };
@@ -266,6 +267,12 @@ export const claudeAdapter = {
       ...baseQueryOptions(session),
       abortController: abort,
       canUseTool: async (toolName, input) => {
+        // r33 读页：read_current_page 的确认在工具 handler 内置管线里做（审批卡要展示
+        // 目标标签页地址，得先 page.read meta 取到；canUseTool 时机上拿不到地址）。这里对
+        // 该工具名直接放行防双重询问——default / acceptEdits 档 CLI 会调 canUseTool，
+        // 放行后 handler 恰问一次；bypass 档 CLI 不调 canUseTool，确认只发生在 handler，
+        // 全权限档同样恰好一次。禁止任何自动批的口径不变：别的工具照旧走 onPermission。
+        if (toolName === PAGE_TOOL_FULL_NAME) return { behavior: 'allow', updatedInput: input };
         const outcome = await onPermission({ title: toolName, detail: summarizeInput(input) });
         if (outcome === 'allow') return { behavior: 'allow', updatedInput: input };
         return { behavior: 'deny', message: '用户在 Vela 中拒绝了该操作' };
@@ -275,6 +282,20 @@ export const claudeAdapter = {
       // 本轮的中止信号：停止按钮 / session.cancel 时钩子按拒绝收场、等待中的卡片由桥撤下
       ...(wantsPrivateAddressHook(session)
         ? bypassHookOptions({ onPermission, turnSignal: signal })
+        : {}),
+      // r33 读页：扩展 hello 上报 pageReadV1 能力才挂 SDK 进程内 MCP 读页工具（旧扩展
+      // 不挂载——工具不存在，模型自然不会调）。strictMcpConfig 只认 options.mcpServers，
+      // 不读宿主机器用户自己的 .mcp.json / settings / 插件 MCP 配置——桥托管的会话
+      // 不应吃宿主的 MCP（PRD F1 明确）。requestExt 没接上（异常装配）时同样不挂。
+      // mcpServers 必须是「记录」按 server 名作 key：真实 CLI 探针实证传数组时完整工具名
+      // 变成 mcp__<数组下标>__read_current_page（mcp__0__…），canUseTool 的放行分支比对
+      // mcp__vela-page__… 永不命中 → default 档双重询问；key 用 PAGE_SERVER_NAME 才得到
+      // mcp__vela-page__read_current_page。
+      ...(caps?.pageRead && typeof requestExt === 'function'
+        ? {
+            mcpServers: { [PAGE_SERVER_NAME]: createPageReadMcpServer({ caps, requestExt, onPermission }) },
+            strictMcpConfig: true,
+          }
         : {}),
     };
 

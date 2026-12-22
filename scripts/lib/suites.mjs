@@ -67,6 +67,7 @@ export const SUITES = [
   ['引用选中文字：页面卡链路 / chip / 发送拼接 / 活动页读取（mock LLM）', ['scripts/verify-selection-ref.mjs']],
   ['截图提问：截可视区 → 压缩 chip → LLM 收图片附件 / 受限页降级（mock LLM）', ['scripts/verify-screenshot-qa.mjs']],
   ['整页长图：逐屏滚动拼接 → 附件管线 / 边界拒绝与取消还原（mock LLM）', ['scripts/verify-fullpage-qa.mjs']],
+  ['三十六轮体验修复：建议 chips 点击即发送 / 长图拒绝自动补截当前屏 / 补截失败不吞错（mock LLM）', ['scripts/verify-r36-ux.mjs']],
   ['划词工具条全量', ['scripts/verify-selection.mjs']],
   ['高亮真实输入路径', ['scripts/verify-highlight-input.mjs']],
   ['高亮像素终验', ['scripts/verify-hl-pixel.mjs']],

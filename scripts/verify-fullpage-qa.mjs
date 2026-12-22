@@ -5,7 +5,7 @@
 // 覆盖（验收硬线）：
 //   1. 三宿主发起（页内卡 / 独立聊天页 / 无 sender.tab 的 windowId 路径=sidepanel 同路径）；
 //      静态长页产物像素连续（色带顺序 1→2→3、接缝行号连续）；吸附条裁剪拼接
-//   2. 20,000 行预算：超长样例拒绝产图（too-tall toast，不裁尾不拆张）
+//   2. 20,000 行预算：超长样例拒绝产图（too-tall toast + r36 起自动补截当前屏 chip，不裁尾不拆张）
 //   3. Esc / 用户滚动 / 切页 / 失焦 全部取消且页面完全还原（滚动位、内联样式、Vela UI）；
 //      取消后重试幂等
 //   4. 失败保留旧草稿与旧附件（DataTransfer 挂 notes.txt，拒绝后仍在）
@@ -105,6 +105,17 @@ ${mode === 'rows' ? `<script>${ROWS_SCRIPT}</script>` : ''}${mode === 'grow' ? `
 </body></html>`;
 };
 const hscrollPage = () => `<!doctype html><html><head><meta charset="utf-8"><title>FP HScroll 长图测试</title><style>body{margin:0}</style></head><body><div style="width:2600px;height:1200px;background:repeating-linear-gradient(90deg,#eee 0 100px,#ddd 100px 200px)">横向超宽内容（scrollW &gt; docW+2 → h-scroll 拒绝）</div></body></html>`;
+// r36 任务四：全高 fixed 侧栏（复刻 Flink 文档站 nav#TableOfContents 256×视口高）。
+// 目录内容不超高（不滚），滚动面保持 root；侧栏橙色 rgb(255,216,168) 是像素断言的判别色
+const stickySidePage = () => `<!doctype html><html><head><meta charset="utf-8"><title>FP StickySide 长图测试</title><style>
+body{margin:0;background:#ffffff}
+#side{position:fixed;left:0;top:0;width:256px;height:100vh;background:rgb(255,216,168);z-index:9}
+#TableOfContents{position:fixed;left:0;top:0;width:256px;height:100vh;overflow:auto}
+.doc{margin-left:256px;height:2400px;font:14px/22px sans-serif;color:#333;padding:8px;box-sizing:border-box}
+</style></head><body>
+<div id="side"><nav id="TableOfContents"><div style="padding:8px;font:13px sans-serif;color:#444">目录（全高固定侧栏，复刻 Flink 文档站）<ul><li>概述</li><li>连接参数</li><li>DDL 语法</li><li>DML 语法</li><li>函数</li><li>附录</li></ul></div></nav></div>
+<div class="doc">FP-StickySide 内容区：侧栏整帧隐藏后这里应贯穿整幅长图。</div>
+</body></html>`;
 
 const web = createServer((q, r) => {
   const path = (q.url || '/').split('?')[0];
@@ -118,6 +129,7 @@ const web = createServer((q, r) => {
   else if (path === '/hscroll') serve(hscrollPage());
   else if (path === '/toolong') serve(page({ height: 20600, title: 'FP TooLong' }));
   else if (path === '/short') serve(page({ height: 1300, title: 'FP Short' }));
+  else if (path === '/sidefixed') serve(stickySidePage());
   else if (path === '/doc.pdf') serve(page({ height: 600, title: 'FP Pdf' })); // URL 以 .pdf 结尾即触发预检
   else serve(page({ title: 'FP Base' }));
 });
@@ -348,6 +360,50 @@ try {
   check('点 × 移除：chip 消失', (await shotChips(cardA)) === 0);
   cardA.close();
 
+  // ============ A2. r36 任务四：全高 fixed 侧栏改隐藏（真实链路，不装桩）============
+  // Flink 文档站复现：256×视口高 fixed 侧栏 → 旧口径 h>200 判 ambiguous 拒绝；新口径
+  // classifySticky 给隐藏清单 → capturePre 整帧隐藏 → 长图成功且侧栏不在图中。注意
+  // r36 任务二生效后失败也会自动补截单屏出 chip——成功与否必须看 toast 口径与图像高度
+  const tabSide = await browser.openTab(`${BASE}/sidefixed`, { wait: 2000 });
+  await tabSide.send('Page.bringToFront');
+  await sleep(400);
+  const cardSide = await openCard(`${BASE}/sidefixed`);
+  await cardSide.evaluate(`document.getElementById('om-fp-btn').click()`);
+  // 全程旁听 toast：不应出现「无法确定完整正文区域」（ambiguous 口径消失），应见成功口径
+  let sawAmbig = false;
+  let sawOkToast = false;
+  const chipS = await waitFor(async () => {
+    const t = await toastNow(cardSide);
+    if (/无法确定完整正文区域/.test(t.text)) sawAmbig = true;
+    if (/整页长图已加入输入框/.test(t.text)) sawOkToast = true;
+    const n = await shotChips(cardSide);
+    return n > 0 ? await firstShotChip(cardSide) : '';
+  }, { timeout: 45000, interval: 150 }).catch(() => '');
+  check('A2 长图成功出图：chip 到位且为多帧高度（真实 captureVisibleTab）', /^screenshot-\d{6}\.jpg$/.test(chipS), `chip="${chipS}" toast=${JSON.stringify(await toastNow(cardSide))}`);
+  check('A2 不弹「无法确定完整正文区域」（ambiguous 口径消失）', !sawAmbig, `sawAmbig=${sawAmbig} toast=${JSON.stringify(await toastNow(cardSide))}`);
+  check('A2 成功口径 toast（整页长图已加入输入框）', sawOkToast, JSON.stringify(await toastNow(cardSide)));
+  // 离屏文档取最终画布（永久钩子 __omFpTest，桩不桩都在）：左带 256px 内采样
+  await (await browser.sw()).evaluate(`(async () => { const c = await chrome.runtime.getContexts({ contextTypes: ['OFFSCREEN_DOCUMENT'] }); if (!c.length) await chrome.offscreen.createDocument({ url: 'src/page/offscreen.html', reasons: ['BLOBS'], justification: 'e2e 采样' }); return 'ok'; })()`);
+  const offsS = await waitFor(async () => offSession(), { timeout: 8000, interval: 300 });
+  const sideExpr = (ysJson) => `(() => { const h = (self.__omFpTest && self.__omFpTest()); if (!h) return 'null'; const d = h.dims(); const ys = ${ysJson}; const pts = []; for (const y of ys) for (const fx of [0.02, 0.1, 0.18]) { const x = Math.max(0, Math.min(d.w - 1, Math.round(d.w * fx))); pts.push([x, y, h.px(x, y)]); } return JSON.stringify({ dims: d, pts }); })()`;
+  const dS = JSON.parse(await offsS.evaluate(sideExpr('[]')));
+  check('A2 出图是多帧长图：高度 >1500（单屏补截到不了）', dS.dims && dS.dims.h > 1500, JSON.stringify(dS.dims));
+  const ysS = []; for (let y = 4; y < dS.dims.h; y += 47) ysS.push(y);
+  const sS = JSON.parse(await offsS.evaluate(sideExpr(JSON.stringify(ysS))));
+  const hitSide = sS.pts.filter(([, , rgb]) => Math.abs(rgb[0] - 255) <= 14 && Math.abs(rgb[1] - 216) <= 14 && Math.abs(rgb[2] - 168) <= 14).length;
+  check('A2 侧栏不在长图中：左带全部采样零命中侧栏橙', sS.pts.length > 40 && hitSide === 0, `命中 ${hitSide}/${sS.pts.length} ${JSON.stringify(sS.pts.slice(0, 6))}`);
+  const whiteS = sS.pts.filter(([, , rgb]) => rgb[0] >= 235 && rgb[1] >= 235 && rgb[2] >= 235).length;
+  check('A2 隐藏后左带即正文底色：≥80% 采样接近白', whiteS / sS.pts.length >= 0.8, `${whiteS}/${sS.pts.length}`);
+  await offsS.close();
+  await shot(tabSide, 'r36-sidefixed-chip.png'); // 截图：r36 任务四场景（侧栏页 + 长图 chip）
+  // 采完恢复：标记摘干净、侧栏重新可见
+  const cleanedS = await waitFor(async () => (await tabSide.evaluate(`document.querySelectorAll('[data-om-fp-sticky]').length`)) === 0, { timeout: 6000, interval: 200 }).catch(() => null);
+  const sideState = await tabSide.evaluate(`JSON.stringify({ side: getComputedStyle(document.getElementById('side')).display, toc: getComputedStyle(document.getElementById('TableOfContents')).display, tags: document.querySelectorAll('[data-om-fp-sticky]').length })`);
+  const st8 = JSON.parse(sideState);
+  check('A2 采完恢复：吸附标记清干净、侧栏重新可见', cleanedS && st8.side !== 'none' && st8.toc !== 'none' && st8.tags === 0, sideState);
+  await removeShotChip(cardSide);
+  cardSide.close();
+
   // ============ B. 主链路（桩 + 像素断言，页内卡发起）============
   // 提前建离屏文档并转发它的错误日志（loop fail 诊断线）
   await (await browser.sw()).evaluate(`(async () => { const c = await chrome.runtime.getContexts({ contextTypes: ['OFFSCREEN_DOCUMENT'] }); if (!c.length) await chrome.offscreen.createDocument({ url: 'src/page/offscreen.html', reasons: ['BLOBS'], justification: 'e2e 诊断' }); return 'ok'; })()`);
@@ -462,10 +518,11 @@ try {
   await cardT.evaluate(`(() => { const dt = new DataTransfer(); dt.items.add(new File(['hello notes'], 'notes.txt', { type: 'text/plain' })); document.querySelector('.om-input-card').dispatchEvent(new DragEvent('drop', { dataTransfer: dt, bubbles: true })); return 1; })()`);
   await waitFor(async () => await cardT.evaluate(`[...document.querySelectorAll('.om-input-card .om-attach-chip .om-chip-name')].map((s) => s.textContent).some((s) => s === 'notes.txt')`), { timeout: 4000 });
   await cardT.evaluate(`document.getElementById('om-fp-btn').click()`);
-  await waitToast(cardT, /页面过长，未生成长图，请改截当前屏/);
+  await waitToast(cardT, /页面过长，未生成长图，已自动改截当前屏/);
+  await waitChip(cardT, 20000); // r36 起拒绝即自动补截当前屏（chip 出现 = 降级生效）
   const notesThere = async () => await cardT.evaluate(`[...document.querySelectorAll('.om-input-card .om-attach-chip .om-chip-name')].map((s) => s.textContent).some((s) => s === 'notes.txt')`);
   check('超长拒绝：非截图附件保留（失败不碰旧草稿）', await notesThere(), JSON.stringify(await chipNames(cardT)));
-  check('超长拒绝：不拆张（无截图 chip）', (await shotChips(cardT)) === 0);
+  check('超长拒绝：自动补截只挂一张当前屏 chip（不拆张）', (await shotChips(cardT)) === 1, String(await shotChips(cardT)));
   check('超长拒绝：准备阶段即拒，页面未被滚动', Number(await scrollY(tabToolong)) === 0);
   cardT.close();
 
@@ -494,9 +551,10 @@ try {
   await sleep(400);
   const cardNested = await openCard(`${BASE}/nested`);
   await cardNested.evaluate(`document.getElementById('om-fp-btn').click()`);
-  await waitToast(cardNested, /页面里有多层滚动区域，暂不支持整页长图，请改截当前屏/);
-  check('嵌套滚动拒绝：无 chip、页面未被滚动', (await shotChips(cardNested)) === 0 && Number(await scrollY(tabNested)) === 0
-    && Number(await boxScrollTop(tabNested)) === 0);
+  await waitToast(cardNested, /页面里有多层滚动区域，暂不支持整页长图，已自动改截当前屏/);
+  await waitChip(cardNested, 20000); // r36 起拒绝即自动补截当前屏（chip 出现 = 降级生效）
+  check('嵌套滚动拒绝：自动补截挂 1 张当前屏 chip、页面未被滚动', (await shotChips(cardNested)) === 1 && Number(await scrollY(tabNested)) === 0
+    && Number(await boxScrollTop(tabNested)) === 0, String(await shotChips(cardNested)));
   cardNested.close();
 
   // ============ H3. 横向溢出拒绝（scrollW > docW+2 → h-scroll 细分码）============
@@ -505,8 +563,9 @@ try {
   await sleep(400);
   const cardHs = await openCard(`${BASE}/hscroll`);
   await cardHs.evaluate(`document.getElementById('om-fp-btn').click()`);
-  await waitToast(cardHs, /页面横向超宽，暂不支持整页长图，请改截当前屏/);
-  check('横向超宽拒绝：无 chip、页面未被滚动', (await shotChips(cardHs)) === 0 && Number(await scrollY(tabHs)) === 0);
+  await waitToast(cardHs, /页面横向超宽，暂不支持整页长图，已自动改截当前屏/);
+  await waitChip(cardHs, 20000); // r36 起拒绝即自动补截当前屏（chip 出现 = 降级生效）
+  check('横向超宽拒绝：自动补截挂 1 张当前屏 chip、页面未被滚动', (await shotChips(cardHs)) === 1 && Number(await scrollY(tabHs)) === 0, String(await shotChips(cardHs)));
   cardHs.close();
 
   // ============ H4. 虚拟渲染容器（/vinner）：容器内吸顶条 + Esc 取消还原 + 幂等重试像素断言 ============

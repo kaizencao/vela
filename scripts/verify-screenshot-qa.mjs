@@ -12,6 +12,8 @@
 //   5. 降级：活动标签页切到 chrome://version → 点按钮 → toast「当前页面不支持截图」，无新 chip
 //   6. 恢复：切回网页 → 截图再次可用（降级态不粘连）
 //   7. 独立聊天页同链路：活动标签页是网页时，聊天页按钮同样截到（三宿主共用一个按钮）
+//   8. 单屏截图不含 Vela UI（r36 任务三）：采集时卡与悬浮球整帧隐藏、截完原值恢复；
+//      产物 jpeg 全帧采样只有页面底色（纯色 fixture 页）
 // 用法：node scripts/verify-screenshot-qa.mjs
 import { createServer } from 'node:http';
 import { mkdirSync, writeFileSync } from 'node:fs';
@@ -50,9 +52,12 @@ const PAGE = `<!doctype html><html><head><meta charset="utf-8"><title>Shot Page<
 <p id="p-a">SHOT-TARGET 这一段正文用来当截图的内容，页面上有足够多的文字让画面非纯色。</p>
 <p id="p-b">第二段正文：接口返回 200，但列表为空，请结合截图排查。</p>
 </body></html>`;
+// r36 任务三：纯底色 fixture 页（零文字）——单屏截图产物按「全帧只有页面底色」判定
+const SOLID_PAGE = `<!doctype html><html><head><meta charset="utf-8"><title>Solid Page</title></head>
+<body style="margin:0;background:rgb(244,244,244);min-height:1600px"></body></html>`;
 const web = createServer((q, r) => {
   r.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
-  r.end(PAGE);
+  r.end((q.url || '/').startsWith('/solid') ? SOLID_PAGE : PAGE);
 });
 await new Promise((r) => web.listen(0, '127.0.0.1', r));
 const BASE = `http://127.0.0.1:${web.address().port}`;
@@ -253,6 +258,53 @@ try {
   const chip4 = await waitShotChip(chatTab);
   check('独立聊天页：同一按钮经 SW 截活动网页 → chip', /^screenshot-\d{6}\.jpg$/.test(chip4), `chip="${chip4}"`);
   await shot(chatTab, 'r30-chatpage-chip.png'); // 截图④：聊天页带截图 chip
+
+  // ---- 8. 单屏截图不含 Vela UI（r36 任务三）：采集时卡与悬浮球整帧隐藏、截完恢复 ----
+  const tab8 = await browser.openTab(`${BASE}/solid`, { wait: 1800 });
+  await tab8.send('Page.bringToFront');
+  await sleep(300);
+  const card8 = await openCard(`${BASE}/solid`);
+  await sleep(400);
+  // 前提：卡与悬浮球此刻都可见——后面的「不在图中」才是隐藏的功劳
+  const visExpr = `(() => { const g = (id) => { const el = document.getElementById(id); if (!el) return 'gone'; if (el.style.display === 'none') return 'hidden'; const r = el.getBoundingClientRect(); return r.width >= 4 && r.height >= 4 ? 'visible' : 'tiny'; }; return JSON.stringify({ card: g('om-card-host'), ball: g('om-widget-host') }); })()`;
+  const before8 = JSON.parse(await tab8.evaluate(visExpr));
+  check('单屏藏 UI：采集前卡与悬浮球都可见（前提成立）', before8.card === 'visible' && before8.ball === 'visible', JSON.stringify(before8));
+  await card8.evaluate(`document.getElementById('om-shot-btn').click()`);
+  const chip8 = await waitShotChip(card8, 15000);
+  check('单屏藏 UI：截图 chip 照常出现（藏隐不挡管线）', /^screenshot-\d{6}\.jpg$/.test(chip8), `chip="${chip8}"`);
+  // 截完必恢复：display 回非 none、几何尺寸回原值
+  const after8 = JSON.parse(await tab8.evaluate(visExpr));
+  check('单屏藏 UI：截完恢复（卡与悬浮球重新可见）', after8.card === 'visible' && after8.ball === 'visible', JSON.stringify(after8));
+  // 发送 → mock 收到的 image_url 在宿主页解码采样：全帧应只有页面底色
+  await card8.evaluate(`(() => { const i = document.getElementById('om-input'); i.value = 'SOLID-Q 这张截图是什么颜色？'; return 1; })()`);
+  const nReq8 = mock.requests.length;
+  await card8.evaluate(`document.getElementById('om-send').click()`);
+  const req8 = await waitFor(() => mock.requests.length > nReq8 && mock.requests.at(-1), { timeout: 15000 });
+  const raw8 = (req8.raw?.messages || []).filter((m) => m.role === 'user').at(-1);
+  const content8 = raw8?.content;
+  const imgUrl8 = Array.isArray(content8) ? (content8.find((b) => b.type === 'image_url')?.image_url?.url || '') : '';
+  check('单屏藏 UI：wire 带 jpeg 图（复用 r30 压缩管线）', /^data:image\/jpeg;base64,[A-Za-z0-9+/=]{1000,}$/.test(imgUrl8), `head=${imgUrl8.slice(0, 40)}`);
+  // 解码采样在宿主页做（data: 图不污染 canvas）：7×7 网格扫全帧 + 卡 / 球 host 矩形中心点
+  const rects8 = JSON.parse(await tab8.evaluate(`(() => { const g = (id) => { const el = document.getElementById(id); if (!el) return null; const r = el.getBoundingClientRect(); return { x: r.x, y: r.y, w: r.width, h: r.height }; }; return JSON.stringify({ card: g('om-card-host'), ball: g('om-widget-host'), iw: innerWidth, ih: innerHeight }); })()`));
+  const wantPts = 49 + (rects8.card && rects8.card.w > 4 ? 1 : 0) + (rects8.ball && rects8.ball.w > 4 ? 1 : 0);
+  const sample8 = JSON.parse(await tab8.evaluate(`(async () => {
+    const img = await new Promise((res, rej) => { const im = new Image(); im.onload = () => res(im); im.onerror = () => rej(new Error('解码失败')); im.src = ${JSON.stringify(imgUrl8)}; });
+    const c = document.createElement('canvas'); c.width = img.naturalWidth; c.height = img.naturalHeight;
+    const x = c.getContext('2d'); x.drawImage(img, 0, 0);
+    const k = c.width / ${JSON.stringify(rects8.iw)};
+    const pts = [];
+    for (let iy = 0; iy < 7; iy++) for (let ix = 0; ix < 7; ix++) pts.push([(0.04 + ix * 0.153) * c.width, (0.04 + iy * 0.153) * c.height]);
+    for (const key of ['card', 'ball']) { const r = ${JSON.stringify(rects8)}[key]; if (r && r.w > 4) pts.push([(r.x + r.w / 2) * k, (r.y + r.h / 2) * k]); }
+    const out = pts.map(([px, py]) => { const d = x.getImageData(Math.round(px), Math.round(py), 1, 1).data; return [d[0], d[1], d[2]]; });
+    return JSON.stringify({ w: c.width, h: c.height, out });
+  })()`));
+  let off8 = 0;
+  for (const [r, g, b] of sample8.out) if (Math.abs(r - 244) > 14 || Math.abs(g - 244) > 14 || Math.abs(b - 244) > 14) off8 += 1;
+  check('单屏藏 UI：全部采样点均为页面底色（面板 / 悬浮球不在图中）', sample8.out.length === wantPts && off8 === 0, `off=${off8}/${sample8.out.length}（期望 ${wantPts}）dims=${sample8.w}x${sample8.h}`);
+  const capP = join(SHOTS, 'r36-solid-capture.jpg');
+  writeFileSync(capP, Buffer.from(imgUrl8.slice('data:image/jpeg;base64,'.length), 'base64'));
+  console.log(`截图：${capP}（单屏截图产物本身，应无 Vela UI）`);
+  await shot(tab8, 'r36-solid-scene.png'); // 截图：r36 任务三场景（宿主页视角，卡展开在场）
 } catch (e) {
   check('执行异常', false, e.stack || e.message);
 } finally {

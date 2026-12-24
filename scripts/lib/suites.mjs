@@ -53,6 +53,7 @@ export const SUITES = [
   ['agent 截图兜底扩展侧单元：hello caps / 桥常量 / client·SW 接线结构钉 / screenshot-qa 零改动', ['scripts/test-page-shot-unit.mjs'], { offline: true }],
   ['跨帧正文抽取合并策略：过滤 / 排序 / 上限 / 截断标注 / 零回归逐字节 单元', ['scripts/test-frame-merge-unit.mjs'], { offline: true }],
   ['agent 读页质量判断：codepoint 计数 / stats 组装 / pageNeedsShot 判定矩阵 / 桥·扩展接线钉 单元', ['scripts/test-page-quality-unit.mjs'], { offline: true }],
+  ['agent 页面操作原语：act caps 加法 / 桥 handler 全路径 / 点击与快照格式化 / omxRef 对齐 / 桥·扩展接线钉 单元', ['scripts/test-page-act-unit.mjs'], { offline: true }],
   ['会话分键存储：差量写 / 单键原子 / 旧表迁移与自愈 单元', ['scripts/test-storage-unit.mjs'], { offline: true }],
   ['多窗口占用：心跳 / 过期边界 / 自排除 / 降级与守卫接线 单元', ['scripts/test-occupancy-unit.mjs'], { offline: true }],
   ['容量提示与写满处理：常量钉值 / 未保存标记 / 逐条隔离与基线回归 / 接线与结构钉 单元', ['scripts/test-capacity-unit.mjs'], { offline: true }],
@@ -117,6 +118,7 @@ export const SUITES = [
   ['agent 读页截图兜底：正常页零触发 / 阈值页恰一帧含图 / 旧桥降级注明 / 直探收场码（mock bridge）', ['scripts/verify-pageshot.mjs']],
   ['跨帧正文抽取：read_tab / page.read 合并子帧、无子帧逐字节回归、失败静默降级、短主帧富子帧不触发截图兜底（mock LLM + mock bridge）', ['scripts/verify-frame-text.mjs']],
   ['agent 读页质量判断：目录页 / iframe·canvas 线索触发 / 普通页与取到帧页零行为 / 旧扩展模拟走 <200（mock bridge）', ['scripts/verify-page-quality.mjs']],
+  ['agent 页面操作原语：快照编号与敏感掩码 / 点击等待信号 / 同页拦截注明 / navigate 真跳失效注明 / 新标签拦截 / 拒绝可续聊 / 旧扩展升级提示（mock bridge）', ['scripts/verify-page-act.mjs']],
 
   // ---- 浏览器组：需要 bridge 在线（入口确认 127.0.0.1:39217，不在线就拉起本仓库 bridge）----
   ['知识库同步到 Agent 工作区（bridge）', ['scripts/verify-kb-agent-sync.mjs'], { bridge: true }],

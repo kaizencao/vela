@@ -159,13 +159,15 @@ export function startServer({ port, token, hub, bridgeVersion, onShutdown }) {
 
   // 桥→扩展反向请求（r33 读页 page.read）：id 用 q<n> 前缀（区别于扩展→桥的客户端自增 id），
   // 超时兜底 reject（扩展页可能已关 / 连接断开）。超时错误文案给模型看的——要能转述。
-  function requestExt(ws, op, params = {}, timeoutMs = PAGE_READ_TIMEOUT_MS) {
-    if (!ws || ws.readyState !== ws.OPEN) return Promise.reject(new Error('与扩展的连接已断开，无法读取页面'));
+  // r40 加法可选参数 failText（page.click 用：点没点上不确定的措辞，见 page-act.js）；
+  // 缺省 null 保持既有两条文案逐字节不变（读页 / 截图的既有单测钉住原文）
+  function requestExt(ws, op, params = {}, timeoutMs = PAGE_READ_TIMEOUT_MS, failText = null) {
+    if (!ws || ws.readyState !== ws.OPEN) return Promise.reject(new Error(failText || '与扩展的连接已断开，无法读取页面'));
     const id = `q${++ws.extSeq}`;
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         ws.extPending.delete(id);
-        reject(new Error(`扩展没有在 ${Math.round(timeoutMs / 1000)} 秒内回应页面读取（页面可能关闭或无响应），请向用户说明后改用会话里已有的信息回答`));
+        reject(new Error(failText || `扩展没有在 ${Math.round(timeoutMs / 1000)} 秒内回应页面读取（页面可能关闭或无响应），请向用户说明后改用会话里已有的信息回答`));
       }, timeoutMs);
       ws.extPending.set(id, { resolve, reject, timer });
       send(ws, { type: 'request', id, op, params });
@@ -491,7 +493,8 @@ export function startServer({ port, token, hub, bridgeVersion, onShutdown }) {
         // r33 读页：桥→扩展反向请求通道（用带来本轮 prompt 的这条连接——它刚说过话，
         // 一定活着）+ hello caps 协商结果（parseCaps 归一，旧扩展无 caps → {pageRead:false}
         // → 工具不挂载，模型自然不会调；挂了但 caps 缺失的极端路径由工具层自报不可用兜底）。
-        requestExt: (op, params) => requestExt(ws, op, params),
+        // r40 起转发加法可选参数（timeoutMs / failText，page.click 的不确定措辞用）
+        requestExt: (op, params, timeoutMs, failText) => requestExt(ws, op, params, timeoutMs, failText),
         caps: parseCaps(ws.extCaps),
       })
       .finally(() => {

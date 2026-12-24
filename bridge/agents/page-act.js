@@ -1,0 +1,302 @@
+// agent 页面操作原语（r40）：page_snapshot_interactive / page_click，挂在既有 SDK MCP
+// server vela-page 上（version 1.1.0，read_current_page 同一个 server，模型看到的是同一组
+// 浏览器工具）。依赖注入形态与 page-tool.js 对齐；本文件被 page-tool.js import（单向，
+// 不回头 import 它——PAGE_SERVER_NAME 在这里留同值副本，单测钉两边相等，防 import 环）。
+//
+// 链路：CLI 调工具 → 本进程 handler → 桥→扩展反向请求 page.snapshot / page.click
+//（server.js requestExt，id 配对）→ 扩展页 client.js → SW executeScript 复用 LLM 任务
+// 引擎同款页内核（injected.js 的 snapInteractive / clickByRef / waitSignal / pageFacts）
+// → 结构化结果回桥，这里翻成给模型看的文本。
+//
+// 确认语义（红线，机制 (b) 同 read_current_page）：每次调用恰好一次确认——
+//   page_snapshot_interactive：page.snapshot meta（活动标签页地址，只读元数据）→
+//     onPermission 恰问一次 → 允许后 page.snapshot full（钉 meta 的 tabId）。
+//   page_click：page.click meta（活动标签 + 受限页校验 + pageFacts 反查点击目标，
+//     反查失败不拦审批——执行时同款查找会明确失败）→ onPermission 恰问一次 →
+//     允许后 page.click do（钉 meta 的 tabId，且扩展侧核对仍是活动标签才点）。
+//   两个工具在 bypass 档也必问（CLI bypass 不调 canUseTool，确认只在这里发生）；
+//   default / acceptEdits 档由 claude.js 的 canUseTool 对完整工具名逐个放行防双重询问。
+//   拒绝返回明确中文错误，会话可继续；禁止任何自动批。
+//
+// 点击语义镜像 LLM 任务引擎的 click_element（src/llm/browser-tools.js，冻结面只读对齐）：
+//   - 同页 <a> 默认拦截跳转（原页面不动、链接地址写进结果；本轮不代读链接内容）；
+//     on_same_tab:'navigate' 显式真跳，跳转后旧快照序号失效（结果注明）。
+//   - 等待信号 wait_text / wait_selector / wait_ms（缺省 8000、上限 30000）/ gone；
+//     超时注明不报错。不带等待信号也不拦跳转时注明当前页地址。
+//   - 点开的新标签页一律拦截关闭并注明地址（本轮无 capture / 无 on_new_tab 参数——
+//     agent 侧读完即关的标签页纪律由 TAB_DISCIPLINE_HINT 引导，护栏兜底）。
+//   - 点击引发的同页导航经 tabs API 检测（600ms 宽限），注明旧序号失效。
+//
+// caps 协商：hello caps 新增加法字段 pageActV1（src/agent/protocol.js helloCaps 上报，
+// parseCaps 归一）。工具仍挂在 server 上（server 版本升 1.1.0，挂载条件不变）：
+// 旧扩展（caps 无 pageActV1 但有 pageReadV1）调这两个工具 → 明确中文升级提示
+//（UNSUPPORTED 先例：工具在、调用自报不可用，模型能向用户转述「请更新扩展」）。
+
+// 本文件刻意不 createSdkMcpServer：server 仍由 page-tool.js 组装（三个工具同属一个
+// server），这里只借 SDK 的 tool() 定义工具
+import { tool } from '@anthropic-ai/claude-agent-sdk';
+
+// 与 page-tool.js 的 PAGE_SERVER_NAME 同值（import 会成环，留同值副本 + 单测钉相等）
+export const PAGE_ACT_SERVER_NAME = 'vela-page';
+export const PAGE_ACT_SERVER_VERSION = '1.1.0';
+
+// hello caps 里的页面操作能力标记（扩展侧 src/agent/protocol.js helloCaps 与这里共用这一份拼写）
+export const PAGE_ACT_CAP = 'pageActV1';
+
+// SDK MCP 工具名与完整名（canUseTool 按完整名逐个放行防双重询问）
+export const PAGE_SNAPSHOT_TOOL_NAME = 'page_snapshot_interactive';
+export const PAGE_SNAPSHOT_TOOL_FULL_NAME = `mcp__${PAGE_ACT_SERVER_NAME}__${PAGE_SNAPSHOT_TOOL_NAME}`;
+export const PAGE_CLICK_TOOL_NAME = 'page_click';
+export const PAGE_CLICK_TOOL_FULL_NAME = `mcp__${PAGE_ACT_SERVER_NAME}__${PAGE_CLICK_TOOL_NAME}`;
+
+// 桥→扩展反向请求的 op 名与超时：快照沿读页 12s（executeScript 预算 8s + 回传余量）；
+// 点击 36s（PRD 钉值）：点击预算 8s + 等待信号至多 30s（注入预算再 +5s 余量）
+export const PAGE_SNAPSHOT_OP = 'page.snapshot';
+export const PAGE_SNAPSHOT_TIMEOUT_MS = 12000;
+export const PAGE_CLICK_OP = 'page.click';
+export const PAGE_CLICK_TIMEOUT_MS = 36000;
+
+// click do 阶段桥侧超时 / 连接断开时的不确定措辞（requestExt 的 failText）：点没点上不知道，
+// 明确叮嘱不要假定成功（扩展侧明确报错走另一条文案，见 pageClickHandler 的 catch）
+export const PAGE_CLICK_UNCERTAIN_TEXT =
+  '扩展没有在 36 秒内回应页面点击（页面可能关闭或无响应），不能确认点击是否已经发生'
+  + '——不要假定点击成功，请重新调用 page_snapshot_interactive 确认页面状态后再决定下一步。';
+
+// 旧扩展（caps 无 pageActV1）调用时的升级提示（UNSUPPORTED 先例：工具在，调用自报不可用）
+export const PAGE_ACT_UNSUPPORTED_TEXT =
+  '当前连接的 Vela 扩展不支持页面快照与点击（扩展版本过旧，缺少 pageActV1 能力）。'
+  + '请让用户在浏览器里更新 Vela 扩展后重试。';
+
+// 拒绝文案（明确中文错误，会话可继续）：给模型的转述锚点
+export const PAGE_SNAPSHOT_DENIED_TEXT =
+  '用户在 Vela 中拒绝了读取当前页面的可交互元素。不要重复尝试，改用会话里已有的信息回答，或向用户说明。';
+export const PAGE_CLICK_DENIED_TEXT =
+  '用户在 Vela 中拒绝了这次页面点击。不要重复尝试点击，向用户说明你想做什么，或改用其他方式。';
+
+// snapshot 序号归一化（与 src/llm/browser-tools.js 的 omxRef 同一条算法：桥侧零扩展源码
+// 依赖，一行复制 + 单测钉两边同形）。'#3' / 'omx-3' / '3' 都收，统一成页内 data-om-ref 的值
+export function omxRefOf(raw) {
+  return `omx-${String(raw || '').replace(/^#?(omx-)?/, '').trim()}`;
+}
+
+function textResult(text) {
+  return { content: [{ type: 'text', text }], isError: true };
+}
+
+// 快照结果的文本形态（镜像 LLM 侧 snapshot_interactive 的 run 输出，追加 page_click 用法提示）
+export function formatPageSnapshotResult(snap = {}) {
+  const items = Array.isArray(snap.items) ? snap.items : [];
+  const lines = items.map((it) =>
+    `#${it.n} <${it.tag}${it.role ? ` role=${it.role}` : ''}> ${it.text || it.aria || it.value || '（无文本）'}${it.note ? `（${it.note}）` : ''} | ${it.path}`);
+  const tail = snap.truncated
+    ? `\n（可交互元素共 ${snap.total} 个，只列出前 ${items.length} 个；更靠后的元素没有编号，可调大 max_items）`
+    : `\n（可交互元素共 ${snap.total} 个）`;
+  const hint = '\n（用 page_click 点击元素时引用这里的序号，如 "#3"）';
+  return `页面：${snap.title || '（无标题）'}（${snap.url || '（未知）'}）\n${lines.join('\n') || '（页面没有可见的可交互元素）'}${tail}${hint}`;
+}
+
+// 链接点了会怎样的说明行（审批卡 detail 用；镜像 browser-tools.js linkLines，按本轮语义收窄：
+// 拦下的同页链接不代读内容，只注明地址）。只有真会被拦下的同页链接才说「默认拦截跳转」
+function linkLinesOf(d, onSameTab) {
+  const L = d.link;
+  if (!L || typeof L !== 'object' || !L.href) return [];
+  const inLink = L.inner ? ['这个元素在链接里，点击会跟着链接走'] : [];
+  if (L.kind === 'new-tab') return [...inLink, `链接会在新标签页打开：${L.href}（点开的新标签页会被自动拦截关闭，地址写进结果）`];
+  if (L.kind === 'download') return [...inLink, `链接会下载文件：${L.href}`];
+  if (L.held) {
+    return [
+      `链接指向：${L.href}`,
+      onSameTab === 'navigate'
+        ? '本次点击将导航当前页到该链接（跳转后旧快照序号失效）'
+        : '同页链接默认拦截跳转：原页面保持不动，链接地址写进结果（本轮不代读链接内容）',
+    ];
+  }
+  // 同页链接但 clickByRef 拦不下的（<area>、链接里的元素）：点了当前页真会跳走
+  const jump = `当前页会跳转到：${L.href}（跳转后旧快照序号失效）`;
+  return L.inner ? [...inLink, jump] : [`点击会跟着链接走，${jump}`];
+}
+
+// page_click 审批卡 detail：把 meta 反查到的目标元素翻成一行行文字（镜像 browser-tools.js
+// elementLines——#3 是什么用户判断不了，翻成「<button>「删除全部」」才行）。反查失败不拦审批
+export function clickDetail({ ref, element, waitText = '', waitSelector = '', onSameTab = 'fetch' }) {
+  const lines = [];
+  const d = element && typeof element === 'object' ? element : null;
+  if (!d) {
+    lines.push('（当前页面读取不了，无法预览目标元素；执行时若序号过期会失败，不会误点别的元素）');
+  } else if (d.ok === false) {
+    lines.push('（快照序号已找不到对应元素——页面可能刷新或重渲染过；执行时同样找不到会失败，不会误点别的元素）');
+  } else {
+    lines.push(`目标元素：<${d.tag}${d.role ? ` role=${d.role}` : ''}>「${d.text || d.aria || d.value || '（无文本）'}」`);
+    if (d.note) lines.push(`（${d.note}）`); // 敏感输入框：值不给原文，行内标注（PS-3）
+    lines.push(...linkLinesOf(d, onSameTab));
+    if (d.disabled) lines.push('（该元素当前是禁用状态）');
+  }
+  if (waitText) lines.push(`点击后等待文本出现：${waitText}`);
+  if (waitSelector) lines.push(`点击后等待选择器出现：${waitSelector}`);
+  return `点击页面元素 ${ref}\n${lines.join('\n')}`;
+}
+
+// 点击结果的文本形态（镜像 browser-tools.js click_element 的 run note 组装；差异：
+// 拦下的同页链接不代读内容，只注明地址）。入参是扩展 page.click do 的结构化回执 + ref
+export function formatPageClickResult(r = {}) {
+  const ref = r.ref || '';
+  let note;
+  if (r.uncertain) {
+    // 点击注入预算超时 / 撞文档销毁窗口：点没点上不知道，叮嘱模型先重新快照（导航检测照跑，
+    // 页面去了哪仍会注明——那是「页面可能正在跳转」的实证）
+    note = '点击已发出，但页面没有按时返回点击结果（页面可能正在跳转或没有响应），不能确认点击是否已经生效；不要假定点击成功，请重新 page_snapshot_interactive 确认页面状态后再决定下一步';
+  } else {
+    note = `已点击 ${r.clicked || ref}`;
+    if (r.note) note += `（${r.note}）`; // 点的是敏感输入框：返回文本没有原值，行内标注（PS-3）
+    const before = String(r.before || '').split('#')[0];
+    if (r.heldNav) {
+      note += '（已拦截同页跳转，当前页保持不动）';
+      if (r.heldNav.split('#')[0] === before) {
+        note += '；页内锚点，无内容要读';
+      } else {
+        note += `；链接地址：${r.heldNav}（本轮不代读链接内容；需要内容时可读取该地址，或请用户打开后重新 page_snapshot_interactive）`;
+      }
+    } else if (r.wait && typeof r.wait === 'object') {
+      note += r.wait.ok ? '；等待信号已满足' : '；等待信号超时（目标内容可能没加载出来）';
+    } else {
+      note += `（页面：${r.url || '（未知）'}）`;
+    }
+  }
+  if (r.navChanged && r.navTo) {
+    note += `\n注意：本次点击把当前页导航到了 ${r.navTo}。若是整页跳转，旧快照序号已失效，要操作新页面先重新 page_snapshot_interactive`;
+  }
+  const tabs = r.newTabs && typeof r.newTabs === 'object' ? r.newTabs : null;
+  if (tabs && Array.isArray(tabs.closed)) {
+    for (const u of tabs.closed) note += `\n已拦截并关闭新标签页：${u}`;
+    if (tabs.extra) note += `\n另有 ${tabs.extra} 个新标签页多开超上限，已直接关闭`;
+  }
+  return note;
+}
+
+// 给模型看的工具说明：点名「用户当前正在看的标签页」「每次调用会在 Vela 里向用户确认」
+export const PAGE_SNAPSHOT_TOOL_DESCRIPTION =
+  'List the interactive elements (links, buttons, form fields, tabs) of the web page the user is '
+  + 'currently viewing (their active browser tab). Each element gets a numbered ref (like #3) that '
+  + 'page_click uses to click it. Values of sensitive-looking fields (password / verification code '
+  + '/ card number) are masked and never returned. Use it before page_click, or when you need to '
+  + 'know what is clickable on the page the user is looking at. Optional max_items caps how many '
+  + 'elements are listed (default 80, max 300). Every call asks the user for one '
+  + 'confirmation in the Vela UI before reading.';
+
+export const PAGE_CLICK_TOOL_DESCRIPTION =
+  'Click an element on the web page the user is currently viewing, by the numbered ref from '
+  + 'page_snapshot_interactive (like "#3"). Clicking a same-page link is intercepted by default: '
+  + 'the current page stays put and the link URL is noted in the result (its content is NOT '
+  + 'fetched); pass on_same_tab: "navigate" to really navigate (old snapshot refs become invalid, '
+  + 'the result notes it). Optional wait signals: wait_text / wait_selector wait for content to '
+  + 'appear after the click (wait_ms timeout, default 8000, max 30000; without signals wait_ms is '
+  + 'a fixed delay; gone: true waits for disappearance). New tabs opened by the click are '
+  + 'intercepted and closed automatically (the URL is noted in the result). The page has side '
+  + 'effects: the user sees exactly which element will be clicked and must approve. Every call '
+  + 'asks the user for one confirmation in the Vela UI before clicking.';
+
+// SDK 的 tool() 只认 Zod schema 或 Zod raw shape——纯 JSON Schema 对象会被拒（"inputSchema
+// must be a Zod schema or raw shape"，实证）。SDK 又不 re-export zod；为不给 bridge 加第三个
+// 直接依赖，按 SDK 对 schema 的鸭子判定（有 parse + safeParse 就当 Zod schema：校验走
+// safeParse；tools/list 转 JSON Schema 失败时回落 {type:'object',properties:{}}，参数说明
+// 放在工具描述文本里）。字段级校验不在这里重复——ref 形状 / 等待参数的钳制都由 handler 做
+//（唯一一份），这层只拦「根本不是对象」的输入。
+function actToolSchema() {
+  const validate = (input) => {
+    if (input === null || typeof input !== 'object' || Array.isArray(input)) {
+      return { ok: false, message: 'page_snapshot_interactive / page_click 的参数必须是一个对象' };
+    }
+    return { ok: true, value: input };
+  };
+  return {
+    parse(input) {
+      const r = validate(input);
+      if (!r.ok) throw new Error(r.message);
+      return r.value;
+    },
+    safeParse(input) {
+      const r = validate(input);
+      return r.ok
+        ? { success: true, data: r.value }
+        : { success: false, error: { issues: [{ message: r.message }] } };
+    },
+  };
+}
+const PAGE_ACT_INPUT_SCHEMA = actToolSchema();
+
+// 工具执行体（依赖注入便于单测；caps 缺失时直接报错，不发起反向请求也不弹确认——
+// 注定失败的调用不该打扰用户）。requestExt(op, params, timeoutMs?, failText?) 返回 Promise
+//（server.js 注入，超时 / 连接断开时 reject）；onPermission({title, detail}) 返回
+// Promise<'allow'|'deny'|…>。每次调用恰好一次确认（红线）。
+export async function pageSnapshotHandler(deps = {}, input = {}) {
+  const { caps, requestExt, onPermission } = deps;
+  if (!caps?.act) return textResult(PAGE_ACT_UNSUPPORTED_TEXT);
+  let meta;
+  try {
+    meta = await requestExt(PAGE_SNAPSHOT_OP, { mode: 'meta' }, PAGE_SNAPSHOT_TIMEOUT_MS);
+  } catch (e) {
+    return textResult(`读取当前页面失败：${e?.message || e}`);
+  }
+  // 恰好一次确认：detail=目标标签页地址（复用既有审批卡渲染）；tabId 钉住确认时看到的那页
+  const outcome = await onPermission({
+    title: PAGE_SNAPSHOT_TOOL_NAME,
+    detail: String(meta?.url || '') || '（无法取得目标标签页地址）',
+  });
+  if (outcome !== 'allow') return textResult(PAGE_SNAPSHOT_DENIED_TEXT);
+  let snap;
+  try {
+    snap = await requestExt(PAGE_SNAPSHOT_OP, { mode: 'full', tabId: meta?.tabId, maxItems: input?.max_items }, PAGE_SNAPSHOT_TIMEOUT_MS);
+  } catch (e) {
+    return textResult(`读取当前页面失败：${e?.message || e}`);
+  }
+  return { content: [{ type: 'text', text: formatPageSnapshotResult(snap) }] };
+}
+
+export async function pageClickHandler(deps = {}, input = {}) {
+  const { caps, requestExt, onPermission } = deps;
+  if (!caps?.act) return textResult(PAGE_ACT_UNSUPPORTED_TEXT);
+  const ref = omxRefOf(input?.ref);
+  // ref 不成形直接报错，不发起反向请求也不弹确认（同 read_current_page 对注定失败调用的口径）
+  if (!/^omx-\d+$/.test(ref)) {
+    return textResult('ref 要用 page_snapshot_interactive 返回的序号，如 "#3"');
+  }
+  const waitText = String(input?.wait_text || '');
+  const waitSelector = String(input?.wait_selector || '');
+  const waitMs = input?.wait_ms;
+  const gone = input?.gone === true;
+  const onSameTab = input?.on_same_tab === 'navigate' ? 'navigate' : 'fetch';
+  let meta;
+  try {
+    meta = await requestExt(PAGE_CLICK_OP, { mode: 'meta', ref }, PAGE_CLICK_TIMEOUT_MS);
+  } catch (e) {
+    return textResult(`页面点击失败：${e?.message || e}`);
+  }
+  // 恰好一次确认：detail=反查到的目标元素实际文本（meta 阶段 pageFacts 一次注入带回；
+  // 反查失败不拦审批——执行时同款查找会明确失败，不会误点别的元素）
+  const outcome = await onPermission({
+    title: PAGE_CLICK_TOOL_NAME,
+    detail: clickDetail({ ref, element: meta?.element ?? null, waitText, waitSelector, onSameTab }),
+  });
+  if (outcome !== 'allow') return textResult(PAGE_CLICK_DENIED_TEXT);
+  let r;
+  try {
+    // tabId：确认时看到的那页（meta 带回），扩展侧 do 还会核对它仍是活动标签，防确认间隙切走点错页。
+    // failText：桥侧超时 / 断开时点没点上不确定（pageClickHandler 的 catch 按 code 区分两类失败）
+    r = await requestExt(PAGE_CLICK_OP, {
+      mode: 'do', ref, tabId: meta?.tabId,
+      waitText, waitSelector, waitMs, gone, onSameTab,
+    }, PAGE_CLICK_TIMEOUT_MS, PAGE_CLICK_UNCERTAIN_TEXT);
+  } catch (e) {
+    if (e?.code) return textResult(`点击执行失败：${e?.message || e}`); // 扩展明确报错：点击结果已知
+    return textResult(String(e?.message || e)); // 桥侧超时 / 断开：不确定措辞已含叮嘱
+  }
+  return { content: [{ type: 'text', text: formatPageClickResult({ ...r, ref }) }] };
+}
+
+// 组装两个工具（每轮 startTurn 由 createPageReadMcpServer 带上：捕获当轮的
+// requestExt / onPermission 闭包）。server 名与版本在 page-tool.js 侧组装 server 时用。
+export function createPageActTools(deps = {}) {
+  const snapshot = tool(PAGE_SNAPSHOT_TOOL_NAME, PAGE_SNAPSHOT_TOOL_DESCRIPTION, PAGE_ACT_INPUT_SCHEMA, (input) => pageSnapshotHandler(deps, input));
+  const click = tool(PAGE_CLICK_TOOL_NAME, PAGE_CLICK_TOOL_DESCRIPTION, PAGE_ACT_INPUT_SCHEMA, (input) => pageClickHandler(deps, input));
+  return [snapshot, click];
+}

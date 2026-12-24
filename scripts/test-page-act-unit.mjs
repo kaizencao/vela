@@ -1,0 +1,355 @@
+// agent 页面操作原语（r40）桥·扩展两侧单元测试（node:test，不开浏览器）：
+//   src/agent/protocol.js     helloCaps 带 pageActV1（加法协商，与既有两个 cap 同法上报）
+//   bridge/agents/page-act.js 常量钉值（op / 超时 / 完整工具名 / server 版本 1.1.0）/
+//                             parseCaps act 位 / handler 全路径（假依赖）/ 格式化文本 / omxRefOf
+//   接线结构钉                claude.js canUseTool 逐个放行 / client.js 反向请求分支 /
+//                             SW om:page-snapshot·om:page-click 处理端 / server.js failText 加法参数
+// 先例：test-page-shot-unit.mjs（scripts 侧 import bridge 模块 + 源码结构钉）
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import {
+  helloCaps, PAGE_ACT_CAP,
+} from '../src/agent/protocol.js';
+import {
+  PAGE_SERVER_NAME, parseCaps, createPageReadMcpServer, PAGE_TOOL_NAME as READ_TOOL_NAME,
+} from '../bridge/agents/page-tool.js';
+import {
+  PAGE_ACT_SERVER_NAME, PAGE_ACT_SERVER_VERSION, PAGE_SNAPSHOT_OP, PAGE_SNAPSHOT_TIMEOUT_MS,
+  PAGE_CLICK_OP, PAGE_CLICK_TIMEOUT_MS, PAGE_ACT_CAP as BRIDGE_ACT_CAP,
+  PAGE_SNAPSHOT_TOOL_NAME, PAGE_SNAPSHOT_TOOL_FULL_NAME, PAGE_CLICK_TOOL_NAME, PAGE_CLICK_TOOL_FULL_NAME,
+  PAGE_ACT_UNSUPPORTED_TEXT, PAGE_SNAPSHOT_DENIED_TEXT, PAGE_CLICK_DENIED_TEXT,
+  PAGE_CLICK_UNCERTAIN_TEXT, omxRefOf, formatPageSnapshotResult, formatPageClickResult,
+  clickDetail, pageSnapshotHandler, pageClickHandler, createPageActTools,
+} from '../bridge/agents/page-act.js';
+
+const root = fileURLToPath(new URL('..', import.meta.url));
+const read = (p) => readFileSync(`${root}${p}`, 'utf8');
+const resultText = (r) => (r?.content?.[0]?.text ?? '');
+
+// ---- caps 协商（加法字段，两侧共用一份拼写）----
+
+test('helloCaps：pageActV1 加法协商（既有两个 cap 不动，新增字段）', () => {
+  assert.deepEqual(helloCaps(), { pageReadV1: true, pageShotV1: true, pageActV1: true });
+  assert.equal(PAGE_ACT_CAP, 'pageActV1');
+  assert.equal(PAGE_ACT_CAP, BRIDGE_ACT_CAP, '扩展与桥的 act cap 拼写一致');
+});
+
+test('parseCaps：act 位三态（真 / 缺位 / 类型不对），既有位不回退', () => {
+  assert.deepEqual(parseCaps({ pageReadV1: true, pageShotV1: true, pageActV1: true }),
+    { pageRead: true, shot: true, act: true });
+  assert.deepEqual(parseCaps({ pageReadV1: true }), { pageRead: true, shot: false, act: false }, '旧扩展（1.18.0）无 act 位');
+  assert.deepEqual(parseCaps(undefined), { pageRead: false, shot: false, act: false }, '更旧扩展无 caps');
+  assert.deepEqual(parseCaps({ pageActV1: 'yes' }), { pageRead: false, shot: false, act: false }, '只认 === true');
+});
+
+// ---- 桥侧常量钉值 ----
+
+test('桥侧常量钉值：op / 超时 / 完整工具名 / server 名与版本', () => {
+  assert.equal(PAGE_SNAPSHOT_OP, 'page.snapshot');
+  assert.equal(PAGE_SNAPSHOT_TIMEOUT_MS, 12000, '快照沿读页 12s');
+  assert.equal(PAGE_CLICK_OP, 'page.click');
+  assert.equal(PAGE_CLICK_TIMEOUT_MS, 36000, '点击 36s（PRD 钉值）');
+  assert.equal(PAGE_ACT_SERVER_VERSION, '1.1.0');
+  assert.equal(PAGE_ACT_SERVER_NAME, 'vela-page');
+  assert.equal(PAGE_ACT_SERVER_NAME, PAGE_SERVER_NAME, 'page-act 副本与 page-tool 的 server 名一致（防 import 环的同值副本）');
+  assert.equal(PAGE_SNAPSHOT_TOOL_NAME, 'page_snapshot_interactive');
+  assert.equal(PAGE_SNAPSHOT_TOOL_FULL_NAME, 'mcp__vela-page__page_snapshot_interactive');
+  assert.equal(PAGE_CLICK_TOOL_NAME, 'page_click');
+  assert.equal(PAGE_CLICK_TOOL_FULL_NAME, 'mcp__vela-page__page_click');
+  assert.equal(omxRefOf('#3'), 'omx-3');
+  assert.equal(omxRefOf('omx-3'), 'omx-3');
+  assert.equal(omxRefOf('3'), 'omx-3');
+  // 前导空格会让 # 剥不掉（replace 先于 trim）——与 LLM 侧同一条算法的同款行为，钉死防走样
+  assert.equal(omxRefOf(' #12 '), 'omx-#12');
+});
+
+test('omxRefOf 与 LLM 侧 omxRef 同一条算法（源码逐字比对，桥侧零扩展源码依赖的一行复制）', () => {
+  const bt = read('src/llm/browser-tools.js');
+  assert.ok(bt.includes("const omxRef = (raw) => `omx-${String(raw || '').replace(/^#?(omx-)?/, '').trim()}`;"), 'browser-tools.js 的 omxRef 原样在场');
+  const pa = read('bridge/agents/page-act.js');
+  assert.ok(pa.includes(".replace(/^#?(omx-)?/, '').trim()"), 'page-act.js 用同一替换式');
+});
+
+test('MCP 形状：一个 server 三个工具（vela-page 1.1.0）', () => {
+  const deps = { caps: { pageRead: true, act: true }, requestExt: async () => ({}), onPermission: async () => 'allow' };
+  const s = createPageReadMcpServer(deps);
+  assert.equal(s.type, 'sdk');
+  assert.equal(s.name, PAGE_SERVER_NAME);
+  const reg = s.instance?._registeredTools;
+  assert.ok(reg?.[READ_TOOL_NAME] && typeof reg[READ_TOOL_NAME].handler === 'function', 'read_current_page 在');
+  assert.ok(reg?.[PAGE_SNAPSHOT_TOOL_NAME] && typeof reg[PAGE_SNAPSHOT_TOOL_NAME].handler === 'function', 'page_snapshot_interactive 在');
+  assert.ok(reg?.[PAGE_CLICK_TOOL_NAME] && typeof reg[PAGE_CLICK_TOOL_NAME].handler === 'function', 'page_click 在');
+  const tools = createPageActTools(deps);
+  assert.equal(tools.length, 2);
+});
+
+// ---- handler 全路径（假依赖，与 page-tool.test.js 的 makeDeps 同形）----
+
+function makeDeps({
+  caps = { pageRead: true, act: true },
+  meta = { url: 'https://vela.test/page', title: '例页', tabId: 42, element: null },
+  metaErr = null, doErr = null, outcome = 'allow',
+  snap = { url: 'https://vela.test/page', title: '例页', total: 2, truncated: false, items: [{ n: 1, tag: 'button', role: '', text: '保存', aria: '', value: '', path: 'body > button' }] },
+  click = { url: 'https://vela.test/page', before: 'https://vela.test/page', clicked: '保存', note: '', heldNav: null, wait: null, navChanged: false, newTabs: { closed: [], extra: 0 } },
+} = {}) {
+  const calls = { asked: 0, askReq: null, [PAGE_SNAPSHOT_OP]: [], [PAGE_CLICK_OP]: [] };
+  const deps = {
+    caps,
+    requestExt: async (op, params, timeoutMs, failText) => {
+      calls[op]?.push({ params, timeoutMs, failText });
+      if (op === PAGE_SNAPSHOT_OP) {
+        if (params?.mode === 'meta') {
+          if (metaErr) throw metaErr;
+          return { url: meta.url, title: meta.title, tabId: meta.tabId };
+        }
+        return snap;
+      }
+      if (op === PAGE_CLICK_OP) {
+        if (params?.mode === 'meta') {
+          if (metaErr) throw metaErr;
+          return meta;
+        }
+        if (doErr) throw doErr;
+        return click;
+      }
+      throw new Error(`unexpected op ${op}`);
+    },
+    onPermission: async (req) => {
+      calls.asked += 1;
+      calls.askReq = req;
+      return outcome;
+    },
+  };
+  return { deps, calls };
+}
+
+test('快照 handler：meta → 恰一次确认 → full 钉 tabId，结果编号上屏', async () => {
+  const { deps, calls } = makeDeps();
+  const r = await pageSnapshotHandler(deps, {});
+  assert.ok(!r.isError);
+  assert.equal(calls.asked, 1, '恰一次确认');
+  assert.equal(calls.askReq?.title, PAGE_SNAPSHOT_TOOL_NAME);
+  assert.equal(calls.askReq?.detail, 'https://vela.test/page', '确认卡展示目标页地址');
+  assert.equal(calls[PAGE_SNAPSHOT_OP].length, 2, 'meta + full 两步反向请求');
+  assert.deepEqual(calls[PAGE_SNAPSHOT_OP][0], { params: { mode: 'meta' }, timeoutMs: 12000, failText: undefined });
+  assert.equal(calls[PAGE_SNAPSHOT_OP][1].params.tabId, 42, 'full 钉 meta 的 tabId');
+  assert.ok(resultText(r).includes('#1 <button> 保存'), resultText(r));
+  assert.ok(resultText(r).includes('page_click'), '结果带用法提示');
+});
+
+test('快照 handler：无 act caps 自报升级提示，不问不读', async () => {
+  const { deps, calls } = makeDeps({ caps: { pageRead: true } });
+  const r = await pageSnapshotHandler(deps, {});
+  assert.ok(r.isError && resultText(r).includes('更新 Vela 扩展'));
+  assert.equal(resultText(r), PAGE_ACT_UNSUPPORTED_TEXT);
+  assert.equal(calls.asked, 0);
+  assert.ok(!calls[PAGE_SNAPSHOT_OP]?.length, '零反向请求');
+});
+
+test('快照 handler：拒绝返回明确中文错误且不读 full', async () => {
+  const { deps, calls } = makeDeps({ outcome: 'deny' });
+  const r = await pageSnapshotHandler(deps, {});
+  assert.ok(r.isError && resultText(r) === PAGE_SNAPSHOT_DENIED_TEXT);
+  assert.equal(calls[PAGE_SNAPSHOT_OP].length, 1, '只有 meta 无 full');
+  assert.equal(calls.asked, 1, '仍然恰一次确认');
+});
+
+test('快照 handler：max_items 透传 full', async () => {
+  const { deps, calls } = makeDeps();
+  await pageSnapshotHandler(deps, { max_items: 150 });
+  assert.equal(calls[PAGE_SNAPSHOT_OP][1].params.maxItems, 150);
+});
+
+test('点击 handler：ref 不成形直接报错，不问确认不发请求', async () => {
+  const { deps, calls } = makeDeps();
+  const r = await pageClickHandler(deps, { ref: 'abc' });
+  assert.ok(r.isError && resultText(r).includes('page_snapshot_interactive 返回的序号'));
+  assert.equal(calls.asked, 0);
+  assert.ok(!calls[PAGE_CLICK_OP]?.length, '零反向请求');
+});
+
+test('点击 handler：meta（反查目标）→ 恰一次确认（卡带元素文本）→ do 钉 tabId，结果上屏', async () => {
+  const { deps, calls } = makeDeps({
+    meta: {
+      url: 'https://vela.test/page', title: '例页', tabId: 42,
+      element: { tag: 'button', role: '', text: '保存全部', aria: '', value: '', href: '', link: null, disabled: false },
+    },
+  });
+  const r = await pageClickHandler(deps, { ref: '#3', wait_text: '已保存', wait_ms: 5000 });
+  assert.ok(!r.isError);
+  assert.equal(calls.asked, 1);
+  assert.equal(calls.askReq?.title, PAGE_CLICK_TOOL_NAME);
+  assert.ok(calls.askReq?.detail.includes('目标元素：<button>「保存全部」'), calls.askReq?.detail);
+  assert.ok(calls.askReq?.detail.includes('点击后等待文本出现：已保存'));
+  assert.equal(calls[PAGE_CLICK_OP].length, 2, 'meta + do 两步');
+  assert.deepEqual(calls[PAGE_CLICK_OP][0].params, { mode: 'meta', ref: 'omx-3' }, 'ref 归一后进 meta');
+  const doCall = calls[PAGE_CLICK_OP][1];
+  assert.equal(doCall.params.mode, 'do');
+  assert.equal(doCall.params.ref, 'omx-3');
+  assert.equal(doCall.params.tabId, 42, 'do 钉 meta 的 tabId');
+  assert.equal(doCall.params.waitText, '已保存');
+  assert.equal(doCall.params.waitMs, 5000);
+  assert.equal(doCall.params.gone, false);
+  assert.equal(doCall.params.onSameTab, 'fetch', '缺省 fetch（拦下同页跳转）');
+  assert.equal(doCall.timeoutMs, 36000, 'do 用 36s 反向超时');
+  assert.equal(doCall.failText, PAGE_CLICK_UNCERTAIN_TEXT, 'do 带不确定措辞（桥侧超时 / 断开时点没点上不知道）');
+  assert.ok(resultText(r).includes('已点击 保存'), resultText(r));
+});
+
+test('点击 handler：on_same_tab=navigate 原样透传；gone 透传', async () => {
+  const { deps, calls } = makeDeps();
+  await pageClickHandler(deps, { ref: '#1', on_same_tab: 'navigate', gone: true, wait_selector: '.done' });
+  const doCall = calls[PAGE_CLICK_OP][1];
+  assert.equal(doCall.params.onSameTab, 'navigate');
+  assert.equal(doCall.params.gone, true);
+  assert.equal(doCall.params.waitSelector, '.done');
+});
+
+test('点击 handler：无 act caps 自报升级提示；拒绝路径不 do', async () => {
+  const a = await pageClickHandler(makeDeps({ caps: { pageRead: true } }).deps, { ref: '#1' });
+  assert.ok(a.isError && resultText(a) === PAGE_ACT_UNSUPPORTED_TEXT);
+  const { deps, calls } = makeDeps({ outcome: 'deny' });
+  const r = await pageClickHandler(deps, { ref: '#1' });
+  assert.ok(r.isError && resultText(r) === PAGE_CLICK_DENIED_TEXT);
+  assert.equal(calls[PAGE_CLICK_OP].length, 1, '只有 meta 无 do');
+});
+
+test('点击 handler：扩展明确报错（带 code）→ 确定性失败文案；桥侧超时（无 code）→ 不确定措辞', async () => {
+  const refExpired = Object.assign(new Error('ref 已过期（页面可能已重渲染或已跳转），请重新 snapshot_interactive'), { code: 'click-failed' });
+  const a = await pageClickHandler(makeDeps({ doErr: refExpired }).deps, { ref: '#1' });
+  assert.ok(a.isError && resultText(a).startsWith('点击执行失败：'), resultText(a));
+  assert.ok(resultText(a).includes('ref 已过期'));
+  const b = await pageClickHandler(makeDeps({ doErr: new Error(PAGE_CLICK_UNCERTAIN_TEXT) }).deps, { ref: '#1' });
+  assert.equal(resultText(b), PAGE_CLICK_UNCERTAIN_TEXT, '无 code → 原样转述不确定措辞（不写「点击执行失败」）');
+  const metaErr = Object.assign(new Error('页面不允许扩展访问：https://vela.test/pay'), { code: 'restricted-page' });
+  const c = await pageClickHandler(makeDeps({ metaErr }).deps, { ref: '#1' });
+  assert.ok(c.isError && resultText(c).startsWith('页面点击失败：'), resultText(c));
+});
+
+// ---- 格式化纯函数（给模型看的文本形态）----
+
+test('formatPageSnapshotResult：编号行 / 敏感标注 / 截断尾注 / 空页收口', () => {
+  const t = formatPageSnapshotResult({
+    title: '表单页', url: 'https://vela.test/f', total: 90, truncated: true,
+    items: [
+      { n: 1, tag: 'input', role: '', text: '', aria: '', value: '（已隐藏）', note: '这是敏感输入框', path: '#pw' },
+      { n: 2, tag: 'a', role: 'link', text: '下一页', aria: '', value: '', path: 'nav > a' },
+    ],
+  });
+  assert.ok(t.includes('页面：表单页（https://vela.test/f）'));
+  assert.ok(t.includes('#1 <input> （已隐藏）（这是敏感输入框） | #pw'));
+  assert.ok(t.includes('#2 <a role=link> 下一页 | nav > a'));
+  assert.ok(t.includes('只列出前 2 个') && t.includes('共 90 个'));
+  assert.ok(!formatPageSnapshotResult({ items: [] }).split('\n')[1].includes('#'), '空列表不给编号行');
+  const plain = formatPageSnapshotResult({ title: 'x', url: 'u', total: 5, truncated: false, items: [{ n: 1, tag: 'button', text: 'go', aria: '', value: '', path: 'p' }] });
+  assert.ok(plain.includes('（可交互元素共 5 个）\n'), '未截断的尾注原样');
+});
+
+test('formatPageClickResult：普通点击 / 拦下同页链接注明地址 / 页内锚点 / 等待信号 / 导航失效 / 新标签拦截', () => {
+  const base = { before: 'https://vela.test/list', ref: 'omx-2' };
+  assert.ok(formatPageClickResult({ ...base, url: 'https://vela.test/list', clicked: '刷新', note: '', heldNav: null, wait: null, navChanged: false, newTabs: { closed: [], extra: 0 } })
+    .includes('已点击 刷新（页面：https://vela.test/list）'), '普通点击注明当前页');
+  const held = formatPageClickResult({ ...base, url: 'https://vela.test/list', clicked: '详情', heldNav: 'https://vela.test/detail', wait: null, navChanged: false, newTabs: { closed: [], extra: 0 } });
+  assert.ok(held.includes('（已拦截同页跳转，当前页保持不动）'), held);
+  assert.ok(held.includes('链接地址：https://vela.test/detail'), held);
+  assert.ok(held.includes('本轮不代读链接内容'), held);
+  const anchor = formatPageClickResult({ ...base, url: 'https://vela.test/list', clicked: '跳到底部', heldNav: 'https://vela.test/list#foot', wait: null, navChanged: false, newTabs: { closed: [], extra: 0 } });
+  assert.ok(anchor.includes('页内锚点，无内容要读'), anchor);
+  const wOk = formatPageClickResult({ ...base, clicked: '加载', heldNav: null, wait: { ok: true, ms: 320 }, navChanged: false, newTabs: { closed: [], extra: 0 } });
+  assert.ok(wOk.includes('；等待信号已满足'), wOk);
+  const wTo = formatPageClickResult({ ...base, clicked: '加载', heldNav: null, wait: { ok: false, ms: 8000, timeout: true }, navChanged: false, newTabs: { closed: [], extra: 0 } });
+  assert.ok(wTo.includes('；等待信号超时（目标内容可能没加载出来）'), wTo);
+  const nav = formatPageClickResult({ ...base, clicked: '下一页', heldNav: null, wait: null, navChanged: true, navTo: 'https://vela.test/list?page=2', newTabs: { closed: [], extra: 0 } });
+  assert.ok(nav.includes('本次点击把当前页导航到了 https://vela.test/list?page=2'), nav);
+  assert.ok(nav.includes('旧快照序号已失效') && nav.includes('重新 page_snapshot_interactive'), nav);
+  const tabs = formatPageClickResult({ ...base, clicked: '开窗', heldNav: null, wait: null, navChanged: false, newTabs: { closed: ['https://vela.test/pop', 'https://vela.test/pop2'], extra: 1 } });
+  assert.ok(tabs.includes('已拦截并关闭新标签页：https://vela.test/pop'), tabs);
+  assert.ok(tabs.includes('另有 1 个新标签页多开超上限，已直接关闭'), tabs);
+  const sens = formatPageClickResult({ ...base, clicked: '（已隐藏）', note: '这是敏感输入框', heldNav: null, wait: null, navChanged: false, newTabs: { closed: [], extra: 0 } });
+  assert.ok(sens.includes('已点击 （已隐藏）（这是敏感输入框）'), sens);
+  assert.ok(formatPageClickResult({ ...base, uncertain: true, clicked: '', heldNav: null, wait: null, navChanged: true, navTo: 'https://vela.test/next', newTabs: { closed: [], extra: 0 } })
+    .includes('不能确认点击是否已经生效'), '不确定点击注明状态');
+});
+
+test('clickDetail：反查失败两种收口 / 元素行 / 链接说明 / 禁用标注', () => {
+  assert.ok(clickDetail({ ref: 'omx-3', element: null }).includes('无法预览目标元素'), '读不到页面');
+  assert.ok(clickDetail({ ref: 'omx-3', element: { ok: false } }).includes('快照序号已找不到对应元素'), '序号过期');
+  const d = clickDetail({
+    ref: 'omx-3',
+    element: { tag: 'a', role: 'link', text: '详情', aria: '', value: '', href: 'https://vela.test/detail', link: { href: 'https://vela.test/detail', kind: 'same-tab', inner: false, held: true, dlIgnored: false, sameTab: true }, disabled: false },
+  });
+  assert.ok(d.includes('目标元素：<a role=link>「详情」'), d);
+  assert.ok(d.includes('链接指向：https://vela.test/detail'), d);
+  assert.ok(d.includes('同页链接默认拦截跳转'), d);
+  const dNav = clickDetail({
+    ref: 'omx-3', onSameTab: 'navigate',
+    element: { tag: 'a', role: '', text: '下一页', aria: '', value: '', href: 'https://vela.test/p2', link: { href: 'https://vela.test/p2', kind: 'same-tab', inner: false, held: true, dlIgnored: false, sameTab: true }, disabled: false },
+  });
+  assert.ok(dNav.includes('本次点击将导航当前页到该链接（跳转后旧快照序号失效）'), dNav);
+  const dTab = clickDetail({
+    ref: 'omx-3',
+    element: { tag: 'button', role: '', text: '开新页', aria: '', value: '', href: '', link: { href: 'https://vela.test/pop', kind: 'new-tab', inner: false, held: false, dlIgnored: false, sameTab: false }, disabled: true },
+  });
+  assert.ok(dTab.includes('链接会在新标签页打开：https://vela.test/pop'), dTab);
+  assert.ok(dTab.includes('（该元素当前是禁用状态）'), dTab);
+  const dNote = clickDetail({ ref: 'omx-3', element: { tag: 'input', role: '', text: '', aria: '', value: '（已隐藏）', note: '这是敏感输入框', href: '', link: null, disabled: false } });
+  assert.ok(dNote.includes('（这是敏感输入框）'), dNote);
+});
+
+// ---- 接线结构钉（改接线必须同步改这里）----
+
+test('接线结构钉：claude.js canUseTool 对两个新工具完整名逐个放行（不搞前缀通配）', () => {
+  const src = read('bridge/agents/claude.js');
+  assert.ok(src.includes("import { PAGE_SNAPSHOT_TOOL_FULL_NAME, PAGE_CLICK_TOOL_FULL_NAME } from './page-act.js'"));
+  assert.ok(src.includes('toolName === PAGE_SNAPSHOT_TOOL_FULL_NAME'));
+  assert.ok(src.includes('toolName === PAGE_CLICK_TOOL_FULL_NAME'));
+  assert.ok(src.includes('toolName === PAGE_TOOL_FULL_NAME'), '既有读页放行保留');
+});
+
+test('接线结构钉：client.js page.snapshot / page.click 反向请求分支（转发 SW，错误码透传）', () => {
+  const src = read('src/agent/client.js');
+  assert.ok(src.includes("m.op === 'page.snapshot' || m.op === 'page.click'"));
+  assert.ok(src.includes("type: m.op === 'page.snapshot' ? 'om:page-snapshot' : 'om:page-click'"));
+  assert.ok(src.includes('后台没有回应页面操作'), 'SW 刚回收的兜底文案');
+  // 既有分支原样（page-read 单测钉住的串逐字保留）
+  assert.ok(src.includes("m.op !== 'page.read'"));
+  assert.ok(src.includes("type: 'om:read-active-page'"));
+  assert.ok(src.includes("code: e?.code || 'ext-error'"));
+});
+
+test('接线结构钉：SW om:page-snapshot / om:page-click 处理端（页内核复用 / 预算 / 护栏）', () => {
+  const src = read('src/background/service-worker.js');
+  assert.ok(src.includes("msg?.type === 'om:page-snapshot'"));
+  assert.ok(src.includes("msg?.type === 'om:page-click'"));
+  assert.ok(src.includes('pageSnapshotForAgent'));
+  assert.ok(src.includes('pageClickForAgent'));
+  assert.ok(src.includes('guardNewTabsBlock'));
+  assert.ok(src.includes('snapInteractive, clickByRef, waitSignal, pageFacts'), '四个页内核从 injected.js 复用');
+  assert.ok(src.includes("args: [ref, suppressNav]"), 'clickByRef 带拦截模式注入');
+  assert.ok(src.includes("tab.active !== true || !tab.windowId"), 'do 前核对仍是活动标签');
+  assert.ok(src.includes("e.code = 'tab-inactive'"));
+  assert.ok(src.includes("e.code = 'restricted-page'"));
+  assert.ok(src.includes('const PAGE_ACT_EXEC_BUDGET_MS = 8000'));
+  assert.ok(src.includes('const PAGE_ACT_NAV_GRACE_MS = 600'));
+  assert.ok(src.includes("e.code = 'click-failed'"));
+});
+
+test('接线结构钉：server.js requestExt 的 failText 加法可选参数（缺省保既有文案逐字节）', () => {
+  const src = read('bridge/server.js');
+  assert.ok(src.includes('function requestExt(ws, op, params = {}, timeoutMs = PAGE_READ_TIMEOUT_MS, failText = null)'));
+  assert.ok(src.includes("failText || '与扩展的连接已断开，无法读取页面'"));
+  assert.ok(src.includes('requestExt: (op, params, timeoutMs, failText) => requestExt(ws, op, params, timeoutMs, failText)'), '注入转发加法参数');
+  assert.ok(src.includes('扩展没有在 ${Math.round(timeoutMs / 1000)} 秒内回应页面读取'), '缺省超时文案逐字节保留');
+});
+
+test('page-tool.js 装配：server 版本取 PAGE_ACT_SERVER_VERSION，act 位进 parseCaps，单向 import', () => {
+  const src = read('bridge/agents/page-tool.js');
+  assert.ok(src.includes('version: PAGE_ACT_SERVER_VERSION'));
+  assert.ok(src.includes('tools: [readPage, ...createPageActTools(deps)]'));
+  assert.ok(src.includes('act: caps?.[PAGE_ACT_CAP] === true'));
+  assert.ok(src.includes("from './page-act.js'"));
+  const act = read('bridge/agents/page-act.js');
+  assert.ok(!act.includes("from './page-tool.js'"), 'page-act 不回头 import page-tool（防环）');
+});

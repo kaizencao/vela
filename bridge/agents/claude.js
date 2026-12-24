@@ -13,6 +13,7 @@ import { REDLINE_TIMEOUT_MS, REDLINE_TIMEOUT_TEXT } from '../turn.js';
 import { extractPrivateAddresses, REDLINE_REASON } from '../private-address.js';
 import { PAGE_SERVER_NAME, PAGE_TOOL_FULL_NAME, createPageReadMcpServer } from './page-tool.js';
 import { PAGE_SNAPSHOT_TOOL_FULL_NAME, PAGE_CLICK_TOOL_FULL_NAME } from './page-act.js';
+import { PAGE_TYPE_TOOL_FULL_NAME } from './page-type.js';
 
 // 测试缝：真实 query() 会拉起 CLI 子进程；测试用 setQueryForTests 换成假实现，
 // 喂归一化 SDK 消息流走同一个 startTurn（生产路径零感知）。
@@ -276,9 +277,11 @@ export const claudeAdapter = {
         // r40 页面操作原语（page_snapshot_interactive / page_click）同机制：确认都在
         // handler 内置管线（审批卡要展示目标地址 / 反查的元素文本），完整名在这里逐个
         // 列举放行（不搞前缀通配——新工具忘了配确认语义时宁可双重询问也不悄悄放行）。
+        // r41 页面输入原语（page_type）同机制加入，四个完整名。
         if (toolName === PAGE_TOOL_FULL_NAME
           || toolName === PAGE_SNAPSHOT_TOOL_FULL_NAME
-          || toolName === PAGE_CLICK_TOOL_FULL_NAME) return { behavior: 'allow', updatedInput: input };
+          || toolName === PAGE_CLICK_TOOL_FULL_NAME
+          || toolName === PAGE_TYPE_TOOL_FULL_NAME) return { behavior: 'allow', updatedInput: input };
         const outcome = await onPermission({ title: toolName, detail: summarizeInput(input) });
         if (outcome === 'allow') return { behavior: 'allow', updatedInput: input };
         return { behavior: 'deny', message: '用户在 Vela 中拒绝了该操作' };

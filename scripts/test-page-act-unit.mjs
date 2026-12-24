@@ -31,17 +31,19 @@ const resultText = (r) => (r?.content?.[0]?.text ?? '');
 // ---- caps 协商（加法字段，两侧共用一份拼写）----
 
 test('helloCaps：pageActV1 加法协商（既有两个 cap 不动，新增字段）', () => {
-  assert.deepEqual(helloCaps(), { pageReadV1: true, pageShotV1: true, pageActV1: true });
+  // r41：pageTypeV1 再加一项，pageActV1 原样
+  assert.deepEqual(helloCaps(), { pageReadV1: true, pageShotV1: true, pageActV1: true, pageTypeV1: true });
   assert.equal(PAGE_ACT_CAP, 'pageActV1');
   assert.equal(PAGE_ACT_CAP, BRIDGE_ACT_CAP, '扩展与桥的 act cap 拼写一致');
 });
 
 test('parseCaps：act 位三态（真 / 缺位 / 类型不对），既有位不回退', () => {
+  // r41：parseCaps 增 type 位，既有三位不回退
   assert.deepEqual(parseCaps({ pageReadV1: true, pageShotV1: true, pageActV1: true }),
-    { pageRead: true, shot: true, act: true });
-  assert.deepEqual(parseCaps({ pageReadV1: true }), { pageRead: true, shot: false, act: false }, '旧扩展（1.18.0）无 act 位');
-  assert.deepEqual(parseCaps(undefined), { pageRead: false, shot: false, act: false }, '更旧扩展无 caps');
-  assert.deepEqual(parseCaps({ pageActV1: 'yes' }), { pageRead: false, shot: false, act: false }, '只认 === true');
+    { pageRead: true, shot: true, act: true, type: false });
+  assert.deepEqual(parseCaps({ pageReadV1: true }), { pageRead: true, shot: false, act: false, type: false }, '旧扩展（1.18.0）无 act 位');
+  assert.deepEqual(parseCaps(undefined), { pageRead: false, shot: false, act: false, type: false }, '更旧扩展无 caps');
+  assert.deepEqual(parseCaps({ pageActV1: 'yes' }), { pageRead: false, shot: false, act: false, type: false }, '只认 === true');
 });
 
 // ---- 桥侧常量钉值 ----
@@ -51,7 +53,7 @@ test('桥侧常量钉值：op / 超时 / 完整工具名 / server 名与版本',
   assert.equal(PAGE_SNAPSHOT_TIMEOUT_MS, 12000, '快照沿读页 12s');
   assert.equal(PAGE_CLICK_OP, 'page.click');
   assert.equal(PAGE_CLICK_TIMEOUT_MS, 36000, '点击 36s（PRD 钉值）');
-  assert.equal(PAGE_ACT_SERVER_VERSION, '1.1.0');
+  assert.equal(PAGE_ACT_SERVER_VERSION, '1.2.0');
   assert.equal(PAGE_ACT_SERVER_NAME, 'vela-page');
   assert.equal(PAGE_ACT_SERVER_NAME, PAGE_SERVER_NAME, 'page-act 副本与 page-tool 的 server 名一致（防 import 环的同值副本）');
   assert.equal(PAGE_SNAPSHOT_TOOL_NAME, 'page_snapshot_interactive');
@@ -72,7 +74,7 @@ test('omxRefOf 与 LLM 侧 omxRef 同一条算法（源码逐字比对，桥侧�
   assert.ok(pa.includes(".replace(/^#?(omx-)?/, '').trim()"), 'page-act.js 用同一替换式');
 });
 
-test('MCP 形状：一个 server 三个工具（vela-page 1.1.0）', () => {
+test('MCP 形状：一个 server 四个工具（vela-page 1.2.0）', () => {
   const deps = { caps: { pageRead: true, act: true }, requestExt: async () => ({}), onPermission: async () => 'allow' };
   const s = createPageReadMcpServer(deps);
   assert.equal(s.type, 'sdk');
@@ -326,7 +328,7 @@ test('接线结构钉：SW om:page-snapshot / om:page-click 处理端（页内�
   assert.ok(src.includes('pageSnapshotForAgent'));
   assert.ok(src.includes('pageClickForAgent'));
   assert.ok(src.includes('guardNewTabsBlock'));
-  assert.ok(src.includes('snapInteractive, clickByRef, waitSignal, pageFacts'), '四个页内核从 injected.js 复用');
+  assert.ok(src.includes('snapInteractive, clickByRef, waitSignal, pageFacts') || src.includes('snapInteractive, clickByRef, typeByRef, waitSignal, pageFacts'), '页内核从 injected.js 复用（r41 起 import 清单加法加 typeByRef）');
   assert.ok(src.includes("args: [ref, suppressNav]"), 'clickByRef 带拦截模式注入');
   assert.ok(src.includes("tab.active !== true || !tab.windowId"), 'do 前核对仍是活动标签');
   assert.ok(src.includes("e.code = 'tab-inactive'"));
@@ -347,7 +349,8 @@ test('接线结构钉：server.js requestExt 的 failText 加法可选参数（�
 test('page-tool.js 装配：server 版本取 PAGE_ACT_SERVER_VERSION，act 位进 parseCaps，单向 import', () => {
   const src = read('bridge/agents/page-tool.js');
   assert.ok(src.includes('version: PAGE_ACT_SERVER_VERSION'));
-  assert.ok(src.includes('tools: [readPage, ...createPageActTools(deps)]'));
+  // r41：page_type 同挂本 server（装配串加法扩充，原串不再逐字）
+  assert.ok(src.includes('tools: [readPage, ...createPageActTools(deps), ...createPageTypeTools(deps)]'));
   assert.ok(src.includes('act: caps?.[PAGE_ACT_CAP] === true'));
   assert.ok(src.includes("from './page-act.js'"));
   const act = read('bridge/agents/page-act.js');

@@ -1,0 +1,235 @@
+// agent 页面输入原语（r41）：page_type，挂在既有 SDK MCP server vela-page 上（version 1.2.0，
+// read_current_page / page_snapshot_interactive / page_click 同一个 server）。形态与 page-act.js
+// 镜像（不 createSdkMcpServer，借 SDK tool()；被 page-tool.js import 挂载）。依赖注入形态与
+// page-tool.js 对齐；本文件被 page-tool.js import，并单向 import page-act.js 复用 omxRefOf
+//（page-act 不回头 import 本文件，不成环——PAGE_TYPE_SERVER_NAME 在这里留同值副本，
+// 单测钉与 page-act.js 的 PAGE_ACT_SERVER_NAME 相等，防 import 环）。
+//
+// 链路：CLI 调工具 → 本进程 handler → 桥→扩展反向请求 page.type（server.js requestExt，
+// id 配对）→ 扩展页 client.js → SW executeScript 复用 LLM 任务引擎同款页内核
+//（injected.js 的 typeByRef / waitSignal / pageFacts）→ 结构化结果回桥，这里翻成给模型看的文本。
+//
+// 确认语义（红线，机制同 page_click）：每次调用恰好一次确认——page.type meta（活动标签 +
+// 受限页校验 + pageFacts 反查目标输入框，反查失败不拦审批——执行时同款查找会明确失败）→
+// onPermission 恰问一次 → 允许后 page.type do（钉 meta 的 tabId，且扩展侧核对仍是活动标签
+// 才写）。bypass 档也必问（CLI bypass 不调 canUseTool，确认只在这里发生）；default /
+// acceptEdits 档由 claude.js 的 canUseTool 对完整工具名放行防双重询问。拒绝返回明确中文
+// 错误，会话可继续；禁止任何自动批。
+//
+// 敏感内容零回显（红线）：敏感输入框（isSensitiveInput 命中）的写入内容不出现在审批卡
+// detail、工具结果文本与任何错误文案——审批卡只给字符数（「将写入 N 个字符（内容不展示）」），
+// 结果文本同样不含原文；非敏感框审批卡显示明文（用户必须看得见要写什么才能批准）。
+//
+// 写入语义：只写 INPUT / TEXTAREA（其余元素含 select / button / contenteditable 明确中文
+// 报错 not-editable）；clear_first 缺省 true 覆盖式写入，false 保留原值追加；submit=true
+// 写入后向元素派发 Enter（搜索框 / 表单最常见的效果是当前页跳走）——跳转经 600ms 宽限 +
+// tabs API 检测注明旧快照序号失效（沿 click），submit 开出的新标签页一律拦截关闭并注明
+// 地址；等待信号 wait_text / wait_selector / wait_ms（缺省 8000、上限 30000）/ gone 沿
+// page_click 同款，超时注明不报错。
+//
+// caps 协商：hello caps 新增加法字段 pageTypeV1（src/agent/protocol.js helloCaps 上报，
+// parseCaps 归一）。工具仍挂在 server 上（挂载条件不变）：旧扩展（caps 无 pageTypeV1 但有
+// pageActV1）调用 → 明确中文升级提示（UNSUPPORTED 先例：工具在、调用自报不可用，模型能
+// 向用户转述「请更新扩展」）；旧桥不认识新工具自然不挂载。
+
+// 本文件刻意不 createSdkMcpServer：server 仍由 page-tool.js 组装（四个工具同属一个 server），
+// 这里只借 SDK 的 tool() 定义工具
+import { tool } from '@anthropic-ai/claude-agent-sdk';
+
+// omxRefOf 沿 page-act.js 复用（同文件单向 import 不成环）；server 名留同值副本 + 单测钉相等
+import { omxRefOf, PAGE_ACT_SERVER_NAME } from './page-act.js';
+
+// 与 page-tool.js 的 PAGE_SERVER_NAME 同值（import page-tool 会成环，留同值副本 + 单测钉相等）
+export const PAGE_TYPE_SERVER_NAME = 'vela-page';
+
+// hello caps 里的页面输入能力标记（扩展侧 src/agent/protocol.js 的 PAGE_TYPE_CAP 与这里共用这一份拼写）
+export const PAGE_TYPE_CAP = 'pageTypeV1';
+
+// SDK MCP 工具名与完整名（canUseTool 按完整名逐个放行防双重询问）
+export const PAGE_TYPE_TOOL_NAME = 'page_type';
+export const PAGE_TYPE_TOOL_FULL_NAME = `mcp__${PAGE_TYPE_SERVER_NAME}__${PAGE_TYPE_TOOL_NAME}`;
+
+// 桥→扩展反向请求的 op 名与超时：meta 沿快照 12s（executeScript 预算 8s + 回传余量）；
+// do 36s（PRD 钉值，沿 click）：写入预算 8s + 等待信号至多 30s（注入预算再 +5s 余量）。
+// 写入执行预算在扩展 SW 侧钉 8s（PAGE_ACT_EXEC_BUDGET_MS，与 click 同一份常量）——桥侧这份
+// 只作文档镜像，不参与实际计时
+export const PAGE_TYPE_OP = 'page.type';
+export const PAGE_TYPE_META_TIMEOUT_MS = 12000;
+export const PAGE_TYPE_DO_TIMEOUT_MS = 36000;
+export const PAGE_TYPE_EXEC_BUDGET_MS = 8000; // SW 侧实际预算是 src/background/service-worker.js 的 PAGE_ACT_EXEC_BUDGET_MS（同值 8s）
+
+// page.type do 阶段桥侧超时 / 连接断开时的不确定措辞（requestExt 的 failText）：输入没写上
+// 不知道，明确叮嘱不要假定输入 / 提交已发生（扩展侧明确报错走另一条文案，见 pageTypeHandler 的 catch）
+export const PAGE_TYPE_UNCERTAIN_TEXT =
+  '扩展没有在 36 秒内回应页面输入（页面可能关闭或无响应），不能确认输入是否已经发生'
+  + '——不要假定输入已发生或提交已发生，请重新调用 page_snapshot_interactive 确认页面状态后再决定下一步。';
+
+// 旧扩展（caps 无 pageTypeV1）调用时的升级提示（UNSUPPORTED 先例：工具在，调用自报不可用）
+export const PAGE_TYPE_UNSUPPORTED_TEXT =
+  '当前连接的 Vela 扩展不支持页面快照、点击与输入（扩展版本过旧，缺少 pageTypeV1 能力）。'
+  + '请让用户在浏览器里更新 Vela 扩展后重试。';
+
+// 拒绝文案（明确中文错误，会话可继续）：给模型的转述锚点
+export const PAGE_TYPE_DENIED_TEXT =
+  '用户在 Vela 中拒绝了这次页面输入。不要重复尝试输入，向用户说明你想做什么，或改用其他方式。';
+
+function textResult(text) {
+  return { content: [{ type: 'text', text }], isError: true };
+}
+
+// page_type 审批卡 detail：把 meta 反查到的目标输入框与要写入的内容翻成一行行文字（镜像
+// clickDetail——#3 是什么用户判断不了）。红线：敏感输入框（meta 回执 note === '这是敏感输入框'，
+// 防回执形状变化兼容 element.sensitive === true）只给字符数，绝不回显要写的内容；非敏感框
+// 显示明文——用户必须看得见要写什么才能批准。反查失败不拦审批（沿 click 文案）
+export function typeDetail({ ref, element, text, clearFirst, submit }) {
+  const lines = [];
+  const d = element && typeof element === 'object' ? element : null;
+  const content = String(text ?? '');
+  if (!d) {
+    lines.push('（当前页面读取不了，无法预览目标输入框；执行时若序号过期会失败，不会误写别的元素）');
+  } else if (d.ok === false) {
+    lines.push('（快照序号已找不到对应元素——页面可能刷新或重渲染过；执行时同样找不到会失败，不会误写别的元素）');
+  } else {
+    lines.push(`目标元素：<${d.tag}${d.role ? ` role=${d.role}` : ''}>「${d.text || d.aria || d.value || '（无文本）'}」`);
+    if (d.note) lines.push(`（${d.note}）`); // 敏感输入框：行内标注（PS-3 同一份规则）
+    const sensitive = d.note === '这是敏感输入框' || d.sensitive === true;
+    lines.push(sensitive
+      ? `将写入 ${content.length} 个字符（内容不展示）`
+      : `将写入：「${content}」`);
+    if (d.disabled) lines.push('（该元素当前是禁用状态）');
+  }
+  if (clearFirst === false) lines.push('保留输入框已有内容，追加写入');
+  if (submit) lines.push('写入后将按 Enter 提交（页面可能跳转或开新标签页，跳转后旧快照序号失效）');
+  return `向页面输入框写入 ${ref}\n${lines.join('\n')}`;
+}
+
+// 输入结果的文本形态（镜像 formatPageClickResult 的组装）。入参是扩展 page.type do 的结构化
+// 回执 + ref + meta 反查的目标元素（handler 并进去，给「写到哪了」一个名字）。回执不含写入
+// 内容原文，这里也翻不出来
+export function formatPageTypeResult(r = {}) {
+  let note;
+  if (r.uncertain) {
+    // 写入注入预算超时 / 撞文档销毁窗口：写没写上不知道，叮嘱模型先重新快照（导航检测照跑，
+    // 页面去了哪仍会注明——那是「页面可能正在跳转」的实证）
+    note = '输入已发出，但页面没有按时返回写入结果（页面可能正在跳转或没有响应），不能确认输入是否已经生效；不要假定输入已发生或提交已发生，请重新 page_snapshot_interactive 确认页面状态后再决定下一步';
+  } else {
+    const d = r.element && typeof r.element === 'object' && r.element.ok !== false ? r.element : null;
+    const where = d ? `到 <${d.tag}${d.role ? ` role=${d.role}` : ''}>「${d.text || d.aria || d.value || '（无文本）'}」` : '';
+    note = `已写入 ${Number(r.typedLen) || 0} 个字符${where}`;
+    if (r.note) note += `（${r.note}）`; // 写的是敏感输入框：返回不含内容原文，行内标注（PS-3）
+    if (r.submit) note += '；已派发 Enter 提交';
+    if (r.wait && typeof r.wait === 'object') {
+      note += r.wait.ok ? '；等待信号已满足' : '；等待信号超时（目标内容可能没加载出来）';
+    } else {
+      note += `（页面：${r.url || '（未知）'}）`;
+    }
+  }
+  if (r.navChanged && r.navTo) {
+    note += `\n注意：本次输入把当前页导航到了 ${r.navTo}。若是整页跳转，旧快照序号已失效，要操作新页面先重新 page_snapshot_interactive`;
+  }
+  const tabs = r.newTabs && typeof r.newTabs === 'object' ? r.newTabs : null;
+  if (tabs && Array.isArray(tabs.closed)) {
+    for (const u of tabs.closed) note += `\n已拦截并关闭新标签页：${u}`;
+    if (tabs.extra) note += `\n另有 ${tabs.extra} 个新标签页多开超上限，已直接关闭`;
+  }
+  return note;
+}
+
+// 给模型看的工具说明：点名「用户当前标签页」「每次确认」「敏感内容不回显」「submit 语义」
+export const PAGE_TYPE_TOOL_DESCRIPTION =
+  'Type text into a text input (input / textarea) on the web page the user is currently viewing, '
+  + 'by the numbered ref from page_snapshot_interactive (like "#3"). Overwrites the field by '
+  + 'default; pass clear_first: false to append after the existing value. submit: true presses '
+  + 'Enter after typing (a search box or form usually navigates the current page — the navigation '
+  + 'is detected and noted, old snapshot refs become invalid; new tabs opened by the submit are '
+  + 'intercepted and closed automatically). Only INPUT and TEXTAREA elements are writable — other '
+  + 'elements fail with a clear error. The typed text is sensitive: for sensitive-looking fields '
+  + '(password / verification code / card number) the confirmation card shows the character count '
+  + 'only and the result never echoes the text. Optional wait signals: wait_text / wait_selector '
+  + 'wait for content to appear after typing (wait_ms timeout, default 8000, max 30000; gone: '
+  + 'true waits for disappearance). The page has side effects: the user sees which field gets '
+  + 'what text and must approve. Every call asks the user for one confirmation in the Vela UI '
+  + 'before typing.';
+
+// SDK 的 tool() 只认 Zod schema 或 Zod raw shape——沿 page-act.js 的鸭子判定同款（有 parse +
+// safeParse 就当 Zod schema）。字段级校验不在这里重复——ref 形状 / text 非空 / 等待参数的
+// 钳制都由 handler 做唯一一份，这层只拦「根本不是对象」的输入
+function typeToolSchema() {
+  const validate = (input) => {
+    if (input === null || typeof input !== 'object' || Array.isArray(input)) {
+      return { ok: false, message: 'page_type 的参数必须是一个对象' };
+    }
+    return { ok: true, value: input };
+  };
+  return {
+    parse(input) {
+      const r = validate(input);
+      if (!r.ok) throw new Error(r.message);
+      return r.value;
+    },
+    safeParse(input) {
+      const r = validate(input);
+      return r.ok
+        ? { success: true, data: r.value }
+        : { success: false, error: { issues: [{ message: r.message }] } };
+    },
+  };
+}
+const PAGE_TYPE_INPUT_SCHEMA = typeToolSchema();
+
+// 工具执行体（依赖注入便于单测；caps 缺失 / ref 不成形 / text 非空串不符时直接报错，
+// 不发起反向请求也不弹确认——注定失败的调用不该打扰用户）。requestExt(op, params,
+// timeoutMs?, failText?) 返回 Promise（server.js 注入，超时 / 连接断开时 reject）；
+// onPermission({title, detail}) 返回 Promise<'allow'|'deny'|…>。每次调用恰好一次确认（红线）
+export async function pageTypeHandler(deps = {}, input = {}) {
+  const { caps, requestExt, onPermission } = deps;
+  if (!caps?.type) return textResult(PAGE_TYPE_UNSUPPORTED_TEXT);
+  const ref = omxRefOf(input?.ref);
+  // ref 不成形直接报错，不发起反向请求也不弹确认（同 page_click 对注定失败调用的口径）
+  if (!/^omx-\d+$/.test(ref)) {
+    return textResult('ref 要用 page_snapshot_interactive 返回的序号，如 "#3"');
+  }
+  if (typeof input?.text !== 'string' || input.text.length === 0) {
+    return textResult('text 要是要写入的文字（非空字符串）');
+  }
+  const text = input.text;
+  const clearFirst = input?.clear_first !== false;
+  const submit = input?.submit === true;
+  const waitText = String(input?.wait_text || '');
+  const waitSelector = String(input?.wait_selector || '');
+  const waitMs = input?.wait_ms;
+  const gone = input?.gone === true;
+  let meta;
+  try {
+    meta = await requestExt(PAGE_TYPE_OP, { mode: 'meta', ref }, PAGE_TYPE_META_TIMEOUT_MS);
+  } catch (e) {
+    return textResult(`页面输入失败：${e?.message || e}`);
+  }
+  // 恰好一次确认：detail=反查到的目标输入框 + 要写入什么（敏感框只给字符数，零回显——红线；
+  // 反查失败不拦审批——执行时同款查找会明确失败，不会误写别的元素）
+  const outcome = await onPermission({
+    title: PAGE_TYPE_TOOL_NAME,
+    detail: typeDetail({ ref, element: meta?.element ?? null, text, clearFirst, submit }),
+  });
+  if (outcome !== 'allow') return textResult(PAGE_TYPE_DENIED_TEXT);
+  let r;
+  try {
+    // tabId：确认时看到的那页（meta 带回），扩展侧 do 还会核对它仍是活动标签，防确认间隙切走写错页。
+    // failText：桥侧超时 / 断开时写没写上不确定（pageTypeHandler 的 catch 按 code 区分两类失败）
+    r = await requestExt(PAGE_TYPE_OP, {
+      mode: 'do', ref, tabId: meta?.tabId, text, clearFirst, submit,
+      waitText, waitSelector, waitMs, gone,
+    }, PAGE_TYPE_DO_TIMEOUT_MS, PAGE_TYPE_UNCERTAIN_TEXT);
+  } catch (e) {
+    if (e?.code) return textResult(`输入执行失败：${e?.message || e}`); // 扩展明确报错：输入结果已知
+    return textResult(String(e?.message || e)); // 桥侧超时 / 断开：不确定措辞已含叮嘱
+  }
+  return { content: [{ type: 'text', text: formatPageTypeResult({ ...r, ref, element: meta?.element ?? null }) }] };
+}
+
+// 组装工具（每轮 startTurn 由 createPageReadMcpServer 带上：捕获当轮的 requestExt /
+// onPermission 闭包）。server 名与版本在 page-tool.js 侧组装 server 时用。
+export function createPageTypeTools(deps = {}) {
+  const type = tool(PAGE_TYPE_TOOL_NAME, PAGE_TYPE_TOOL_DESCRIPTION, PAGE_TYPE_INPUT_SCHEMA, (input) => pageTypeHandler(deps, input));
+  return [type];
+}

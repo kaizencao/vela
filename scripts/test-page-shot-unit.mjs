@@ -18,8 +18,8 @@ const root = fileURLToPath(new URL('..', import.meta.url));
 const read = (p) => readFileSync(`${root}${p}`, 'utf8');
 
 test('helloCaps：pageShotV1 加法协商（pageReadV1 不动，新增字段）', () => {
-  // r40：pageActV1 再加一项，pageShotV1 原样
-  assert.deepEqual(helloCaps(), { pageReadV1: true, pageShotV1: true, pageActV1: true });
+  // r40：pageActV1 再加一项，pageShotV1 原样；r41：pageTypeV1 再加一项
+  assert.deepEqual(helloCaps(), { pageReadV1: true, pageShotV1: true, pageActV1: true, pageTypeV1: true });
   assert.equal(PAGE_READ_CAP, 'pageReadV1');
   assert.equal(PAGE_SHOT_CAP, 'pageShotV1');
   assert.equal(PAGE_SHOT_CAP, BRIDGE_SHOT_CAP, '扩展与桥的 shot cap 拼写一致');

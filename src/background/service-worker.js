@@ -4,7 +4,7 @@
 import { loadSettings, DEFAULT_QUICK_ACTIONS } from '../llm/store.js';
 import { DRAFT_KEY, DRAFT_MAX_PAGES, PAGE_CTX_MAX, pageKeyOf, addItem, removeItems, setPageText } from '../mindmap/draft.js';
 import { isPdfUrl, pdfNameFromUrl } from '../page/pdf-doc.js';
-import { pageToMarkdown, extractFrameText, extractPageStats, snapInteractive, clickByRef, waitSignal, pageFacts } from '../content/injected.js';
+import { pageToMarkdown, extractFrameText, extractPageStats, snapInteractive, clickByRef, typeByRef, waitSignal, pageFacts } from '../content/injected.js';
 import { mergeFrameTexts, FRAME_TEXT_BUDGET_MS } from '../agent/frame-merge.js';
 import { assemblePageStats, PAGE_STATS_BUDGET_MS } from '../agent/page-quality.js';
 import { openOrFocusChatTab, rememberChatTab } from './chat-tab.js';
@@ -277,6 +277,18 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     //（同页链接默认拦下注明地址），随后等待信号与新标签页护栏，600ms 宽限检测导航变化注明
     // 旧序号失效。恰一次确认在桥侧 handler，扩展侧不做任何二次确认。
     pageClickForAgent(msg?.params || {})
+      .then((result) => sendResponse({ ok: true, result }))
+      .catch((e) => sendResponse({ ok: false, error: { code: e?.code || 'ext-error', message: e?.message || String(e) } }));
+    return true; // 异步 sendResponse
+  }
+  if (msg?.type === 'om:page-type') {
+    // agent 页面输入原语（r41）：桥反向请求 page.type 的执行端，链路与 page.click 同形。
+    // meta=活动标签 + 受限页校验（含地址）+ pageFacts 反查目标输入框（敏感框带遮罩标注，
+    // 反查失败不拦审批——执行时同款查找会明确失败，不会误写别的元素）；do=核对 tabId 仍是
+    // 活动标签（切走宁可写不进）后 typeByRef 写入（只认 INPUT/TEXTAREA，敏感框值零回显），
+    // submit 派发 Enter，随后等待信号与新标签页护栏（submit 开出的新标签页一律拦截关闭），
+    // 600ms 宽限检测导航变化注明旧序号失效。恰一次确认在桥侧 handler，扩展侧不做任何二次确认。
+    pageTypeForAgent(msg?.params || {})
       .then((result) => sendResponse({ ok: true, result }))
       .catch((e) => sendResponse({ ok: false, error: { code: e?.code || 'ext-error', message: e?.message || String(e) } }));
     return true; // 异步 sendResponse
@@ -734,6 +746,186 @@ function guardNewTabsBlock(sourceTabId) {
         chrome.tabs.onUpdated.removeListener(onUpdated);
       }
     },
+  };
+}
+
+// page.type meta（r41）：活动标签页定位 + 受限页校验（含地址）+ pageFacts 反查目标输入框
+//（敏感输入框带遮罩标注 note，pageFacts 的取值出口本身就不回原文——PS-3 同一份规则）。
+// 反查失败（序号过期 / 注入失败）不拦审批——element 置 null 或 {ok:false}，审批卡注明
+// 「执行时若序号过期会失败，不会误写别的元素」；执行时同款查找会明确失败
+async function pageTypeMetaForAgent(params = {}) {
+  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+  if (!tab?.id) {
+    const e = new Error('没有找到活动标签页');
+    e.code = 'no-tab';
+    throw e;
+  }
+  const url = String(tab.url || '');
+  const title = String(tab.title || '');
+  if (isRestrictedPageUrl(url)) {
+    const e = new Error(restrictedPageMessage(url));
+    e.code = 'restricted-page';
+    throw e;
+  }
+  const ref = String(params.ref || '');
+  let element = null;
+  if (/^omx-\d+$/.test(ref)) {
+    try {
+      const exec = chrome.scripting.executeScript({ target: { tabId: tab.id }, args: [{ ref }], func: pageFacts });
+      const [res] = await Promise.race([
+        exec,
+        new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), PAGE_ACT_EXEC_BUDGET_MS)),
+      ]);
+      const t = res?.result?.target;
+      if (t && t.kind === 'element') {
+        element = t.ok
+          ? {
+              tag: String(t.tag || ''),
+              role: String(t.role || ''),
+              text: String(t.text || ''),
+              aria: String(t.aria || ''),
+              value: String(t.value || ''),
+              ...(t.note ? { note: String(t.note) } : {}),
+              href: String(t.href || ''),
+              link: t.link && typeof t.link === 'object' ? t.link : null,
+              disabled: t.disabled === true,
+            }
+          : { ok: false };
+      }
+    } catch { /* 反查失败不拦审批：element 保持 null，卡上注明读不到目标 */ }
+  }
+  return { url, title, tabId: tab.id, element };
+}
+
+// page.type do（r41）：核对 tabId 仍是活动标签（确认间隙用户切走宁可不写，与 click 同口径）+
+// 受限页校验后 typeByRef 写入。只认 INPUT/TEXTAREA（页内核明确中文报错 type-failed）；
+// 写入结果不确定（注入撞上跳转的文档销毁窗口）不报错——标注 uncertain，桥侧据此叮嘱模型
+// 不要假定输入 / 提交已发生。submit 派发的 Enter 最常见效果就是当前页跳走 / 表单提交开新页：
+// 新标签页护栏（block-only）写入前挂上（submit 开出的一律拦截关闭）；600ms 宽限后经 tabs API
+// 检测导航变化（含 SPA pushState，只比去 hash 的地址）注明旧快照序号失效。等待信号在不确定
+// 时跳过；超时注明不报错。回执不含写入内容原文（敏感框连非敏感回执形状都没有原文可漏）
+async function pageTypeForAgent(params = {}) {
+  if (params.mode === 'meta') return pageTypeMetaForAgent(params);
+  const ref = String(params.ref || '');
+  if (!/^omx-\d+$/.test(ref)) {
+    const e = new Error('ref 要用 page_snapshot_interactive 返回的序号，如 "#3"');
+    e.code = 'bad-ref';
+    throw e;
+  }
+  if (typeof params.text !== 'string' || params.text.length === 0) {
+    const e = new Error('缺少要写入的文字（text 必须是非空字符串）');
+    e.code = 'bad-params';
+    throw e;
+  }
+  if (params.tabId == null) {
+    const e = new Error('缺少目标标签页（meta 回执的 tabId 必须带回）');
+    e.code = 'bad-params';
+    throw e;
+  }
+  let tab;
+  try {
+    tab = await chrome.tabs.get(Number(params.tabId));
+  } catch {
+    const e = new Error('目标标签页已关闭或不存在');
+    e.code = 'tab-gone';
+    throw e;
+  }
+  if (tab.active !== true || !tab.windowId) {
+    const e = new Error('目标标签页已不在前台（用户切走了），为免写错页放弃本次输入');
+    e.code = 'tab-inactive';
+    throw e;
+  }
+  const url = String(tab.url || '');
+  if (isRestrictedPageUrl(url)) {
+    const e = new Error(restrictedPageMessage(url));
+    e.code = 'restricted-page';
+    throw e;
+  }
+  const before = url.split('#')[0];
+  const clearFirst = params.clearFirst !== false;
+  const submit = params.submit === true;
+  // 护栏必须在写入前挂上（submit 可能开出新标签页），否则 onCreated 已错过；finally 里统一摘监听并处置
+  const guard = guardNewTabsBlock(tab.id);
+  let typedLen = 0;
+  let note = '';
+  let wait = null;
+  let uncertain = false;
+  let navChanged = false;
+  let navTo = '';
+  let afterUrl = url;
+  let newTabs = { closed: [], extra: 0 };
+  try {
+    let c = null;
+    try {
+      const exec = chrome.scripting.executeScript({
+        target: { tabId: tab.id },
+        args: [ref, params.text, clearFirst, submit],
+        func: typeByRef,
+      });
+      const [res] = await Promise.race([
+        exec,
+        new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), PAGE_ACT_EXEC_BUDGET_MS)),
+      ]);
+      c = res?.result ?? null;
+    } catch {
+      // 注入撞上整页跳转的文档销毁窗口会永不落定（预算兜底在这里收场）——写入可能已发生，
+      // 不当失败处理：标注不确定（与 click 同思路），落到下方导航检测给说明
+      uncertain = true;
+    }
+    if (!c) {
+      uncertain = true;
+    } else if (c.ok === false) {
+      // 明确失败（ref 已过期 / 不是输入框 / 页面查找不到）：确定性错误，交桥侧转述
+      const e = new Error(String(c.error || '写入失败'));
+      e.code = 'type-failed';
+      throw e;
+    } else {
+      typedLen = Number(c.typedLen) || 0;
+      note = String(c.note || '');
+      afterUrl = String(c.url || url);
+    }
+    // 等待信号：不确定的写入跳过（页面可能已跳走，注入只会撞文档销毁窗口）
+    if (!uncertain && (params.waitText || params.waitSelector || params.waitMs != null)) {
+      const wms = Math.min(Math.max(Number(params.waitMs) || 8000, 200), 30000);
+      try {
+        const exec = chrome.scripting.executeScript({
+          target: { tabId: tab.id },
+          args: [String(params.waitText || ''), String(params.waitSelector || ''), wms, params.gone === true],
+          func: waitSignal,
+        });
+        const [res] = await Promise.race([
+          exec,
+          new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), wms + PAGE_ACT_HEADROOM_MS)),
+        ]);
+        const w = res?.result;
+        wait = w && typeof w === 'object' ? { ok: w.ok === true, ms: Number(w.ms) || 0, ...(w.timeout ? { timeout: true } : {}) } : null;
+      } catch {
+        wait = null; // 输入引发整页跳转时注入撞文档销毁窗口——下方导航检测会给说明
+      }
+    }
+    // 导航检测：submit 的 Enter 最常见效果就是当前页跳走，快照序号随旧文档作废，模型必须
+    // 知道状态变了。经 tabs API 读提交后的地址（含 SPA pushState），不注入、不撞文档销毁
+    // 窗口；只比去 hash 的地址，页内锚点不算
+    await new Promise((r) => setTimeout(r, PAGE_ACT_NAV_GRACE_MS));
+    let now = '';
+    try { now = String((await chrome.tabs.get(tab.id)).url || ''); } catch { /* 标签页没了 */ }
+    if (now) afterUrl = now.split('#')[0];
+    navChanged = !!(now && before && now.split('#')[0] !== before);
+    if (navChanged) navTo = now.split('#')[0];
+  } finally {
+    newTabs = await guard.finish();
+  }
+  return {
+    url: afterUrl.split('#')[0],
+    before,
+    typedLen,
+    note,
+    submit: submit || undefined,
+    wait,
+    uncertain: uncertain || undefined,
+    navChanged,
+    ...(navChanged ? { navTo } : {}),
+    newTabs,
   };
 }
 

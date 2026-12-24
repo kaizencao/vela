@@ -80,7 +80,7 @@ export function extractPageStats() {
 // 敏感输入框（密码 / 验证码 / 卡号这一类）里的选区不给原文：值换成「（已隐藏）」并标注（PS-3）
 export function getSelectionText() {
   // 下面两个函数是 src/perm/sensitive-input.js 与 src/perm/sensitive-view.js 的源码原样嵌入
-  //（规则只留一份：那边改了，单测会比较四个出口嵌入的文字，不一致就红）。除此之外完全自包含
+  //（规则只留一份：那边改了，单测会比较五个出口嵌入的文字，不一致就红）。除此之外完全自包含
   function isSensitiveInput(attrs) {
     const ZH_WORDS = ['密码', '验证码', '动态码', '校验码', '短信码', '卡号', '银行卡', '信用卡', '安全码', '有效期'];
     // 英文词，按词组匹配（verification code 是两个词连在一起才算）
@@ -254,7 +254,7 @@ export function snapInteractive(maxItems) {
   };
   const cap = Math.min(Math.max(Number(maxItems) || 80, 10), 300);
   // 下面两个函数是 src/perm/sensitive-input.js 与 src/perm/sensitive-view.js 的源码原样嵌入
-  //（规则只留一份：那边改了，单测会比较四个出口嵌入的文字，不一致就红）。除此之外完全自包含
+  //（规则只留一份：那边改了，单测会比较五个出口嵌入的文字，不一致就红）。除此之外完全自包含
   function isSensitiveInput(attrs) {
     const ZH_WORDS = ['密码', '验证码', '动态码', '校验码', '短信码', '卡号', '银行卡', '信用卡', '安全码', '有效期'];
     // 英文词，按词组匹配（verification code 是两个词连在一起才算）
@@ -402,7 +402,7 @@ export function clickByRef(ref, suppressNav) {
   const el = document.querySelector(`[data-om-ref="${ref}"]`);
   if (!el) return { ok: false, error: 'ref 已过期（页面可能已重渲染或已跳转），请重新 snapshot_interactive' };
   // 下面两个函数是 src/perm/sensitive-input.js 与 src/perm/sensitive-view.js 的源码原样嵌入
-  //（规则只留一份：那边改了，单测会比较四个出口嵌入的文字，不一致就红）。除此之外完全自包含
+  //（规则只留一份：那边改了，单测会比较五个出口嵌入的文字，不一致就红）。除此之外完全自包含
 
   function isSensitiveInput(attrs) {
     const ZH_WORDS = ['密码', '验证码', '动态码', '校验码', '短信码', '卡号', '银行卡', '信用卡', '安全码', '有效期'];
@@ -540,6 +540,149 @@ export function clickByRef(ref, suppressNav) {
     ...(view ? { note: view.note } : {}),
     url: location.href.split('#')[0],
     heldNav,
+  };
+}
+
+// r41 页面输入原语：按快照序号向文本输入框写入文字（agent 的 page_type / SW 的 om:page-type
+// 共用这个页内核）。只认 INPUT / TEXTAREA——其余元素（含 select / button / contenteditable）
+// 明确中文报错，绝不误写。写入用原型上的原生 value setter（React 受控组件只认它，直接
+// el.value= 会被 React 状态回滚），随后派发 input / change 事件让页面框架感知；submit=true
+// 再派发 Enter 的 keydown/keyup（搜索框 / 表单最常见效果是当前页跳走——SW 侧 600ms 宽限 +
+// tabs API 检测导航并注明）。返回不含写入内容原文（只回字符数——回执走 SW→桥→模型，
+// 写了什么不出扩展页这条链；敏感框另带遮罩标注）。clearFirst=false 保留原值追加。
+// 下面两个函数是 src/perm/sensitive-input.js 与 src/perm/sensitive-view.js 的源码原样嵌入
+//（规则只留一份：那边改了，单测会比较五个出口嵌入的文字，不一致就红）。除此之外完全自包含
+export function typeByRef(ref, text, clearFirst, submit) {
+  const el = document.querySelector(`[data-om-ref="${ref}"]`);
+  if (!el) return { ok: false, error: 'ref 已过期（页面可能已重渲染或已跳转），请重新 snapshot_interactive' };
+  if (el.tagName !== 'INPUT' && el.tagName !== 'TEXTAREA') {
+    return { ok: false, error: '该元素不是文本输入框（page_type 只支持 input 与 textarea）' };
+  }
+  // 下面两个函数是 src/perm/sensitive-input.js 与 src/perm/sensitive-view.js 的源码原样嵌入
+  //（规则只留一份：那边改了，单测会比较五个出口嵌入的文字，不一致就红）。除此之外完全自包含
+
+  function isSensitiveInput(attrs) {
+    const ZH_WORDS = ['密码', '验证码', '动态码', '校验码', '短信码', '卡号', '银行卡', '信用卡', '安全码', '有效期'];
+    // 英文词，按词组匹配（verification code 是两个词连在一起才算）
+    const EN_WORDS = [
+      ['password'],
+      ['passcode'],
+      ['otp'],
+      ['verification', 'code'],
+      ['security', 'code'],
+      ['cvv'],
+      ['cvc'],
+      ['card', 'number'],
+      ['expiry'],
+    ];
+    const AUTOCOMPLETE_WORDS = [
+      'current-password',
+      'new-password',
+      'cc-number',
+      'cc-exp',
+      'cc-exp-month',
+      'cc-exp-year',
+      'cc-csc',
+      'one-time-code',
+    ];
+
+    if (!attrs || typeof attrs !== 'object') return false;
+    const text = (v) => (v == null ? '' : String(v));
+
+    // 1. 类型是密码
+    if (text(attrs.type).trim().toLowerCase() === 'password') return true;
+
+    // 2. 自动填充提示。它按空格分成几段，最后一段才是字段类型，所以整段相等才算
+    const hints = text(attrs.autocomplete).toLowerCase().split(/\s+/);
+    if (hints.some((h) => AUTOCOMPLETE_WORDS.includes(h))) return true;
+
+    // 3. 字段名、id、提示文字、标签
+    const fields = [attrs.name, attrs.id, attrs.placeholder, attrs.ariaLabel, attrs.label].map(text);
+    if (fields.some((f) => ZH_WORDS.some((w) => f.includes(w)))) return true;
+    // 把一段文字切成英文词：小写；驼峰边界（cardNumber）、字母与数字的边界（password1）切开；其余符号都当分隔符
+    const tokenize = (s) =>
+      s
+        .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+        .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')
+        .replace(/([a-zA-Z])(\d)/g, '$1 $2')
+        .replace(/(\d)([a-zA-Z])/g, '$1 $2')
+        .toLowerCase()
+        .split(/[^a-z0-9]+/)
+        .filter(Boolean);
+    // 每个字段单独切词来比：词组要在同一个字段里连着出现（name="card" 配上 placeholder="Number of items" 的不算）
+    const hasWords = (tokens, words) => tokens.some((_, i) => words.every((w, j) => tokens[i + j] === w));
+    if (fields.some((f) => EN_WORDS.some((words) => hasWords(tokenize(f), words)))) return true;
+
+    // 4. 值的形态
+    const digits = text(attrs.value).replace(/[\s-]/g, '');
+    if (/^\d{13,19}$/.test(digits)) return true; // 像卡号
+    if (/^\d{4,8}$/.test(digits)) {
+      const type = text(attrs.type).trim().toLowerCase();
+      // 「只收数字」：type 是 number、inputmode 是 numeric，或者 pattern 只描述数字（[0-9]*、\d{6}、[0-9]{4,8}）。
+      // 只写 type="tel" 不算——电话号码输入框也是它
+      const pattern = text(attrs.pattern).trim().replace(/^\^|\$$/g, '');
+      const digitsOnly =
+        type === 'number' ||
+        text(attrs.inputmode).trim().toLowerCase() === 'numeric' ||
+        /^(?:\[0-9\]|\\d)(?:\{\d+(?:,\d*)?\}|[*+?])?$/.test(pattern);
+      const limit = /^\d+$/.test(text(attrs.maxlength).trim()) ? Number(text(attrs.maxlength).trim()) : NaN;
+      if (digitsOnly && limit >= 1 && limit <= 8) return true; // 像验证码
+    }
+    return false;
+  }
+
+  function sensitiveFieldView(el, labelText) {
+    const text = (v) => (v == null ? '' : String(v));
+    const clean = (v) => text(v).replace(/\s+/g, ' ').trim();
+    const attr = (x, n) => (x && typeof x.getAttribute === 'function' ? x.getAttribute(n) : null);
+    // 无障碍标签：aria-labelledby 指到的文字（查 document；普通对象 / Node 下没有 document 就跳过），
+    // 或者 aria-label
+    const accName = (x) => {
+      const by = attr(x, 'aria-labelledby');
+      if (by && typeof document !== 'undefined' && document.getElementById) {
+        const t = clean(by.split(/\s+/).map((id) => { const n = document.getElementById(id); return n ? n.textContent || '' : ''; }).join(' '));
+        if (t) return t;
+      }
+      return clean(attr(x, 'aria-label'));
+    };
+    if (!el || typeof el !== 'object') return null;
+    const type = text(el.type).toLowerCase();
+    const attrs = {
+      type,
+      autocomplete: attr(el, 'autocomplete'),
+      name: attr(el, 'name'),
+      id: attr(el, 'id'),
+      placeholder: attr(el, 'placeholder'),
+      ariaLabel: accName(el),
+      label: labelText != null ? String(labelText) : (el.labels ? [...el.labels].map((l) => text(l && l.textContent)).join(' ') : ''),
+      maxlength: typeof el.maxLength === 'number' ? el.maxLength : -1,
+      // 密码框的值不参与形态判断（类型已经认出它），也不带回页面外
+      value: type === 'password' ? '' : text(el.value),
+      inputmode: attr(el, 'inputmode'),
+      pattern: attr(el, 'pattern'),
+    };
+    if (!isSensitiveInput(attrs)) return null;
+    return { value: '（已隐藏）', note: '这是敏感输入框' };
+  }
+  const view = sensitiveFieldView(el);
+  const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+  const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+  try { if (typeof el.focus === 'function') el.focus(); } catch { /* 不可聚焦元素 */ }
+  const next = (clearFirst === false ? String(el.value || '') : '') + String(text == null ? '' : text);
+  try { if (setter) setter.call(el, next); else el.value = next; } catch { /* 写不进照常回执 */ }
+  el.dispatchEvent(new Event('input', { bubbles: true }));
+  el.dispatchEvent(new Event('change', { bubbles: true }));
+  if (submit) {
+    const opts = { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true };
+    el.dispatchEvent(new KeyboardEvent('keydown', opts));
+    el.dispatchEvent(new KeyboardEvent('keyup', opts));
+  }
+  return {
+    ok: true,
+    typedLen: String(text == null ? '' : text).length,
+    ...(view ? { note: view.note } : {}),
+    url: location.href.split('#')[0],
+    submit: submit || undefined,
   };
 }
 

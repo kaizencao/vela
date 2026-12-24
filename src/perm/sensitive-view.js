@@ -2,7 +2,7 @@
 // 卡号 / 有效期 / 安全码这一类）的值一律换成「（已隐藏）」，行内标注「这是敏感输入框」，
 // 元素本身照常列出。识别规则在 src/perm/sensitive-input.js 的 isSensitiveInput，这里只管取值出口。
 //
-// 约束（页内注入要原样嵌入，见 src/content/injected.js 的四个取值出口）：
+// 约束（页内注入要原样嵌入，见 src/content/injected.js 的五个取值出口）：
 // 这个文件只有这一个导出函数。它引用 isSensitiveInput——页内嵌入时两个函数成对嵌入，
 // 敏感判定仍然只有一份规则；除这一处引用外不引用模块外的任何东西，单测会比较各处嵌入的文字。
 // 只读元素的属性（type / value / maxLength / getAttribute / labels），不碰布局不碰样式；

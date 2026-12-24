@@ -1,0 +1,352 @@
+// agent 页面输入原语（r41）桥·扩展两侧单元测试（node:test，不开浏览器）：
+//   src/agent/protocol.js      helloCaps 带 pageTypeV1（加法协商，拼写与桥共用一份）
+//   bridge/agents/page-type.js 常量钉值（op / 超时 / 完整工具名 / server 名副本）/
+//                              handler 全路径（假依赖）/ typeDetail 敏感零回显 /
+//                              formatPageTypeResult 各分支 / omxRefOf 复用（单向 import）
+//   接线结构钉                 claude.js canUseTool 四个完整名 / client.js page.type 分支 /
+//                              SW om:page-type 处理端（typeByRef 参数注入 / type-failed /
+//                              活动标签核对 / 新标签护栏）/ injected.js 只认输入框与零原文回执
+// 先例：test-page-act-unit.mjs（同形镜像，r41 的断言面与其对齐）
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import {
+  helloCaps, PAGE_TYPE_CAP,
+} from '../src/agent/protocol.js';
+import {
+  PAGE_TYPE_SERVER_NAME, PAGE_TYPE_CAP as BRIDGE_TYPE_CAP, PAGE_TYPE_TOOL_NAME, PAGE_TYPE_TOOL_FULL_NAME,
+  PAGE_TYPE_OP, PAGE_TYPE_META_TIMEOUT_MS, PAGE_TYPE_DO_TIMEOUT_MS, PAGE_TYPE_EXEC_BUDGET_MS,
+  PAGE_TYPE_UNSUPPORTED_TEXT, PAGE_TYPE_DENIED_TEXT, PAGE_TYPE_UNCERTAIN_TEXT,
+  typeDetail, formatPageTypeResult, pageTypeHandler, createPageTypeTools,
+} from '../bridge/agents/page-type.js';
+import { PAGE_ACT_SERVER_NAME, PAGE_ACT_SERVER_VERSION } from '../bridge/agents/page-act.js';
+import { PAGE_SERVER_NAME, parseCaps } from '../bridge/agents/page-tool.js';
+
+const root = fileURLToPath(new URL('..', import.meta.url));
+const read = (p) => readFileSync(`${root}${p}`, 'utf8');
+const resultText = (r) => (r?.content?.[0]?.text ?? '');
+
+// ---- caps 协商（加法字段，两侧共用一份拼写）----
+
+test('helloCaps：pageTypeV1 加法协商（既有三个 cap 不动，新增字段）', () => {
+  assert.deepEqual(helloCaps(), { pageReadV1: true, pageShotV1: true, pageActV1: true, pageTypeV1: true });
+  assert.equal(PAGE_TYPE_CAP, 'pageTypeV1');
+  assert.equal(PAGE_TYPE_CAP, BRIDGE_TYPE_CAP, '扩展与桥的 type cap 拼写一致');
+});
+
+test('parseCaps：type 位进桥侧归一（缺位按不支持，既有位不回退）', () => {
+  assert.deepEqual(parseCaps({ pageReadV1: true, pageShotV1: true, pageActV1: true, pageTypeV1: true }),
+    { pageRead: true, shot: true, act: true, type: true });
+  assert.deepEqual(parseCaps({ pageActV1: true }), { pageRead: false, shot: false, act: true, type: false }, 'r40 扩展无 type 位');
+  assert.deepEqual(parseCaps({ pageTypeV1: 'yes' }), { pageRead: false, shot: false, act: false, type: false }, '只认 === true');
+});
+
+// ---- 桥侧常量钉值 ----
+
+test('桥侧常量钉值：op / 超时 / 完整工具名 / server 名副本与版本', () => {
+  assert.equal(PAGE_TYPE_OP, 'page.type');
+  assert.equal(PAGE_TYPE_META_TIMEOUT_MS, 12000, 'meta 沿快照 12s');
+  assert.equal(PAGE_TYPE_DO_TIMEOUT_MS, 36000, 'do 36s（PRD 钉值，与 click 同）');
+  assert.equal(PAGE_TYPE_EXEC_BUDGET_MS, 8000, '写入预算镜像值 8s（实际执行在 SW 侧同值常量）');
+  assert.equal(PAGE_TYPE_SERVER_NAME, 'vela-page');
+  assert.equal(PAGE_TYPE_SERVER_NAME, PAGE_ACT_SERVER_NAME, 'page-type 副本与 page-act 的 server 名一致（防 import 环的同值副本）');
+  assert.equal(PAGE_TYPE_SERVER_NAME, PAGE_SERVER_NAME, '与 page-tool 组装的 server 名一致');
+  assert.equal(PAGE_TYPE_TOOL_NAME, 'page_type');
+  assert.equal(PAGE_TYPE_TOOL_FULL_NAME, 'mcp__vela-page__page_type');
+  assert.equal(PAGE_ACT_SERVER_VERSION, '1.2.0', 'server 版本 1.2.0（r41 四工具）');
+});
+
+test('page-type.js 单向依赖：import page-act 复用 omxRefOf，不回头引 page-tool / page-act 不引 page-type', () => {
+  const pt = read('bridge/agents/page-type.js');
+  assert.ok(pt.includes("import { omxRefOf, PAGE_ACT_SERVER_NAME } from './page-act.js'"), '单向 import page-act');
+  assert.ok(!pt.includes("from './page-tool.js'"), 'page-type 不 import page-tool（防环）');
+  const pa = read('bridge/agents/page-act.js');
+  assert.ok(!pa.includes("from './page-type.js'"), 'page-act 不回头 import page-type（防环）');
+});
+
+// ---- handler 全路径（假依赖，与 test-page-act-unit.mjs 的 makeDeps 同形）----
+
+function makeDeps({
+  caps = { pageRead: true, type: true },
+  meta = { url: 'https://vela.test/form', title: '表单页', tabId: 42, element: null },
+  metaErr = null, doErr = null, outcome = 'allow',
+  do: doResult = { url: 'https://vela.test/form', before: 'https://vela.test/form', typedLen: 5, note: '', submit: undefined, wait: null, uncertain: undefined, navChanged: false, newTabs: { closed: [], extra: 0 } },
+} = {}) {
+  const calls = { asked: 0, askReq: null, [PAGE_TYPE_OP]: [] };
+  const deps = {
+    caps,
+    requestExt: async (op, params, timeoutMs, failText) => {
+      calls[op]?.push({ params, timeoutMs, failText });
+      if (params?.mode === 'meta') {
+        if (metaErr) throw metaErr;
+        return meta;
+      }
+      if (doErr) throw doErr;
+      return doResult;
+    },
+    onPermission: async (req) => {
+      calls.asked += 1;
+      calls.askReq = req;
+      return outcome;
+    },
+  };
+  return { deps, calls };
+}
+
+test('输入 handler：caps 缺失自报升级提示，不问确认不发请求', async () => {
+  const { deps, calls } = makeDeps({ caps: { pageRead: true, act: true } });
+  const r = await pageTypeHandler(deps, { ref: '#1', text: 'hello' });
+  assert.ok(r.isError && resultText(r) === PAGE_TYPE_UNSUPPORTED_TEXT);
+  assert.equal(calls.asked, 0, '不弹确认');
+  assert.ok(!calls[PAGE_TYPE_OP]?.length, '零反向请求');
+});
+
+test('输入 handler：ref 不成形 / text 非非空字符串都直接报错，不问确认不发请求', async () => {
+  for (const input of [
+    { ref: 'abc', text: 'hello' },
+    { ref: '', text: 'hello' },
+    { text: 'hello' },
+    { ref: '#1' },
+    { ref: '#1', text: '' },
+    { ref: '#1', text: 42 },
+    { ref: '#1', text: null },
+  ]) {
+    const { deps, calls } = makeDeps();
+    const r = await pageTypeHandler(deps, input);
+    assert.ok(r.isError, JSON.stringify(input));
+    if (!('text' in input) || typeof input.text !== 'string' || input.text.length === 0) {
+      assert.ok(resultText(r).includes('text 要是要写入的文字'), `${JSON.stringify(input)} → ${resultText(r)}`);
+    } else {
+      assert.ok(resultText(r).includes('page_snapshot_interactive 返回的序号'), `${JSON.stringify(input)} → ${resultText(r)}`);
+    }
+    assert.equal(calls.asked, 0, `${JSON.stringify(input)}：不弹确认`);
+    assert.ok(!calls[PAGE_TYPE_OP]?.length, `${JSON.stringify(input)}：零反向请求`);
+  }
+});
+
+test('输入 handler：meta（带 ref 反查）→ 恰一次确认（卡带元素与明文）→ do 钉 tabId，结果上屏', async () => {
+  const { deps, calls } = makeDeps({
+    meta: {
+      url: 'https://vela.test/form', title: '表单页', tabId: 42,
+      element: { tag: 'input', role: 'searchbox', text: '', aria: '站内搜索', value: '', href: '', link: null, disabled: false },
+    },
+  });
+  const r = await pageTypeHandler(deps, { ref: '#3', text: '你好', wait_text: '结果', wait_ms: 5000 });
+  assert.ok(!r.isError);
+  assert.equal(calls.asked, 1, '恰一次确认');
+  assert.equal(calls.askReq?.title, PAGE_TYPE_TOOL_NAME);
+  assert.ok(calls.askReq?.detail.includes('向页面输入框写入 omx-3'), calls.askReq?.detail);
+  assert.ok(calls.askReq?.detail.includes('目标元素：<input role=searchbox>「站内搜索」'), calls.askReq?.detail);
+  assert.ok(calls.askReq?.detail.includes('将写入：「你好」'), '非敏感框审批卡显示明文');
+  assert.equal(calls[PAGE_TYPE_OP].length, 2, 'meta + do 两步');
+  assert.deepEqual(calls[PAGE_TYPE_OP][0].params, { mode: 'meta', ref: 'omx-3' }, 'ref 归一后进 meta');
+  assert.equal(calls[PAGE_TYPE_OP][0].timeoutMs, 12000, 'meta 用 12s 反向超时');
+  const doCall = calls[PAGE_TYPE_OP][1];
+  assert.equal(doCall.params.mode, 'do');
+  assert.equal(doCall.params.ref, 'omx-3');
+  assert.equal(doCall.params.tabId, 42, 'do 钉 meta 的 tabId');
+  assert.equal(doCall.params.text, '你好');
+  assert.equal(doCall.params.clearFirst, true, '缺省覆盖式写入');
+  assert.equal(doCall.params.submit, false);
+  assert.equal(doCall.params.waitText, '结果');
+  assert.equal(doCall.params.waitMs, 5000);
+  assert.equal(doCall.timeoutMs, 36000, 'do 用 36s 反向超时');
+  assert.equal(doCall.failText, PAGE_TYPE_UNCERTAIN_TEXT, 'do 带不确定措辞（桥侧超时 / 断开时写没写上不知道）');
+  // 回执的 typedLen 是权威（假 do 回 5）——模型自己发的「你好」2 字符只是写入请求
+  assert.ok(resultText(r).includes('已写入 5 个字符到 <input role=searchbox>「站内搜索」'), resultText(r));
+  assert.ok(resultText(r).includes('（页面：https://vela.test/form）'), resultText(r));
+});
+
+test('输入 handler：敏感输入框零回显——审批卡只给字符数，detail 与结果文本都不含原文', async () => {
+  const SECRET = 'S3cret-Vela-值';
+  const { deps, calls } = makeDeps({
+    meta: {
+      url: 'https://vela.test/pay', title: '登录页', tabId: 42,
+      element: { tag: 'input', role: '', text: '', aria: '', value: '（已隐藏）', note: '这是敏感输入框', href: '', link: null, disabled: false },
+    },
+    do: { url: 'https://vela.test/pay', before: 'https://vela.test/pay', typedLen: SECRET.length, note: '这是敏感输入框', submit: undefined, wait: null, navChanged: false, newTabs: { closed: [], extra: 0 } },
+  });
+  const r = await pageTypeHandler(deps, { ref: '#5', text: SECRET });
+  assert.ok(!r.isError);
+  const detail = calls.askReq?.detail || '';
+  assert.ok(detail.includes(`将写入 ${SECRET.length} 个字符（内容不展示）`), detail);
+  assert.ok(!detail.includes(SECRET), '审批卡 detail 不含原文');
+  const out = resultText(r);
+  assert.ok(out.includes(`已写入 ${SECRET.length} 个字符到 <input>「（已隐藏）」`), out);
+  assert.ok(out.includes('（这是敏感输入框）'), out);
+  assert.ok(!out.includes(SECRET), '结果文本不含原文');
+});
+
+test('输入 handler：clear_first=false 追加 / submit=true 提交的透传与卡上说明', async () => {
+  const a = makeDeps();
+  await pageTypeHandler(a.deps, { ref: '#1', text: '更多', clear_first: false });
+  assert.equal(a.calls[PAGE_TYPE_OP][1].params.clearFirst, false);
+  assert.ok(a.calls.askReq?.detail.includes('保留输入框已有内容，追加写入'), a.calls.askReq?.detail);
+  const b = makeDeps();
+  await pageTypeHandler(b.deps, { ref: '#1', text: '查询', submit: true });
+  assert.equal(b.calls[PAGE_TYPE_OP][1].params.submit, true);
+  assert.ok(b.calls.askReq?.detail.includes('写入后将按 Enter 提交'), b.calls.askReq?.detail);
+});
+
+test('输入 handler：拒绝返回明确中文错误且不 do，仍然恰一次确认', async () => {
+  const { deps, calls } = makeDeps({ outcome: 'deny' });
+  const r = await pageTypeHandler(deps, { ref: '#1', text: 'hello' });
+  assert.ok(r.isError && resultText(r) === PAGE_TYPE_DENIED_TEXT);
+  assert.equal(calls[PAGE_TYPE_OP].length, 1, '只有 meta 无 do');
+  assert.equal(calls.asked, 1);
+});
+
+test('输入 handler：meta 失败 → 页面输入失败：前缀；do 明确报错（带 code）→ 输入执行失败：前缀；桥侧超时（无 code）→ 不确定措辞', async () => {
+  const metaErr = Object.assign(new Error('页面不允许扩展访问：https://vela.test/pay'), { code: 'restricted-page' });
+  const a = await pageTypeHandler(makeDeps({ metaErr }).deps, { ref: '#1', text: 'x' });
+  assert.ok(a.isError && resultText(a).startsWith('页面输入失败：'), resultText(a));
+  const stale = Object.assign(new Error('ref 已过期（页面可能已重渲染或已跳转），请重新 snapshot_interactive'), { code: 'type-failed' });
+  const b = await pageTypeHandler(makeDeps({ doErr: stale }).deps, { ref: '#1', text: 'x' });
+  assert.ok(b.isError && resultText(b).startsWith('输入执行失败：'), resultText(b));
+  assert.ok(resultText(b).includes('ref 已过期'));
+  const c = await pageTypeHandler(makeDeps({ doErr: new Error(PAGE_TYPE_UNCERTAIN_TEXT) }).deps, { ref: '#1', text: 'x' });
+  assert.equal(resultText(c), PAGE_TYPE_UNCERTAIN_TEXT, '无 code → 原样转述不确定措辞（不写「输入执行失败」）');
+  assert.ok(PAGE_TYPE_UNCERTAIN_TEXT.includes('不要假定输入已发生或提交已发生'), '不确定措辞带叮嘱');
+});
+
+test('输入 handler：not-editable（页面报非输入框）走明确失败前缀，错误原文透传', async () => {
+  const notEditable = Object.assign(new Error('该元素不是文本输入框（page_type 只支持 input 与 textarea）'), { code: 'type-failed' });
+  const r = await pageTypeHandler(makeDeps({ doErr: notEditable }).deps, { ref: '#2', text: 'x' });
+  assert.ok(r.isError && resultText(r).includes('page_type 只支持 input 与 textarea'), resultText(r));
+});
+
+// ---- 格式化纯函数（给模型看的文本形态）----
+
+test('formatPageTypeResult：普通写入 / 等待信号 / 导航失效 / 新标签拦截 / 不确定分支', () => {
+  const base = { before: 'https://vela.test/f', ref: 'omx-2' };
+  const el = { tag: 'input', role: '', text: '', aria: '搜索', value: '', href: '', link: null, disabled: false };
+  const plain = formatPageTypeResult({ ...base, url: 'https://vela.test/f', typedLen: 4, note: '', element: el, newTabs: { closed: [], extra: 0 } });
+  assert.ok(plain.includes('已写入 4 个字符到 <input>「搜索」'), plain);
+  assert.ok(plain.includes('（页面：https://vela.test/f）'), plain);
+  const wOk = formatPageTypeResult({ ...base, url: 'https://vela.test/f', typedLen: 4, note: '', element: el, wait: { ok: true, ms: 300 }, newTabs: { closed: [], extra: 0 } });
+  assert.ok(wOk.includes('；等待信号已满足'), wOk);
+  assert.ok(!wOk.includes('（页面：'), '有等待信号时不再注明页面地址');
+  const wTo = formatPageTypeResult({ ...base, url: 'https://vela.test/f', typedLen: 4, note: '', element: el, wait: { ok: false, ms: 8000, timeout: true }, newTabs: { closed: [], extra: 0 } });
+  assert.ok(wTo.includes('；等待信号超时（目标内容可能没加载出来）'), wTo);
+  const nav = formatPageTypeResult({ ...base, url: 'https://vela.test/search?q=x', typedLen: 4, note: '', element: el, submit: true, navChanged: true, navTo: 'https://vela.test/search?q=x', newTabs: { closed: [], extra: 0 } });
+  assert.ok(nav.includes('；已派发 Enter 提交'), nav);
+  assert.ok(nav.includes('本次输入把当前页导航到了 https://vela.test/search?q=x'), nav);
+  assert.ok(nav.includes('旧快照序号已失效') && nav.includes('重新 page_snapshot_interactive'), nav);
+  const tabs = formatPageTypeResult({ ...base, url: 'https://vela.test/f', typedLen: 4, note: '', element: el, newTabs: { closed: ['https://vela.test/pop'], extra: 2 } });
+  assert.ok(tabs.includes('已拦截并关闭新标签页：https://vela.test/pop'), tabs);
+  assert.ok(tabs.includes('另有 2 个新标签页多开超上限，已直接关闭'), tabs);
+  const unc = formatPageTypeResult({ ...base, url: '', typedLen: 0, note: '', element: el, uncertain: true, navChanged: true, navTo: 'https://vela.test/next', newTabs: { closed: [], extra: 0 } });
+  assert.ok(unc.includes('不能确认输入是否已经生效'), unc);
+  assert.ok(unc.includes('不要假定输入已发生或提交已发生'), unc);
+  const noEl = formatPageTypeResult({ ...base, url: 'https://vela.test/f', typedLen: 3, note: '', element: null, newTabs: { closed: [], extra: 0 } });
+  assert.ok(noEl.includes('已写入 3 个字符'), noEl);
+  assert.ok(!noEl.includes('到 <'), '反查元素缺失时不硬凑目标名');
+});
+
+test('formatPageTypeResult / typeDetail：敏感框全链路零原文（note 在场，文本只有标注与字符数）', () => {
+  const SECRET = '机密内容九九九';
+  const el = { tag: 'input', role: '', text: '', aria: '', value: '（已隐藏）', note: '这是敏感输入框', href: '', link: null, disabled: false };
+  const out = formatPageTypeResult({ before: 'u', url: 'u', typedLen: SECRET.length, note: '这是敏感输入框', element: el, newTabs: { closed: [], extra: 0 } });
+  assert.ok(!out.includes(SECRET), '结果不含原文');
+  const d = typeDetail({ ref: 'omx-9', element: el, text: SECRET, clearFirst: true, submit: false });
+  assert.ok(!d.includes(SECRET), '审批卡不含原文');
+  assert.ok(d.includes(`将写入 ${SECRET.length} 个字符（内容不展示）`), d);
+});
+
+test('typeDetail：反查失败两种收口 / 禁用标注', () => {
+  assert.ok(typeDetail({ ref: 'omx-3', element: null, text: 'x' }).includes('无法预览目标输入框'), '读不到页面');
+  assert.ok(typeDetail({ ref: 'omx-3', element: { ok: false }, text: 'x' }).includes('快照序号已找不到对应元素'), '序号过期');
+  const d = typeDetail({
+    ref: 'omx-3',
+    element: { tag: 'button', role: '', text: '提交', aria: '', value: '', href: '', link: null, disabled: true },
+    text: 'x',
+  });
+  assert.ok(d.includes('目标元素：<button>「提交」'), d);
+  assert.ok(d.includes('（该元素当前是禁用状态）'), d);
+});
+
+// ---- 接线结构钉（改接线必须同步改这里）----
+
+test('接线结构钉：claude.js canUseTool 四个完整名逐个放行（不搞前缀通配）', () => {
+  const src = read('bridge/agents/claude.js');
+  assert.ok(src.includes("import { PAGE_TYPE_TOOL_FULL_NAME } from './page-type.js'"));
+  assert.ok(src.includes('toolName === PAGE_TYPE_TOOL_FULL_NAME'));
+  assert.ok(src.includes('toolName === PAGE_SNAPSHOT_TOOL_FULL_NAME'), '既有快照放行保留');
+  assert.ok(src.includes('toolName === PAGE_CLICK_TOOL_FULL_NAME'), '既有点击放行保留');
+  assert.ok(src.includes('toolName === PAGE_TOOL_FULL_NAME'), '既有读页放行保留');
+  assert.ok(src.includes('四个完整名'));
+});
+
+test('接线结构钉：client.js page.type 反向请求分支（转发 om:page-type，错误码透传）', () => {
+  const src = read('src/agent/client.js');
+  assert.ok(src.includes("m.op === 'page.type'"));
+  assert.ok(src.includes("type: 'om:page-type'"));
+  assert.ok(src.includes('后台没有回应页面操作'), 'SW 刚回收的兜底文案');
+  // 既有分支原样（r40 的分支串逐字保留）
+  assert.ok(src.includes("m.op === 'page.snapshot' || m.op === 'page.click'"));
+  assert.ok(src.includes("type: m.op === 'page.snapshot' ? 'om:page-snapshot' : 'om:page-click'"));
+  assert.ok(src.includes("m.op !== 'page.read'"));
+});
+
+test('接线结构钉：SW om:page-type 处理端（meta/do 同形复用 / typeByRef 参数注入 / type-failed / 护栏）', () => {
+  const src = read('src/background/service-worker.js');
+  assert.ok(src.includes("msg?.type === 'om:page-type'"));
+  assert.ok(src.includes('pageTypeForAgent'));
+  assert.ok(src.includes('pageTypeMetaForAgent'));
+  assert.ok(src.includes("args: [ref, params.text, clearFirst, submit]"), 'typeByRef 按位注入（ref/text/clearFirst/submit）');
+  assert.ok(src.includes('func: typeByRef'));
+  assert.ok(src.includes("e.code = 'type-failed'"));
+  assert.ok(src.includes('为免写错页放弃本次输入'), 'do 前核对仍是活动标签的文案');
+  assert.ok(src.includes('guardNewTabsBlock(tab.id)'), '写入前挂新标签页护栏');
+  assert.ok(src.includes('const PAGE_ACT_EXEC_BUDGET_MS = 8000'), '写入注入预算复用 click 的 8s 常量');
+  assert.ok(src.includes('Math.min(Math.max(Number(params.waitMs) || 8000, 200), 30000)'), '等待信号钳制 200~30000');
+  // r40 的处理端原样（frozen 面：只加不改）
+  assert.ok(src.includes("msg?.type === 'om:page-click'"));
+  assert.ok(src.includes("args: [ref, suppressNav]"));
+  assert.ok(src.includes("e.code = 'click-failed'"));
+  assert.ok(src.includes('snapInteractive, clickByRef, typeByRef, waitSignal, pageFacts'), 'typeByRef 加入 injected.js 复用清单');
+});
+
+test('接线结构钉：injected.js typeByRef 只认输入框、回执零原文、原生 setter 写入', () => {
+  const src = read('src/content/injected.js');
+  assert.ok(src.includes('export function typeByRef(ref, text, clearFirst, submit)'));
+  assert.ok(src.includes("el.tagName !== 'INPUT' && el.tagName !== 'TEXTAREA'"), '只认 INPUT/TEXTAREA');
+  assert.ok(src.includes('该元素不是文本输入框（page_type 只支持 input 与 textarea）'), 'not-editable 中文报错');
+  assert.ok(src.includes("Object.getOwnPropertyDescriptor(proto, 'value')?.set"), '原生 value setter（React 受控组件兼容）');
+  assert.ok(src.includes("new Event('input', { bubbles: true })") && src.includes("new Event('change', { bubbles: true })"), '派发 input/change 事件');
+  // 花括号配对抠出 typeByRef 整个函数体（内嵌的敏感函数模板串里 ${} 都是配对的，计数不受扰）
+  const start = src.indexOf('export function typeByRef');
+  const open = src.indexOf('{', start);
+  let depth = 0;
+  let end = -1;
+  for (let i = open; i < src.length; i++) {
+    if (src[i] === '{') depth++;
+    else if (src[i] === '}') { depth--; if (depth === 0) { end = i + 1; break; } }
+  }
+  const body = src.slice(start, end);
+  const ret = body.slice(body.lastIndexOf('return {'));
+  assert.ok(ret.includes('typedLen:'), '回执只给字符数');
+  assert.ok(!/\btext\s*[,}]|\.\.\.text\b/.test(ret), '回执对象不带写入原文（没有 text 属性 / 展开）');
+});
+
+test('版本钉：manifest 1.20.0 / bridge 0.13.0', () => {
+  const manifest = JSON.parse(read('manifest.json'));
+  assert.equal(manifest.version, '1.20.0');
+  const pkg = JSON.parse(read('bridge/package.json'));
+  assert.equal(pkg.version, '0.13.0');
+});
+
+test('工具组装：createPageTypeTools 返回 1 个工具（page_type），MCP server 四工具齐', async () => {
+  const { createPageReadMcpServer, PAGE_TOOL_NAME: READ } = await import('../bridge/agents/page-tool.js');
+  const { PAGE_SNAPSHOT_TOOL_NAME, PAGE_CLICK_TOOL_NAME } = await import('../bridge/agents/page-act.js');
+  const deps = { caps: { pageRead: true, type: true }, requestExt: async () => ({}), onPermission: async () => 'allow' };
+  const tools = createPageTypeTools(deps);
+  assert.equal(tools.length, 1);
+  const s = createPageReadMcpServer(deps);
+  const reg = s.instance?._registeredTools;
+  assert.ok(reg?.[READ] && typeof reg[READ].handler === 'function', 'read_current_page 在');
+  assert.ok(reg?.[PAGE_SNAPSHOT_TOOL_NAME] && typeof reg[PAGE_SNAPSHOT_TOOL_NAME].handler === 'function', 'page_snapshot_interactive 在');
+  assert.ok(reg?.[PAGE_CLICK_TOOL_NAME] && typeof reg[PAGE_CLICK_TOOL_NAME].handler === 'function', 'page_click 在');
+  assert.ok(reg?.[PAGE_TYPE_TOOL_NAME] && typeof reg[PAGE_TYPE_TOOL_NAME].handler === 'function', 'page_type 在');
+});

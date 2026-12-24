@@ -203,10 +203,11 @@ try {
   }
   if (!ready) throw new Error('agent 下拉未就绪（mock 桥没连上）');
 
-  // hello caps 加法协商证据：真实扩展端报三个能力标记（r40 加 pageActV1，既有两个原样）
-  check('真实扩展端 hello caps 仍是 pageReadV1 + pageShotV1 + pageActV1（r40 只加不减）',
+  // hello caps 加法协商证据：真实扩展端报四个能力标记（r40 加 pageActV1、r41 加 pageTypeV1，既有的原样）
+  check('真实扩展端 hello caps 仍是 pageReadV1 + pageShotV1 + pageActV1 + pageTypeV1（r41 只加不减）',
     rec.hellos.some((h) => h?.caps?.pageShotV1 === true && h?.caps?.pageReadV1 === true
-      && h?.caps?.pageActV1 === true && Object.keys(h.caps ?? {}).length === 3), JSON.stringify(rec.hellos[0]));
+      && h?.caps?.pageActV1 === true && h?.caps?.pageTypeV1 === true
+      && Object.keys(h.caps ?? {}).length === 4), JSON.stringify(rec.hellos[0]));
 
   const sendMsg = async (text) => {
     const qBefore = await E(`document.querySelectorAll('.om-msg-question').length`);

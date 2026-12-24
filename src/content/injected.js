@@ -45,6 +45,18 @@ export function extractArticle() {
   };
 }
 
+// 单帧正文读取（r38 跨帧正文抽取用）：经 executeScript({allFrames:true}) 注入全部框架，
+// 每帧返回自己的地址与正文。受限 scheme（about:/data:/blob:/javascript:）不读——这类框架
+// 要么是空白占位、要么内容与主帧同源重复，读回来也会被合并层过滤。innerText 不含表单值
+//（密码框等的值不是文本节点），敏感输入零泄漏红线照旧。
+export function extractFrameText() {
+  const u = location.href;
+  if (/^(about|data|blob|javascript):/i.test(u)) return { url: u, text: '' };
+  const t = String(document.body?.innerText || document.documentElement?.innerText || '')
+    .replace(/\n{3,}/g, '\n\n').trim();
+  return { url: u, text: t };
+}
+
 // 当前选区文本（LLM 任务模式 get_selection 工具用）。输入框内的选区 getSelection 拿不到，单独读。
 // 敏感输入框（密码 / 验证码 / 卡号这一类）里的选区不给原文：值换成「（已隐藏）」并标注（PS-3）
 export function getSelectionText() {

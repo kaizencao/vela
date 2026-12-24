@@ -8,6 +8,7 @@
 
 import * as injected from '../content/injected.js';
 import { parseFetchedHtml } from '../common/html.js';
+import { mergeFrameTexts, FRAME_TEXT_BUDGET_MS } from '../agent/frame-merge.js';
 import { detectRedLine } from '../perm/redline.js';
 import { isPrivateAddress } from '../perm/private-address.js';
 import { siteKey } from '../perm/decide.js';
@@ -306,14 +307,37 @@ async function readTab(tab, maxChars) {
   if (!readable(tab.url)) throw new Error('浏览器内置页、扩展页与应用商店页面无法读取');
   const a = await runIn(tab.id, injected.extractArticle);
   if (!a) throw new Error('页面没有返回内容');
-  const body = `标题：${a.title || '（无标题）'}\n网址：${a.url}\n\n${cut(a.text || '（页面没有可提取的正文）', clampChars(maxChars))}`;
-  // 三十七轮：正文弱（短 / 目录式页面）或存在可见的 iframe / canvas——DOM 读不到的可见内容
-  // 大概率藏在里面（长目录、画布、懒加载图）。末尾追加一句提示，模型可以请求截当前屏（需用户确认）
+  // 三十八轮：主帧正文之外的可见 iframe 里往往藏着正文（嵌入文档 / 评论区 / 内嵌页）。
+  // 主帧路径（runIn 的预算、错误文案）逐字节不动；子帧只在主帧数到可见 iframe 时才独立
+  // 采集一次（无子帧页零额外注入），任何失败静默降级为主帧-only（输出与改动前逐字节一致）
   const stats = a.stats && typeof a.stats === 'object' ? a.stats : {};
-  if (needsShotHint({ chars: String(a.text || '').length, iframes: stats.iframes, canvases: stats.canvases, linkRatio: stats.linkRatio })) {
+  const mainText = String(a.text || '（页面没有可提取的正文）');
+  const merged = (stats.iframes | 0) > 0
+    ? mergeFrameTexts(mainText, await captureFrameRows(tab.id), { mainUrl: String(a.url || '') })
+    : { text: mainText, captured: 0, dropped: 0 };
+  const body = `标题：${a.title || '（无标题）'}\n网址：${a.url}\n\n${cut(merged.text, clampChars(maxChars))}`;
+  // 三十七轮：正文弱（短 / 目录式页面）或存在可见的 iframe / canvas——DOM 读不到的可见内容
+  // 大概率藏在里面（长目录、画布、懒加载图）。末尾追加一句提示，模型可以请求截当前屏（需用户确认）。
+  // r38：已取到正文的子帧不再计入提示——可见 iframe 数 − 已合并进结果的子帧数（下限 0）
+  if (needsShotHint({ chars: String(a.text || '').length, iframes: Math.max(0, (stats.iframes | 0) - merged.captured), canvases: stats.canvases, linkRatio: stats.linkRatio })) {
     return `${body}\n\n${SHOT_HINT_TEXT}`;
   }
   return body;
+}
+
+// 子帧正文采集（r38）：一次 allFrames 注入读全部框架，独立预算（FRAME_TEXT_BUDGET_MS）。
+// 不抛错、不打日志扰动：超时 / 异常 / 不可注入一律返回空数组——上层合并拿到空行集，
+// 输出与「没有子帧」完全一致（静默降级）
+async function captureFrameRows(tabId) {
+  try {
+    const rows = await Promise.race([
+      chrome.scripting.executeScript({ target: { tabId, allFrames: true }, func: injected.extractFrameText }),
+      new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), FRAME_TEXT_BUDGET_MS)),
+    ]);
+    return (Array.isArray(rows) ? rows : []).filter((r) => !!r && typeof r === 'object' && r.frameId !== 0);
+  } catch {
+    return [];
+  }
 }
 
 // ---------- 新标签页处置 ----------

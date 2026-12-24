@@ -4,7 +4,8 @@
 import { loadSettings, DEFAULT_QUICK_ACTIONS } from '../llm/store.js';
 import { DRAFT_KEY, DRAFT_MAX_PAGES, PAGE_CTX_MAX, pageKeyOf, addItem, removeItems, setPageText } from '../mindmap/draft.js';
 import { isPdfUrl, pdfNameFromUrl } from '../page/pdf-doc.js';
-import { pageToMarkdown } from '../content/injected.js';
+import { pageToMarkdown, extractFrameText } from '../content/injected.js';
+import { mergeFrameTexts, FRAME_TEXT_BUDGET_MS } from '../agent/frame-merge.js';
 import { openOrFocusChatTab, rememberChatTab } from './chat-tab.js';
 import { sendOffscreen, withOffscreenLease } from './offscreen-lease.js';
 import { initFullpage, queuedCapture } from './fullpage.js';
@@ -278,6 +279,20 @@ async function readActiveTabSelection() {
 // 它读（确认间隙用户切走读错页的防护），标签页已关报明确错误。不新增权限：scripting 既有，
 // url/title 可见性靠 <all_urls> host 权限——chrome:// 等受限页拿不到（undefined），按受限报错。
 const READPAGE_EXEC_BUDGET_MS = 8000;
+// r38：page.read 的子帧正文采集。与主帧注入并行（各自独立预算——桥侧反向请求 12s 超时，
+// 串行 8+6 会撞线；并行总时长不超主帧既有 8s）。不抛错：超时 / 异常 / 不可注入一律返回
+// 空行集，上层合并拿到空集 → 输出静默降级为主帧-only（与改动前逐字节一致）
+async function captureFrameRowsForRead(tabId) {
+  try {
+    const rows = await Promise.race([
+      chrome.scripting.executeScript({ target: { tabId, allFrames: true }, func: extractFrameText }),
+      new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), FRAME_TEXT_BUDGET_MS)),
+    ]);
+    return (Array.isArray(rows) ? rows : []).filter((r) => !!r && typeof r === 'object' && r.frameId !== 0);
+  } catch {
+    return [];
+  }
+}
 async function readActivePageForAgent(params = {}) {
   let tab;
   if (params.tabId != null) {
@@ -305,6 +320,9 @@ async function readActivePageForAgent(params = {}) {
     throw e;
   }
   let text;
+  // r38：子帧正文与主帧并行起跑（独立 6s 预算、内部吞错，绝不 reject）。主帧提取的
+  // 语义、预算与错误路径逐字节不动；主帧失败时子帧结果自然作废（本调用已报错）
+  const framesJob = captureFrameRowsForRead(tab.id);
   try {
     const exec = chrome.scripting.executeScript({
       target: { tabId: tab.id },
@@ -325,6 +343,8 @@ async function readActivePageForAgent(params = {}) {
     err.code = 'inject-failed';
     throw err;
   }
+  // r38：合并子帧正文（无一行通过过滤时与主帧文本逐字节一致），整体走既有 50k 截断
+  text = mergeFrameTexts(text, await framesJob, { mainUrl: url }).text;
   const t = truncateCodepoints(text, PAGE_READ_MAX_CODEPOINTS);
   return { url, title, tabId: tab.id, text: t.text, truncated: t.truncated };
 }

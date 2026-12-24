@@ -194,6 +194,25 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     // host_permissions <all_urls> 已覆盖 captureVisibleTab 所需授权。
     // 三十一轮起走全局限频队列（captureVisibleTab 限 2 次/秒）：空闲时零延迟，回执形态不变
     // 三十六轮：截前整帧藏 Vela 自身浮层（球 / 胶囊 / 卡），截完原值恢复
+    // 三十七轮：params 带明确 {tabId, windowId} 的是 capture_viewport（截图外发）——代次复核路径：
+    // 队列在出队 / 返回时核对活动标签（queuedCapture 第二参数）；这里再挂切换监听兜「切走又切回」——
+    // 等待期间用户切离开过（哪怕又切回来）也不外发，发往模型的图片数为零
+    const cp = msg?.params || {};
+    if (Number.isInteger(cp.tabId) && Number.isInteger(cp.windowId)) {
+      let drifted = false;
+      const markTab = (info) => { if (info && info.windowId === cp.windowId && info.tabId !== cp.tabId) drifted = true; };
+      const markWin = (wid) => { if (wid !== chrome.windows.WINDOW_ID_NONE && wid !== cp.windowId) drifted = true; };
+      try { chrome.tabs.onActivated.addListener(markTab); } catch { /* 监听挂不上就只靠队列里那两道核对 */ }
+      try { chrome.windows.onFocusChanged.addListener(markWin); } catch { /* 同上 */ }
+      withVelaUiHidden(cp.tabId, () => queuedCapture(cp.windowId, { expectTabId: cp.tabId }))
+        .then((dataUrl) => sendResponse(drifted ? { ok: false, stale: true } : { ok: true, dataUrl }))
+        .catch((e) => sendResponse({ ok: false, stale: e?.code === 'capture-stale' }))
+        .finally(() => {
+          try { chrome.tabs.onActivated.removeListener(markTab); } catch { /* 尽力摘除 */ }
+          try { chrome.windows.onFocusChanged.removeListener(markWin); } catch { /* 尽力摘除 */ }
+        });
+      return true; // 异步 sendResponse
+    }
     withVelaUiHidden(sender?.tab?.id, () => queuedCapture(sender?.tab?.windowId))
       .then((dataUrl) => sendResponse({ ok: true, dataUrl }))
       .catch(() => sendResponse({ ok: false }));

@@ -5,6 +5,14 @@
 // 返回 { title, url, text }；空页面返回 { text: '' }。
 export function extractArticle() {
   const SKIP = 'script,style,noscript,template,iframe,svg,canvas,nav,footer,aside,form,button';
+  // r37：DOM 读不到可见内容的线索——可见的 iframe / canvas 个数、正文里链接文字的占比
+  //（目录 / 导航式页面链接文字占绝对多数，正文其实是空的）。要在隐藏 SKIP 节点之前数：
+  // 隐藏只是为了让正文提取干净，线索要的恰恰是这些节点的存在
+  const visible = (el) => !!(el.offsetWidth || el.offsetHeight || el.getClientRects().length);
+  let iframeCount = 0;
+  let canvasCount = 0;
+  for (const el of document.querySelectorAll('iframe')) { if (visible(el)) iframeCount++; }
+  for (const el of document.querySelectorAll('canvas')) { if (visible(el)) canvasCount++; }
   const clones = document.querySelectorAll(SKIP);
   const hidden = [];
   // 记下原内联 display 再隐藏：还原时写回原值，不能一律清空——
@@ -23,12 +31,17 @@ export function extractArticle() {
   }
   const container = best || document.body;
   const text = (container.innerText || '').replace(/\n{3,}/g, '\n\n').trim();
+  // 链接文字占比：container 里的 <a> 文字总量 / 正文总量（上限 1）。读页侧用它判目录式页面
+  let linkChars = 0;
+  for (const a of container.querySelectorAll('a')) linkChars += (a.innerText || '').trim().length;
+  const linkRatio = text.length > 0 ? Math.min(1, linkChars / text.length) : 0;
   for (const [n, display] of hidden) n.style.display = display;
   return {
     title,
     url: location.href,
     text,
     usedContainer: best ? 'main' : 'body',
+    stats: { iframes: iframeCount, canvases: canvasCount, linkRatio },
   };
 }
 

@@ -49,20 +49,39 @@ const rawCapture = (windowId) => new Promise((res, rej) => {
 
 // 相邻两次采集 ≥550ms；配额错误（限 2 次/秒）退避 1 秒后重试一次。
 // 空闲时零延迟（r30 单屏截图共用本队列：排队为空时直接执行，回执形态不变）
-export function queuedCapture(windowId) {
+// expect（可选，r37 capture_viewport 用）：{ tabId }——代次复核。出队后、采集返回后各核对一次
+// 活动标签（captureVisibleTab 截的是「当时的活动标签」，校验和抓取没有原子性，两头都要查）；
+// 限频重试同样两头核对。不一致抛 code='capture-stale'，不返回图。不带 expect 的既有调用
+//（长图 / 高亮像素终验 / r30 单屏截图按钮 / r35 agent 读页）行为零变化
+async function checkActiveTab(wid, expectTabId) {
+  const rows = await chrome.tabs.query({ active: true, windowId: wid });
+  const act = Array.isArray(rows) ? rows[0] : null;
+  if (!act || act.id !== expectTabId) {
+    throw Object.assign(new Error('活动标签已切换，截图作废'), { code: 'capture-stale' });
+  }
+}
+
+export function queuedCapture(windowId, expect = null) {
   const wid = Number(windowId);
+  const expectTabId = expect && Number.isInteger(expect.tabId) ? expect.tabId : null;
+  const guard = () => (expectTabId == null ? Promise.resolve() : checkActiveTab(wid, expectTabId));
   const run = captureChain.then(async () => {
     const wait = FP_CAPTURE_INTERVAL_MS - (Date.now() - lastCaptureAt);
     if (wait > 0) await sleep(wait);
     try {
+      await guard(); // 出队后、采集前
       const dataUrl = await rawCapture(wid);
+      await guard(); // 返回前：校验和抓取没有原子保证
       lastCaptureAt = Date.now();
       return dataUrl;
     } catch (e) {
+      if (e?.code === 'capture-stale') throw e; // 作废不重试：限频退避也救不回错误的画面
       lastCaptureAt = Date.now();
       if (!/MAX_CAPTURE_VISIBLE_TAB_CALLS_PER_SECOND/i.test(String(e?.message))) throw e;
       await sleep(1000); // 配额退避后复核重试一次（画面一致性由拼接侧重叠比对兜底）
+      await guard(); // 限频重试同样两头核对
       const dataUrl = await rawCapture(wid);
+      await guard();
       lastCaptureAt = Date.now();
       return dataUrl;
     }

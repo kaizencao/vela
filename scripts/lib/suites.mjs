@@ -44,6 +44,7 @@ export const SUITES = [
   ['截图提问纯函数：文件名 / 等比缩放 / dataUrl→File / 截图 chip 替换 单元', ['scripts/test-screenshot-qa-unit.mjs'], { offline: true }],
   ['整页长图核心纯函数：预算钉值 / 帧几何与条带连续性 / 滚动面判定 单元', ['scripts/test-fullpage-core-unit.mjs'], { offline: true }],
   ['权限判定层：网站归一 / 审批判定 / 红线识别 / 敏感输入框 / 网站规则 纯函数 单元', ['scripts/test-perm-unit.mjs'], { offline: true }],
+  ['capture_viewport 纯函数：代次绑定矩阵 / 截图预算 / 附件形状 / forceConfirm 判定 单元', ['scripts/test-viewport-unit.mjs'], { offline: true }],
   ['权限闸门接线：红线卡文字 / 工具循环四种结论 / 自动接受编辑 单元', ['scripts/test-perm-runtime-unit.mjs'], { offline: true }],
   ['审批卡按网站放开：网站行 / 做了会怎样 / 总是允许落定 单元', ['scripts/test-perm-card-unit.mjs'], { offline: true }],
   ['自动放行：生效档位 / session 键名 / 确认框与提示文案 / 设置归一 单元', ['scripts/test-perm-mode-unit.mjs'], { offline: true }],
@@ -98,6 +99,7 @@ export const SUITES = [
   ['⌘K 命令面板：呼出 / 过滤 / 键盘导航 / 动作执行 / 会话切换 / 流式不重画（mock LLM）', ['scripts/verify-command-palette.mjs']],
   ['PDF 标签页总结管线（mock LLM）', ['scripts/verify-pdf-doc.mjs']],
   ['LLM 任务循环点击采集 + 同页链接拦截（mock LLM）', ['scripts/verify-extract.mjs']],
+  ['当前屏截图 capture_viewport：强制确认卡 / 每任务一张与轮数预算 / 代次作废 / 图片回灌与过期 / 敏感页拦截（mock LLM）', ['scripts/verify-viewport-shot.mjs']],
   // 红线组全跑约 11 分钟（第 13 节的页面往返计时测量占大头），300 秒必截断：单独放宽到 900 秒。
   // 本地车道（自带浏览器 / mock LLM / 本地服务），CI 只跑 --offline 不含它；放宽不影响其余脚本的 300 秒。
   ['红线闸门：三类红线 × 三种档位弹红线卡（mock LLM）', ['scripts/verify-perm-redline.mjs'], { timeoutSec: 900 }],

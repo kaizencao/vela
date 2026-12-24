@@ -1860,6 +1860,10 @@ export async function createChatView() {
     // 用户亲手发起的这一轮所在的网站（siteKey 归一；空 = 不是从网页上发起的）：闸门据此放行
     // 本轮只读工具读这个被禁止的网页本身。声明在函数层——闸门的构造在另一个 toolsMode 块里
     let userSite = '';
+    // 截图外发（r37）：本轮共享状态袋（capture_viewport 的额度记账 shotUsed，经 runToolLoop
+    // 透传给工具）与确认卡「接收方」一行（当前对话的模型）。只在 toolsMode 分支里赋值
+    let turnState = null;
+    let turnReceiver = '';
     // 任务轮的正文只是展示层（各段文本拼起来的渲染稿）：真实上下文是持久化的消息轨迹
     // （工具调用 + 工具结果 + 各段正文）。回传轨迹而不是纯文本，「继续」与追问才能带着
     // 已做过的工具结果接着做——否则模型看不到自己做过什么，整个任务从零重来，步数永远不够
@@ -1889,6 +1893,11 @@ export async function createChatView() {
       // 已开着的聊天窗仍会按 12 中止任务（storage.onChanged 不监听 llmSettings）
       const settings = await loadSettings();
       toolMaxSteps = Number(settings.chat?.toolMaxSteps) || 12;
+      // 截图外发（r37）：每轮一个状态袋（capture_viewport 在上面记额度），确认卡的
+      // 「接收方」一行按会话路由到的供应商 / 模型写
+      turnState = { shotUsed: 0 };
+      const prov = settings.providers.find((p) => p.id === sel.providerId);
+      turnReceiver = `${sel.model}${prov?.name ? `（${prov.name}）` : ''}`;
       // 生效权限档走唯一算法（perm-mode.js）：自动放行按 session 键现读；会话档位只认
       // default / acceptEdits；设置页默认归一（存过的 bypassPermissions 读作每步审批）。
       // 每轮读当前值，设置页改默认档对已开会话的下一轮生效
@@ -2046,6 +2055,7 @@ export async function createChatView() {
           tools,
           maxSteps: toolMaxSteps,
           signal: abort.signal,
+          state: turnState, // capture_viewport 的本轮额度袋（循环只透传，不读写）
           callModel: async ({ messages, tools, signal, onText }) => {
             const out = {};
             await streamChat({
@@ -2073,7 +2083,7 @@ export async function createChatView() {
           }),
           // 走到这里的都是闸门要问的（含闸门自己出错时按「问」收口的）：自动放行 / 自动接受编辑的放行
           // 在闸门里判，这里不再按档位拦一道
-          approve: (req) => askToolApproval(conv.id, answer.id, req, abort.signal),
+          approve: (req) => askToolApproval(conv.id, answer.id, { ...req, receiver: turnReceiver }, abort.signal),
           onEvent: (e) => {
             applyEvent(toolState, e);
             // 闸门的放行说明与网站规则的步骤行按钮数据挂在步骤上（render.js 只认它自己那几个
@@ -2095,8 +2105,15 @@ export async function createChatView() {
             scheduleFlush();
           },
         });
-        if (result.stopReason === 'error') localError = result.error;
-        else if (result.stopReason === 'max_steps') {
+        if (result.stopReason === 'error') {
+          // r37 §六：带截图的请求发送失败（400 / 413 等）——本轮已执行的工具调用与文本结果
+          // 原样保留（轨迹照常落 meta），错误整句换成一次性说明（循环已停：不重放已执行的
+          // 操作、不自动换供应商、不重试截图）；没带图的轮维持原有错误文案不变
+          const shotTrail = result.messages.slice(history.length).some((m) => m.role === 'tool' && (m.attachments || []).some((a) => a.kind === 'image'));
+          localError = shotTrail
+            ? `图片未能被模型可靠识别（${result.error}）。已执行的操作与已取得的文本结果保留在上方，可直接继续提问。`
+            : result.error;
+        } else if (result.stopReason === 'max_steps') {
           localContent += `${localContent ? '\n\n' : ''}> 已达到单轮最多 ${toolMaxSteps} 步工具调用，任务暂停。回复「继续」可从中断处接着做，或在设置页调大步数上限（已开的聊天窗即时生效）。`;
         }
         // 本轮新增的消息轨迹落 meta：下一轮（「继续」/追问）原样回传，模型才接得上进度。
@@ -2305,12 +2322,15 @@ export async function createChatView() {
   // decision 是权限闸门的结论（src/perm/runtime.js）：红线走红线卡——不看、也不记「本对话不再询问」；
   // 「本对话不再询问」的放行也在闸门里判，这里不再自己放行（闸门要问的就是要问）
   const toolAllow = new Map(); // convId -> Set<toolName>
-  function askToolApproval(convId, answerId, { tool, args, decision }, signal) {
+  function askToolApproval(convId, answerId, { tool, args, decision, receiver }, signal) {
     if (decision?.action === 'redline') return askRedlineApproval(answerId, { tool, args, decision }, signal);
     // 闸门自己出错时按「问」收口（decision.reason === 'gate-failed'）：只读工具也会走到这里。
     // 卡上多一行说明（标题下面）；网站相关的三样都不画——连落在哪个网站都不可信
     const gateFailed = decision?.reason === 'gate-failed';
-    const site = shouldShowSite(decision) ? decision.site : '';
+    // 截图外发（r37）：强制确认卡——标题钉死「截图外发确认」，不画网站行和「在本网站总是允许」
+    //（站点规则不放行截图），不记「本对话不再询问」（每张都要问），按钮是「允许本次」
+    const forceConfirm = decision?.forceConfirm === true;
+    const site = !forceConfirm && shouldShowSite(decision) ? decision.site : '';
     return new Promise((resolve) => {
       let settled = false; // 落定一次就收口：「停止」和「总是允许」的存储等待可能撞在一起
       const card = document.createElement('div');
@@ -2318,7 +2338,28 @@ export async function createChatView() {
       const title = document.createElement('div');
       title.className = 'om-perm-title';
       // 只读工具没有 approvalText（平时不弹卡）：标题用步骤行上的摘要
-      title.textContent = `请求执行：${tool.approvalText?.(args) || tool.summarize?.(args) || tool.name}`;
+      title.textContent = forceConfirm
+        ? '截图外发确认'
+        : `请求执行：${tool.approvalText?.(args) || tool.summarize?.(args) || tool.name}`;
+      // 截图外发确认卡的三行必备正文（规格 §四.2）：目标页（绑定的那个网页）、接收方（当前对话
+      // 的模型）、第三方内容提示。绑定地址是闸门读页时记的那一版（decision.bind）
+      const extraLines = [];
+      if (forceConfirm) {
+        const bind = decision?.bind && typeof decision.bind === 'object' ? decision.bind : null;
+        let host = '';
+        try { host = bind?.url ? new URL(bind.url).host : ''; } catch { host = ''; }
+        const mk = (t) => {
+          const d = document.createElement('div');
+          d.className = 'om-perm-effect';
+          d.textContent = t;
+          return d;
+        };
+        extraLines.push(
+          mk(`目标页：${host || '（未知）'}`),
+          mk(`接收方：${receiver || '当前对话的模型'}`),
+          mk('图片将包含页面上可见的第三方内容'),
+        );
+      }
       const note = document.createElement('div');
       note.className = 'om-perm-note';
       note.textContent = '权限检查没有完成，这次按最谨慎的方式问你。';
@@ -2390,7 +2431,7 @@ export async function createChatView() {
       actions.className = 'om-perm-actions';
       const allow = document.createElement('button');
       allow.className = 'om-perm-allow';
-      allow.textContent = '允许一次';
+      allow.textContent = forceConfirm ? '允许本次' : '允许一次';
       const deny = document.createElement('button');
       deny.className = 'om-perm-deny';
       deny.textContent = '拒绝';
@@ -2446,14 +2487,18 @@ export async function createChatView() {
       manage.addEventListener('click', () => openSettings(settingsSiteHash(site)));
       // 本机 / 内网的网站上不画「在本网站总是允许」（PS-4）：这一项一句话就能跨过「不得访问本机」
       // 的边界，这类网站的存量 allow 规则在判定层也当没设规则算。网站行和「管理网站规则」照旧画——
-      // 用户还能进去加「禁止」或清理不再生效的存量规则
-      if (shouldShowSiteAllow(decision)) actions.append(allow, siteAllow, deny); else actions.append(allow, deny);
+      // 用户还能进去加「禁止」或清理不再生效的存量规则。
+      // 截图外发确认卡（r37）：不画「本对话不再询问」勾选框（每张都要问），只有「允许本次 · 拒绝」
+      if (forceConfirm) actions.append(allow, deny);
+      else if (shouldShowSiteAllow(decision)) actions.append(allow, siteAllow, deny);
+      else actions.append(allow, deny);
       card.append(
         title,
         ...(gateFailed ? [note] : []),
+        ...extraLines,
         ...(site ? [siteLine] : []),
         ...(effectText ? [effect] : []),
-        detail, always, actions,
+        detail, ...(forceConfirm ? [] : [always]), actions,
         ...(site ? [manage] : []),
       );
       const host = stepsHostOf(answerId);

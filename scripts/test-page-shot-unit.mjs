@@ -97,13 +97,16 @@ test('压缩函数来源不被改动：screenshot-qa.js 保持 r30/r34 钉过的
 test('桥侧 handler 关键串（触发判定 / 降级文案 / image block 拼装）', () => {
   const pageTool = read('bridge/agents/page-tool.js');
   assert.ok(pageTool.includes("requestExt(PAGE_SHOT_OP, { tabId })"));
-  assert.ok(pageTool.includes('t.text.trim().length >= PAGE_SHOT_TRIGGER_MIN'));
+  // r39：兜底判据分流——stats 在场走 pageNeedsShot，缺失走 r35 现状 <200 判断（原判据串收窄成降级路径）
+  assert.ok(pageTool.includes('t.text.trim().length < PAGE_SHOT_TRIGGER_MIN'));
+  assert.ok(pageTool.includes('pageNeedsShot(page.stats, wasTruncated)'));
   assert.ok(pageTool.includes('page?.truncated === true || t.truncated'));
   assert.ok(pageTool.includes("{ type: 'image', data: shot.data, mimeType: 'image/jpeg' }"));
   assert.ok(pageTool.includes('扩展版本较旧，无法自动截图'));
   assert.ok(pageTool.includes('已自动截屏辅助识别'));
-  // 工具描述披露兜底（模型可预期图文混合结果）
-  assert.ok(pageTool.includes('If the visible text turns out to be very short'));
+  // 工具描述披露兜底（模型可预期图文混合结果）；r39 起按质量判断措辞（源码换行拆串，钉后半句整行）
+  assert.ok(pageTool.includes('mostly links such as a table of '));
+  assert.ok(pageTool.includes('contents / navigation page, or visible content locked inside embedded frames or canvas'));
 });
 
 // ---- r37 capture_viewport：SW 采集队列的代次复核（新增条目，上面既有钉全部保留）----

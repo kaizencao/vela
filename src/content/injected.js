@@ -57,6 +57,25 @@ export function extractFrameText() {
   return { url: u, text: t };
 }
 
+// 读页质量统计探针（r39，SW 的 page.read full 路径用）：与 extractArticle 的 stats 探针
+// 同口径——可见 iframe 数 / 可见 canvas 数 / 链接文本占比。SW 与主帧、子帧并行注入本函数，
+// 独立预算（src/agent/page-quality.js PAGE_STATS_BUDGET_MS）；任何失败由调用方静默降级
+//（不回 stats 字段，绝不影响正文结果）。linkRatio 分母是主帧正文同一来源的全文
+//（body/documentElement innerText），分子是全部 <a> 的 innerText 长度和（隐藏链接
+// innerText 为空自然不计），上限 1。自包含约束同 extractFrameText
+export function extractPageStats() {
+  const visible = (el) => !!(el.offsetWidth || el.offsetHeight || el.getClientRects().length);
+  let iframes = 0;
+  let canvases = 0;
+  for (const el of document.querySelectorAll('iframe')) { if (visible(el)) iframes++; }
+  for (const el of document.querySelectorAll('canvas')) { if (visible(el)) canvases++; }
+  const fullText = String(document.body?.innerText || document.documentElement?.innerText || '');
+  let linkChars = 0;
+  for (const a of document.querySelectorAll('a')) linkChars += (a.innerText || '').trim().length;
+  const linkRatio = fullText.length > 0 ? Math.min(1, linkChars / fullText.length) : 0;
+  return { iframes, canvases, linkRatio };
+}
+
 // 当前选区文本（LLM 任务模式 get_selection 工具用）。输入框内的选区 getSelection 拿不到，单独读。
 // 敏感输入框（密码 / 验证码 / 卡号这一类）里的选区不给原文：值换成「（已隐藏）」并标注（PS-3）
 export function getSelectionText() {

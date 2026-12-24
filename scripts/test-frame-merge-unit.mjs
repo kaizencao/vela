@@ -187,13 +187,15 @@ test('接线结构钉：page.read 主帧语义与错误路径原样 + 子帧并�
   const restrictedAt = src.indexOf('isRestrictedPageUrl(url)');
   const framesAt = src.indexOf('captureFrameRowsForRead(tab.id)');
   assert.ok(restrictedAt > 0 && framesAt > restrictedAt, '受限页检查必须在子帧采集之前');
-  // 返回形状不变：桥只看 {url, title, tabId, text, truncated}
-  assert.ok(src.includes('return { url, title, tabId: tab.id, text: t.text, truncated: t.truncated };'));
+  // 返回形状：r39 起基础五字段不变、stats 为加法字段（探针成功才带，失败整个字段缺席）
+  assert.ok(src.includes('const result = { url, title, tabId: tab.id, text: t.text, truncated: t.truncated };'));
+  assert.ok(src.includes('if (stats) result.stats = stats;'));
+  assert.ok(src.includes('return result;'));
 });
 
 test('红线：manifest 仅版本变更、bridge 零接线（桥侧常量原样）', () => {
   const manifest = JSON.parse(read('manifest.json'));
-  assert.equal(manifest.version, '1.17.0');
+  assert.equal(manifest.version, '1.18.0');
   assert.deepEqual(manifest.permissions, ['storage', 'sidePanel', 'contextMenus', 'scripting', 'downloads', 'offscreen']);
   const pageTool = read('bridge/agents/page-tool.js');
   assert.equal(pageTool.includes('extractFrameText'), false, '桥不接触子帧抽取');

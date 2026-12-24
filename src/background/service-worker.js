@@ -4,8 +4,9 @@
 import { loadSettings, DEFAULT_QUICK_ACTIONS } from '../llm/store.js';
 import { DRAFT_KEY, DRAFT_MAX_PAGES, PAGE_CTX_MAX, pageKeyOf, addItem, removeItems, setPageText } from '../mindmap/draft.js';
 import { isPdfUrl, pdfNameFromUrl } from '../page/pdf-doc.js';
-import { pageToMarkdown, extractFrameText } from '../content/injected.js';
+import { pageToMarkdown, extractFrameText, extractPageStats } from '../content/injected.js';
 import { mergeFrameTexts, FRAME_TEXT_BUDGET_MS } from '../agent/frame-merge.js';
+import { assemblePageStats, PAGE_STATS_BUDGET_MS } from '../agent/page-quality.js';
 import { openOrFocusChatTab, rememberChatTab } from './chat-tab.js';
 import { sendOffscreen, withOffscreenLease } from './offscreen-lease.js';
 import { initFullpage, queuedCapture } from './fullpage.js';
@@ -293,6 +294,21 @@ async function captureFrameRowsForRead(tabId) {
     return [];
   }
 }
+// r39：page.read 的质量统计采集（可见 iframe / canvas / 链接占比，供桥侧质量兜底判断）。
+// 与主帧、子帧并行起跑、独立 6s 预算（PAGE_STATS_BUDGET_MS）。不抛错：超时 / 异常 /
+// 返回形状不对一律返回 undefined——上层不回 stats 字段（不是回全零，全零会被桥侧误判成
+// 弱正文触发兜底），正文结果绝不受影响
+async function capturePageStatsForRead(tabId) {
+  try {
+    const [res] = await Promise.race([
+      chrome.scripting.executeScript({ target: { tabId }, func: extractPageStats }),
+      new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), PAGE_STATS_BUDGET_MS)),
+    ]);
+    return res?.result && typeof res.result === 'object' ? res.result : undefined;
+  } catch {
+    return undefined;
+  }
+}
 async function readActivePageForAgent(params = {}) {
   let tab;
   if (params.tabId != null) {
@@ -323,6 +339,9 @@ async function readActivePageForAgent(params = {}) {
   // r38：子帧正文与主帧并行起跑（独立 6s 预算、内部吞错，绝不 reject）。主帧提取的
   // 语义、预算与错误路径逐字节不动；主帧失败时子帧结果自然作废（本调用已报错）
   const framesJob = captureFrameRowsForRead(tab.id);
+  // r39：质量统计探针同样并行起跑（独立 6s 预算、内部吞错）。失败返回 undefined，
+  // 结果不带 stats 字段；主帧正文路径零改动
+  const statsJob = capturePageStatsForRead(tab.id);
   try {
     const exec = chrome.scripting.executeScript({
       target: { tabId: tab.id },
@@ -344,9 +363,16 @@ async function readActivePageForAgent(params = {}) {
     throw err;
   }
   // r38：合并子帧正文（无一行通过过滤时与主帧文本逐字节一致），整体走既有 50k 截断
-  text = mergeFrameTexts(text, await framesJob, { mainUrl: url }).text;
+  const merged = mergeFrameTexts(text, await framesJob, { mainUrl: url });
+  text = merged.text;
   const t = truncateCodepoints(text, PAGE_READ_MAX_CODEPOINTS);
-  return { url, title, tabId: tab.id, text: t.text, truncated: t.truncated };
+  const result = { url, title, tabId: tab.id, text: t.text, truncated: t.truncated };
+  // r39：质量统计加法字段（chars=合并后正文 codepoint 长度，截断前；iframes 换算成
+  // 「未捕获数」：可见 iframe 数 − 已合并子帧数，下限 0）。探针失败（undefined）→
+  // 整个 stats 字段不回——不是回全零，零会被桥侧误判成弱正文触发兜底（规格红线 4）
+  const stats = assemblePageStats({ probe: await statsJob, captured: merged.captured, mergedText: text });
+  if (stats) result.stats = stats;
+  return result;
 }
 
 // agent 读页自动兜底截图（r35）：page.shot 反向请求的实现端。tabId 与 r33 读页同源

@@ -1,11 +1,12 @@
-// e2e：agent 读页自动降级链（r35）——扩展侧全真（client.js page.shot 分支 / SW 截图 /
-// 扩展页压缩），桥用 mock（与真桥同一套帧）。触发判定本身在桥侧，由 bridge/pageshot.test.js
-// 集成钉死；本脚本钉扩展侧执行链与三态表现：
+// e2e：agent 读页自动降级链（r35 链路 / r39 判据）——扩展侧全真（client.js page.shot 分支 /
+// SW 截图 / 扩展页压缩），桥用 mock（与真桥同一套帧）。触发判定本身在桥侧，由
+// bridge/pageshot.test.js + scripts/test-page-quality-unit.mjs 钉死；本脚本钉扩展侧执行链
+// 与三态表现（mock 桥按规格同款质量规则判定，r39 起 stats 在场走质量判断）：
 //   hello caps 带 pageShotV1（真实扩展端上报）
-//   正常页（正文 ≥200）：零 page.shot 帧，读页流程与 r33 一致
-//   阈值页（正文 <200，mock 桥按规格同款规则判定）：恰一帧 page.shot（tabId 钉住），
+//   正常页（正文 ≥1200、无链接堆积 / iframe / canvas）：零 page.shot 帧，读页流程与 r33 一致
+//   阈值页（正文 <200 且带 canvas，mock 桥按规格同款规则判定）：恰一帧 page.shot（tabId 钉住），
 //     扩展回执 result.data 是裸 base64 JPEG（无 data: 前缀、SOI 头、≤2MB、宽 ≤1280）
-//   旧桥人格（忽略 caps、不发 page.shot）：零 page.shot 帧，工具结果纯文本注明
+//   旧桥人格（忽略 caps / stats、不发 page.shot）：零 page.shot 帧，工具结果纯文本注明
 //   page.shot 直探：tab 切走 → ok:false code:tab-inactive；tabId 不存在 → ok:false code:tab-gone
 import { spawn } from 'node:child_process';
 import { createRequire } from 'node:module';
@@ -32,7 +33,7 @@ const SHORT_HTML = `<!doctype html><html><head><meta charset="utf-8"><title>画�
 <script>document.getElementById('c').getContext('2d').fillText('canvas-only', 10, 40);</script>
 </body></html>`;
 const LONG_HTML = `<!doctype html><html><head><meta charset="utf-8"><title>正常文章页</title></head>
-<body><h1>正常文章页</h1><p id="anchor">${'正常文章页正文一段。'.repeat(25)}</p></body></html>`;
+<body><h1>正常文章页</h1><p id="anchor">${'正常文章页正文一段。'.repeat(140)}</p></body></html>`;
 const httpd = createServer((req, res) => {
   res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
   res.end(String(req.url || '').includes('short') ? SHORT_HTML : LONG_HTML);
@@ -121,7 +122,19 @@ async function runTurn(emit, askExt) {
     }
     const full = await askExt('page.read', { mode: 'full', tabId: meta?.tabId });
     const text = String(full?.text || '');
-    const short = !full?.truncated && text.trim().length < 200;
+    // 兜底规则与 bridge/agents/page-tool.js pageNeedsShot 同款（r39 质量判断）：
+    // 截断永不触发；stats 在场按质量算（<200 底线 / <1200 弱正文 / 目录式链接页
+    // linkRatio>0.65 且 <3000 / iframe·canvas 线索）；stats 缺失（旧扩展 / 探针失败）
+    // 退回 r35 现状「trim 后 <200 且未截断」判断
+    const stats = full?.stats && typeof full.stats === 'object' ? full.stats : null;
+    const truncated = full?.truncated === true;
+    const qualityShort = stats != null && (() => {
+      const chars = Math.max(0, stats.chars | 0);
+      if (chars < 200) return true;
+      return chars < 1200 || (stats.linkRatio > 0.65 && chars < 3000)
+        || Math.max(0, stats.iframes | 0) > 0 || Math.max(0, stats.canvases | 0) > 0;
+    })();
+    const short = truncated ? false : (stats != null ? qualityShort : text.trim().length < 200);
     let note = '';
     let shotOk = false;
     let shotBytes = 0;
@@ -284,7 +297,7 @@ try {
   check('真实扩展端 hello 上报 caps.pageShotV1=true（pageReadV1 同在）',
     rec.hellos.some((h) => h?.caps?.pageShotV1 === true && h?.caps?.pageReadV1 === true), JSON.stringify(rec.hellos[0]));
 
-  // ---- 场景 1：正常页（正文 ≥200）零触发，与 r33 流程一致 ----
+  // ---- 场景 1：正常页（正文 ≥1200、无链接堆积 / iframe / canvas）零触发，与 r33 流程一致 ----
   const markShots0 = rec.shotFrames.length;
   await sendMsg('总结一下当前页');
   await allowCard('场景 1 审批卡出现', LONG_URL);

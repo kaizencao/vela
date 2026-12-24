@@ -21,6 +21,11 @@
 // 自动截活动标签可见区（SW 复用 queuedCapture 限频，扩展页上下文复用 r30 阶梯压缩），
 // JPEG base64 以 MCP image block 附进工具结果（探针实证支持，bridge/imageshot-probe.mjs）。
 // 旧扩展（caps 无 pageShotV1）纯文本注明；截图任何失败文本照常返回注明原因，不 error 工具。
+// r39 兜底判据升级为质量判断（pageNeedsShot，镜像 LLM 侧 needsShotHint 语义）：扩展侧
+// page.read full 结果新增加法字段 stats {chars, iframes, canvases, linkRatio}（1.18.0），
+// 在场 → 短正文 / 目录式链接页 / 可见 iframe·canvas 未捕获都会兜底；stats 缺失（旧扩展
+// 或统计探针失败——扩展侧失败时整个字段不回）→ r35 现状 <200 判断逐字节保留。字段
+// 存在性即协商，零新 cap、hello 断言面零改动（偏离路线图预告的 pageObserveV2 caps 方案）。
 
 import { createSdkMcpServer, tool } from '@anthropic-ai/claude-agent-sdk';
 
@@ -44,8 +49,30 @@ export const PAGE_READ_CAP = 'pageReadV1';
 export const PAGE_SHOT_CAP = 'pageShotV1';
 export const PAGE_SHOT_OP = 'page.shot';
 
-// 兜底触发阈值：正文 trim 后不足 200 codepoint 且未被 50k 截断才算「过少」
+// 兜底触发阈值：正文 trim 后不足 200 codepoint 且未被 50k 截断才算「过少」（r35 底线，
+// r39 起只在没有质量字段的降级路径使用）
 export const PAGE_SHOT_TRIGGER_MIN = 200;
+
+// r39 质量谓词（纯函数导出，单测钉矩阵）：镜像 LLM 侧 needsShotHint 的语义
+//（src/browser/viewport.js：chars<1200 || (linkRatio>0.65 && chars<3000)，外加
+// iframe / canvas 线索），阈值独立不共享常量（跨 bundle 不 import，两边可各自演化）。
+// stats 是扩展侧 page.read full 结果新加的加法字段 {chars, iframes, canvases, linkRatio}
+//（chars=合并后正文 codepoint 长度，截断前；iframes=可见 iframe 数 − 已合并子帧数）。
+// truncated 传「这次读取是否被 50k 截断」：截断说明正文够长，现状语义优先于一切线索。
+// 调用方保证 stats 缺失（旧扩展 / 探针失败）时不进这里、走 r35 现状 <200 判断；
+// 防御起见 stats 不成形时按「内容缺失」收口（最保守）。
+// 判定顺序固定：截断 → false；chars<200 底线 → true（r35 行为不回退）；弱正文
+//（<1200，或目录 / 导航式链接页 linkRatio>0.65 且 <3000）→ true；iframe / canvas 线索 → true
+export function pageNeedsShot(stats, truncated) {
+  if (truncated === true) return false;
+  const s = stats && typeof stats === 'object' ? stats : null;
+  if (!s) return true;
+  const chars = Math.max(0, s.chars | 0);
+  if (chars < PAGE_SHOT_TRIGGER_MIN) return true;
+  const weak = chars < 1200 || (s.linkRatio > 0.65 && chars < 3000);
+  const clues = Math.max(0, s.iframes | 0) > 0 || Math.max(0, s.canvases | 0) > 0;
+  return weak || clues;
+}
 
 // hello caps 的桥侧解析（容错：非对象 / 缺字段 / 类型不对都按不支持算；多余字段忽略）
 export function parseCaps(caps) {
@@ -68,13 +95,15 @@ export function truncateCodepoints(text, max = PAGE_READ_MAX_CODEPOINTS) {
 }
 
 // 给模型看的工具说明：点名「用户当前正在看的标签页」「每次调用会在 Vela 里向用户确认」；
-// r35 起披露兜底：正文过少时自动附可见区截图（模型可以预期图文混合结果）
+// r35 起披露兜底、r39 起判据升级为质量判断：正文过少、目录 / 导航式链接页、画布 /
+// 内嵌页都会自动附可见区截图（模型可以预期图文混合结果）
 export const PAGE_TOOL_DESCRIPTION =
   'Read the web page the user is currently viewing (their active browser tab). '
   + 'Returns the page URL, title and visible text (up to 50000 characters, truncated if longer). '
-  + 'If the visible text turns out to be very short (under 200 characters, e.g. canvas, chart or '
-  + 'image-only pages), a screenshot of the visible viewport is captured automatically and attached '
-  + 'to the result as an image, so look at that image before answering. '
+  + 'If the page text looks poor for answering (very short text, or mostly links such as a table of '
+  + 'contents / navigation page, or visible content locked inside embedded frames or canvas that the '
+  + 'text does not capture), a screenshot of the visible viewport is captured automatically and '
+  + 'attached to the result as an image, so look at that image before answering. '
   + 'Use it when the user asks about the page they are looking at (for example "summarize this page" '
   + 'or "what does this page say"), or when their question clearly refers to the page currently open '
   + 'in the browser. Every call asks the user for one confirmation in the Vela UI before reading.';
@@ -154,13 +183,18 @@ export async function readCurrentPageHandler(deps = {}, _input = {}) {
     text: t.text,
     truncated: t.truncated,
   });
-  // r35 自动降级链（规格 §1）：正文 trim 后 ≥200 codepoint、或已被截断（扩展侧 truncated
-  // 标注 / 桥侧复核，内容充足）→ 与 r33 行为逐字节一致，零 page.shot 发出。过少且未截断
-  // 才走兜底：把当前可见区截图以 MCP image block 附进工具结果（探针实证支持，
-  // bridge/imageshot-probe.mjs）。确认语义不变：兜底发生在已允许的这次读页调用内部，
-  // 不新增审批面。
+  // r35 自动降级链（规格 §1）：已被截断（扩展侧 truncated 标注 / 桥侧复核，内容充足）
+  // → 零 page.shot 发出。r39 起兜底判据分流（规格 §2.3）：结果带质量字段 stats（新扩展
+  // 且探针成功）→ 质量谓词 pageNeedsShot（短正文 / 目录式链接页 / 可见 iframe·canvas
+  // 未捕获）；stats 缺失（旧扩展 1.17.0 / 探针失败）→ r35 现状「正文 trim 后 <200」判断
+  // 逐字节保留。不触发 → 与 r33 逐字节一致的纯文本结果；触发才走兜底：把当前可见区截图
+  // 以 MCP image block 附进工具结果（探针实证支持，bridge/imageshot-probe.mjs）。确认
+  // 语义不变：兜底发生在已允许的这次读页调用内部，不新增审批面。
   const wasTruncated = page?.truncated === true || t.truncated;
-  if (wasTruncated || t.text.trim().length >= PAGE_SHOT_TRIGGER_MIN) {
+  const needsShot = page?.stats && typeof page.stats === 'object'
+    ? pageNeedsShot(page.stats, wasTruncated)
+    : !wasTruncated && t.text.trim().length < PAGE_SHOT_TRIGGER_MIN;
+  if (!needsShot) {
     return { content: [{ type: 'text', text: baseText }] };
   }
   if (!caps?.shot) {

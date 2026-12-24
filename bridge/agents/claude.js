@@ -12,6 +12,7 @@ import { query } from '@anthropic-ai/claude-agent-sdk';
 import { REDLINE_TIMEOUT_MS, REDLINE_TIMEOUT_TEXT } from '../turn.js';
 import { extractPrivateAddresses, REDLINE_REASON } from '../private-address.js';
 import { PAGE_SERVER_NAME, PAGE_TOOL_FULL_NAME, createPageReadMcpServer } from './page-tool.js';
+import { PAGE_SNAPSHOT_TOOL_FULL_NAME, PAGE_CLICK_TOOL_FULL_NAME } from './page-act.js';
 
 // 测试缝：真实 query() 会拉起 CLI 子进程；测试用 setQueryForTests 换成假实现，
 // 喂归一化 SDK 消息流走同一个 startTurn（生产路径零感知）。
@@ -272,7 +273,12 @@ export const claudeAdapter = {
         // 该工具名直接放行防双重询问——default / acceptEdits 档 CLI 会调 canUseTool，
         // 放行后 handler 恰问一次；bypass 档 CLI 不调 canUseTool，确认只发生在 handler，
         // 全权限档同样恰好一次。禁止任何自动批的口径不变：别的工具照旧走 onPermission。
-        if (toolName === PAGE_TOOL_FULL_NAME) return { behavior: 'allow', updatedInput: input };
+        // r40 页面操作原语（page_snapshot_interactive / page_click）同机制：确认都在
+        // handler 内置管线（审批卡要展示目标地址 / 反查的元素文本），完整名在这里逐个
+        // 列举放行（不搞前缀通配——新工具忘了配确认语义时宁可双重询问也不悄悄放行）。
+        if (toolName === PAGE_TOOL_FULL_NAME
+          || toolName === PAGE_SNAPSHOT_TOOL_FULL_NAME
+          || toolName === PAGE_CLICK_TOOL_FULL_NAME) return { behavior: 'allow', updatedInput: input };
         const outcome = await onPermission({ title: toolName, detail: summarizeInput(input) });
         if (outcome === 'allow') return { behavior: 'allow', updatedInput: input };
         return { behavior: 'deny', message: '用户在 Vela 中拒绝了该操作' };
@@ -284,7 +290,9 @@ export const claudeAdapter = {
         ? bypassHookOptions({ onPermission, turnSignal: signal })
         : {}),
       // r33 读页：扩展 hello 上报 pageReadV1 能力才挂 SDK 进程内 MCP 读页工具（旧扩展
-      // 不挂载——工具不存在，模型自然不会调）。strictMcpConfig 只认 options.mcpServers，
+      // 不挂载——工具不存在，模型自然不会调）；r40 起该 server（vela-page 1.1.0）同时
+      // 带页面操作原语 page_snapshot_interactive / page_click，act 能力缺失由 handler
+      // 自报升级提示（挂载条件不变）。strictMcpConfig 只认 options.mcpServers，
       // 不读宿主机器用户自己的 .mcp.json / settings / 插件 MCP 配置——桥托管的会话
       // 不应吃宿主的 MCP（PRD F1 明确）。requestExt 没接上（异常装配）时同样不挂。
       // mcpServers 必须是「记录」按 server 名作 key：真实 CLI 探针实证传数组时完整工具名

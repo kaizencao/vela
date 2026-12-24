@@ -51,6 +51,7 @@ export const SUITES = [
   ['敏感输入框脱敏：识别规则 / 遮罩视图 / 四个取值出口嵌入一致性 单元', ['scripts/test-sensitive-input.mjs'], { offline: true }],
   ['agent 读页扩展侧单元：受限页判定 / 截断孪生同源 / hello caps / 接线结构钉', ['scripts/test-page-read-unit.mjs'], { offline: true }],
   ['agent 截图兜底扩展侧单元：hello caps / 桥常量 / client·SW 接线结构钉 / screenshot-qa 零改动', ['scripts/test-page-shot-unit.mjs'], { offline: true }],
+  ['跨帧正文抽取合并策略：过滤 / 排序 / 上限 / 截断标注 / 零回归逐字节 单元', ['scripts/test-frame-merge-unit.mjs'], { offline: true }],
   ['会话分键存储：差量写 / 单键原子 / 旧表迁移与自愈 单元', ['scripts/test-storage-unit.mjs'], { offline: true }],
   ['多窗口占用：心跳 / 过期边界 / 自排除 / 降级与守卫接线 单元', ['scripts/test-occupancy-unit.mjs'], { offline: true }],
   ['容量提示与写满处理：常量钉值 / 未保存标记 / 逐条隔离与基线回归 / 接线与结构钉 单元', ['scripts/test-capacity-unit.mjs'], { offline: true }],
@@ -113,6 +114,7 @@ export const SUITES = [
   ['备份全部会话 / 从备份恢复 e2e（设置页，下载捕获）', ['scripts/verify-backup-restore.mjs']],
   ['agent 读页工具：审批卡恰一次确认 / 拒绝可续聊 / hello caps / 真实 SW 读正文（mock bridge）', ['scripts/verify-readpage.mjs']],
   ['agent 读页截图兜底：正常页零触发 / 阈值页恰一帧含图 / 旧桥降级注明 / 直探收场码（mock bridge）', ['scripts/verify-pageshot.mjs']],
+  ['跨帧正文抽取：read_tab / page.read 合并子帧、无子帧逐字节回归、失败静默降级、短主帧富子帧不触发截图兜底（mock LLM + mock bridge）', ['scripts/verify-frame-text.mjs']],
 
   // ---- 浏览器组：需要 bridge 在线（入口确认 127.0.0.1:39217，不在线就拉起本仓库 bridge）----
   ['知识库同步到 Agent 工作区（bridge）', ['scripts/verify-kb-agent-sync.mjs'], { bridge: true }],

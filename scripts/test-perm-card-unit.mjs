@@ -110,7 +110,7 @@ test('设置页定位片段：网站名做 encodeURIComponent', () => {
   assert.equal(settingsSiteHash('a#b'), '#site=a%23b');
 });
 
-// ---------- 「做了会怎样」：17 个工具都要有 ----------
+// ---------- 「做了会怎样」：18 个工具都要有（三十七轮起含 capture_viewport） ----------
 
 // 知识库工具在 roots 为空时一个都不建：给一个假根 + 假技能把 6 个（含 load_skill）都造出来
 const FAKE_ROOT = { name: 'demo', kind: 'dir', handle: {} };
@@ -118,7 +118,7 @@ const ALL_TOOLS = [...BROWSER_TOOLS, ...createFsTools([FAKE_ROOT], [{ name: 'dem
 
 test('TOOL_POLICY 里的每个工具都有 approvalEffect：非空、不超 40 字、AI 开头、不含工具英文名', () => {
   const names = POLICY_NAMES;
-  assert.equal(names.length, 17, `TOOL_POLICY 应该是 17 个工具（现在是 ${names.length}）`);
+  assert.equal(names.length, 18, `TOOL_POLICY 应该是 18 个工具（现在是 ${names.length}）`);
   for (const name of names) {
     const tool = ALL_TOOLS.find((t) => t.name === name);
     assert.ok(tool, `TOOL_POLICY 里的 ${name} 找不到工具定义（browser-tools / fs-tools 都没有）`);

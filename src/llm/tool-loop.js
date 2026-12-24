@@ -104,9 +104,11 @@ function validVerdict(v) {
  * @param {Function} o.onEvent 归一化事件回调
  * @param {AbortSignal} o.signal
  * @param {number} o.maxSteps 最多请求模型的轮数
+ * @param {object} [o.state] 调用方（界面层）为本轮建的共享状态袋（如截图预算 shotUsed），
+ *        只读透传给 tool.run 的 ctx——循环本身不读写它
  * @returns {Promise<{stopReason:'end'|'cancelled'|'max_steps'|'error', error?:string, messages}>}
  */
-export async function runToolLoop({ messages, tools, callModel, approve, gate, onEvent, signal, maxSteps = 12 }) {
+export async function runToolLoop({ messages, tools, callModel, approve, gate, onEvent, signal, maxSteps = 12, state = null }) {
   const history = [...messages];
   const byName = new Map(tools.map((t) => [t.name, t]));
   const emit = (e) => { try { onEvent?.(e); } catch { /* 渲染异常不打断循环 */ } };
@@ -221,7 +223,7 @@ export async function runToolLoop({ messages, tools, callModel, approve, gate, o
           } else ok = r === true;
         } catch { ok = false; }
         if (signal?.aborted) { finish('cancelled', '用户已停止'); return end('cancelled'); }
-        if (!ok) { finish('failed', '用户拒绝了这个操作。请不要重试同一操作，改用其他方式或直接回答。', true); continue; }
+        if (!ok) { finish('failed', tool.deniedText || '用户拒绝了这个操作。请不要重试同一操作，改用其他方式或直接回答。', true); continue; }
         if (siteAllow) {
           emit({
             kind: 'tool_call_update', id,
@@ -231,8 +233,16 @@ export async function runToolLoop({ messages, tools, callModel, approve, gate, o
         }
       }
       try {
-        // decision：闸门的结论原样交给工具（没交闸门时没有）
-        const out = await tool.run(args, { signal, ...(verdict ? { decision: verdict } : {}) });
+        // decision：闸门的结论原样交给工具（没交闸门时没有）。
+        // step / maxSteps：本次调用在循环里的位置（r37 截图预算「剩余轮数不足不发起」用，只读）；
+        // state：调用方的本轮共享状态袋（截图额度记账），循环不读写，只透传
+        const out = await tool.run(args, {
+          signal,
+          step,
+          maxSteps,
+          ...(state ? { state } : {}),
+          ...(verdict ? { decision: verdict } : {}),
+        });
         // 工具可返回字符串，或 { text, attachments } 带原文件附件
         if (out && typeof out === 'object' && typeof out.text === 'string') finish('completed', out.text, false, out.attachments);
         else finish('completed', typeof out === 'string' ? out : JSON.stringify(out, null, 2));

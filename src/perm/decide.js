@@ -80,6 +80,9 @@ const AUTO_RUN = [
  *   conversationAllowed 用户在审批卡上勾过「本对话不再询问此类操作」
  *   fileEdit           是写文件 / 改文件（acceptEdits 只放行这一类）
  *   redLine            红线识别的结果（redline.js 的 detectRedLine），没有就传 null
+ *   forceConfirm       数据扩围操作的强制确认（r37 截图外发 capture_viewport）：不管档位、
+ *                      网站规则「总是允许」还是「本对话不再询问」，都必须用户明确批准这一次——
+ *                      判定排在只读放行与一切自动放行之前（报告 §6.1 grade 3 语义）。缺省当 false
  * @returns {{ action: 'block' | 'run' | 'redline' | 'ask', reason?: string, redLine?: object }}
  *   reason 是稳定的英文代码，界面负责翻译成文案：
  *     site-blocked        网站被禁止
@@ -89,6 +92,8 @@ const AUTO_RUN = [
  *     accept-edits        自动接受编辑
  *     conversation-allowed 本对话已允许
  *     site-allowed        已按网站规则自动允许
+ *     redline-hard        截图外发撞上红线：不出卡、执行端直接拒绝（审批不能覆盖硬拒绝）
+ *     force-confirm       数据扩围的强制确认
  *   ask 不带 reason。
  */
 export function decide(facts) {
@@ -102,6 +107,13 @@ export function decide(facts) {
 
   // 1. 网站被禁止：什么档位都不做
   if (siteState === 'block') return { action: 'block', reason: 'site-blocked' };
+  // 1.5 数据扩围的强制确认（r37 截图外发）：排在只读放行与一切自动放行之前——
+  //     站点规则的「总是允许」不放行截图，档位 / 「本对话不再询问」也不放行，每张都要用户点头。
+  //     红线（敏感页 / 本机内网地址）命中直接拒绝，不出卡（审批不能覆盖硬拒绝）
+  if (f.forceConfirm === true) {
+    if (f.redLine) return { action: 'block', reason: 'redline-hard', redLine: f.redLine };
+    return { action: 'ask', reason: 'force-confirm' };
+  }
   // 2. 只读工具：直接做
   if (tier === 'read') return { action: 'run', reason: 'read-only' };
   // 3. 红线：排在「总是允许」前面，所以网站规则和「本对话不再询问」都绕不过它

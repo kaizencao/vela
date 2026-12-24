@@ -38,7 +38,11 @@ import { GATE_FAILED } from '../llm/tool-loop.js';
 // site  按哪个网站算：page = 工具作用的那个网页；url = 参数里的地址。不写 = 不按网站算（文件、下载）
 // red   查哪几类红线：click = 敏感页面上点击 + 点击目标的文字 + 它带着的链接地址（同页的、开新标签页的、
 //       下载的、外层是链接的都算；和工具作用的那个网页同源的链接不算）；recipe = 同 click，目标换成配方
-//       会点到的每一个；open = 地址是本机 / 内网（不看同源）。不写 = 没有红线
+//       会点到的每一个；open = 地址是本机 / 内网（不看同源）；shot = 截图外发的页面敏感
+//       （网址关键词 + 页面信号）与页面地址本机 / 内网——整屏截图没有「点击目标」，危险词不适用。
+//       不写 = 没有红线
+// forceConfirm 数据扩围的强制确认（r37 截图外发）：不管档位、站点规则还是「本对话不再询问」，
+//       每次都要用户明确批准；判定在 decide 里排在一切自动放行之前（grade 3 语义）
 // fileEdit  写文件 / 改文件（「自动接受编辑」只放行这一类）
 // 注意：联网读取、打开标签页不是只读工具——它们会把请求发出去、把页面打开
 const TOOL_POLICY = Object.freeze({
@@ -54,6 +58,10 @@ const TOOL_POLICY = Object.freeze({
   load_skill: { tier: 'read' },
 
   click_element: { tier: 'write', site: 'page', red: 'click' },
+  // r37 截图外发：不是 read 也不是普通 write——强制确认类（forceConfirm），
+  // 每张都要用户在确认卡上批准；档位 / 网站规则「总是允许」/「本对话不再询问」都不放行。
+  // red 'shot' 查页面敏感（网址关键词 + 页面信号）与页面地址本机 / 内网，命中不出卡直接拒绝
+  capture_viewport: { tier: 'write', site: 'page', red: 'shot', forceConfirm: true },
   extract_click_collect: { tier: 'write', site: 'page', red: 'recipe' },
   open_tab: { tier: 'write', site: 'url', red: 'open' },
   fetch_url: { tier: 'write', site: 'url', red: 'open' },
@@ -82,6 +90,10 @@ export const NOTE_TEXT = Object.freeze({
 
 export const BLOCK_NOTE = '已按网站规则跳过';
 export const BLOCK_MESSAGE = '用户禁止在这个网站使用 Vela，请换用其他方式或直接告诉用户。';
+
+// 截图外发撞红线的直接拒绝（r37）：不出确认卡，理由按规格钉死这句，不带堆栈
+export const SHOT_BLOCK_NOTE = '已按红线规则拦截，未弹确认卡';
+export const SHOT_REJECT_MESSAGE = '当前页包含敏感内容，不允许整屏外发。';
 
 /**
  * 两个地址是不是同源：协议、主机名、端口都一样。纯函数。
@@ -148,6 +160,12 @@ export function judge(o) {
   const target = page.target && typeof page.target === 'object' ? page.target : null;
   const clickTool = policy.red === 'click' || policy.red === 'recipe';
 
+  // 截图外发（r37）：没有可截的目标（活动标签不可读 / 已关、独立聊天页没有前台网页）时不弹确认卡，
+  // 直接给模型一句可读错误——卡弹了也没法执行
+  if (policy.forceConfirm === true && page.noTarget === true) {
+    return { action: 'block', reason: 'no-target', note: '没有可截图的目标页面', message: '当前页不可用：请切到目标页面后重试' };
+  }
+
   // 1. 作用在哪个网站：按参数里的地址，或者按工具作用的那个网页。地址要带协议头，siteKey 才认得出
   const url = policy.site === 'url' ? String(args.url || '') : policy.site === 'page' ? String(page.url || '') : '';
   const site = siteKey(url);
@@ -161,7 +179,7 @@ export function judge(o) {
   const hasSignals = page.ok === true && !!page.signals && typeof page.signals === 'object';
   // 信号不全（有框架读不了）：找红线照用，但不据此自动执行
   const full = hasSignals && page.partial !== true;
-  const signals = clickTool && hasSignals ? page.signals : undefined;
+  const signals = (clickTool || policy.red === 'shot') && hasSignals ? page.signals : undefined;
   let redLine = null;
   let cue = ''; // 卡片标题里引用的那句页面原话
   let word = ''; // 命中的危险词（长文字从它出现的位置截取）
@@ -217,6 +235,15 @@ export function judge(o) {
       redLine = hit;
       address = url;
     }
+  } else if (policy.red === 'shot') {
+    // 截图外发的红线：页面敏感（网址关键词 + 页面信号——密码框 / 验证码 / 卡号）优先，
+    // 再查页面地址是不是本机 / 内网。整屏截图没有「点击目标」，危险词那类不适用。
+    // 信号拿不到时只按网址判：decide 的强制确认路径本来就要问，不会因此自动执行
+    const hit = shotRedLine(url, signals);
+    if (hit) {
+      redLine = hit;
+      if (hit.kind === 3) address = url;
+    }
   }
 
   // 3. 判定。网站规则读不出来时按「没设规则、没勾过、默认档位」判：有副作用的操作问到人为止。
@@ -231,6 +258,7 @@ export function judge(o) {
     conversationAllowed: rulesOk && input.conversationAllowed === true,
     fileEdit: policy.fileEdit === true,
     redLine,
+    forceConfirm: policy.forceConfirm === true,
   });
   // 点击类工具的页面信号拿不到（或不全）时，上面只按网址判了——网址干净不等于页面上没有密码框。
   // 结论是直接执行的一律改成问一次（block、redline 不变）
@@ -244,7 +272,11 @@ export function judge(o) {
     return withBase({ action: 'run', reason: verdict.reason, note: NOTE_TEXT[verdict.reason] || '', ...(site ? { site } : {}) });
   }
   if (verdict.action === 'block') {
-    // block 只会因网站规则（decide 的第一个判断），一定带网站
+    // 截图外发撞上红线（r37）：不出确认卡、执行端直接拒绝——审批不能覆盖硬拒绝
+    if (verdict.reason === 'redline-hard') {
+      return { action: 'block', reason: 'redline-hard', note: SHOT_BLOCK_NOTE, message: SHOT_REJECT_MESSAGE, ...(site ? { site } : {}) };
+    }
+    // 其余 block 只会因网站规则（decide 的第一个判断），一定带网站
     return { action: 'block', reason: 'site-blocked', note: BLOCK_NOTE, message: BLOCK_MESSAGE, ...(site ? { site } : {}) };
   }
   if (verdict.action === 'redline') {
@@ -260,7 +292,20 @@ export function judge(o) {
   }
   // ask 结论带上 sitePrivate（只在这一种结论上带）：审批卡据此不画「在本网站总是允许」。
   // run 结论不带——站点规则自动允许本来就不会在私密网站上发生；block、redline 的卡上也没有这个按钮
-  return withBase({ action: 'ask', target: passed, ...(site ? { site } : {}), ...(sitePrivate ? { sitePrivate: true } : {}) });
+  const askV = withBase({ action: 'ask', target: passed, ...(site ? { site } : {}), ...(sitePrivate ? { sitePrivate: true } : {}) });
+  // 截图外发（r37）：结论带 forceConfirm（确认卡据此画成「截图外发确认」、不记「本对话不再询问」、
+  // 不画网站相关按钮），并把闸门读页时绑定的页面代次（bind）带给执行端——执行前 / 外发前照它复核
+  if (policy.forceConfirm === true) {
+    askV.forceConfirm = true;
+    if (page.bind && typeof page.bind === 'object' && page.bind.tabId != null) askV.bind = page.bind;
+  }
+  return askV;
+}
+
+// 截图外发的红线（r37）：先判页面敏感（kind 1，网址关键词 + 页面信号），再判页面地址本机 / 内网
+//（kind 3）。detectRedLine 的 click 分支两样都查（targetText 为空，危险词不会命中）
+function shotRedLine(url, signals) {
+  return detectRedLine({ kind: 'click', url, signals, targetText: '' }) || detectRedLine({ kind: 'open', url });
 }
 
 // 点击红线：先判页面（敏感页面上点什么都算），再把每个目标的每条文字线索单独过一遍——

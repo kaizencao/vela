@@ -25,6 +25,7 @@ import { isSensitiveInput } from '../src/perm/sensitive-input.js';
 import * as siteRules from '../src/perm/site-rules.js';
 import { GATE_FAILED, runToolLoop } from '../src/llm/tool-loop.js';
 import { BROWSER_TOOLS, mergePageFacts } from '../src/llm/browser-tools.js';
+import { SHOT_HINT_TEXT } from '../src/browser/viewport.js';
 import { createFsTools } from '../src/llm/fs-tools.js';
 import * as injected from '../src/content/injected.js';
 
@@ -100,8 +101,8 @@ const fakeNode = (tagName, attrs = {}, outer = null) => ({
 
 // ---------- 工具类别 ----------
 
-test('工具类别：11 个浏览器工具 + 6 个文件工具逐个登记，与设计一致', () => {
-  assert.equal(BROWSER_TOOLS.length, 11);
+test('工具类别：12 个浏览器工具 + 6 个文件工具逐个登记，与设计一致', () => {
+  assert.equal(BROWSER_TOOLS.length, 12);
   const fs = fsTools();
   assert.deepEqual(fs.map((t) => t.name), ['list_files', 'search_files', 'read_file', 'write_file', 'edit_file', 'load_skill']);
   const table = {
@@ -116,6 +117,7 @@ test('工具类别：11 个浏览器工具 + 6 个文件工具逐个登记，与
     read_file: { tier: 'read' },
     load_skill: { tier: 'read' },
     click_element: { tier: 'write', site: 'page', red: 'click' },
+    capture_viewport: { tier: 'write', site: 'page', red: 'shot', forceConfirm: true },
     extract_click_collect: { tier: 'write', site: 'page', red: 'recipe' },
     open_tab: { tier: 'write', site: 'url', red: 'open' },
     fetch_url: { tier: 'write', site: 'url', red: 'open' },
@@ -1096,12 +1098,12 @@ test('工具循环 + 闸门：ask 弹普通审批卡，没标 needsApproval 的�
   assert.equal(got[1].decision.target, target);
   assert.deepEqual(Object.keys(got[1]).sort(), ['args', 'decision', 'title', 'tool']);
   // 工具收到参数、停止信号，和闸门的结论（批量点击采集执行中途的复查要从里面拿基线）
-  assert.deepEqual(Object.keys(runs[0].ctx).sort(), ['decision', 'signal']);
+  assert.deepEqual(Object.keys(runs[0].ctx).sort(), ['decision', 'maxSteps', 'signal', 'step'], 'step/maxSteps 是 r37 截图预算要用的只读位置参数');
   assert.equal(runs[0].ctx.decision, got[1].decision, '交给工具的就是交给审批的那一份结论');
   // 完全没接闸门（没传 gate）：工具只收到参数和停止信号，与接线以前一样
   const bare = toolFactory();
   await loop({ tools: [bare.mk('t')], steps: DONE([call('c1', 't')]), approve: async () => true });
-  assert.deepEqual(Object.keys(bare.runs[0].ctx), ['signal']);
+  assert.deepEqual(Object.keys(bare.runs[0].ctx).sort(), ['maxSteps', 'signal', 'step']);
   // 审批拒绝：不执行
   const no = await loop({ tools: [mk('t')], steps: DONE([call('c1', 't')]), gate: async () => ({ action: 'ask' }), approve: async () => false });
   assert.equal(no.updates[0][2], 'failed');
@@ -1957,7 +1959,7 @@ test('click_element：不带 on_new_tab 时护栏照样挂上（capture 是默�
     assert.equal(decision.action, 'redline');
     let b = fake(LOOPBACK);
     const out = await click.run({ ref: '#3' }, { decision });
-    assert.equal(out, `${CLICKED}\n点开的新标签页已读取并关闭：\n标题：后台\n网址：${LOOPBACK}\n\nADMIN-MARKER 正文`);
+    assert.equal(out, `${CLICKED}\n点开的新标签页已读取并关闭：\n标题：后台\n网址：${LOOPBACK}\n\nADMIN-MARKER 正文\n\n${SHOT_HINT_TEXT}`);
     assert.deepEqual(b.reads, [1]);
     assert.deepEqual(b.removed, [NEW_TAB]);
     assert.deepEqual(b.listeners, { created: [], updated: [] }, '收尾后监听要摘掉');
@@ -1968,7 +1970,7 @@ test('click_element：不带 on_new_tab 时护栏照样挂上（capture 是默�
     assert.deepEqual(b.listeners, { created: [], updated: [] });
     // 公网地址：照常读进结果
     b = fake(DOC);
-    assert.equal(await click.run({ ref: '#3' }, {}), `${CLICKED}\n点开的新标签页已读取并关闭：\n标题：后台\n网址：${DOC}\n\nADMIN-MARKER 正文`);
+    assert.equal(await click.run({ ref: '#3' }, {}), `${CLICKED}\n点开的新标签页已读取并关闭：\n标题：后台\n网址：${DOC}\n\nADMIN-MARKER 正文\n\n${SHOT_HINT_TEXT}`);
     assert.deepEqual(b.reads, [1]);
     // 明确要保留新标签页（allow）：不挂护栏——不读、不关、不带说明
     b = fake(LOOPBACK);
@@ -1984,7 +1986,7 @@ test('click_element：capture 模式下新标签页落到和源网页同源的�
   const DOC = 'http://127.0.0.1:3000/docs'; // 用户正开着的本机网站
   const SAME = 'http://127.0.0.1:3000/admin';
   const CLICKED = '已点击 打开本机后台（页面：http://127.0.0.1:3000/docs）';
-  const READ = `点开的新标签页已读取并关闭：\n标题：后台\n网址：${SAME}\n\nADMIN-MARKER 正文`;
+  const READ = `点开的新标签页已读取并关闭：\n标题：后台\n网址：${SAME}\n\nADMIN-MARKER 正文\n\n${SHOT_HINT_TEXT}`;
   const SHUT = (href) => `点开的新标签页落到了本机 / 内网地址，没有读取，已关闭：${href}`;
   const CLEAN = { created: [], updated: [] };
   await inFakeBrowser(async () => {

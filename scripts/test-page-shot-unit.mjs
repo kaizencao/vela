@@ -105,3 +105,83 @@ test('桥侧 handler 关键串（触发判定 / 降级文案 / image block 拼�
   // 工具描述披露兜底（模型可预期图文混合结果）
   assert.ok(pageTool.includes('If the visible text turns out to be very short'));
 });
+
+// ---- r37 capture_viewport：SW 采集队列的代次复核（新增条目，上面既有钉全部保留）----
+
+test('r37 结构钉：om:capture-visible-tab 参数分支（代次复核 + 「切走又切回」漂移监听），不带参数的裸调路径原样', () => {
+  const sw = read('src/background/service-worker.js');
+  // 参数分支只在 params 带齐 {tabId, windowId} 时走（capture_viewport 专用）
+  assert.ok(sw.includes('if (Number.isInteger(cp.tabId) && Number.isInteger(cp.windowId)) {'));
+  assert.ok(sw.includes('withVelaUiHidden(cp.tabId, () => queuedCapture(cp.windowId, { expectTabId: cp.tabId }))'));
+  // 「切走又切回」兜底：等待期间窗口内任何别的标签激活 / 焦点去了别的窗口都记漂移——
+  // 截图照常完成，但漂移了的按零外发回（{ ok:false, stale:true }，无 dataUrl 字段）
+  assert.ok(sw.includes('const markTab = (info) => { if (info && info.windowId === cp.windowId && info.tabId !== cp.tabId) drifted = true; };'));
+  assert.ok(sw.includes('const markWin = (wid) => { if (wid !== chrome.windows.WINDOW_ID_NONE && wid !== cp.windowId) drifted = true; };'));
+  assert.ok(sw.includes('.then((dataUrl) => sendResponse(drifted ? { ok: false, stale: true } : { ok: true, dataUrl }))'));
+  assert.ok(sw.includes(".catch((e) => sendResponse({ ok: false, stale: e?.code === 'capture-stale' }))"));
+  assert.ok(sw.includes('chrome.tabs.onActivated.addListener(markTab)'));
+  assert.ok(sw.includes('chrome.windows.onFocusChanged.addListener(markWin)'));
+  // fullpage.js：复核在出队后、采集返回后、限频重试前后共四处；作废不重试
+  const fp = read('src/background/fullpage.js');
+  assert.ok(fp.includes("throw Object.assign(new Error('活动标签已切换，截图作废'), { code: 'capture-stale' })"));
+  assert.ok(fp.includes('await guard(); // 出队后、采集前'));
+  assert.ok(fp.includes('await guard(); // 返回前：校验和抓取没有原子保证'));
+  assert.ok(fp.includes('await guard(); // 限频重试同样两头核对'));
+  assert.ok(fp.includes("if (e?.code === 'capture-stale') throw e; // 作废不重试：限频退避也救不回错误的画面"));
+});
+
+test('r37 行为钉：queuedCapture 的 expectTabId 复核——出队 / 返回 / 限频重试三处拦下，切走即作废；不带 expect 的既有调用零变化', { timeout: 8000 }, async () => {
+  let activeId = 11;
+  let release = null; // 在途采集的手动放行（造「采集期间切走」窗口）
+  let calls = 0;
+  let quotaFirst = false;
+  globalThis.chrome = {
+    runtime: { id: 'r37-unit', lastError: null },
+    tabs: {
+      query: async () => [{ id: activeId }],
+      captureVisibleTab: (wid, opts, cb) => {
+        calls++;
+        if (quotaFirst && calls === 1) {
+          // 第一次采集命中限频配额：走 1 秒退避（期间测试把活动标签切走）
+          chrome.runtime.lastError = { message: 'MAX_CAPTURE_VISIBLE_TAB_CALLS_PER_SECOND quota hit' };
+          cb(undefined);
+          chrome.runtime.lastError = null;
+          return;
+        }
+        release = () => { release = null; cb('data:image/png;base64,QUJD'); };
+      },
+    },
+  };
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const fp = await import('../src/background/fullpage.js');
+  // (1) 出队后核对：活动标签已切走 → 不碰 captureVisibleTab，作废
+  activeId = 99;
+  await assert.rejects(fp.queuedCapture(1, { tabId: 11 }), (e) => e?.code === 'capture-stale');
+  assert.equal(calls, 0, '出队核对拦下后根本不真截');
+  // (2) 采集在途切走：出队核对已过，返回前复核拦下
+  activeId = 11;
+  const p2 = fp.queuedCapture(1, { tabId: 11 });
+  await sleep(10);
+  assert.equal(calls, 1, '采集已发起');
+  activeId = 99;
+  release();
+  await assert.rejects(p2, (e) => e?.code === 'capture-stale');
+  assert.equal(release, null);
+  // (3) 限频重试窗口内切走（不回来）：退避后的复核拦下，不再第二次真截
+  quotaFirst = true;
+  calls = 0;
+  activeId = 11;
+  const p3 = fp.queuedCapture(1, { tabId: 11 });
+  await sleep(10);
+  assert.equal(calls, 1, '第一次采集配额失败进入退避');
+  activeId = 99;
+  await assert.rejects(p3, (e) => e?.code === 'capture-stale');
+  assert.equal(calls, 1, '作废不重试：配额退避后的复核拦下，不再真截');
+  quotaFirst = false;
+  // (4) 不带 expect：既有调用（fp.* 长图 / 高亮像素 / 单屏按钮 / agent 读页）活动标签是谁都照常返回
+  activeId = 77;
+  const ok = fp.queuedCapture(1);
+  await sleep(10);
+  release();
+  assert.equal(await ok, 'data:image/png;base64,QUJD', '不带 expect 的调用不受复核影响');
+});

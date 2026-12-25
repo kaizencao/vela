@@ -61,7 +61,15 @@ q.addEventListener('keydown', function (e) {
 </script>
 </body></html>`;
 const TYPED_HTML = `<!doctype html><html><head><meta charset="utf-8"><title>r41 提交落点页</title></head>
-<body><h1>提交落点</h1><p id="tp">R41_TYPED_ANCHOR_9a1 这是提交后的落点页正文。</p></body></html>`;
+<body><h1>提交落点</h1><p id="tp">R41_TYPED_ANCHOR_9a1 这是提交后的落点页正文。</p>
+<p><label>落点验证码 <textarea id="code2" placeholder="请输入短信验证码" style="width:220px;height:60px;"></textarea></label></p>
+<script>
+var code2 = document.getElementById('code2');
+code2.addEventListener('keydown', function (e) {
+  if (e.key === 'Enter') setTimeout(function () { location.href = '/typed.html?code=' + encodeURIComponent(code2.value); }, 60);
+});
+</script>
+</body></html>`;
 
 const httpd = createServer((req, res) => {
   const body = req.url.startsWith('/typed.html') ? TYPED_HTML : PAGE_HTML;
@@ -173,6 +181,10 @@ wss.on('connection', (ws) => {
           await runToolTurn('tu-over', 'page_type', async () => pageTypeHandler(depsFor(), { ref: await refFor('q'), text: TYPE_PLAIN }));
         } else if (text.includes('输入追加')) {
           await runToolTurn('tu-app', 'page_type', async () => pageTypeHandler(depsFor(), { ref: await refFor('q'), text: TYPE_APPEND, clear_first: false }));
+        } else if (text.includes('敏感提交')) {
+          // B4 实链：敏感框 submit 的 GET 跳转把写入值带进查询参数——桥侧 formatPageTypeResult
+          // 的地址脱敏是真链路最后一道（SW 只去 hash，查询参数原样回传，r41 复审第 2 轮）
+          await runToolTurn('tu-sens-submit', 'page_type', async () => pageTypeHandler(depsFor(), { ref: await refFor('code2'), text: SECRET, submit: true }));
         } else if (text.includes('敏感')) {
           await runToolTurn('tu-sens', 'page_type', async () => pageTypeHandler(depsFor(), { ref: await refFor('code'), text: SECRET }));
         } else if (text.includes('输入到按钮')) {
@@ -414,6 +426,12 @@ try {
     return t.includes(`已写入 ${SECRET.length} 个字符到 <textarea>（这是敏感输入框）`) ? t : '';
   }, '敏感框写入结果上屏');
   check('结果文本零原文', !reply4.includes(SECRET), reply4.slice(-200));
+  // B4（复审第 2 轮）：敏感框结果的页面地址只留 origin——path/query 不回显。切片从敏感结果
+  // 自身起算：整屏对话里场景 ② 的非敏感结果带完整页地址，不能拿整屏断负
+  const sIdx4 = reply4.lastIndexOf(`已写入 ${SECRET.length} 个字符到 <textarea>（这是敏感输入框）`);
+  const sensTail = sIdx4 >= 0 ? reply4.slice(sIdx4) : '';
+  check('敏感框结果地址只留 origin（B4：path 不出现在本结果段）',
+    sensTail.includes(`（页面：http://vela.test:${pagePort}）`) && !sensTail.includes('/r41.html'), sensTail.slice(-200));
   check('SECRET 全 DOM 零出现（textarea 值不进文本节点）', !(await allDom()).includes(SECRET));
   check('敏感框轮恰好一次 permission.respond', roundResponds(mark4).length === 1 && roundResponds(mark4)[0].outcome === 'allow', JSON.stringify(roundResponds(mark4)));
 
@@ -429,6 +447,16 @@ try {
   check('页上按钮未被误写', (await evalIn(pageSess, `document.getElementById('go').textContent`)) === '普通按钮');
 
   // ---- 场景 ⑤b：checkbox 拒写（input 子类型白名单，r41 复审第 3 条）----
+  // S2（复审第 2 轮）：先布防再拒写——原生 checkbox 的 value setter 可改提交值而 checked 仍
+  // false，单看 checked 不够；input/change 事件计数钉「拒写发生在任何 setter / 事件之前」
+  await evalIn(pageSess, `(() => {
+    const cb = document.getElementById('cb');
+    cb.value = 'cb-original-4711';
+    window.__cbEvents = 0;
+    cb.addEventListener('input', () => { window.__cbEvents += 1; });
+    cb.addEventListener('change', () => { window.__cbEvents += 1; });
+    return 'armed';
+  })()`);
   await sendMsg('输入到勾选框上');
   await waitFor(permCards, '勾选框审批卡出现');
   await clickCard('.om-perm-allow');
@@ -439,6 +467,9 @@ try {
   }, '勾选框拒写上屏');
   check('checkbox 走 not-editable 中文报错', reply5b.includes('该元素不是文本输入框（page_type 只支持 input 与 textarea）'));
   check('页上勾选框未被误写', (await evalIn(pageSess, `document.getElementById('cb').checked`)) === false);
+  check('checkbox value 未被改（S2：value setter 可改提交值而 checked 仍 false）',
+    (await evalIn(pageSess, `document.getElementById('cb').value`)) === 'cb-original-4711');
+  check('input/change 事件零派发（S2：拒写发生在任何 setter 之前）', (await evalIn(pageSess, `window.__cbEvents`)) === 0);
 
   // ---- 场景 ⑥：等待信号满足（审批卡不画等待参数，沿 click 卡先例）----
   await sendMsg('输入并等待回显');
@@ -523,6 +554,47 @@ try {
   }, '旧扩展升级提示上屏');
   check('升级提示上屏（UNSUPPORTED 文案）', reply11.includes(PAGE_TYPE_UNSUPPORTED_TEXT.slice(0, 30)), reply11.slice(-200));
   check('旧扩展路径零反向请求零确认', rec.extRequests.length === reqMark11 && rec.responds.length === mark11);
+
+  // ---- 场景 ⑨b：敏感框 submit 的 GET 跳转——地址出口只留 origin，查询参数零回显（B4 实链）----
+  // 落点页有自己的敏感验证码框（Enter → /typed.html?code=<写入值>，Codex B4 复现链）：先重新
+  // 快照种 ref，再敏感提交，验证真 SW 回执（只去 hash、查询参数原样）过真 handler 后零回显。
+  // 等待判定一律钉「最后一张卡 / 最后一段结果」且特征唯一（此前场景已有同文案卡，防拿旧卡断言）
+  await sendMsg('快照一下这页');
+  await waitFor(async () => {
+    const c = await lastCard();
+    return c.title === '请求执行：page_snapshot_interactive' ? c : '';
+  }, '落点页快照审批卡出现');
+  await clickCard('.om-perm-allow');
+  await waitFor(async () => {
+    const t = await domText();
+    return t.split('（可交互元素共').length - 1 >= 2 ? t : '';
+  }, '落点页快照结果上屏');
+  await sendMsg('敏感提交落点验证码');
+  const c9b = await waitFor(async () => {
+    const c = await lastCard();
+    return c.title === '请求执行：page_type'
+      && c.detail.includes(`将写入 ${SECRET.length} 个字符（内容不展示）`)
+      && c.detail.includes('写入后将按 Enter 提交') ? c : '';
+  }, '敏感提交审批卡出现');
+  check('敏感提交卡只给字符数零原文（红线）',
+    c9b.detail.includes(`将写入 ${SECRET.length} 个字符（内容不展示）`) && !c9b.detail.includes(SECRET), c9b.detail);
+  await clickCard('.om-perm-allow');
+  const reply9b = await waitFor(async () => {
+    const t = await domText();
+    const mark = `已写入 ${SECRET.length} 个字符到 <textarea>（这是敏感输入框）`;
+    return t.split(mark).length >= 3 ? t.slice(t.lastIndexOf(mark)) : '';
+  }, '敏感提交结果上屏');
+  check('敏感提交：Enter + 导航 + 旧序号失效事实照常注明',
+    reply9b.includes('；已派发 Enter 提交') && reply9b.includes('旧快照序号已失效'), reply9b.slice(-300));
+  check('敏感提交地址只留 origin（B4 硬线：查询参数值与 path 零回显）',
+    reply9b.includes(`（页面：http://vela.test:${pagePort}）`)
+    && reply9b.includes(`导航到了 http://vela.test:${pagePort}`)
+    && !reply9b.includes('code=')
+    && !reply9b.includes('/typed.html'), reply9b.slice(-300));
+  check('敏感提交结果段零原文', !reply9b.includes(SECRET), reply9b.slice(-300));
+  const after9b = await activeUrl();
+  check('页面真的带查询参数跳了（证明脱敏不是没发生）',
+    after9b.startsWith(`http://vela.test:${pagePort}/typed.html?`), after9b.split('?')[0]);
 
   // ---- 协商对账：真实扩展端 hello 上报 type 位 ----
   check('真实扩展端 hello 上报 caps.pageTypeV1=true', rec.hellos.some((h) => h?.caps?.pageTypeV1 === true), JSON.stringify(rec.hellos[0]));

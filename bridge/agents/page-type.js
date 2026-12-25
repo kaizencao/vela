@@ -116,14 +116,29 @@ export function typeDetail({ ref, element, text, clearFirst, submit }) {
 // 回执 + ref + meta 反查的目标元素（handler 并进去，给「写到哪了」一个名字）。回执不含写入
 // 内容原文，这里也翻不出来
 export function formatPageTypeResult(r = {}) {
+  // 敏感合并两阶段信号（r41 复审第 2 轮 B3）：meta 反查（element.note / element.sensitive）
+  // 与 do 回执（r.note）分别执行敏感判定，间隙字段可变——任一阶段命中即按敏感收口
+  const d = r.element && typeof r.element === 'object' && r.element.ok !== false ? r.element : null;
+  const sensitive = r.note === '这是敏感输入框' || d?.note === '这是敏感输入框' || d?.sensitive === true;
+  // 敏感时的地址脱敏（r41 复审第 2 轮 B4）：submit 的表单 GET 跳转会把写入值带进 URL 查询
+  // 参数，r.url / r.navTo / newTabs.closed 三个地址出口原样拼进结果文本=回显敏感原文（含
+  // 查询参数值）。sensitive 为真只保留 origin（协议+主机+端口），path / query / hash 全去；
+  // 「导航发生了 / 旧序号失效 / 新标签已拦截关闭」这些事实照常注明。解析失败 / 不透明 origin
+  // 返回空串（调用侧给占位文案）——绝不退回原文。非敏感照旧完整地址（SW 侧不动，单点脱敏）
+  const addr = (u) => {
+    const s = String(u ?? '');
+    if (!sensitive) return s;
+    try {
+      const o = new URL(s).origin;
+      return o && o !== 'null' ? o : '';
+    } catch { return ''; }
+  };
   let note;
   if (r.uncertain) {
     // 写入注入预算超时 / 撞文档销毁窗口：写没写上不知道，叮嘱模型先重新快照（导航检测照跑，
-    // 页面去了哪仍会注明——那是「页面可能正在跳转」的实证）
+    // 页面去了哪仍会注明——那是「页面可能正在跳转」的实证；地址出口同过 addr 脱敏）
     note = '输入已发出，但页面没有按时返回写入结果（页面可能正在跳转或没有响应），不能确认输入是否已经生效；不要假定输入已发生或提交已发生，请重新 page_snapshot_interactive 确认页面状态后再决定下一步';
   } else {
-    const d = r.element && typeof r.element === 'object' && r.element.ok !== false ? r.element : null;
-    const sensitive = !!d && (d.note === '这是敏感输入框' || d.sensitive === true);
     const where = d
       ? (sensitive
         // 敏感框目标不带引号文本（textarea 的 text 是已有内容，r41 复审第 2 条）：只给标签与标注
@@ -131,20 +146,22 @@ export function formatPageTypeResult(r = {}) {
         : `到 <${d.tag}${d.role ? ` role=${d.role}` : ''}>「${d.text || d.aria || d.value || '（无文本）'}」`)
       : '';
     note = `已写入 ${Number(r.typedLen) || 0} 个字符${where}`;
-    if (r.note && !sensitive) note += `（${r.note}）`; // 敏感框标注已在目标里，非敏感带回执标注照旧
+    // 回执注记去重（B3）：敏感标注已在目标行里时不重复追加；element 缺失（meta 反查失败）
+    // 时目标行不存在，行内标注照旧——模型仍需要知道写进的是敏感框，注记不得被吞
+    if (r.note && !(sensitive && d)) note += `（${r.note}）`;
     if (r.submit) note += '；已派发 Enter 提交';
     if (r.wait && typeof r.wait === 'object') {
       note += r.wait.ok ? '；等待信号已满足' : '；等待信号超时（目标内容可能没加载出来）';
     } else {
-      note += `（页面：${r.url || '（未知）'}）`;
+      note += `（页面：${addr(r.url) || (sensitive ? '（地址不展示）' : '（未知）')}）`;
     }
   }
   if (r.navChanged && r.navTo) {
-    note += `\n注意：本次输入把当前页导航到了 ${r.navTo}。若是整页跳转，旧快照序号已失效，要操作新页面先重新 page_snapshot_interactive`;
+    note += `\n注意：本次输入把当前页导航到了 ${addr(r.navTo) || '（地址不展示）'}。若是整页跳转，旧快照序号已失效，要操作新页面先重新 page_snapshot_interactive`;
   }
   const tabs = r.newTabs && typeof r.newTabs === 'object' ? r.newTabs : null;
   if (tabs && Array.isArray(tabs.closed)) {
-    for (const u of tabs.closed) note += `\n已拦截并关闭新标签页：${u}`;
+    for (const u of tabs.closed) note += `\n已拦截并关闭新标签页：${addr(u) || '（地址不展示）'}`;
     if (tabs.extra) note += `\n另有 ${tabs.extra} 个新标签页多开超上限，已直接关闭`;
   }
   return note;

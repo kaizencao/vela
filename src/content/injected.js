@@ -558,6 +558,14 @@ export function typeByRef(ref, text, clearFirst, submit) {
   if (el.tagName !== 'INPUT' && el.tagName !== 'TEXTAREA') {
     return { ok: false, error: '该元素不是文本输入框（page_type 只支持 input 与 textarea）' };
   }
+  if (el.tagName === 'INPUT') {
+    // input 子类型白名单（r41 复审第 3 条）：checkbox / radio / submit / file / range 这类
+    // 不是文本框，原生 setter 写值 + input/change 事件会真改它们的状态——一律按不是文本框拒写
+    const writable = ['text', 'password', 'email', 'search', 'tel', 'url', 'number', 'date', 'month', 'week', 'time', 'datetime-local'];
+    if (!writable.includes(String(el.type || '').toLowerCase())) {
+      return { ok: false, error: '该元素不是文本输入框（page_type 只支持 input 与 textarea）' };
+    }
+  }
   // 下面两个函数是 src/perm/sensitive-input.js 与 src/perm/sensitive-view.js 的源码原样嵌入
   //（规则只留一份：那边改了，单测会比较五个出口嵌入的文字，不一致就红）。除此之外完全自包含
 

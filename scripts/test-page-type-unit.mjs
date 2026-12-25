@@ -17,11 +17,12 @@ import {
 import {
   PAGE_TYPE_SERVER_NAME, PAGE_TYPE_CAP as BRIDGE_TYPE_CAP, PAGE_TYPE_TOOL_NAME, PAGE_TYPE_TOOL_FULL_NAME,
   PAGE_TYPE_OP, PAGE_TYPE_META_TIMEOUT_MS, PAGE_TYPE_DO_TIMEOUT_MS, PAGE_TYPE_EXEC_BUDGET_MS,
-  PAGE_TYPE_UNSUPPORTED_TEXT, PAGE_TYPE_DENIED_TEXT, PAGE_TYPE_UNCERTAIN_TEXT,
+  PAGE_TYPE_UNSUPPORTED_TEXT, PAGE_TYPE_DENIED_TEXT, PAGE_TYPE_UNCERTAIN_TEXT, PAGE_TYPE_META_TIMEOUT_TEXT,
   typeDetail, formatPageTypeResult, pageTypeHandler, createPageTypeTools,
 } from '../bridge/agents/page-type.js';
 import { PAGE_ACT_SERVER_NAME, PAGE_ACT_SERVER_VERSION } from '../bridge/agents/page-act.js';
 import { PAGE_SERVER_NAME, parseCaps } from '../bridge/agents/page-tool.js';
+import { redactToolInput } from '../bridge/agents/claude.js';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const read = (p) => readFileSync(`${root}${p}`, 'utf8');
@@ -142,6 +143,7 @@ test('输入 handler：meta（带 ref 反查）→ 恰一次确认（卡带元�
   assert.equal(calls[PAGE_TYPE_OP].length, 2, 'meta + do 两步');
   assert.deepEqual(calls[PAGE_TYPE_OP][0].params, { mode: 'meta', ref: 'omx-3' }, 'ref 归一后进 meta');
   assert.equal(calls[PAGE_TYPE_OP][0].timeoutMs, 12000, 'meta 用 12s 反向超时');
+  assert.equal(calls[PAGE_TYPE_OP][0].failText, PAGE_TYPE_META_TIMEOUT_TEXT, 'meta 带 page_type 专用超时文案（r41 复审采纳；requestExt 默认文案不动）');
   const doCall = calls[PAGE_TYPE_OP][1];
   assert.equal(doCall.params.mode, 'do');
   assert.equal(doCall.params.ref, 'omx-3');
@@ -171,11 +173,13 @@ test('输入 handler：敏感输入框零回显——审批卡只给字符数，
   assert.ok(!r.isError);
   const detail = calls.askReq?.detail || '';
   assert.ok(detail.includes(`将写入 ${SECRET.length} 个字符（内容不展示）`), detail);
+  assert.ok(detail.includes('目标元素：<input>（这是敏感输入框）'), detail);
   assert.ok(!detail.includes(SECRET), '审批卡 detail 不含原文');
+  assert.ok(!detail.includes('「'), '敏感卡不引用任何引号文本（textarea 的 text=已有内容，r41 复审第 2 条）');
   const out = resultText(r);
-  assert.ok(out.includes(`已写入 ${SECRET.length} 个字符到 <input>「（已隐藏）」`), out);
-  assert.ok(out.includes('（这是敏感输入框）'), out);
+  assert.ok(out.includes(`已写入 ${SECRET.length} 个字符到 <input>（这是敏感输入框）`), out);
   assert.ok(!out.includes(SECRET), '结果文本不含原文');
+  assert.ok(!out.includes('「'), '结果目标不带引号文本');
 });
 
 test('输入 handler：clear_first=false 追加 / submit=true 提交的透传与卡上说明', async () => {
@@ -251,7 +255,12 @@ test('formatPageTypeResult / typeDetail：敏感框全链路零原文（note 在
   assert.ok(!out.includes(SECRET), '结果不含原文');
   const d = typeDetail({ ref: 'omx-9', element: el, text: SECRET, clearFirst: true, submit: false });
   assert.ok(!d.includes(SECRET), '审批卡不含原文');
+  assert.ok(d.includes('目标元素：<input>（这是敏感输入框）'), d);
   assert.ok(d.includes(`将写入 ${SECRET.length} 个字符（内容不展示）`), d);
+  assert.ok(!d.includes('「'), '敏感卡不引用任何引号文本（r41 复审第 2 条）');
+  // 敏感判定来自回执 note（element 缺失时目标名拼不出来，标注照旧走行内）
+  const outNoEl = formatPageTypeResult({ before: 'u', url: 'u', typedLen: SECRET.length, note: '这是敏感输入框', element: null, newTabs: { closed: [], extra: 0 } });
+  assert.ok(outNoEl.includes('（这是敏感输入框）') && !outNoEl.includes(SECRET), outNoEl);
 });
 
 test('typeDetail：反查失败两种收口 / 禁用标注', () => {
@@ -312,6 +321,7 @@ test('接线结构钉：injected.js typeByRef 只认输入框、回执零原文�
   const src = read('src/content/injected.js');
   assert.ok(src.includes('export function typeByRef(ref, text, clearFirst, submit)'));
   assert.ok(src.includes("el.tagName !== 'INPUT' && el.tagName !== 'TEXTAREA'"), '只认 INPUT/TEXTAREA');
+  assert.ok(src.includes("['text', 'password', 'email', 'search', 'tel', 'url', 'number', 'date', 'month', 'week', 'time', 'datetime-local']"), 'input 子类型白名单（checkbox / radio / submit / file 拒写，r41 复审第 3 条）');
   assert.ok(src.includes('该元素不是文本输入框（page_type 只支持 input 与 textarea）'), 'not-editable 中文报错');
   assert.ok(src.includes("Object.getOwnPropertyDescriptor(proto, 'value')?.set"), '原生 value setter（React 受控组件兼容）');
   assert.ok(src.includes("new Event('input', { bubbles: true })") && src.includes("new Event('change', { bubbles: true })"), '派发 input/change 事件');
@@ -328,6 +338,23 @@ test('接线结构钉：injected.js typeByRef 只认输入框、回执零原文�
   const ret = body.slice(body.lastIndexOf('return {'));
   assert.ok(ret.includes('typedLen:'), '回执只给字符数');
   assert.ok(!/\btext\s*[,}]|\.\.\.text\b/.test(ret), '回执对象不带写入原文（没有 text 属性 / 展开）');
+});
+
+test('claude.js 步骤详情掩码：page_type 的 tool_call detail 不含写入原文（SECRET 模式，r41 复审第 1 条）', () => {
+  const SECRET = '步骤行不该出现的原文九九九';
+  const redacted = redactToolInput(PAGE_TYPE_TOOL_FULL_NAME, { ref: '#3', text: SECRET, submit: true });
+  assert.ok(!JSON.stringify(redacted).includes(SECRET), '掩码后的 input 不含原文');
+  assert.equal(redacted.text, `（${SECRET.length} 字符，内容不展示）`, 'text 只给字符数（与审批卡同口径）');
+  assert.equal(redacted.ref, '#3', '其余键原样保留');
+  assert.equal(redacted.submit, true, '其余键原样保留');
+  // 非 page_type 工具原样放行（不掩别的工具的输入）
+  const other = { command: 'ls ' + SECRET };
+  assert.equal(redactToolInput('Bash', other), other, '非 page_type 返回原对象');
+  assert.equal(redactToolInput(PAGE_TYPE_TOOL_FULL_NAME, null), null, '空 input 原样');
+  // 两个 emit 出口都过掩码（tool_call 与 tool_call_update）
+  const src = read('bridge/agents/claude.js');
+  assert.equal((src.match(/formatToolInput\(redactToolInput\(block\.name, input\)\)/g) || []).length, 2,
+    'tool_call 与 tool_call_update 两个出口都先过 redactToolInput');
 });
 
 test('版本钉：manifest 1.20.0 / bridge 0.13.0', () => {

@@ -49,6 +49,7 @@ const PAGE_HTML = `<!doctype html><html><head><meta charset="utf-8"><title>r41 �
 <p><label>站内搜索 <input id="q" type="text" aria-label="站内搜索" style="width:220px;height:26px;"></label> <span id="qout"></span></p>
 <p><label>验证码 <textarea id="code" placeholder="请输入短信验证码" style="width:220px;height:60px;"></textarea></label></p>
 <p><button id="go" type="button">普通按钮</button></p>
+<p><label>勾选框 <input id="cb" type="checkbox"></label></p>
 <script>
 var q = document.getElementById('q');
 q.addEventListener('input', function () {
@@ -176,6 +177,8 @@ wss.on('connection', (ws) => {
           await runToolTurn('tu-sens', 'page_type', async () => pageTypeHandler(depsFor(), { ref: await refFor('code'), text: SECRET }));
         } else if (text.includes('输入到按钮')) {
           await runToolTurn('tu-btn', 'page_type', async () => pageTypeHandler(depsFor(), { ref: await refFor('go'), text: 'abc' }));
+        } else if (text.includes('输入到勾选框')) {
+          await runToolTurn('tu-cb', 'page_type', async () => pageTypeHandler(depsFor(), { ref: await refFor('cb'), text: 'x' }));
         } else if (text.includes('输入并等待')) {
           await runToolTurn('tu-wait', 'page_type', async () => pageTypeHandler(depsFor(), { ref: await refFor('q'), text: '等待', wait_text: WAIT_OK }));
         } else if (text.includes('不会出现')) {
@@ -402,13 +405,13 @@ try {
   }, '敏感框审批卡出现');
   check('敏感框审批卡只给字符数不显示内容（红线）',
     c4.detail.includes(`将写入 ${SECRET.length} 个字符（内容不展示）`) && !c4.detail.includes(SECRET), c4.detail);
-  check('敏感框审批卡带行内标注', c4.detail.includes('（这是敏感输入框）'), c4.detail);
+  check('敏感框审批卡带行内标注、目标不带引号文本（textarea 的 text=已有内容，r41 复审第 2 条）',
+    c4.detail.includes('目标元素：<textarea>（这是敏感输入框）') && !c4.detail.includes('「'), c4.detail);
   await shot(chat, 'r41-sensitive-card.png');
   await clickCard('.om-perm-allow');
   const reply4 = await waitFor(async () => {
     const t = await domText();
-    // 结果里的「写到哪」取 meta 反查的 aria（= placeholder，页面上本来可见），敏感的是值不是提示语
-    return t.includes(`已写入 ${SECRET.length} 个字符到 <textarea>「请输入短信验证码」（这是敏感输入框）`) ? t : '';
+    return t.includes(`已写入 ${SECRET.length} 个字符到 <textarea>（这是敏感输入框）`) ? t : '';
   }, '敏感框写入结果上屏');
   check('结果文本零原文', !reply4.includes(SECRET), reply4.slice(-200));
   check('SECRET 全 DOM 零出现（textarea 值不进文本节点）', !(await allDom()).includes(SECRET));
@@ -424,6 +427,18 @@ try {
     return t.includes('输入执行失败') && t.includes('page_type 只支持 input 与 textarea') ? t : '';
   }, 'not-editable 报错上屏');
   check('页上按钮未被误写', (await evalIn(pageSess, `document.getElementById('go').textContent`)) === '普通按钮');
+
+  // ---- 场景 ⑤b：checkbox 拒写（input 子类型白名单，r41 复审第 3 条）----
+  await sendMsg('输入到勾选框上');
+  await waitFor(permCards, '勾选框审批卡出现');
+  await clickCard('.om-perm-allow');
+  const reply5b = await waitFor(async () => {
+    const t = await domText();
+    // 场景 ⑤ 的按钮拒写已在屏上：等拒写文案出现第 2 次（勾选框这次的）再断言
+    return t.split('该元素不是文本输入框').length - 1 >= 2 ? t : '';
+  }, '勾选框拒写上屏');
+  check('checkbox 走 not-editable 中文报错', reply5b.includes('该元素不是文本输入框（page_type 只支持 input 与 textarea）'));
+  check('页上勾选框未被误写', (await evalIn(pageSess, `document.getElementById('cb').checked`)) === false);
 
   // ---- 场景 ⑥：等待信号满足（审批卡不画等待参数，沿 click 卡先例）----
   await sendMsg('输入并等待回显');

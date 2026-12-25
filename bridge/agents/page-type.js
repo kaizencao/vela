@@ -58,6 +58,10 @@ export const PAGE_TYPE_META_TIMEOUT_MS = 12000;
 export const PAGE_TYPE_DO_TIMEOUT_MS = 36000;
 export const PAGE_TYPE_EXEC_BUDGET_MS = 8000; // SW 侧实际预算是 src/background/service-worker.js 的 PAGE_ACT_EXEC_BUDGET_MS（同值 8s）
 
+// meta 超时文案（page_type 专用，r41 复审采纳 Codex 建议；requestExt 的默认文案保持不动）：
+// 此时写入还没发生，措辞按「这次输入没有发生」收口，与 do 超时的 uncertain 文案分工
+export const PAGE_TYPE_META_TIMEOUT_TEXT = `扩展没有在 ${PAGE_TYPE_META_TIMEOUT_MS / 1000} 秒内回应页面输入前的目标读取（页面可能正在跳转或没有响应），这次输入没有发生；请稍后重试，或先 page_snapshot_interactive 确认页面状态。`;
+
 // page.type do 阶段桥侧超时 / 连接断开时的不确定措辞（requestExt 的 failText）：输入没写上
 // 不知道，明确叮嘱不要假定输入 / 提交已发生（扩展侧明确报错走另一条文案，见 pageTypeHandler 的 catch）
 export const PAGE_TYPE_UNCERTAIN_TEXT =
@@ -79,8 +83,9 @@ function textResult(text) {
 
 // page_type 审批卡 detail：把 meta 反查到的目标输入框与要写入的内容翻成一行行文字（镜像
 // clickDetail——#3 是什么用户判断不了）。红线：敏感输入框（meta 回执 note === '这是敏感输入框'，
-// 防回执形状变化兼容 element.sensitive === true）只给字符数，绝不回显要写的内容；非敏感框
-// 显示明文——用户必须看得见要写什么才能批准。反查失败不拦审批（沿 click 文案）
+// 防回执形状变化兼容 element.sensitive === true）只给字符数、目标行只给标签与标注（不引用
+// 任何 text/aria/value 引号文本——textarea 的 text 是已有内容，r41 复审第 2 条），绝不回显
+// 要写的内容；非敏感框显示明文——用户必须看得见要写什么才能批准。反查失败不拦审批（沿 click 文案）
 export function typeDetail({ ref, element, text, clearFirst, submit }) {
   const lines = [];
   const d = element && typeof element === 'object' ? element : null;
@@ -90,12 +95,16 @@ export function typeDetail({ ref, element, text, clearFirst, submit }) {
   } else if (d.ok === false) {
     lines.push('（快照序号已找不到对应元素——页面可能刷新或重渲染过；执行时同样找不到会失败，不会误写别的元素）');
   } else {
-    lines.push(`目标元素：<${d.tag}${d.role ? ` role=${d.role}` : ''}>「${d.text || d.aria || d.value || '（无文本）'}」`);
-    if (d.note) lines.push(`（${d.note}）`); // 敏感输入框：行内标注（PS-3 同一份规则）
     const sensitive = d.note === '这是敏感输入框' || d.sensitive === true;
-    lines.push(sensitive
-      ? `将写入 ${content.length} 个字符（内容不展示）`
-      : `将写入：「${content}」`);
+    if (sensitive) {
+      // 敏感输入框：目标行只给标签与行内标注，不引用任何 text/aria/value 引号文本——
+      // textarea 的 text 是 innerText（已有内容），只掩 value 救不了别的字段（r41 复审第 2 条）
+      lines.push(`目标元素：<${d.tag}>（这是敏感输入框）`);
+      lines.push(`将写入 ${content.length} 个字符（内容不展示）`);
+    } else {
+      lines.push(`目标元素：<${d.tag}${d.role ? ` role=${d.role}` : ''}>「${d.text || d.aria || d.value || '（无文本）'}」`);
+      lines.push(`将写入：「${content}」`);
+    }
     if (d.disabled) lines.push('（该元素当前是禁用状态）');
   }
   if (clearFirst === false) lines.push('保留输入框已有内容，追加写入');
@@ -114,9 +123,15 @@ export function formatPageTypeResult(r = {}) {
     note = '输入已发出，但页面没有按时返回写入结果（页面可能正在跳转或没有响应），不能确认输入是否已经生效；不要假定输入已发生或提交已发生，请重新 page_snapshot_interactive 确认页面状态后再决定下一步';
   } else {
     const d = r.element && typeof r.element === 'object' && r.element.ok !== false ? r.element : null;
-    const where = d ? `到 <${d.tag}${d.role ? ` role=${d.role}` : ''}>「${d.text || d.aria || d.value || '（无文本）'}」` : '';
+    const sensitive = !!d && (d.note === '这是敏感输入框' || d.sensitive === true);
+    const where = d
+      ? (sensitive
+        // 敏感框目标不带引号文本（textarea 的 text 是已有内容，r41 复审第 2 条）：只给标签与标注
+        ? `到 <${d.tag}>（这是敏感输入框）`
+        : `到 <${d.tag}${d.role ? ` role=${d.role}` : ''}>「${d.text || d.aria || d.value || '（无文本）'}」`)
+      : '';
     note = `已写入 ${Number(r.typedLen) || 0} 个字符${where}`;
-    if (r.note) note += `（${r.note}）`; // 写的是敏感输入框：返回不含内容原文，行内标注（PS-3）
+    if (r.note && !sensitive) note += `（${r.note}）`; // 敏感框标注已在目标里，非敏感带回执标注照旧
     if (r.submit) note += '；已派发 Enter 提交';
     if (r.wait && typeof r.wait === 'object') {
       note += r.wait.ok ? '；等待信号已满足' : '；等待信号超时（目标内容可能没加载出来）';
@@ -201,7 +216,7 @@ export async function pageTypeHandler(deps = {}, input = {}) {
   const gone = input?.gone === true;
   let meta;
   try {
-    meta = await requestExt(PAGE_TYPE_OP, { mode: 'meta', ref }, PAGE_TYPE_META_TIMEOUT_MS);
+    meta = await requestExt(PAGE_TYPE_OP, { mode: 'meta', ref }, PAGE_TYPE_META_TIMEOUT_MS, PAGE_TYPE_META_TIMEOUT_TEXT);
   } catch (e) {
     return textResult(`页面输入失败：${e?.message || e}`);
   }

@@ -377,9 +377,9 @@ export const claudeAdapter = {
                 toolSeen.add(block.id);
                 const t0 = Date.now();
                 toolT0.set(block.id, t0);
-                emit({ kind: 'tool_call', id: block.id, title: toolTitle(block.name, input), detail: formatToolInput(input), ts: t0, parentId: message.parent_tool_use_id || '' });
+                emit({ kind: 'tool_call', id: block.id, title: toolTitle(block.name, input), detail: formatToolInput(redactToolInput(block.name, input)), ts: t0, parentId: message.parent_tool_use_id || '' });
               } else {
-                emit({ kind: 'tool_call_update', id: block.id, title: toolTitle(block.name, input), detail: formatToolInput(input) });
+                emit({ kind: 'tool_call_update', id: block.id, title: toolTitle(block.name, input), detail: formatToolInput(redactToolInput(block.name, input)) });
               }
               // 计划预览：TodoWrite 首次拿到全量 input 在这里发（此后 tool_result 兜底不会再发）
               tryEmitPlan(block.id, block.name, input);
@@ -467,6 +467,16 @@ function formatToolInput(input) {
     lines.push(`${k}: ${String(val).replace(/\s+/g, ' ').trim()}`);
   }
   return capLine(lines.join('\n'), 1200);
+}
+
+// page_type 的写入原文不进步骤详情（r41 复审第 1 条：审批卡对敏感框只给字符数，步骤行
+// 不能把 text 原文旁路出去——两个 emit 出口都先过这里）。掩码按「非敏感框也可能刚被用户
+// 改成敏感框」的保守口径：page_type 的 text 一律只给字符数，其余键原样保留给排查
+export function redactToolInput(toolName, input) {
+  if (toolName !== PAGE_TYPE_TOOL_FULL_NAME || input == null || typeof input !== 'object') return input;
+  const out = { ...input };
+  if ('text' in out) out.text = `（${String(out.text ?? '').length} 字符，内容不展示）`;
+  return out;
 }
 
 // 步骤详情的工具结果：content 为字符串或块数组——text 块取文本；image 块（r35 读页自动

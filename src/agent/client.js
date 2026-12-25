@@ -210,6 +210,17 @@ function createClient() {
           } else {
             result = resp.result ?? {};
           }
+        } else if (m.op === 'page.type') {
+          // r41 页面输入原语（agent 的 page_type）：同一路由形态转发给 SW（页内核注入在
+          // 后台做，页面上下文不参与）。受限页 / 标签页切走等错误码原样上抛给应答帧
+          const resp = await chrome.runtime.sendMessage({ type: 'om:page-type', params: m.params ?? {} });
+          if (!resp || typeof resp !== 'object') throw new Error('后台没有回应页面操作（service worker 可能刚被回收）');
+          if (resp.ok === false) {
+            ok = false;
+            error = resp.error || { code: 'ext-error', message: '页面操作失败' };
+          } else {
+            result = resp.result ?? {};
+          }
         } else if (m.op !== 'page.read') throw new Error(`扩展不支持的操作: ${m.op}`);
         else {
           const resp = await chrome.runtime.sendMessage({ type: 'om:read-active-page', params: m.params ?? {} });

@@ -13,6 +13,7 @@ import { REDLINE_TIMEOUT_MS, REDLINE_TIMEOUT_TEXT } from '../turn.js';
 import { extractPrivateAddresses, REDLINE_REASON } from '../private-address.js';
 import { PAGE_SERVER_NAME, PAGE_TOOL_FULL_NAME, createPageReadMcpServer } from './page-tool.js';
 import { PAGE_SNAPSHOT_TOOL_FULL_NAME, PAGE_CLICK_TOOL_FULL_NAME } from './page-act.js';
+import { PAGE_TYPE_TOOL_FULL_NAME } from './page-type.js';
 
 // 测试缝：真实 query() 会拉起 CLI 子进程；测试用 setQueryForTests 换成假实现，
 // 喂归一化 SDK 消息流走同一个 startTurn（生产路径零感知）。
@@ -124,7 +125,16 @@ export function wantsPrivateAddressHook(session) {
 export function preToolUseHook({ onPermission, turnSignal, timeoutMs = REDLINE_TIMEOUT_MS } = {}) {
   return async (input, _toolUseID, { signal: hookSignal } = {}) => {
     if (turnSignal?.aborted) return redlineDeny('aborted'); // 轮已停止后才到的钩子：不再问，直接拒
-    const matched = extractPrivateAddresses(input?.tool_input);
+    // page_type 的 text / wait_text 是自由文本（往表单里输内网地址是合法用法，r41 复审第 2 轮 B1）：
+    // 原文参与扫描会把命中地址原样回显进红线卡（matched 渲染审批卡=回显），且钩子先于
+    // pageTypeHandler 的每调用确认发生=同一调用问两次。构造剥除这两键的副本再扫（ref /
+    // wait_selector 等其余键保留扫描，防御纵深）——page_type 从此不触发内网红线卡，唯一确认
+    // 就是 handler 自己的每调用审批；其余工具的内网红线机制一律不动
+    const scanInput = String(input?.tool_name || '') === PAGE_TYPE_TOOL_FULL_NAME
+      && input?.tool_input && typeof input.tool_input === 'object'
+      ? stripTypeFreeText(input.tool_input)
+      : input?.tool_input;
+    const matched = extractPrivateAddresses(scanInput);
     if (!matched.length) return {};
     const title = String(input?.tool_name || '');
     const outcome = await Promise.race([
@@ -143,6 +153,14 @@ export function preToolUseHook({ onPermission, turnSignal, timeoutMs = REDLINE_T
 
 function redlineDeny(outcome) {
   return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: REDLINE_DENY_MESSAGES[outcome] || REDLINE_DENY_MESSAGES.deny } };
+}
+
+// page_type 钩子扫描用的剥除副本（B1）：不改原 input，只去 text / wait_text 两个自由文本键
+function stripTypeFreeText(toolInput) {
+  const out = { ...toolInput };
+  delete out.text;
+  delete out.wait_text;
+  return out;
 }
 
 function signalOutcome(signal) {
@@ -276,9 +294,11 @@ export const claudeAdapter = {
         // r40 页面操作原语（page_snapshot_interactive / page_click）同机制：确认都在
         // handler 内置管线（审批卡要展示目标地址 / 反查的元素文本），完整名在这里逐个
         // 列举放行（不搞前缀通配——新工具忘了配确认语义时宁可双重询问也不悄悄放行）。
+        // r41 页面输入原语（page_type）同机制加入，四个完整名。
         if (toolName === PAGE_TOOL_FULL_NAME
           || toolName === PAGE_SNAPSHOT_TOOL_FULL_NAME
-          || toolName === PAGE_CLICK_TOOL_FULL_NAME) return { behavior: 'allow', updatedInput: input };
+          || toolName === PAGE_CLICK_TOOL_FULL_NAME
+          || toolName === PAGE_TYPE_TOOL_FULL_NAME) return { behavior: 'allow', updatedInput: input };
         const outcome = await onPermission({ title: toolName, detail: summarizeInput(input) });
         if (outcome === 'allow') return { behavior: 'allow', updatedInput: input };
         return { behavior: 'deny', message: '用户在 Vela 中拒绝了该操作' };
@@ -374,9 +394,9 @@ export const claudeAdapter = {
                 toolSeen.add(block.id);
                 const t0 = Date.now();
                 toolT0.set(block.id, t0);
-                emit({ kind: 'tool_call', id: block.id, title: toolTitle(block.name, input), detail: formatToolInput(input), ts: t0, parentId: message.parent_tool_use_id || '' });
+                emit({ kind: 'tool_call', id: block.id, title: toolTitle(block.name, input), detail: formatToolInput(redactToolInput(block.name, input)), ts: t0, parentId: message.parent_tool_use_id || '' });
               } else {
-                emit({ kind: 'tool_call_update', id: block.id, title: toolTitle(block.name, input), detail: formatToolInput(input) });
+                emit({ kind: 'tool_call_update', id: block.id, title: toolTitle(block.name, input), detail: formatToolInput(redactToolInput(block.name, input)) });
               }
               // 计划预览：TodoWrite 首次拿到全量 input 在这里发（此后 tool_result 兜底不会再发）
               tryEmitPlan(block.id, block.name, input);
@@ -464,6 +484,22 @@ function formatToolInput(input) {
     lines.push(`${k}: ${String(val).replace(/\s+/g, ' ').trim()}`);
   }
   return capLine(lines.join('\n'), 1200);
+}
+
+// page_type 的写入原文不进步骤详情（r41 复审第 1 条：审批卡对敏感框只给字符数，步骤行
+// 不能把 text 原文旁路出去——两个 emit 出口都先过这里）。掩码按「非敏感框也可能刚被用户
+// 改成敏感框」的保守口径：text 与 wait_text 一律只给字符数——wait_text 常与 text 同值
+//（等页面回显刚写入的内容，r41 复审第 2 轮 B2），原文落步骤详情=同一条旁路；其余键原样
+// 保留给排查。
+// 边界声明（r41 复审第 2 轮 S3）：这里的零回显承诺覆盖 Vela 自身持久化的消息元数据
+//（步骤详情 / 审批卡 / 工具结果文本）；Claude CLI 原生 transcript 是 SDK 的独立持久化
+// 路径，不在本承诺范围内（复审档案记录为已知边界）。
+export function redactToolInput(toolName, input) {
+  if (toolName !== PAGE_TYPE_TOOL_FULL_NAME || input == null || typeof input !== 'object') return input;
+  const out = { ...input };
+  if ('text' in out) out.text = `（${String(out.text ?? '').length} 字符，内容不展示）`;
+  if ('wait_text' in out) out.wait_text = `（${String(out.wait_text ?? '').length} 字符，内容不展示）`;
+  return out;
 }
 
 // 步骤详情的工具结果：content 为字符串或块数组——text 块取文本；image 块（r35 读页自动

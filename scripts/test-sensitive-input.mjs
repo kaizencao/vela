@@ -4,8 +4,9 @@
 //                                 四类规则的自查表 + 误伤对照，两边不重复维护
 //   src/perm/sensitive-view.js    sensitiveFieldView：取值出口的遮罩视图（值 →「（已隐藏）」，
 //                                 行内标注「这是敏感输入框」，元素照常列出）
-//   src/content/injected.js       四个取值出口（getSelectionText 选中内容 / snapInteractive
-//                                 交互快照 / clickByRef 点击返回文本 / pageFacts 点击目标描述）
+//   src/content/injected.js       五个取值出口（getSelectionText 选中内容 / snapInteractive
+//                                 交互快照 / clickByRef 点击返回文本 / pageFacts 点击目标描述 /
+//                                 typeByRef 输入框写入，r41 起）
 //                                 原样嵌入上面两个函数，这里逐字比对 + 取出来跑行为
 // 用法：node scripts/test-sensitive-input.mjs
 import { test } from 'node:test';
@@ -178,9 +179,9 @@ test('sensitiveFieldView：敏感的遮值加标注，普通的原样放行（�
   }
 });
 
-// ---------- 四个取值出口的嵌入一致性（规则只留一份） ----------
+// ---------- 五个取值出口的嵌入一致性（规则只留一份） ----------
 
-const SITES = ['getSelectionText', 'snapInteractive', 'clickByRef', 'pageFacts'];
+const SITES = ['getSelectionText', 'snapInteractive', 'clickByRef', 'pageFacts', 'typeByRef'];
 // 从函数源码里抠出内嵌的函数：找到 `function <名>(<参>) {`，取到同缩进的收尾 `}`
 const extractFn = (ownerText, name, params) => {
   const lines = ownerText.split(/\r?\n/);
@@ -202,7 +203,7 @@ const golden = (file, signature) => {
   return lines.slice(from, to + 1).map((l, i) => (i === 0 ? l.replace(/^export /, '') : l)).map((l) => l.trim());
 };
 
-test('四个取值出口嵌的 isSensitiveInput / sensitiveFieldView 与 src/perm/ 的源码逐字相同，行为也相同', () => {
+test('五个取值出口嵌的 isSensitiveInput / sensitiveFieldView 与 src/perm/ 的源码逐字相同，行为也相同', () => {
   const isGolden = golden('../src/perm/sensitive-input.js', 'isSensitiveInput(attrs)');
   const viewGolden = golden('../src/perm/sensitive-view.js', 'sensitiveFieldView(el, labelText)');
   assert.ok(isGolden.some((l) => l.includes('验证码')), '金源词表没读到');

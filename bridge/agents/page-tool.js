@@ -28,11 +28,16 @@
 // 存在性即协商，零新 cap、hello 断言面零改动（偏离路线图预告的 pageObserveV2 caps 方案）。
 // r40 页面操作原语：page_snapshot_interactive / page_click 两工具同挂本 server（版本 1.1.0），
 // 定义与 handler 在 ./page-act.js，caps 加法字段 pageActV1（parseCaps 的 act 位）。
+// r41 页面输入原语：page_type 同挂本 server（版本 1.2.0），定义与 handler 在 ./page-type.js，
+// caps 加法字段 pageTypeV1（parseCaps 的 type 位）。
 
 import { createSdkMcpServer, tool } from '@anthropic-ai/claude-agent-sdk';
 // r40 页面操作原语（page_snapshot_interactive / page_click）：与读页同挂 vela-page server，
 // 工具定义与 handler 在 ./page-act.js（依赖注入形态对齐；单向 import，page-act 不回头引本文件）
 import { createPageActTools, PAGE_ACT_CAP, PAGE_ACT_SERVER_VERSION } from './page-act.js';
+// r41 页面输入原语（page_type）：同挂 vela-page server，工具定义与 handler 在 ./page-type.js
+//（依赖注入形态对齐；单向 import page-act.js 复用 omxRefOf，不成环）
+import { createPageTypeTools, PAGE_TYPE_CAP } from './page-type.js';
 
 // SDK MCP server 与工具名：CLI 里完整工具名为 mcp__<server>__<tool>（canUseTool 按它识别放行）
 export const PAGE_SERVER_NAME = 'vela-page';
@@ -81,12 +86,14 @@ export function pageNeedsShot(stats, truncated) {
 
 // hello caps 的桥侧解析（容错：非对象 / 缺字段 / 类型不对都按不支持算；多余字段忽略）。
 // r40 起 act 位（pageActV1）同样加法协商：旧扩展缺位 → 工具仍挂载（server 版本 1.1.0），
-// 调用时自报升级提示（page-act.js 的 PAGE_ACT_UNSUPPORTED_TEXT）
+// 调用时自报升级提示（page-act.js 的 PAGE_ACT_UNSUPPORTED_TEXT）。r41 起 type 位（pageTypeV1）
+// 同款：缺位 → page_type 调用自报升级提示（page-type.js 的 PAGE_TYPE_UNSUPPORTED_TEXT）
 export function parseCaps(caps) {
   return {
     pageRead: caps?.[PAGE_READ_CAP] === true,
     shot: caps?.[PAGE_SHOT_CAP] === true,
     act: caps?.[PAGE_ACT_CAP] === true,
+    type: caps?.[PAGE_TYPE_CAP] === true,
   };
 }
 
@@ -226,14 +233,15 @@ export async function readCurrentPageHandler(deps = {}, _input = {}) {
 }
 
 // 组装 SDK MCP server（每轮 startTurn 新建：捕获当轮的 requestExt / onPermission 闭包）。
-// r40 起版本 1.1.0、三个工具：read_current_page + page_snapshot_interactive + page_click
-//（操作工具的定义与 handler 在 page-act.js；挂载条件不变——caps.pageRead 与 requestExt
-// 在场即挂，act 能力缺失由 handler 自报升级提示兜底，模型能转述「请更新扩展」）
+// r40 起版本 1.1.0、三个工具；r41 起版本 1.2.0、四个工具：read_current_page +
+// page_snapshot_interactive + page_click + page_type（操作 / 输入工具的定义与 handler 分别
+// 在 page-act.js / page-type.js；挂载条件不变——caps.pageRead 与 requestExt 在场即挂，
+// act / type 能力缺失由 handler 自报升级提示兜底，模型能转述「请更新扩展」）
 export function createPageReadMcpServer(deps = {}) {
   const readPage = tool(PAGE_TOOL_NAME, PAGE_TOOL_DESCRIPTION, {}, (input) => readCurrentPageHandler(deps, input));
   return createSdkMcpServer({
     name: PAGE_SERVER_NAME,
     version: PAGE_ACT_SERVER_VERSION,
-    tools: [readPage, ...createPageActTools(deps)],
+    tools: [readPage, ...createPageActTools(deps), ...createPageTypeTools(deps)],
   });
 }

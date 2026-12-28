@@ -76,10 +76,11 @@ export function createNavGuard(deps = {}) {
     pendingNavConfirms: [], // [{ requestedUrl, preNavUrl, tabId, gen, key?, ts }] 导航 timeout 一律待确认；每条自带重试键按自身结算（B07）
     detour: { count: 0, attempts: [] }, // attempts: [{ url, count, outcome }]
     attempts: new Map(), // 键 → { count, lastFailed }
-    pendingActions: new Map(), // `${tabId}:${gen}` → { kind: 'overlay'|'submit', baseline, key }
+    pendingActions: new Map(), // `${tabId}:${gen}:${kind}` → { kind: 'overlay'|'submit', baseline, key }（B05：键带 kind——同代次的遮罩验证与提交验证是两条并行待验证，互不覆盖）
     snapshotState: new Map(), // tabId → { docId, gen, refIdentity: Map }
     lastObserved: new Map(), // tabId → { url, ts } 最近观察（五字段 current_url、信号 B 定位与归属时间序用）
     openFailures: new Set(), // 未闭环失败的动作键（失败后无对应成功结算）；按键结算，无关成功不洗别的键
+    failureTabs: new Map(), // 动作键 → 归属 tabId（B14：失败进账时的归属证据，returned 归属推不出来时按它兜底）
     navExpect: null, // { tabId, url, key } 最近一次 planNav 的到达态期望（key=同事件重试账本键）
     candidate: null, // 阻断态换路候选（未计数；commitDetour 时落账）
     returnedInfo: null, // markReturned 的触发描述（五字段生成输入）
@@ -98,8 +99,18 @@ export function createNavGuard(deps = {}) {
 
   const hasCandidates = () => g.detour.count < NAV_DETOUR_LIMIT;
 
-  // 未闭环失败按动作键记账（失败后必须由「对应成功」按键解除——无关动作的成功不洗别的键的失败）
-  const noteFailure = (key) => { if (key) g.openFailures.add(String(key)); };
+  // 未闭环失败按动作键记账（失败后必须由「对应成功」按键解除——无关动作的成功不洗别的键的失败）。
+  // 失败进账同时建立事件归属（B07/B08：键↔事件互相登记）——阻断幕里该 tab 的事件收下这个键，
+  // 之后到达结算与幕清扫只按归属集（tabIds / keys）判，不再按 URL 推断归属
+  const noteFailure = (key, tabId) => {
+    if (!key) return;
+    const k = String(key);
+    g.openFailures.add(k);
+    if (tabId != null) g.failureTabs.set(k, tabId);
+    if (g.state === 'blocked' && tabId != null) {
+      for (const e of unclosedEvents()) if (e.tabIds.has(tabId)) e.keys.add(k);
+    }
+  };
   const closeFailure = (key) => { if (key) g.openFailures.delete(String(key)); };
 
   // 最近观察的读取（url / 时间序）
@@ -133,15 +144,18 @@ export function createNavGuard(deps = {}) {
       if (expectUrl == null) g.navExpect = null; // 单一槽位只被自己的到达消费
       g.noteArrival('nav', expectOk, { key: exp.key, evidence: landedUrl, tabId });
     } else if (navStatus === 'completed') {
-      closeFailure(`open_tab ${req}`); // 只收口本次导航自己的键（按键结算）
+      g.recordAttempt(`open_tab ${req}`, false); // 只收口本次导航自己的键（按键结算；B12：成功统一进 recordAttempt 清账本）
     }
     if (reachedOutside) {
-      // 信号 A：新阻断事件（三元组=该 tab + 请求/落地两 URL），两 URL 进永久禁试
+      // 信号 A：新阻断事件（三元组=该 tab + 请求/落地两 URL），两 URL 进永久禁试。
+      // keys = 本次导航的动作键（B07：失败进账时按 tab 登记进事件，事件也自持创建键——
+      // 结算与幕清扫只碰归属集，不按 URL 推断）
       g.blockedUrls.add(req);
       if (landedUrl) g.blockedUrls.add(normNavUrl(landedUrl));
       g.blockedEvents.push({
         tabIds: new Set([tabId]),
         urls: new Set([req, normNavUrl(landedUrl)].filter(Boolean)),
+        keys: new Set([`open_tab ${req}`]),
         origin: 'signal-a',
         ts: now(),
         closed: false,
@@ -249,10 +263,20 @@ export function createNavGuard(deps = {}) {
     const urls = new Set();
     const obs = obsUrl(at);
     if (obs) urls.add(normNavUrl(obs));
-    g.blockedEvents.push({ tabIds: new Set([at]), urls, origin: 'signal-b', ts: now(), closed: false });
+    g.blockedEvents.push({ tabIds: new Set([at]), urls, keys: new Set(), origin: 'signal-b', ts: now(), closed: false });
     g.state = 'blocked';
     g.candidate = null;
     return { message: NAV_MESSAGES.signalBAck };
+  };
+
+  // 最近观察所在的 tab（B13②）：manual_step_required 显式按观察归属声明卡点——观察时间序
+  // 比「当前活动标签」更接近卡点事实（用户切走后调用级 target 与观察会分叉）；无观察返回 null
+  g.latestObservedTab = () => {
+    let best = null;
+    for (const [tid, rec] of g.lastObserved) {
+      if (rec && rec.url && (!best || (rec.ts || 0) > best.ts)) best = { tabId: tid, ts: rec.ts || 0 };
+    }
+    return best ? best.tabId : null;
   };
 
   // ---------- gate 接线 ----------
@@ -343,7 +367,7 @@ export function createNavGuard(deps = {}) {
 
     // 同地址重复导航的重试上限（URL 工具；键=工具名+规范化 URL）
     if (URL_TOOLS.has(name) && url) {
-      const rej = g.checkRetry(urlRetryKey(name, a));
+      const rej = g.checkRetry(urlRetryKey(name, a), tabId);
       if (rej) return rej;
     }
     return null;
@@ -398,57 +422,57 @@ export function createNavGuard(deps = {}) {
   };
 
   // 到达态判定回写：postcondOk 缺省=false 保守。
-  // 失败/成功都按 key 结算未闭环失败（B10③）；成功换路只关闭与本次到达相关的未闭合事件
-  //（B09：到达 tab 的事件、或 urls 含候选 / 落地地址的事件；其余未闭合事件保持阻断——
-  // 跨 tab 多事件并存=并集拦截，一个 tab 的绕路成功不放行别的 tab 的读取）。
+  // 成功统一进 recordAttempt(key,false)（B12：清未闭环失败 + 重试账本按键清零，一处收口）；
+  // 失败按键记账（B10③）。成功换路只关闭与本次到达相关的未闭合事件——归属按事件自身的
+  // 归属集判（B07：到达 tab ∈ 事件 tabIds、或到达键 ∈ 事件 keys；URL 推断归属废除——
+  // 候选 / 落地地址恰好出现在别的事件 urls 里不代表那件事是它关的）；其余未闭合事件保持
+  // 阻断——跨 tab 多事件并存=并集拦截，一个 tab 的绕路成功不放行别的 tab 的读取。
   // 闭合只由 kind==='nav' 的到达触发：submit / overlay 的验证成功不动阻断事件
   g.noteArrival = (kind, postcondOk, { key, evidence, tabId } = {}) => {
     const ok = postcondOk === true;
     if (ok) {
-      closeFailure(key);
+      g.recordAttempt(key, false, tabId);
       if (kind === 'nav' && g.state === 'blocked') {
-        const arr = normNavUrl(evidence || '');
         let closedAny = false;
         const closedNow = [];
         for (const e of unclosedEvents()) {
-          const related = (tabId != null && e.tabIds.has(tabId))
-            || (g.candidate && e.urls.has(g.candidate))
-            || (arr && e.urls.has(arr));
+          const related = (tabId != null && e.tabIds.has(tabId)) || (key && e.keys.has(String(key)));
           if (related) { e.closed = true; closedAny = true; closedNow.push(e); }
         }
         g.candidate = null;
         if (closedAny && unclosedEvents().length === 0) {
           g.state = 'normal';
-          // 阻断幕收场（B10③ 配套）：幕里各事件的请求 / 落地地址对应的 open_tab 键一并收口——
-          // 这些导航的结果已由「落地越域 → 阻断 → 绕路恢复」整条链路确认，不再是未闭环失败；
-          // 不收口的话换路成功回正常态后收尾仍按「存在未完成的导航」交还，与恢复语义矛盾
-          for (const e of closedNow) for (const u of e.urls) closeFailure(`open_tab ${u}`);
+          // 阻断幕收场（B08）：幕里各事件归属集里的动作键一并收口——失败进账时登记的键、
+          // 事件创建时自持的键。这些动作的结果已由「失败 → 阻断 → 绕路恢复」整条链路确认，
+          // 不再是未闭环失败；不收口的话换路成功回正常态后收尾仍按「存在未完成的导航」交还，
+          // 与恢复语义矛盾。只碰归属键，不再按事件 urls 里的地址逐个推断 open_tab 键
+          for (const e of closedNow) for (const k of e.keys) closeFailure(k);
         }
       }
     } else {
-      noteFailure(key);
+      noteFailure(key, tabId);
       g.detour.attempts.push({ url: String(evidence || g.candidate || ''), count: g.detour.count, outcome: 'postcond-failed' });
     }
   };
 
   // 重试账本：≥2 次同键失败 → 超限（markReturned）。PRD：普通失败同动作原样重试 ≤1。
   // step 不回显键内容（B13③：键里可能带 URL / 元素描述原文，交还面不回显）
-  g.checkRetry = (key) => {
+  g.checkRetry = (key, tabId) => {
     const rec = g.attempts.get(key);
     if (rec && rec.count >= RETRY_LIMIT + 1) {
-      g.markReturned({ kind: 'retry', step: '同一操作已重试超限' });
+      g.markReturned({ kind: 'retry', tabId, step: '同一操作已重试超限' });
       return { action: 'block', terminal: true, reason: 'returned', note: NAV_MESSAGES.retryExhausted, message: g.returnMessage() };
     }
     return null;
   };
-  g.recordAttempt = (key, failed) => {
+  g.recordAttempt = (key, failed, tabId) => {
     const rec = g.attempts.get(key) || { count: 0, lastFailed: false };
     if (failed) {
       rec.count += 1;
       rec.lastFailed = true;
-      noteFailure(key); // 按键记未闭环失败：只有同键的成功才解除
+      noteFailure(key, tabId); // 按键记未闭环失败：只有同键的成功才解除（tabId 进归属账，B14）
       if (rec.count >= RETRY_LIMIT + 1) {
-        g.markReturned({ kind: 'retry', step: '同一操作已重试超限', suggestedAction: '请检查地址或手动操作' });
+        g.markReturned({ kind: 'retry', tabId, step: '同一操作已重试超限', suggestedAction: '请检查地址或手动操作' });
       }
     } else {
       rec.count = 0;
@@ -463,16 +487,18 @@ export function createNavGuard(deps = {}) {
 
   // ---------- 待验证动作（后置条件） ----------
 
-  // click_element 用：注入前遮罩基线 >0 才登记（普通点击基线=0 不登记）
+  // click_element 用：注入前遮罩基线 >0 才登记（普通点击基线=0 不登记）。
+  // 键带 kind（B05）：同一 tab 同一代次上的「遮罩验证」与「提交验证」是两条并行待验证
+  //（先点掉弹层再提交表单是同一步里的常见次序），键不带 kind 会互相覆盖丢账
   g.expectOverlay = ({ tabId, baseline, key }) => {
     if (!baseline || !(baseline.maskCount > 0)) return;
     const gen = g.genOf(tabId);
-    g.pendingActions.set(`${tabId}:${gen}`, { kind: 'overlay', tabId, gen, baseline, key, verified: false });
+    g.pendingActions.set(`${tabId}:${gen}:overlay`, { kind: 'overlay', tabId, gen, baseline, key, verified: false });
   };
   // type_text submit=true 用：提交前基线 { title, chars, nodes }
   g.expectSubmit = ({ tabId, baseline, key }) => {
     const gen = g.genOf(tabId);
-    g.pendingActions.set(`${tabId}:${gen}`, { kind: 'submit', tabId, gen, baseline, key, verified: false });
+    g.pendingActions.set(`${tabId}:${gen}:submit`, { kind: 'submit', tabId, gen, baseline, key, verified: false });
   };
   g.pendingFor = (tabId) => [...g.pendingActions.values()].filter((p) => p.tabId === tabId && !p.verified);
   g.clearPendingFor = (tabId) => {
@@ -498,14 +524,14 @@ export function createNavGuard(deps = {}) {
       const v = (verify || []).find((x) => x && x.key === p.key);
       if (v && v.ok === true) {
         p.verified = true;
-        g.pendingActions.delete(`${p.tabId}:${p.gen}`);
-        // 提交验证成功：结算 pending 的未闭环失败（同键解除——B11④ 提交类成功在此收口）
+        g.pendingActions.delete(`${p.tabId}:${p.gen}:${p.kind}`);
+        // 提交验证成功：结算 pending 的未闭环失败（同键解除——提交类成功在此收口；
+        // noteArrival ok 统一走 recordAttempt(false)，这里不再重复记，B12）
         g.noteArrival(p.kind, true, { key: p.key, evidence: v.evidence || '', tabId: p.tabId });
-        if (p.key) g.recordAttempt(p.key, false);
       } else if (v) {
         // 提交验证失败写重试账本 + 尝试明细进 tried_paths（B13③）
-        g.pendingActions.delete(`${p.tabId}:${p.gen}`);
-        if (p.key) g.recordAttempt(p.key, true);
+        g.pendingActions.delete(`${p.tabId}:${p.gen}:${p.kind}`);
+        if (p.key) g.recordAttempt(p.key, true, p.tabId);
         g.detour.attempts.push({ url: outUrl(obsUrl(tabId)), count: g.detour.count, outcome: `${p.kind}-verify-failed` });
       }
       // 没带 verify 结果的 pending 保留（等下一次快照）
@@ -547,6 +573,11 @@ export function createNavGuard(deps = {}) {
     if (nc && nc.tabId != null) return nc.tabId;
     const pend = [...g.pendingActions.values()].filter((p) => !p.verified && p.tabId != null).at(-1);
     if (pend) return pend.tabId;
+    // 失败账本兜底（B14）：未闭环失败进账时记过归属 tab 的，按最近一条取——
+    // 交还面 current_url 不再因为「事件都已闭合」而退回空串
+    let ft = null;
+    for (const k of g.openFailures) { const t = g.failureTabs.get(k); if (t != null) ft = t; }
+    if (ft != null) return ft;
     return null;
   };
 
@@ -564,7 +595,7 @@ export function createNavGuard(deps = {}) {
     const hasPending = [...g.pendingActions.values()].some((p) => !p.verified);
     if (hasPending) {
       // pending 结算为未验证失败
-      for (const p of g.pendingActions.values()) if (p.key) g.recordAttempt(p.key, true);
+      for (const p of g.pendingActions.values()) if (p.key) g.recordAttempt(p.key, true, p.tabId);
       g.markReturned({ kind: 'nav-block', step: '操作结果未得到确认', tabId: inferReturnedTab() });
       return { terminal: 'returned', message: g.returnMessage() };
     }

@@ -4,6 +4,9 @@
 //   nav-guard 终局与五字段           settle 全分支、交还 JSON 五字段、文本等值标识不出扩展
 // 修复轮钉住的行为（B07 待确认按记录自身期望结算 / B09 到达只闭相关事件 / B10②③ 额度只在
 // 阻断态限、失败按键结算 / B13②③ 五字段归属与去查询串）都用断言钉死。
+// 二轮修复追加钉（R2）：B05 同代次双 pending 并存（键带 kind）/ B07 失败进账建立事件归属、
+// 结算与幕清扫只碰归属集（URL 推断废除）/ B08 幕清扫按归属键 / B12 成功统一 recordAttempt(false)
+// 清账本 / B14 失败账本兜底 returned 归属（current_url 不再空串）。
 // 守卫不碰浏览器全局（tabs.get / 时间经 deps 注入），Node 直接 import。
 // 域名口径：脚本样例一律用 *.test 占位域名（零站点定制守卫 B16），区域后缀算法用例除外。
 import { test } from 'node:test';
@@ -503,4 +506,113 @@ test('nav-guard 终局：五字段 JSON——键序契约、tried_paths 覆盖�
   // markReturned 幂等：首次入账优先
   g4.markReturned({ kind: 'login-wall', step: '别的' });
   assert.equal(JSON.parse(g4.returnMessage()).step, '任务停止', '终态幂等');
+});
+
+// ---------- 二轮修复追加钉（R2） ----------
+
+test('nav-guard 二轮 B05：同代次 overlay 与 submit 两条 pending 并存互不覆盖，各自按键结算', () => {
+  const g = mk();
+  g.expectOverlay({ tabId: 4, baseline: { maskCount: 2 }, key: 'kov' });
+  g.expectSubmit({ tabId: 4, baseline: { title: 't', chars: 1, nodes: 1 }, key: 'ksu' });
+  assert.equal(g.pendingFor(4).length, 2, '同 tab 同代次两条待验证并存（键不带 kind 会互相覆盖只剩一条）');
+  // 一条失败另一条成功：各自的账各结各的
+  g.noteSnapshot({ tabId: 4, docId: 'd1', refIdentity: new Map(), verify: [
+    { key: 'kov', kind: 'overlay', ok: false },
+    { key: 'ksu', kind: 'submit', ok: true, evidence: 'https://vela.test/after' },
+  ] });
+  assert.equal(g.pendingFor(4).length, 0, '都按各自 verify 结算解除');
+  assert.ok(!g.openFailures.has('ksu'), 'submit 验证成功收口自己的键');
+  assert.ok(g.openFailures.has('kov'), 'overlay 验证失败留在账上（不被 submit 成功洗掉）');
+  assert.equal(g.detour.attempts.at(-1).outcome, 'overlay-verify-failed', '失败的 kind 进尝试明细');
+  // 没带 verify 结果的 kind 保留，另一 kind 照常结算
+  const g2 = mk();
+  g2.expectOverlay({ tabId: 4, baseline: { maskCount: 2 }, key: 'kov2' });
+  g2.expectSubmit({ tabId: 4, baseline: { title: 't', chars: 1, nodes: 1 }, key: 'ksu2' });
+  g2.noteSnapshot({ tabId: 4, docId: 'd2', refIdentity: new Map(), verify: [{ key: 'ksu2', kind: 'submit', ok: true }] });
+  assert.equal(g2.pendingFor(4).length, 1, '没带 verify 的 overlay 保留等下一次快照');
+  assert.equal(g2.pendingFor(4)[0].kind, 'overlay');
+});
+
+test('nav-guard 二轮 B07：失败进账建立事件归属——结算与幕清扫只碰归属集，URL 推断废除', async () => {
+  const g = mk();
+  g.noteNavigation(SIGA()); // 事件：tab 1，urls={go?x=1, other.test/land}，keys={open_tab go?x=1}
+  const ev = g.blockedEvents[0];
+  assert.ok(ev.keys.has('open_tab https://vela.test/go?x=1'), '事件创建时自持本次导航的动作键');
+  // 失败进账（该 tab 的动作）登记进事件归属集
+  g.recordAttempt('click_element #3', true, 1);
+  assert.ok(ev.keys.has('click_element #3'), '失败键进事件归属集（键↔事件互相登记）');
+  assert.ok(g.openFailures.has('click_element #3'));
+  // 到达成功按归属结算：带同一键的 nav 到达关闭事件并收口归属键——即使到达的是别的 tab
+  g.planNav('https://vela.test/fix', { tabId: 2 });
+  g.commitDetour('https://vela.test/fix');
+  g.noteArrival('nav', true, { key: 'open_tab https://vela.test/fix', evidence: 'https://vela.test/fix', tabId: 2 });
+  assert.equal(ev.closed, false, '到达键不在事件归属集：tab 也不同 → 不闭（只碰归属集）');
+  assert.equal(g.state, 'blocked');
+  // 同键到达（重试成功）：事件归属集里有它 → 闭
+  const g2 = mk();
+  g2.noteNavigation(SIGA());
+  const ev2 = g2.blockedEvents[0];
+  g2.recordAttempt('open_tab https://vela.test/go?x=1', true, 1);
+  assert.ok(ev2.keys.has('open_tab https://vela.test/go?x=1'), '重试失败的键同样登记（创建键一致）');
+  g2.noteArrival('nav', true, { key: 'open_tab https://vela.test/go?x=1', evidence: 'https://vela.test/go?x=1', tabId: 1 });
+  assert.equal(ev2.closed, true, '同键到达关闭事件（归属结算）');
+  assert.ok(!g2.openFailures.has('open_tab https://vela.test/go?x=1'), '到达成功收口同键失败');
+  // URL 推断废除：到达的落地地址出现在另一事件 urls 里，不因此关闭那个事件
+  const g3 = mk();
+  g3.noteNavigation(SIGA()); // event0：tab 1，urls 含 other.test/land
+  await g3.noteObservation({ tabId: 5, url: 'https://other.test/land' });
+  g3.signalB(5); // tab 5 的事件并存
+  g3.noteArrival('nav', true, { key: 'open_tab https://other.test/land', evidence: 'https://other.test/land', tabId: 5 });
+  assert.equal(g3.blockedEvents[0].closed, false, 'tab 1 的事件不被 tab 5 的成功放行（地址相同也不闭——URL 推断废除）');
+  assert.equal(g3.blockedEvents[1].closed, true, '到达 tab 自己的事件正常闭合');
+});
+
+test('nav-guard 二轮 B08：阻断幕收场按归属键清扫——幕里登记的失败键收口，无归属的失败保留', async () => {
+  const g = mk();
+  g.noteNavigation(SIGA());
+  // 幕里该 tab 的两个动作失败：一个进事件归属（tabId 对上），一个不进（别的 tab）
+  g.recordAttempt('click_element #3', true, 1);
+  g.recordAttempt('type_text k', true, 9);
+  assert.equal(g.openFailures.size, 2);
+  // 换路成功回正常：幕清扫只收口归属集里的键
+  g.planNav('https://vela.test/fix', { tabId: 1 });
+  g.commitDetour('https://vela.test/fix');
+  g.noteNavigation(ARRIVED('https://vela.test/fix'));
+  assert.equal(g.state, 'normal', '全部事件闭合回正常');
+  assert.ok(!g.openFailures.has('click_element #3'), '归属键随幕收场');
+  assert.ok(!g.openFailures.has('open_tab https://vela.test/go?x=1'), '创建键随幕收场');
+  assert.ok(g.openFailures.has('type_text k'), '无归属的失败不幕清扫（保守留存，收尾按交还）');
+  assert.equal(g.settle('end').terminal, 'returned', '留存的无归属失败让收尾交还');
+});
+
+test('nav-guard 二轮 B12：成功统一 recordAttempt(false)——noteArrival ok 清重试账本，completed 无关键到达也清自己的键', () => {
+  const g = mk();
+  g.recordAttempt('click_element #3', true, 1);
+  assert.equal(g.attempts.get('click_element #3').count, 1);
+  g.noteArrival('overlay', true, { key: 'click_element #3', evidence: 'x', tabId: 1 });
+  assert.deepEqual([g.attempts.get('click_element #3').count, g.attempts.get('click_element #3').lastFailed], [0, false], '验证成功按到达键清账本');
+  assert.ok(!g.openFailures.has('click_element #3'), '同键未闭环失败收口');
+  // completed 无 exp 的导航：只清本次导航自己的键（B12 前只 closeFailure 不清账本计数）
+  const g2 = mk();
+  g2.recordAttempt('open_tab https://vela.test/p1', true, 3);
+  g2.noteNavigation({ requestedUrl: 'https://vela.test/p1', landedUrl: 'https://vela.test/p1', tabId: 3, navStatus: 'completed', reachedOutside: false });
+  assert.ok(!g2.openFailures.has('open_tab https://vela.test/p1'), '同键收口');
+  assert.deepEqual([g2.attempts.get('open_tab https://vela.test/p1').count, g2.attempts.get('open_tab https://vela.test/p1').lastFailed], [0, false], '账本计数一并清零');
+});
+
+test('nav-guard 二轮 B14：失败账本兜底 returned 归属——current_url 不再退回空串', async () => {
+  const g = mk();
+  // 无事件、无 pending、无待确认：只剩一条带 tabId 的未闭环失败——事件 / 待确认 / 待验证都推不出归属，
+  // 走失败账本兜底（失败进账时记过 tabId → 按它自己的观察推 current_url）
+  g.recordAttempt('click_element #3', true, 1);
+  await g.noteObservation({ tabId: 1, url: 'https://vela.test/now?token=x' });
+  const s = g.settle('end');
+  assert.equal(s.terminal, 'returned', '未闭环失败留存 → 交还');
+  const obj = JSON.parse(s.message);
+  assert.equal(obj.current_url, 'https://vela.test/now', '归属按失败账本（tab 1 的失败 → 它自己的观察），查询串不回显');
+  // 失败没带 tabId（旧接线）：推不出归属照旧空串，不取别的 tab 的观察充数
+  const g2 = mk();
+  g2.recordAttempt('u', true); // 无 tabId
+  await g2.noteObservation({ tabId: 5, url: 'https://vela.test/other' });
+  assert.equal(JSON.parse(g2.settle('end').message).current_url, '');
 });

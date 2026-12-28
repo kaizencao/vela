@@ -345,7 +345,7 @@ test('nav-guard 转移表：crossMainDomain——同主域子域不算跨、多�
   assert.equal(crossMainDomain('https://vela.test/', 'https://vela.test/page2'), false);
   assert.equal(crossMainDomain('https://a.example.co.uk/', 'https://b.example.co.uk/'), false, '同主体');
   assert.equal(crossMainDomain('https://a.example.co.uk/', 'https://a.other.co.uk/'), true, '不同主体');
-  assert.equal(crossMainDomain('https://x.cn/', 'https://y.cn/'), true, '两段国别域各算各');
+  assert.equal(crossMainDomain('https://x.test/', 'https://y.test/'), true, '两段表外后缀各算各');
   assert.equal(crossMainDomain('http://192.168.1.5/', 'http://192.168.1.6/'), true, 'IP 各算各');
   assert.equal(crossMainDomain('', 'https://vela.test/'), false, '解析不了保守不误伤');
 });
@@ -380,6 +380,30 @@ test('nav-guard 终局：未验证 pending / 未闭环失败 / 待确认导航 �
   const c = mk();
   c.pendingNavConfirms.push({ requestedUrl: 'https://vela.test/u', preNavUrl: '', tabId: 1, gen: 0, ts: 0 });
   assert.equal(c.settle('end').terminal, 'returned');
+});
+
+test('nav-guard 终局：到达态 postcond 失败不被同事件回写洗掉——noteNavigation 带回判定，接线层并进 failed 位（重定向改路径 → settle 交还）', () => {
+  const g = mk();
+  assert.equal(g.planNav('https://vela.test/x-www'), null, '正常态 planNav 放行并登记到达态期望');
+  // 302 改路径落到 www 域：completed 但 postcond 不符（origin 都不一样了）
+  const v = g.noteNavigation({ requestedUrl: 'https://vela.test/x-www', landedUrl: 'https://www.vela.test/v-www', tabId: 3, navStatus: 'completed', reachedOutside: false });
+  assert.equal(v && v.postcondOk, false, 'noteNavigation 带回到达态判定给接线层');
+  assert.equal(g.state, 'normal', '同主域不算越域，不进阻断态');
+  // browser-tools open_tab 接线：把 postcond 失败并进重试账本的 failed 位（不再被成功回写清掉）
+  g.recordAttempt(`open_tab ${normNavUrl('https://vela.test/x-www')}`, true);
+  const s = g.settle('end');
+  assert.equal(s.terminal, 'returned', 'postcond 失败留存 → 正常收尾也交还');
+  assert.equal(JSON.parse(s.message).step, '存在未完成的导航或未确认的操作结果');
+  // 对照：postcond 真成功的导航照常结算既有失败（recordAttempt(false) 清当前键 + 成功回写 closeFailure）
+  const g2 = mk();
+  g2.planNav('https://vela.test/p1');
+  g2.noteNavigation({ requestedUrl: 'https://vela.test/p1', landedUrl: 'https://vela.test/p1', tabId: 1, navStatus: 'failed', reachedOutside: false });
+  g2.recordAttempt(`open_tab ${normNavUrl('https://vela.test/p1')}`, true);
+  g2.planNav('https://vela.test/p2');
+  const v2 = g2.noteNavigation({ requestedUrl: 'https://vela.test/p2', landedUrl: 'https://vela.test/p2/sub', tabId: 1, navStatus: 'completed', reachedOutside: false });
+  assert.equal(v2 && v2.postcondOk, true, '同源路径前缀匹配=到达成功');
+  g2.recordAttempt(`open_tab ${normNavUrl('https://vela.test/p2')}`, false);
+  assert.deepEqual(g2.settle('end'), { terminal: 'completed' }, '恢复成功后干净收尾');
 });
 
 test('nav-guard 终局：五字段 JSON——RETURN_SCHEMA_KEYS 键序、tried_paths 数组对象、current_url 按触发 tab、suggested_action 固定映射', async () => {

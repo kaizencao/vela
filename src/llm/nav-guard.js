@@ -30,7 +30,7 @@ export function normNavUrl(u) {
   }
 }
 
-// origin+路径前缀匹配（导航到达态后置条件，PRD 冻结：fixture data-marker 之外的真站口径）。
+// origin+路径前缀匹配（导航到达态后置条件，PRD 冻结：真站口径，不认测试页的私有数据标记）。
 // landed 的 origin 必须相等，且 landed 路径以期望路径为前缀（期望路径为空 = 只比 origin）
 export function pathPrefixMatch(expectedUrl, landedUrl) {
   try {
@@ -103,7 +103,9 @@ export function createNavGuard(deps = {}) {
 
   // ---------- 观察与导航回写 ----------
 
-  // open_tab 全路径回写：触发事件的三元组增广；reachedOutside → enterBlocked('signal-a')
+  // open_tab 全路径回写：触发事件的三元组增广；reachedOutside → enterBlocked('signal-a')。
+  // 返回 { postcondOk }（navStatus 非 completed 时为 null）——接线层必须把它并进重试账本的
+  // failed 位，否则同事件的「成功」回写会把刚记的未闭环失败洗掉（重定向改路径的保守交还永不触发）
   g.noteNavigation = ({ requestedUrl, landedUrl, tabId, navStatus, reachedOutside }) => {
     const req = normNavUrl(requestedUrl);
     if (tabId != null) g.lastObserved.set(tabId, String(landedUrl || ''));
@@ -135,6 +137,7 @@ export function createNavGuard(deps = {}) {
         if (tabId != null && e.tabIds.has(tabId)) e.urls.add(req);
       }
     }
+    return { postcondOk: navStatus === 'completed' ? expectOk : null };
   };
 
   // 读类 / click 成功回写最近观察；存在待确认时先复核落地（异步）

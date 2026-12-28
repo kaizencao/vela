@@ -1121,11 +1121,15 @@ export const BROWSER_TOOLS = [
       }
       // 7+8) 信号 A 判定与 guard 全路径回写（跨主域 → reachedOutside → 阻断态 + 永久禁试）
       const reached = r.navStatus === 'completed' && crossMainDomain(requestedUrl, r.landedUrl);
+      let postcondOk = null;
       if (guard) {
-        guard.noteNavigation({ requestedUrl, landedUrl: r.landedUrl, tabId: r.tabId, navStatus: r.navStatus, reachedOutside: reached });
+        postcondOk = guard.noteNavigation({ requestedUrl, landedUrl: r.landedUrl, tabId: r.tabId, navStatus: r.navStatus, reachedOutside: reached }).postcondOk;
       }
-      // 9) 重试账本：失败 / timeout 记一笔（两次同键 → returned）；completed 清当前键
-      if (guard) guard.recordAttempt(`open_tab ${normNavUrl(requestedUrl)}`, r.navStatus !== 'completed');
+      // 9) 重试账本：失败 / timeout 记一笔（两次同键 → returned）；completed 清当前键。
+      //    到达态后置条件不符（重定向改路径）也算本事件失败——浏览器接受了请求不等于落到了
+      //    想去的地方；不并进 failed 位的话，这里的成功回写会洗掉回写刚记的未闭环失败，
+      //    「有未闭环失败 → 收尾交还」的保守口径对重定向永不触发
+      if (guard) guard.recordAttempt(`open_tab ${normNavUrl(requestedUrl)}`, r.navStatus !== 'completed' || postcondOk === false);
       // 10) 结构化契约回报（timeout / failed 同一契约面，nav_status 区分；reachedOutside 附注意）
       const contract = { requested_url: requestedUrl, landed_url: r.landedUrl, tab_id: r.tabId, nav_status: r.navStatus };
       if (reached) contract.注意 = NAV_MESSAGES.reachedOutside;

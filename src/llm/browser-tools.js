@@ -201,25 +201,39 @@ async function runNavigation({ tabId, requestedUrl, preNavUrl, signal, create, g
   const events = []; // 全量暂存 { tid, status, url, ts }
   let removed = false;
   const onUpdated = (tid, info, tab) => {
-    events.push({ tid, status: String(info.status || ''), url: String(info.url || (tab && tab.url) || ''), ts: Date.now() });
+    // 开始证据只认事件自带的 info.url（修复轮 2 B11）：URL ≠ 导航前是开始证据的一半，
+    // tab.url 在事件里可能是导航前地址（info.url 缺省时 Chrome 没观察到地址变化）——
+    // 拿旧地址充数会把「地址没变的重载」误判成有开始证据
+    events.push({ tid, status: String(info.status || ''), url: String(info.url || ''), ts: Date.now() });
   };
   const onRemoved = (tid) => { if (tid === tabId) removed = true; };
   chrome.tabs.onUpdated.addListener(onUpdated);
   chrome.tabs.onRemoved.addListener(onRemoved);
   const deadline = Date.now() + NAV_TIMEOUT_MS; // 管线进入点起算（B06②）
+  // 裸 await 的预算竞速（修复轮 2 B11）：create / update / 静默窗 tabs.get 挂住不落定时，
+  // 到 deadline 按预算口径结成 timeout 契约，不把挂死漏给上层。落定即清计时器（Node 单测
+  // 不给事件循环留悬挂计时器），输方的 rejection 由 race 收着（无 unhandledRejection）
+  const withDeadline = (p) => new Promise((resolve, reject) => {
+    const t = setTimeout(() => reject(Object.assign(new Error('导航预算超时'), { code: 'nav-deadline' })), Math.max(deadline - Date.now(), 1));
+    p.then((v) => { clearTimeout(t); resolve(v); }, (e) => { clearTimeout(t); reject(e); });
+  });
   try {
     try {
       if (create) {
-        const tab = await chrome.tabs.create({ url: requestedUrl, active: true });
+        const tab = await withDeadline(chrome.tabs.create({ url: requestedUrl, active: true }));
         tabId = tab && tab.id != null ? tab.id : null;
         if (tabId == null) return { navStatus: 'failed', landedUrl: '', tabId: null, error: 'create-no-tab' };
         guard?.commitNewTab?.();
         guard?.commitDetour?.(requestedUrl); // B10①：create 也是换路提交点
       } else {
-        await chrome.tabs.update(tabId, { url: requestedUrl });
+        await withDeadline(chrome.tabs.update(tabId, { url: requestedUrl }));
         guard?.commitDetour?.(requestedUrl);
       }
     } catch (e) {
+      if (e && e.code === 'nav-deadline') {
+        // 触发调用挂到预算上限（B11）：按预算口径结成 timeout 契约（上层记待确认，不无声吞掉）
+        return { navStatus: 'timeout', landedUrl: '', tabId: create ? null : tabId, error: 'nav-trigger-timeout' };
+      }
       return {
         navStatus: 'failed', landedUrl: '', tabId: create ? null : tabId,
         error: `nav-trigger-failed: ${e && e.message ? e.message : 'unknown'}`,
@@ -243,7 +257,10 @@ async function runNavigation({ tabId, requestedUrl, preNavUrl, signal, create, g
       }
       if (completedTs && Date.now() - lastActivity >= NAV_QUIET_MS) {
         let tab = null;
-        try { tab = await chrome.tabs.get(tabId); } catch { tab = null; }
+        try { tab = await withDeadline(chrome.tabs.get(tabId)); } catch (e) {
+          if (e && e.code === 'nav-deadline') return { navStatus: 'timeout', landedUrl: '', tabId }; // 预算口径（B11）
+          tab = null;
+        }
         if (!tab) return { navStatus: 'failed', landedUrl: '', tabId };
         // 静默窗复核（B06④）：tabs.get 的 await 期间又来的事件 = 有新活动，回主循环重走静默窗
         const fresh = events.filter((e) => e.tid === tabId);
@@ -327,6 +344,18 @@ const tabFacts = (tab) => ({ ok: true, url: String(tab?.url || ''), signals: nul
 const safeTabFacts = async (getTab) => {
   try { return tabFacts(await getTab()); } catch { return noFacts(); }
 };
+// 闸门接线判定（修复轮 2 B02）：ctx 带 target 键 = 闸门已接线（resolveTarget 的结果贯穿，
+// 解析失败也是 { tabId: null }，键在场就说明「闸门解析过、就是没有」）；不带 = 旧接线（没接
+// 闸门），保留既有 currentTab() 回退。判据用键的存在而不是 tabId 是否为空——两者语义不同：
+// 前者是「闸门说了没有」，后者是「没人解析过」
+const hasGateTarget = (ctx) => !!(ctx && typeof ctx === 'object' && 'target' in ctx);
+// 观察回写的有界等待（修复轮 2 B12）：noteObservation 里有 await（待确认导航复核），生产
+// 调用点此前 fire-and-forget，结算时序会漂到账本写入之后；改为等待但不无限等——上限 2 秒，
+// 超时放行不拖回执，账本故障不影响工具结果
+async function noteObsBounded(nav, payload) {
+  if (!nav || typeof nav.noteObservation !== 'function') return;
+  try { await Promise.race([nav.noteObservation(payload), new Promise((r) => setTimeout(r, 2000))]); } catch { /* 账本故障不影响回执 */ }
+}
 
 // 合并各框架带回的事实（纯函数，Node 下可单测）：页面信号每个框架的并起来（取或 / 求和），
 // 地址和点击目标只取顶层框架的——快照序号打在顶层文档里，点击与配方循环也只在顶层文档里执行，
@@ -922,10 +951,19 @@ async function bindTargetNow() {
 
 // 截图工具的闸门事实：目标绑定（tabId/windowId/url/documentId）+ 页面信号（敏感页判定用）。
 // 一次注入同时拿（clickFacts 同款管线）；没有目标时 noTarget:true——闸门据此不弹卡直接给
-// 模型可读错误。独立聊天页自己就是活动标签（chrome-extension://）：同样落到 noTarget
-async function captureFacts() {
+// 模型可读错误。独立聊天页自己就是活动标签（chrome-extension://）：同样落到 noTarget。
+// 闸门活跃期（修复轮 2 B02）复用 resolveTarget 已解析的那一版（tabId null = 解析失败 →
+// noTarget），不再重新 captureTargetTab——审批等待期间用户切页不会把绑定漂到别的标签页
+async function captureFacts(ctx = {}) {
   let tab;
-  try { tab = await captureTargetTab(); } catch { return { ok: false, noTarget: true, url: '', signals: null }; }
+  if (hasGateTarget(ctx)) {
+    const tid = ctx.target && typeof ctx.target === 'object' ? ctx.target.tabId : null;
+    if (tid == null) return { ok: false, noTarget: true, url: '', signals: null };
+    try { tab = await chrome.tabs.get(tid); } catch { return { ok: false, noTarget: true, url: '', signals: null }; }
+    if (!tab || !/^https?:/i.test(String(tab.url || ''))) return { ok: false, noTarget: true, url: '', signals: null };
+  } else {
+    try { tab = await captureTargetTab(); } catch { return { ok: false, noTarget: true, url: '', signals: null }; }
+  }
   const url = String(tab.url || '');
   const first = await injectFacts(tab, { signals: true }, true);
   if (!first.failed && !errored(first.rows)) {
@@ -954,14 +992,20 @@ async function targetTabOf(ctx, fallback) {
   if (tid != null) {
     try { return await chrome.tabs.get(tid); } catch { return null; /* 目标已关：拒绝，不回退 */ }
   }
+  // 闸门活跃期目标解析不了（resolveTarget 已给过 { tabId: null }）：拒绝，绝不重新
+  // currentTab()（修复轮 2 B02）——闸门的活动期里重新取「当前标签」会随用户切页漂移，
+  // 闸门对旧目标判的结论落到别的标签页执行；没接闸门才走既有回退
+  if (hasGateTarget(ctx)) return null;
   return fallback();
 }
 
-// 事实读取端的同款钉住（B04）：facts 与 run 共用同一个调用级 target，闸门批准的目标与
-// 实际注入点不会漂移；目标已关 → throw，上层按「页面读不到」收口
+// 事实读取端的同款钉住（B04 / 修复轮 2 B02）：facts 与 run 共用同一个调用级 target，
+// 闸门批准的目标与实际注入点不会漂移；目标已关或闸门活跃期解析不了 → throw，
+// safeTabFacts 捕获 → noFacts（闸门按「页面读不到」保守收口）
 async function factsTabOf(ctx) {
   const tid = ctx?.target?.tabId;
   if (tid != null) return chrome.tabs.get(tid);
+  if (hasGateTarget(ctx)) throw new Error('调用级目标不可用');
   return currentTab();
 }
 
@@ -975,13 +1019,29 @@ export const BROWSER_TOOLS = [
     },
     summarize: () => '当前网页',
     approvalEffect: () => 'AI 会读取当前网页的标题和正文',
-    facts: () => safeTabFacts(currentTab),
+    facts: (a, ctx) => safeTabFacts(() => factsTabOf(ctx)),
     run: async (args, ctx = {}) => {
+      const nav = ctx?.state?.navGuard;
       const tab = await targetTabOf(ctx, currentTab);
-      if (!tab) return { text: NAV_MESSAGES.tabChanged, isError: true }; // 目标已关：拒绝不回退（B04）
-      const out = await readTab(tab, args.max_chars);
-      try { ctx?.state?.navGuard?.noteObservation?.({ tabId: tab.id, url: String(tab.url || '') })?.catch?.(() => {}); } catch { /* 账本故障不影响回执 */ }
-      return out;
+      // 失败账本（修复轮 2 B09）：读取动作也进账——失败按键记一笔、成功按键解除，
+      // 键 = 工具名 + 规范化页面地址（与 open_tab 同款键法）；目标解析不了（闸门活跃期）
+      // 按工具名裸键记一笔——这轮确实什么都没读到
+      const key = nav && typeof nav.recordAttempt === 'function'
+        ? (tab ? `get_current_page ${normNavUrl(tab.url)}` : 'get_current_page')
+        : null;
+      if (!tab) {
+        if (key) nav.recordAttempt(key, true, null);
+        return { text: NAV_MESSAGES.tabChanged, isError: true }; // 目标已关：拒绝不回退（B04）
+      }
+      try {
+        const out = await readTab(tab, args.max_chars);
+        if (key) nav.recordAttempt(key, false, tab.id);
+        await noteObsBounded(nav, { tabId: tab.id, url: String(tab.url || '') });
+        return out;
+      } catch (e) {
+        if (key) nav.recordAttempt(key, true, tab.id);
+        throw e;
+      }
     },
   },
   {
@@ -990,16 +1050,30 @@ export const BROWSER_TOOLS = [
     parameters: { type: 'object', properties: {} },
     summarize: () => '选中内容',
     approvalEffect: () => 'AI 会读取你在这页选中的文字',
-    facts: () => safeTabFacts(currentTab),
+    facts: (a, ctx) => safeTabFacts(() => factsTabOf(ctx)),
     run: async (args, ctx = {}) => {
+      const nav = ctx?.state?.navGuard;
       const tab = await targetTabOf(ctx, currentTab);
-      if (!tab) return { text: NAV_MESSAGES.tabChanged, isError: true }; // 目标已关：拒绝不回退（B04）
-      const r = await runIn(tab.id, injected.getSelectionText);
-      try { ctx?.state?.navGuard?.noteObservation?.({ tabId: tab.id, url: String(tab.url || '') })?.catch?.(() => {}); } catch { /* 账本故障不影响回执 */ }
-      const text = (r?.text || '').trim();
-      // 选中落在敏感输入框里：值已换成「（已隐藏）」，行内标注（PS-3）
-      const noteLine = r?.note ? `\n（${r.note}）` : '';
-      return text ? `网页：${r.title}（${r.url}）\n选中内容：\n${cut(text, MAX_CHARS)}${noteLine}` : '当前网页没有选中任何文字';
+      const key = nav && typeof nav.recordAttempt === 'function'
+        ? (tab ? `get_selection ${normNavUrl(tab.url)}` : 'get_selection')
+        : null;
+      if (!tab) {
+        if (key) nav.recordAttempt(key, true, null);
+        return { text: NAV_MESSAGES.tabChanged, isError: true }; // 目标已关：拒绝不回退（B04）
+      }
+      try {
+        const r = await runIn(tab.id, injected.getSelectionText);
+        const text = (r?.text || '').trim();
+        // 选中落在敏感输入框里：值已换成「（已隐藏）」，行内标注（PS-3）
+        const noteLine = r?.note ? `\n（${r.note}）` : '';
+        const out = text ? `网页：${r.title}（${r.url}）\n选中内容：\n${cut(text, MAX_CHARS)}${noteLine}` : '当前网页没有选中任何文字';
+        if (key) nav.recordAttempt(key, false, tab.id);
+        await noteObsBounded(nav, { tabId: tab.id, url: String(tab.url || '') });
+        return out;
+      } catch (e) {
+        if (key) nav.recordAttempt(key, true, tab.id);
+        throw e;
+      }
     },
   },
   {
@@ -1049,11 +1123,24 @@ export const BROWSER_TOOLS = [
     approvalEffect: () => 'AI 会读取那个标签页的标题和正文',
     facts: (a) => safeTabFacts(() => chrome.tabs.get(a.tab_id)),
     run: async (args, ctx = {}) => {
+      const nav = ctx?.state?.navGuard;
+      // 失败账本（修复轮 2 B09）：标签页读不到按显式 id 记键（没有地址可比），读到了按
+      // 规范化页面地址记键——注入失败 / 正文读取失败也进账，不再只有 click/wait 记
       let tab;
-      try { tab = await chrome.tabs.get(args.tab_id); } catch { throw new Error(`找不到 tab_id=${args.tab_id} 的标签页`); }
-      const out = await readTab(tab, args.max_chars);
-      try { ctx?.state?.navGuard?.noteObservation?.({ tabId: tab.id, url: String(tab.url || '') })?.catch?.(() => {}); } catch { /* 账本故障不影响回执 */ }
-      return out;
+      try { tab = await chrome.tabs.get(args.tab_id); } catch {
+        if (nav && typeof nav.recordAttempt === 'function') nav.recordAttempt(`read_tab id:${args.tab_id}`, true, null);
+        throw new Error(`找不到 tab_id=${args.tab_id} 的标签页`);
+      }
+      const key = nav && typeof nav.recordAttempt === 'function' ? `read_tab ${normNavUrl(tab.url)}` : null;
+      try {
+        const out = await readTab(tab, args.max_chars);
+        if (key) nav.recordAttempt(key, false, tab.id);
+        await noteObsBounded(nav, { tabId: tab.id, url: String(tab.url || '') });
+        return out;
+      } catch (e) {
+        if (key) nav.recordAttempt(key, true, tab.id);
+        throw e;
+      }
     },
   },
   {
@@ -1192,7 +1279,7 @@ export const BROWSER_TOOLS = [
       //    到达态后置条件不符（重定向改路径）也算本事件失败——浏览器接受了请求不等于落到了
       //    想去的地方；不并进 failed 位的话，这里的成功回写会洗掉回写刚记的未闭环失败，
       //    「有未闭环失败 → 收尾交还」的保守口径对重定向永不触发
-      if (guard) guard.recordAttempt(`open_tab ${normNavUrl(requestedUrl)}`, r.navStatus !== 'completed' || postcondOk === false);
+      if (guard) guard.recordAttempt(`open_tab ${normNavUrl(requestedUrl)}`, r.navStatus !== 'completed' || postcondOk === false, r.tabId); // tabId 进归属账（修复轮 2 B14）
       // 10) 结构化契约回报（timeout / failed 同一契约面，nav_status 区分；reachedOutside 附注意）
       const contract = { requested_url: requestedUrl, landed_url: r.landedUrl, tab_id: r.tabId, nav_status: r.navStatus };
       if (reached) contract.注意 = NAV_MESSAGES.reachedOutside;
@@ -1236,7 +1323,7 @@ export const BROWSER_TOOLS = [
     },
     summarize: () => '可交互元素快照',
     approvalEffect: () => 'AI 会扫描这页可交互的元素并编号',
-    facts: () => safeTabFacts(currentTab),
+    facts: (a, ctx) => safeTabFacts(() => factsTabOf(ctx)),
     run: async (args, ctx = {}) => {
       const nav = ctx?.state?.navGuard;
       const tab = await targetTabOf(ctx, currentTab);
@@ -1253,7 +1340,7 @@ export const BROWSER_TOOLS = [
       // r42：documentId 一并带回（守卫的快照代次要钉住「看到的那个文档」，type_text 三重复核用）
       const { result: r, documentId } = await runInDoc(tab.id, injected.snapInteractive, [max, verifies]);
       if (!r) throw new Error('页面没有返回内容');
-      try { nav?.noteObservation?.({ tabId: tab.id, url: String(r.url || tab.url || '') })?.catch?.(() => {}); } catch { /* 账本故障不影响快照输出 */ }
+      await noteObsBounded(nav, { tabId: tab.id, url: String(r.url || tab.url || '') });
       // 快照成功回写实例账本：gen+1、ref→元素标识映射重建、按 tab 判定未解除的待验证动作
       //（verify 探针结果一并交给守卫结算，B11①）。账本没接（旧接线 / 单测不传守卫）时照旧出快照
       try {
@@ -1322,9 +1409,17 @@ export const BROWSER_TOOLS = [
       // 不登记、零开销；探针失败按没登记算，不拦点击
       try {
         if (nav && typeof nav.expectOverlay === 'function') {
-          const base = await runIn(tab.id, injected.overlayProbe, [], 4000);
+          // 基线一并记点击目标（修复轮 2 B04）：ref 传给探针，短路径 + 视口中心点随基线下发，
+          // 快照验证时「目标落点成立 + 中心点不被遮罩盖住」与遮罩清零一并复核（不再只看计数）
+          const base = await runIn(tab.id, injected.overlayProbe, [ref], 4000);
           const maskCount = base && Number.isFinite(Number(base.maskCount)) ? Number(base.maskCount) : 0;
-          if (maskCount > 0) nav.expectOverlay({ tabId: tab.id, baseline: { maskCount }, key: `overlay ${ref}` });
+          if (maskCount > 0) {
+            nav.expectOverlay({
+              tabId: tab.id,
+              baseline: { maskCount, ...(base && base.target && typeof base.target === 'object' ? { target: base.target } : {}) },
+              key: `overlay ${ref}`,
+            });
+          }
         }
       } catch { /* 探针失败不拦点击 */ }
       const before = String(tab.url || '').split('#')[0];
@@ -1336,6 +1431,8 @@ export const BROWSER_TOOLS = [
       const guard = guardNewTabs(tab.id, args.on_new_tab || 'capture', allowedLocalAddress(ctx.decision), String(tab.url || ''));
       let note = '';
       let clickErr = null; // 重试账本用：finally 里统一按键记账，成功清键、失败记键（B10④）
+      let subFailure = false; // 子步骤失败（修复轮 2 B09）：就地读取 / 等待信号没完成也进账
+      let now = ''; // 点击后现读的地址（B13③：观察回写用它，tab.url 是点击前的陈旧值）
       try {
         // 同页链接默认拦截跳转（fetch）：原页面保持不动、链接内容就地读取——聊天卡里的
         // 任务会随宿主页跳转销毁中止，模型照字面「点击」执行也不该把用户正在看的页面跳走；
@@ -1353,6 +1450,7 @@ export const BROWSER_TOOLS = [
             try {
               note += `\n链接目标页内容：\n${await fetchUrlText(c.heldNav, { signal, maxChars: DEFAULT_CHARS })}`;
             } catch (e) {
+              subFailure = true; // 就地读取失败也进账（修复轮 2 B09）——点击的既定结果没拿到
               note += `\n链接内容直接读取失败（${e.message}）——可用 fetch_url 读 ${c.heldNav}`;
             }
           }
@@ -1363,6 +1461,8 @@ export const BROWSER_TOOLS = [
             w = await runIn(tab.id, injected.waitSignal, [String(args.wait_text || ''), String(args.wait_selector || ''), clampWaitMs(args.wait_ms, 8000), !!args.gone], waitBudget);
           } catch { /* 点击引发整页跳转，注入撞进文档销毁窗口——下方跳转检测会给出说明 */ }
           note += w?.ok ? '；等待信号已满足' : w ? '；等待信号超时（目标内容可能没加载出来）' : '';
+          // 等待信号没满足也进账（修复轮 2 B09）：注入失败 / 超时同样是这次点击没走完
+          if (!w || w.ok !== true) subFailure = true;
         } else {
           note += `（页面：${c.url}）`;
         }
@@ -1372,7 +1472,7 @@ export const BROWSER_TOOLS = [
         // 默认 fetch 模式跳转已被拦下，这里主要兜底两类残余：页面 JS 处理器触发的跳转
         //（preventDefault 拦不住）与显式 navigate 模式的真跳转
         await new Promise((r) => setTimeout(r, CLICK_NAV_GRACE_MS));
-        let now = '';
+        now = '';
         try { now = String((await chrome.tabs.get(tab.id)).url || ''); } catch { /* 标签页没了 */ }
         if (now && before && now.split('#')[0] !== before) {
           note += `\n注意：本次点击把当前页导航到了 ${now.split('#')[0]}。若是整页跳转，旧快照序号已失效，要操作新页面先重新 snapshot_interactive`;
@@ -1381,10 +1481,11 @@ export const BROWSER_TOOLS = [
         clickErr = e;
         throw e;
       } finally {
-        // 重试账本（B10④）：点击失败按键记一笔、成功按键解除（键含 ref，重编号后自然换键）；
-        // 观察回写给守卫（信号 B 定位与 current_url 用）
-        if (nav && typeof nav.recordAttempt === 'function') nav.recordAttempt(`click_element ${ref}`, !!clickErr);
-        if (!clickErr) { try { nav?.noteObservation?.({ tabId: tab.id, url: String(tab.url || '') })?.catch?.(() => {}); } catch { /* 账本故障不影响回执 */ } }
+        // 重试账本（B10④/B09）：点击失败、或点击成功但既定结果（就地读取 / 等待信号）没拿到，
+        // 都按键记一笔；成功按键解除（键含 ref，重编号后自然换键）；账本带 tabId（修复轮 2 B14）。
+        // 观察回写给守卫（信号 B 定位与 current_url 用），有界等待不悬空
+        if (nav && typeof nav.recordAttempt === 'function') nav.recordAttempt(`click_element ${ref}`, !!clickErr || subFailure, tab.id);
+        if (!clickErr) await noteObsBounded(nav, { tabId: tab.id, url: now || String(tab.url || '') });
         const g = await guard?.finish();
         if (g) note += `\n${g}`;
       }
@@ -1457,7 +1558,7 @@ export const BROWSER_TOOLS = [
       // 重试账本预检（同键失败 ≥2 → guard 已入终态，返回五字段 JSON）
       const key = typeof nav?.typeTextKey === 'function' ? nav.typeTextKey({ desc: bind.desc, text }) : null;
       if (key && typeof nav.checkRetry === 'function') {
-        const blocked = nav.checkRetry(key);
+        const blocked = nav.checkRetry(key, bind.tabId);
         if (blocked) return { text: blocked.message || TYPE_TEXT_MESSAGES.writeFailed, isError: true };
       }
       // 写入注入：经 documentIds 定点到快照时的那个文档（B02① / TRD §3.6——注入只落「看到的
@@ -1471,12 +1572,12 @@ export const BROWSER_TOOLS = [
           ? (await runInDoc(bind.tabId, injected.typeByRef, writeArgs, 8000, [bind.docId])).result
           : await runIn(bind.tabId, injected.typeByRef, writeArgs);
       } catch {
-        if (key) nav.recordAttempt(key, true);
+        if (key) nav.recordAttempt(key, true, bind.tabId);
         return { text: TYPE_TEXT_MESSAGES.identityChanged, isError: true };
       }
       if (!r || r.ok !== true) {
         const code = r && typeof r.error === 'string' ? r.error : 'write-failed';
-        if (code !== 'sensitive' && key) nav.recordAttempt(key, true);
+        if (code !== 'sensitive' && key) nav.recordAttempt(key, true, bind.tabId);
         const msg = code === 'ref-stale' ? TYPE_TEXT_MESSAGES.refStale
           : code === 'identity-changed' ? TYPE_TEXT_MESSAGES.identityChanged
             : code === 'sensitive' ? TYPE_TEXT_MESSAGES.sensitive
@@ -1486,12 +1587,14 @@ export const BROWSER_TOOLS = [
       // 成功：非提交路径即时清重试键；提交路径推迟到快照验证结算时再清（B11④）——
       // Enter 回执不作证据，此刻就记成功会把该键的历史失败洗掉，提交没生效时重试上限永不触发。
       // 最近观察回写；回执只回字符数（URL 不回执，§3.6 零回显）
-      if (key && args.submit !== true) nav.recordAttempt(key, false);
-      try { nav?.noteObservation?.({ tabId: bind.tabId, url: String(tabNow.url || '') })?.catch?.(() => {}); } catch { /* 账本故障不拦回执 */ }
-      // submit=true：登记待验证 expect（提交前基线由内核回执带回）；Enter 回执不作证据（§3.8）
+      if (key && args.submit !== true) nav.recordAttempt(key, false, bind.tabId);
+      await noteObsBounded(nav, { tabId: bind.tabId, url: String(tabNow.url || '') });
+      // submit=true：登记待验证 expect（提交前基线由内核回执带回）；Enter 回执不作证据（§3.8）。
+      // 账本键加 submit 前缀（修复轮 2 B10）：提交验证与普通代输入是两条账——不分开的话，
+      // 非提交成功会解除同键提交失败的历史，重试上限永不触发
       if (args.submit === true && typeof nav?.expectSubmit === 'function') {
         try {
-          nav.expectSubmit({ tabId: bind.tabId, key, baseline: r.baseline && typeof r.baseline === 'object' ? r.baseline : {} });
+          nav.expectSubmit({ tabId: bind.tabId, key: key ? `submit ${key}` : key, baseline: r.baseline && typeof r.baseline === 'object' ? r.baseline : {} });
         } catch { /* 登记失败不影响本次回执 */ }
       }
       const n = Number.isFinite(Number(r.typedLen)) ? Number(r.typedLen) : text.length;
@@ -1515,8 +1618,11 @@ export const BROWSER_TOOLS = [
     approvalEffect: () => 'AI 会声明卡点并把这一步交还给你',
     run: async (args, ctx = {}) => {
       const nav = ctx?.state?.navGuard;
-      // 信号来源 = 调用级 target.tabId（§3.8 贯穿）；没有导航记录时守卫内部按最近观察推导
-      const tabId = ctx?.target?.tabId ?? null;
+      // 信号来源 = 调用级 target.tabId（§3.8 贯穿）；闸门没带上（旧接线 / 单测）时显式取守卫
+      // 的最近观察（修复轮 2 B13②：原先靠 signalB 内部观察推导，但生产接线永远带 target，
+      // 那条路径在生产上是死的；这里显式取最新观察，信号 B 才真的有定位可用）
+      const obs = nav && typeof nav.latestObservedTab === 'function' ? nav.latestObservedTab() : null;
+      const tabId = ctx?.target?.tabId ?? obs;
       const note = typeof args?.note === 'string' ? args.note.slice(0, 200) : '';
       // 没接守卫（旧接线 / 单测不传 state）：照常收下声明，不动循环
       if (!nav || typeof nav.signalB !== 'function') return note ? `已记录：${note}` : '已交还用户处理。';
@@ -1539,25 +1645,29 @@ export const BROWSER_TOOLS = [
     },
     summarize: (a) => `等待 ${a.text || a.selector || ''}`.trim() || '等待',
     approvalEffect: () => 'AI 会等页面出现（或消失）指定内容',
-    facts: () => safeTabFacts(currentTab),
+    facts: (a, ctx) => safeTabFacts(() => factsTabOf(ctx)),
     run: async (args, ctx = {}) => {
       if (!args.text && !args.selector && args.timeout_ms == null) throw new Error('要给 text、selector 或 timeout_ms 之一');
       const nav = ctx?.state?.navGuard;
       const tab = await targetTabOf(ctx, currentTab);
       if (!tab) return { text: NAV_MESSAGES.tabChanged, isError: true }; // 目标已关：拒绝不回退（B04）
       // 重试账本（B10④）：超时 / 注入失败按失败记账（同键两次 → 守卫终态交还），成功按键解除；
-      // 超时文案本身已是如实回报，这里补的是账本维度——超时后无成功结算的轮次不再按完成收尾
-      const key = nav && typeof nav.recordAttempt === 'function' ? `wait_for ${String(args.text || args.selector || '')}` : null;
+      // 超时文案本身已是如实回报，这里补的是账本维度——超时后无成功结算的轮次不再按完成收尾。
+      // 键带模式（修复轮 2 B09）：等出现与等消失是两个相反的条件，同键会互相冲账；
+      // 键也区分 text / selector 来源
+      const key = nav && typeof nav.recordAttempt === 'function'
+        ? `wait_for ${args.gone ? 'gone' : 'wait'} ${args.selector ? `sel ${String(args.selector)}` : `text ${String(args.text || '')}`}`
+        : null;
       try {
         const w = await runIn(tab.id, injected.waitSignal, [String(args.text || ''), String(args.selector || ''), clampWaitMs(args.timeout_ms, 8000), !!args.gone], clampWaitMs(args.timeout_ms, 8000) + INJECT_HEADROOM_MS);
         const ok = !!(w && w.ok);
-        if (key) nav.recordAttempt(key, !ok);
-        try { nav?.noteObservation?.({ tabId: tab.id, url: String(tab.url || '') })?.catch?.(() => {}); } catch { /* 账本故障不影响回执 */ }
+        if (key) nav.recordAttempt(key, !ok, tab.id);
+        await noteObsBounded(nav, { tabId: tab.id, url: String(tab.url || '') });
         return ok
           ? `信号已${args.gone ? '消失' : '出现'}（等了 ${w.ms}ms）`
           : `超时（${w?.ms ?? '?'}ms）——条件在时限内没有${args.gone ? '满足（内容仍在）' : '出现'}`;
       } catch (e) {
-        if (key) nav.recordAttempt(key, true);
+        if (key) nav.recordAttempt(key, true, tab.id);
         throw e;
       }
     },
@@ -1757,8 +1867,9 @@ export const BROWSER_TOOLS = [
     approvalEffect: () => 'AI 会把当前屏幕整屏截图（含页面可见内容）发给当前对话的模型',
     // 用户拒绝时的工具错误文本（规格钉死），覆盖通用的「用户拒绝了这个操作」
     deniedText: '用户未允许截图外发。',
-    // 权限闸门用：目标绑定 + 页面信号（敏感页判定）
-    facts: () => captureFacts(),
+    // 权限闸门用：目标绑定 + 页面信号（敏感页判定）。闸门活跃期复用 resolveTarget 捕获的
+    // 目标标签页（修复轮 2 B02——不重新 currentTab()），旧接线没带 ctx.target 才就地取
+    facts: (a, ctx) => captureFacts(ctx),
     approvalDetail: (a) => ({ title: '截图外发确认', detail: `用途：${String(a?.purpose || '').trim()}` }),
     summarize: (a) => `截取当前屏（${String(a?.purpose || '').trim().slice(0, 30)}）`,
     run: async (args, ctx = {}) => {

@@ -397,6 +397,25 @@ test('manual_step_required：声明交还——没守卫照常收下；有守卫
   assert.equal(await MANUAL_TOOL.run({ note: long }, {}), `已记录：${'长'.repeat(200)}`, 'note 只收 200 字');
 });
 
+test('manual_step_required（修复轮 4 ③ B13①）：信号来源观察优先、target 兜底', async () => {
+  // 有观察无 target：信号 B 归属最新观察 tab
+  const navO = mkNav();
+  await navO.noteObservation({ tabId: 9, url: 'https://vela.test/obs9' });
+  await MANUAL_TOOL.run({ note: '卡住了' }, { state: { navGuard: navO } });
+  assert.equal(navO.state, 'blocked');
+  assert.ok(navO.blockedEvents.some((e) => e.tabIds.has(9)), '无 target 时归属最新观察 tab');
+  // 无观察有 target：target 兜底
+  const navT = mkNav();
+  await MANUAL_TOOL.run({ note: '卡住了' }, { state: { navGuard: navT }, target: { tabId: 12 } });
+  assert.ok(navT.blockedEvents.some((e) => e.tabIds.has(12)), '无观察时退回调用级 target');
+  // 两者并存：观察优先（旧实现 target 压过观察——生产接线恒带 target，观察路径死路）
+  const navP = mkNav();
+  await navP.noteObservation({ tabId: 15, url: 'https://vela.test/obs15' });
+  await MANUAL_TOOL.run({ note: '卡住了' }, { state: { navGuard: navP }, target: { tabId: 16 } });
+  assert.ok(navP.blockedEvents.some((e) => e.tabIds.has(15)), '观察优先于 target');
+  assert.ok(!navP.blockedEvents.some((e) => e.tabIds.has(16)), 'target 不再压过观察');
+});
+
 test('tool-loop §9C：nav-guard returned 终局——落库即停（不再请求模型），剩余调用补「未执行」，审批卡永不被问', async () => {
   const nav = mkNav();
   nav.markReturned({ kind: 'nav-block' });

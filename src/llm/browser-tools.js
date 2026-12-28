@@ -1624,11 +1624,12 @@ export const BROWSER_TOOLS = [
     approvalEffect: () => 'AI 会声明卡点并把这一步交还给你',
     run: async (args, ctx = {}) => {
       const nav = ctx?.state?.navGuard;
-      // 信号来源 = 调用级 target.tabId（§3.8 贯穿）；闸门没带上（旧接线 / 单测）时显式取守卫
-      // 的最近观察（修复轮 2 B13②：原先靠 signalB 内部观察推导，但生产接线永远带 target，
-      // 那条路径在生产上是死的；这里显式取最新观察，信号 B 才真的有定位可用）
+      // 信号来源 = 守卫的最近观察优先，调用级 target.tabId 兜底（修复轮 4 ③ B13①：
+      // 旧实现 `target ?? obs` 与任务书口径「观察优先、target 兜底」相反，相邻注释也对不上——
+      // 生产接线 resolveTarget 恒带 target，观察路径实际不可达。观察是守卫真实读到过的
+      // 最新位置，比审批时传递的 target 更新；没有观察（刚开轮没读过页面）才退回 target）
       const obs = nav && typeof nav.latestObservedTab === 'function' ? nav.latestObservedTab() : null;
-      const tabId = ctx?.target?.tabId ?? obs;
+      const tabId = obs ?? ctx?.target?.tabId;
       const note = typeof args?.note === 'string' ? args.note.slice(0, 200) : '';
       // 没接守卫（旧接线 / 单测不传 state）：照常收下声明，不动循环
       if (!nav || typeof nav.signalB !== 'function') return note ? `已记录：${note}` : '已交还用户处理。';

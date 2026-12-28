@@ -834,6 +834,12 @@ export const EXTRACT_CAPS = {
   maxWaitMs: 15000, maxIntervalMs: 5000, selectorMax: 400,
 };
 const clampWaitMs = (v, def) => Math.min(Math.max(Number(v) || def, 200), 30000);
+// 信号键的单一来源（修复轮 4 ④ B09③）：click 子步骤失败的账本键与 wait_for / fetch_url
+// 共用同一构造——子步骤失败按信号身份独立进账，不折进点击主键（旧实现子步骤失败折进
+// `click_element ${ref}`，无等待的重试成功会无证据冲掉等待子步骤的失败）。闭合只由
+// 「信号真实观测到」触发：对应工具成功（wait_for / fetch_url）或带同样等待的点击成功
+const waitCondKey = (a) => `wait_for ${a && a.gone ? 'gone' : 'wait'} ${a && a.selector ? `sel ${String(a.selector)}` : `text ${String(a && a.text || '')}`}`;
+const fetchUrlKey = (u) => `fetch_url ${normNavUrl(u)}`;
 
 // 校验配方，返回错误说明（空串 = 合法）。错误文案直接给模型看，要能指到改哪里
 export function validateExtractRecipe(r) {
@@ -1162,7 +1168,7 @@ export const BROWSER_TOOLS = [
       // 重试账本接线（B10④）：失败按键记一笔、成功按键解除——同址失败原样重试 ≤1，
       // 两次同键失败守卫入终态交还（键与 open_tab 同构，normNavUrl 归一）
       const guard = ctx?.state?.navGuard;
-      const key = guard && typeof guard.recordAttempt === 'function' ? `fetch_url ${normNavUrl(args.url)}` : null;
+      const key = guard && typeof guard.recordAttempt === 'function' ? fetchUrlKey(args.url) : null;
       try {
         const out = await fetchUrlText(args.url, { signal: ctx.signal, maxChars: args.max_chars });
         if (key) guard.recordAttempt(key, false);
@@ -1431,7 +1437,10 @@ export const BROWSER_TOOLS = [
       const guard = guardNewTabs(tab.id, args.on_new_tab || 'capture', allowedLocalAddress(ctx.decision), String(tab.url || ''));
       let note = '';
       let clickErr = null; // 重试账本用：finally 里统一按键记账，成功清键、失败记键（B10④）
-      let subFailure = false; // 子步骤失败（修复轮 2 B09）：就地读取 / 等待信号没完成也进账
+      // 子步骤失败各自的信号键（修复轮 4 ④ B09③）：等待 / 就地读取没完成按信号身份独立进账
+      //（与 wait_for / fetch_url 共键），不再折进 `click_element ${ref}` 主键——主键只记点击本身
+      let waitFailKey = null;
+      let readFailKey = null;
       let now = ''; // 点击后现读的地址（B13③：观察回写用它，tab.url 是点击前的陈旧值）
       try {
         // 同页链接默认拦截跳转（fetch）：原页面保持不动、链接内容就地读取——聊天卡里的
@@ -1449,8 +1458,10 @@ export const BROWSER_TOOLS = [
           } else {
             try {
               note += `\n链接目标页内容：\n${await fetchUrlText(c.heldNav, { signal, maxChars: DEFAULT_CHARS })}`;
+              // 读取成功 = 同址信号真实观测到：收口 fetch_url 身份的既有失败（修复轮 4 ④）
+              if (nav && typeof nav.recordAttempt === 'function') nav.recordAttempt(fetchUrlKey(c.heldNav), false, tab.id);
             } catch (e) {
-              subFailure = true; // 就地读取失败也进账（修复轮 2 B09）——点击的既定结果没拿到
+              readFailKey = fetchUrlKey(c.heldNav); // 就地读取失败也进账（修复轮 2 B09）——键独立（修复轮 4 ④）
               note += `\n链接内容直接读取失败（${e.message}）——可用 fetch_url 读 ${c.heldNav}`;
             }
           }
@@ -1461,8 +1472,12 @@ export const BROWSER_TOOLS = [
             w = await runIn(tab.id, injected.waitSignal, [String(args.wait_text || ''), String(args.wait_selector || ''), clampWaitMs(args.wait_ms, 8000), !!args.gone], waitBudget);
           } catch { /* 点击引发整页跳转，注入撞进文档销毁窗口——下方跳转检测会给出说明 */ }
           note += w?.ok ? '；等待信号已满足' : w ? '；等待信号超时（目标内容可能没加载出来）' : '';
-          // 等待信号没满足也进账（修复轮 2 B09）：注入失败 / 超时同样是这次点击没走完
-          if (!w || w.ok !== true) subFailure = true;
+          // 信号真实观测到：收口同条件 wait_for 身份的既有失败（修复轮 4 ④）
+          //（click 的等待参数名是 wait_text / wait_selector，映射成 wait_for 的 text / selector——
+          // 两处构造必须产出同一把键，闭合才对得上）
+          if (w && w.ok === true && nav && typeof nav.recordAttempt === 'function') nav.recordAttempt(waitCondKey({ gone: args.gone, text: args.wait_text, selector: args.wait_selector }), false, tab.id);
+          // 等待信号没满足也进账（修复轮 2 B09）：注入失败 / 超时同样是这次点击没走完；键独立（修复轮 4 ④）
+          if (!w || w.ok !== true) waitFailKey = waitCondKey({ gone: args.gone, text: args.wait_text, selector: args.wait_selector });
         } else {
           note += `（页面：${c.url}）`;
         }
@@ -1481,10 +1496,17 @@ export const BROWSER_TOOLS = [
         clickErr = e;
         throw e;
       } finally {
-        // 重试账本（B10④/B09）：点击失败、或点击成功但既定结果（就地读取 / 等待信号）没拿到，
-        // 都按键记一笔；成功按键解除（键含 ref，重编号后自然换键）；账本带 tabId（修复轮 2 B14）。
+        // 重试账本（B10④/B09）：点击失败按键记一笔、成功按键解除（键含 ref，重编号后自然换键）；
+        // 账本带 tabId（修复轮 2 B14）。子步骤失败不再折进主键（修复轮 4 ④ B09③）：主键只记
+        // 点击本身成败，等待 / 就地读取的失败按信号身份（wait_for / fetch_url 同键）独立进账、
+        // 由「信号真实观测到」闭合——对应工具成功，或带同样等待 / 读取的重试点击成功。
+        // 点击本身失败时不补记子步骤键（因果已断，多记只会污染重试上限的口径）。
         // 观察回写给守卫（信号 B 定位与 current_url 用），有界等待不悬空
-        if (nav && typeof nav.recordAttempt === 'function') nav.recordAttempt(`click_element ${ref}`, !!clickErr || subFailure, tab.id);
+        if (nav && typeof nav.recordAttempt === 'function') {
+          nav.recordAttempt(`click_element ${ref}`, !!clickErr, tab.id);
+          if (!clickErr && waitFailKey) nav.recordAttempt(waitFailKey, true, tab.id);
+          if (!clickErr && readFailKey) nav.recordAttempt(readFailKey, true, tab.id);
+        }
         if (!clickErr) await noteObsBounded(nav, { tabId: tab.id, url: now || String(tab.url || '') });
         const g = await guard?.finish();
         if (g) note += `\n${g}`;
@@ -1662,9 +1684,7 @@ export const BROWSER_TOOLS = [
       // 超时文案本身已是如实回报，这里补的是账本维度——超时后无成功结算的轮次不再按完成收尾。
       // 键带模式（修复轮 2 B09）：等出现与等消失是两个相反的条件，同键会互相冲账；
       // 键也区分 text / selector 来源
-      const key = nav && typeof nav.recordAttempt === 'function'
-        ? `wait_for ${args.gone ? 'gone' : 'wait'} ${args.selector ? `sel ${String(args.selector)}` : `text ${String(args.text || '')}`}`
-        : null;
+      const key = nav && typeof nav.recordAttempt === 'function' ? waitCondKey(args) : null;
       try {
         const w = await runIn(tab.id, injected.waitSignal, [String(args.text || ''), String(args.selector || ''), clampWaitMs(args.timeout_ms, 8000), !!args.gone], clampWaitMs(args.timeout_ms, 8000) + INJECT_HEADROOM_MS);
         const ok = !!(w && w.ok);

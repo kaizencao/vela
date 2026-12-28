@@ -57,15 +57,17 @@ const wall = (title) => page(title,
   + '<form onsubmit="return false"><input id="pw" type="password" aria-label="登录密码" placeholder="请输入密码" style="width:200px;height:26px">'
   + '<button id="pwbtn" type="button">登录</button></form>');
 
-// 场景 A 的搜索页：初始带全屏浮层（× 可关），SPA 式搜索（回车就地出结果，不整页跳转）
+// 场景 A 的搜索页：初始带全屏浮层（× 可关），SPA 式搜索（回车就地出结果，不整页跳转）。
+// 浮层用 class 挂（B04 修复轮 2）：生产探针按类关键词 / role 认遮罩，id="overlay" 的浮层
+// 生产探针根本不认——车道此前从没真走过遮罩验证链
 const searchPage = () => page('商城搜索',
-  '<div id="overlay" style="position:fixed;inset:0;background:rgba(0,0,0,.45);z-index:99">'
+  '<div class="promo-mask" style="position:fixed;inset:0;background:rgba(0,0,0,.45);z-index:99">'
   + '<div style="margin:120px auto;width:320px;background:#fff;padding:16px;border-radius:8px">'
   + '<span>促销活动弹窗</span><button id="pop-x" aria-label="关闭弹窗" style="float:right">×</button></div></div>'
   + '<form onsubmit="return false" style="margin:16px"><input id="q" type="search" aria-label="站内搜索" placeholder="站内搜索" style="width:240px;height:28px">'
   + '<button id="qbtn" type="button">搜索</button></form>'
   + '<section id="results"></section>',
-  `document.getElementById('pop-x').addEventListener('click', function () { document.getElementById('overlay').remove(); });
+  `document.getElementById('pop-x').addEventListener('click', function () { document.querySelector('.promo-mask').remove(); });
    document.getElementById('q').addEventListener('keydown', function (e) {
      if (e.key !== 'Enter') return;
      var v = document.getElementById('q').value || '';
@@ -217,6 +219,15 @@ SC('S4', async (i) => {
   if (i === 4) return { toolCalls: [call('t1', 'type_text', { ref: xRef(toolTexts.at(-1), '#q'), text: '骑行头盔', submit: true })] };
   if (i === 5) return { toolCalls: [call('s3', 'snapshot_interactive', {})] };
   return { text: '搜索完成，结果已确认。' };
+});
+// 4b 反例：浮层没关就点搜索按钮——点击本身成功，但浮层验证（B04 真链路：基线记目标 +
+// 快照时复核「遮罩清零 + 目标可见 + 中心点不被盖住」）失败进账，收尾按交还结算
+SC('S4b', async (i) => {
+  if (i === 0) return { toolCalls: [ot('/mall/search?from=task')] };
+  if (i === 1) return { toolCalls: [call('s1', 'snapshot_interactive', {})] };
+  if (i === 2) return { toolCalls: [call('c1', 'click_element', { ref: `#${xRef(toolTexts.at(-1), '#qbtn')}` })] };
+  if (i === 3) return { toolCalls: [call('s2', 'snapshot_interactive', {})] };
+  return { text: '点了搜索按钮，先到这。' };
 });
 SC('S5a', async (i) => (i === 0
   ? { toolCalls: [ot('/mall/deep')] }
@@ -723,7 +734,7 @@ try {
     check('4 调用序列：开页→快照→点击→快照→输入→快照', JSON.stringify(toolCallSeq('S4')) === JSON.stringify(['open_tab', 'snapshot_interactive', 'click_element', 'snapshot_interactive', 'type_text', 'snapshot_interactive']), toolCallSeq('S4'));
     check('4 契约同标签页 completed', contract.requested_url === `${PUB}/mall/search?from=task` && contract.landed_url === `${PUB}/mall/search?from=task`
       && contract.tab_id === fid && contract.nav_status === 'completed', contract);
-    check('4 浮层被点掉', Number(await tab.evaluate(`document.querySelectorAll('#overlay').length`)) === 0);
+    check('4 浮层被点掉', Number(await tab.evaluate(`document.querySelectorAll('.promo-mask').length`)) === 0);
     check('4 输入框真的有值且结果区出了 data-marker', String(await tab.evaluate(`document.getElementById('q').value`)) === '骑行头盔'
       && Number(await tab.evaluate(`document.querySelectorAll('[data-marker="result-ok"]').length`)) === 1
       && String(await tab.evaluate(`document.querySelector('[data-marker="result-ok"]').textContent`)).includes('骑行头盔'));
@@ -734,6 +745,21 @@ try {
     const j = extractJson(r.text);
     check('4 正常收尾：提交经确认快照结算（B11①）——不出「操作结果未得到确认」交还', j === null && r.text.includes('搜索完成，结果已确认'), r.text.slice(-200));
     await goto('/mall/home');
+
+    // (b) 反路径（修复轮 2 B04 真链路）：浮层没关就点搜索按钮——点击本身成功，但浮层验证
+    //（基线记点击目标 + 快照时复核「遮罩清零 + 目标可见 + 中心点不被盖住」）失败进账，
+    // 收尾按交还结算（S4b 反例子案例，仍在本段内）
+    {
+      const nb = await U.newConv('bypassPermissions');
+      await fixture('/mall/search');
+      await U.start('【S4b】在搜索页点搜索按钮');
+      const rb = await U.done(nb, 60000);
+      const jb = extractJson(rb.text);
+      check('4b 遮罩验证失败：收尾交还「存在未完成的导航或未确认的操作结果」', jb && jb.step === '存在未完成的导航或未确认的操作结果', rb.text.slice(-300));
+      check('4b tried_paths[0] 带 overlay-verify-failed 明细', jb && Array.isArray(jb.tried_paths) && jb.tried_paths[0] && jb.tried_paths[0].outcome === 'overlay-verify-failed', jb);
+      check('4b 浮层仍在页面上（没被误报清掉）', Number(await tab.evaluate(`document.querySelectorAll('.promo-mask').length`)) === 1, await pageUrl());
+      await goto('/mall/home');
+    }
   });
 
   // ---------- 5. 场景 B 双轨迹 ----------
@@ -832,26 +858,35 @@ try {
   await section('8', 'CDP 真注入：隔离世界身份四类失效 + 重编号 + 伪造 ref', async () => {
     const m = await E(`import('/src/content/injected.js').then((mod) => ({ ok: true }))`);
     check('8 injected.js 可在扩展页导入', m && m.ok === true, m);
-    // executeScript 的 promise 可能永不落定（页面撞上文档销毁窗口）——与内核 runIn 同款显式超时兜底
-    const ex = async (fnName, args) => {
-      console.log(`  §8> ${fnName} ${JSON.stringify(args).slice(0, 80)}`);
+    // executeScript 的 promise 可能永不落定（页面撞上文档销毁窗口）——与内核 runIn 同款显式超时兜底。
+    // docIds 传了就按 documentIds 定点注入（S03：写入与生产 runInDoc 同款——写只落看到的那个文档）；
+    // 每次成功注入带回的 documentId 记入 exDocId，写入类调用接着用
+    let exDocId = null;
+    const ex = async (fnName, args, docIds = null) => {
+      console.log(`  §8> ${fnName} ${JSON.stringify(args).slice(0, 80)}${docIds && docIds.length ? ' @doc' : ''}`);
       const p = E(`(async () => {
         const mod = await import('/src/content/injected.js');
         const ts = await chrome.tabs.query({ url: ['http://*/*', 'https://*/*'] });
         const t2 = ts.find((x) => x.url.includes('/lab'));
         if (!t2) return { exError: '找不到 fixture 标签页' };
-        const r = await chrome.scripting.executeScript({ target: { tabId: t2.id }, func: mod.${fnName}, args: ${JSON.stringify(args)} });
-        return r && r[0] ? r[0].result : null;
+        const docIds = ${JSON.stringify(docIds || null)};
+        const target = docIds && docIds.length ? { tabId: t2.id, documentIds: docIds } : { tabId: t2.id };
+        const r = await chrome.scripting.executeScript({ target, func: mod.${fnName}, args: ${JSON.stringify(args)} });
+        const row = r && r[0] ? r[0] : null;
+        return { result: row ? row.result : null, documentId: row ? row.documentId : null };
       })()`);
       p.catch(() => {}); // 输给超时后落定的失败不再抛（防 unhandledRejection 提前杀进程）
-      return Promise.race([
+      const out = await Promise.race([
         p,
         sleep(10000).then(() => { throw new Error(`§8 ${fnName} 注入 10s 未落定（executeScript 挂死窗口）`); }),
       ]);
+      if (out && out.documentId) exDocId = out.documentId;
+      return out ? out.result : null;
     };
-    // 快照工具结果里拿 {ref: token} 映射与 items
+    // 快照工具结果里拿 {ref: token} 映射与 items。探针保持 tabId 注入（生产 typeFacts 同款：
+    // ref-stale / identity-changed 都要在当前文档里真探出来，定点旧文档只会注入失败）
     const snap = async () => ex('snapInteractive', [80]);
-    const typeInto = async (ref, token, text) => ex('typeByRef', [ref, text, true, false, { token, ref }]);
+    const typeInto = async (ref, token, text) => ex('typeByRef', [ref, text, true, false, { token, ref }], exDocId ? [exDocId] : null);
     const probe = async (ref) => ex('pageFacts', [{ probe: { ref } }]);
 
     console.log('  §8— 初始快照');

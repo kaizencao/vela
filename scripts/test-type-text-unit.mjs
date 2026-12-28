@@ -157,20 +157,21 @@ test('type_text 执行链：写入成功——回执只回字符数（零回显�
   const inj = injectCalls(env.calls)[0];
   assert.equal(inj[1].target.tabId, 7, '注入目标只有 tabId（文档身份靠复核 3 的 docId 比对钉）');
   assert.deepEqual(inj[1].args, ['omx-3', '张三的收货备注', true, true, { token: 'tok-1', ref: 'omx-3' }], '写入载荷：归一 ref / 原文 / 清空 / 回车 / expect');
-  assert.equal(nav.lastObserved.get(7), TAB.url, '成功后最近观察回写');
+  assert.equal(nav.lastObserved.get(7) && nav.lastObserved.get(7).url, TAB.url, '成功后最近观察回写（{url, ts} 形态）');
   const pend = nav.pendingFor(7);
   assert.equal(pend.length, 1, 'submit=true 登记「提交待验证」');
   assert.equal(pend[0].kind, 'submit');
   assert.deepEqual(pend[0].baseline, { title: '结算', chars: 40, nodes: 120 }, '提交前基线来自内核回执');
   const key = nav.typeTextKey({ desc: '<input「收件人」>', text: '张三的收货备注' });
-  assert.equal(nav.attempts.get(key).count, 0, '成功清零重试账本');
+  assert.equal(nav.attempts.get(key), undefined, 'B11④：submit=true 不即时清重试键——等快照验证结算再清（Enter 回执不算证据）');
 
-  // 不提交：无待验证登记
+  // 不提交：无待验证登记；成功即时清重试键
   const env2 = fakeChromeForRun({ kernel });
   const s2 = setup();
   const out2 = await withChrome(env2, () => TYPE_TOOL.run({ ref: 3, text: '张三的收货备注' }, s2.ctx));
   assert.equal(out2, '已在 #3 输入 7 个字符。');
   assert.equal(s2.nav.pendingFor(7).length, 0);
+  assert.deepEqual(s2.nav.attempts.get(s2.nav.typeTextKey({ desc: '<input「收件人」>', text: '张三的收货备注' })), { count: 0, lastFailed: false }, '非提交成功即时清重试键');
 });
 
 test('type_text 执行链：内核错误分类码换算——sensitive 不记重试账本（不算失败动作），其余三类记一次失败', async () => {
@@ -224,7 +225,7 @@ test('typeFacts：探针成功组装绑定五元组 + 待输入文本作第 2 �
   const inj = env.calls[0];
   assert.equal(inj.func, injected.pageFacts);
   assert.deepEqual(inj.target, { tabId: 7, allFrames: true });
-  assert.deepEqual(inj.args, [{ signals: true, probe: { ref: 'omx-3' } }]);
+  assert.deepEqual(inj.args, [{ signals: true, probe: { ref: 'omx-3', writeText: '张三', clearFirst: true } }], 'B01：探针带待写文本与清空开关——敏感判定按写入后的最终值');
 });
 
 test('typeFacts：E1 兜底——ref 不在当前代次快照的映射里（或没接守卫 / 没快照过）直接 refStale，不注入', async () => {
@@ -512,13 +513,18 @@ test('内核结构钉（typeByRef）：五参签名 + hardened 三段次序—�
   assert.ok(iSensitive > marks[1] && iSensitive < marks[2], 'sensitive 分类码只在复核二段（旧路径不触发）');
   assert.ok(KERNEL.includes('isSensitiveInput(attrs2)'));
   assert.ok(KERNEL.includes("type2 === 'email'") && KERNEL.includes("type2 === 'tel'"));
-  // ⑥段：写入失败明确报错 + 回执只回字符数与基线（无 URL）
-  const iWrote = KERNEL.indexOf("if (!wrote) return { ok: false, error: 'write-failed' };");
-  assert.ok(iWrote > marks[2]);
+  // ⑥段：写入失败立即早退（不再派发 input/change/Enter，半失败状态不当提交推给页面）+ 提交前基线 + 双回执分岔
+  const iWrote = KERNEL.indexOf('if (hardened && !wrote) {');
+  assert.ok(iWrote > marks[1] && iWrote < marks[2], 'write-failed 早退在复核二段之后、hardened 回执之前');
+  const iEvents = KERNEL.indexOf("new Event('input'");
+  assert.ok(iEvents > iWrote, 'B02③：input/change 派发在 write-failed 早退之后——失败路径零派发');
+  const iBaseline = KERNEL.indexOf('const baseline = hardened');
+  const iEnter = KERNEL.indexOf("key: 'Enter'");
+  assert.ok(iBaseline > iEvents && iEnter > iBaseline, 'B11③：提交前基线在 input/change 之后、Enter 派发之前采');
   const iLegacyOk = KERNEL.lastIndexOf('ok: true');
-  assert.ok(iLegacyOk > iWrote, '旧回执在 hardened 写入失败检查之后');
+  assert.ok(iLegacyOk > marks[2], '旧回执在 hardened 写入失败检查之后');
   const hardenedFace = KERNEL.slice(marks[2], iLegacyOk);
-  assert.ok(hardenedFace.includes('baseline: {') && hardenedFace.includes('title: document.title'), 'hardened 回执带提交前基线');
+  assert.ok(hardenedFace.includes('baseline,') && KERNEL.includes('title: document.title'), 'hardened 回执带提交前基线');
   assert.ok(!hardenedFace.includes('url:'), 'hardened 回执无 URL（§3.6 零回显）');
   // 旧回执：ok:true 无条件（write 失败仍 ok）、带 note / url / submit——既有行为逐字节不变
   const legacyFace = KERNEL.slice(iLegacyOk);
@@ -539,7 +545,9 @@ test('内核结构钉（pageFacts 探针）：omx 序号白名单、三种分类
   assert.ok(PROBE.includes('sensitiveHit: sensitive'));
   assert.ok(PROBE.includes('elemToken: prec.token'));
   assert.ok(PROBE.includes('isSensitiveInput(attrs) === true || ptype === \'password\' || ptype === \'email\' || ptype === \'tel\''), '敏感 = 全规则 + password/email/tel 类型');
-  assert.ok(PROBE.includes('value: ptype === \'password\' ? \'\' : String(pel.value || \'\')'), '密码框的值不参与判定也不出页面');
+  assert.ok(PROBE.includes('value: ptype === \'password\' ? \'\' : pValue'), '密码框的值不出页面；非密码用本次写入后的最终值');
+  assert.ok(PROBE.includes("(pClear ? '' : String(pel.value || '')) + pWrite"), 'B01：探针敏感判定按写入后的最终值——空验证码框写六位也算敏感');
+  assert.ok(PROBE.includes("clean(pel.getAttribute('aria-label'))"), 'aria-labelledby 解析为空回退 aria-label（与 sensitiveFieldView 同判）');
   assert.ok(PROBE.includes('describe 的 value 不进 desc'), '审批卡元素描述只看标签与文字线索');
   assert.ok(PROBE.includes('desc: d ?'));
 });
@@ -549,5 +557,8 @@ test('内核结构钉（snapInteractive）：隔离世界身份账本——token
   assert.ok(SNAP.includes('Date.now().toString(36)'), 'token 来自时间 + 随机');
   assert.ok(SNAP.includes('S.elems.set(el, { token, ref: `omx-${n}` })'), '成对入账（防互换属性）');
   assert.ok(SNAP.includes('tokens[`omx-${n}`] = token;'), 'token 表随快照结果带回（refIdentity 账本的数据源）');
-  assert.ok(SNAP.includes('items, tokens }'), '返回形状带 tokens');
+  assert.ok(/items,\s*tokens,/.test(SNAP), '返回形状带 tokens');
+  assert.ok(SNAP.includes('...(verifyOut ? { verifies: verifyOut } : {})'), 'B11①：待验证探针的核对结果随快照带回');
+  assert.ok(SNAP.includes('ok: b.maskCount > 0 && nowMask === 0'), 'overlay 验证 = 基线有遮罩且现在归零');
+  assert.ok(SNAP.includes("const moved = (b.title || '') !== nowTitle"), 'submit 验证 = 页面统计有移动');
 });

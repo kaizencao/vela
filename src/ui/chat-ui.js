@@ -23,7 +23,7 @@ import { getAgentClient } from '../agent/client.js';
 import { buildAgentPrompt, buildConversationMarkdown, knowledgeLocalDirs } from '../agent/compose.js';
 import { createTurnState, applyEvent, markRendered, turnStateToMeta, stateFromMeta } from '../agent/render.js';
 import { runToolLoop, repairToolTrail } from '../llm/tool-loop.js';
-import { BROWSER_TOOLS, TOOLS_SYSTEM_PROMPT, resolveTarget, setNavHostProvider } from '../llm/browser-tools.js';
+import { BROWSER_TOOLS, TOOLS_SYSTEM_PROMPT, buildDisplayArgs, resolveTarget, setNavHostProvider } from '../llm/browser-tools.js';
 import { createPermGate } from '../perm/runtime.js';
 import { createNavGuard } from '../llm/nav-guard.js';
 import { NAV_MESSAGES } from '../llm/nav-contracts.js';
@@ -1899,11 +1899,13 @@ export async function createChatView() {
       const settings = await loadSettings();
       toolMaxSteps = Number(settings.chat?.toolMaxSteps) || 12;
       // 截图外发（r37）：每轮一个状态袋（capture_viewport 在上面记额度），确认卡的
-      // 「接收方」一行按会话路由到的供应商 / 模型写。r42 导航守卫也挂在袋上（TRD §3.8：
-      // 同时进 gate 闭包与 state 袋）：「继续」=同一任务延续，上一轮 max_steps 暂停留下的
-      // 守卫（三本账）原样接回；其余情况（新指令 / 上一轮已收尾或已交还）都开新实例
+      // 「接收方」一行按会话路由到的供应商 / 模型写。r42 导航守卫也挂在袋上（TRD §3.8）。
+      // 接回条件收窄（B14）：只有真「继续」类消息（exact 匹配，见 isContinuationText）才接回
+      // 上一轮 max_steps 暂停留下的守卫（三本账）；其余一律新实例——同会话里的全新任务
+      // 不继承上一任务的禁试 URL / 失败计数 / 新标签页额度 / 待验证动作。判定不了按新任务算
       const pausedGuard = navGuards.get(conv.id);
-      const navGuard = pausedGuard?.paused ? pausedGuard.guard : createNavGuard({ getTab: guardGetTab });
+      const isContinuation = pausedGuard?.paused && isContinuationText(userItem?.content);
+      const navGuard = isContinuation ? pausedGuard.guard : createNavGuard({ getTab: guardGetTab });
       navGuards.delete(conv.id);
       turnState = { shotUsed: 0, navGuard };
       const prov = settings.providers.find((p) => p.id === sel.providerId);
@@ -2152,8 +2154,9 @@ export async function createChatView() {
         }
         // r42 导航守卫收尾结算（TRD §3.8）：'end' 收尾但守卫状态不干净（阻断态 / 未解除的
         // 待验证动作 / 未闭环失败 / 待确认导航）→ 机器交还结果在此渲染并持久化；
-        // stopReason 'returned'（守卫 terminal block 停轮）时五字段 JSON 已随 finish 写进正文，
-        // settle 对非 'end' 一律返回 null，不会重复渲染
+        // stopReason 'returned'（守卫 terminal block / B12 终态停轮）也在此结算——五字段 JSON
+        // 的唯一正文通道就是这里（B13①：进正文并持久化，不靠步骤详情；finish 写进工具结果的
+        // 同一份 JSON 只落在步骤行 / 轨迹里，两者同源不矛盾）
         const navSettled = turnState?.navGuard?.settle(result.stopReason);
         if (navSettled && navSettled.terminal === 'returned' && navSettled.message) {
           localContent += `${localContent ? '\n\n' : ''}${navSettled.message}`;
@@ -2367,6 +2370,14 @@ export async function createChatView() {
   // r42 导航守卫实例池：convId -> { guard, paused }。「继续」接回上一轮 max_steps 暂停的守卫
   // （三本账跨轮保留，TRD §3.8 owner 裁决③）；其余收尾一律丢弃——下轮新任务开新实例
   const navGuards = new Map();
+  // 真「继续」类消息判定（B14）：exact 匹配收窄——只有这类消息才接回上一轮暂停的导航守卫
+  //（同一任务延续，三本账随任务走）；判定不了（追问、新指令、划词提问）一律按新任务开新实例。
+  // 提示语里给的「继续」是主入口；剥离尾部标点后再比对，中英各收几个明确变体
+  const CONTINUATION_WORDS = new Set(['继续', '继续做', '接着做', '接着来', '请继续', 'continue', 'go on', 'go ahead', 'keep going']);
+  const isContinuationText = (content) => {
+    const t = String(content ?? '').trim().replace(/[。.！!？?、,，\s]+$/g, '').toLowerCase();
+    return CONTINUATION_WORDS.has(t);
+  };
   // 守卫的 tabs.get 收窄包装（待确认导航复核用）：只取 url / status，读不到返回 null（守卫按保守侧收口）
   const guardGetTab = (tabId) =>
     chrome.tabs.get(tabId).then((t) => ({ url: t?.url, status: t?.status })).catch(() => null);
@@ -2480,7 +2491,12 @@ export async function createChatView() {
         } catch { inner = ''; }
         return inner || '查看完整参数';
       };
-      detailSum.textContent = `${tool.name} · ${summarizeArgs(args)}`;
+      // 第一帧脱敏（B03）：待输入文本这类敏感线索不进 DOM——折叠摘要与参数 JSON 都按展示
+      // 副本单点（buildDisplayArgs）画，type_text 第一帧只见序号与字符数；其余工具副本与原
+      // 参数同形（行为不变）。异步 approvalDetail 随后替换（同为脱敏文案）。原文只存在于
+      // 模型协议面与轨迹，不进卡片
+      const displayArgs = buildDisplayArgs(tool, args);
+      detailSum.textContent = `${tool.name} · ${summarizeArgs(displayArgs)}`;
       const fillDetail = (node) => {
         detailBody.replaceChildren(node);
         detailSum.textContent = `${tool.name} · 已读取详情`;
@@ -2488,7 +2504,7 @@ export async function createChatView() {
       };
       const argsPre = document.createElement('pre');
       argsPre.className = 'om-perm-args';
-      argsPre.textContent = JSON.stringify(args, null, 2).slice(0, 1200);
+      argsPre.textContent = JSON.stringify(displayArgs, null, 2).slice(0, 1200);
       detailBody.appendChild(argsPre);
       // 写文件类工具换修改前后 diff（+/- 着色）；点击类工具换目标元素的纯文本描述
       //（异步算好后替换默认的参数 JSON；闸门已经读过页面的话直接复用它读到的目标，不再注入一次）。

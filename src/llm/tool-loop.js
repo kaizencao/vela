@@ -55,7 +55,9 @@ export function repairToolTrail(messages) {
 export function validateArgs(schema, args) {
   if (!schema || schema.type !== 'object') return '';
   if (!args || typeof args !== 'object' || Array.isArray(args)) return '参数必须是 JSON 对象';
-  if (args.__invalid !== undefined) return `参数不是合法 JSON：${truncate(args.__invalid, 200)}`;
+  // 畸形 JSON 的失败结果不携带原文（B03）：原始文本会经工具消息进事件流 / 轨迹（后续还会被
+  // 审批卡第一帧画进 DOM）。固定文案足以让模型重试；原文只留在模型协议面的 raw 字段里不外漏
+  if (args.__invalid !== undefined) return '参数不是合法 JSON（原文不回显），请按工具参数 schema 重新构造参数';
   for (const k of schema.required ?? []) {
     if (args[k] === undefined || args[k] === null || args[k] === '') return `缺少必填参数 ${k}`;
   }
@@ -140,6 +142,12 @@ export async function runToolLoop({ messages, tools, callModel, approve, gate, o
     emit({ kind: 'turn_end', stopReason, ...(error ? { error } : {}) });
     return { stopReason, ...(error ? { error } : {}), messages: history };
   };
+
+  // B12：守卫终态即时停轮。工具结算（run 结果 / 抛错）里可能已经 markReturned——planNav
+  // 拒绝、checkRetry 超限、signalB 无候选、wait_for 两次同键超时都在 tool.run 内发生，
+  // 此前循环看不见守卫状态，还会继续请求模型直至 max_steps（终态后多出的模型调用既浪费
+  // 又会在最后一步误入 max_steps 暂停）。终态后剩余调用由 end() 按既有补齐逻辑标 cancelled
+  const guardReturned = () => !!(state && state.navGuard && state.navGuard.state === 'returned');
 
   for (let step = 0; step < maxSteps; step++) {
     if (signal?.aborted) return end('cancelled');
@@ -277,9 +285,11 @@ export async function runToolLoop({ messages, tools, callModel, approve, gate, o
           else finish('completed', out.text, false, out.attachments);
         }
         else finish('completed', typeof out === 'string' ? out : JSON.stringify(out, null, 2));
+        if (guardReturned()) return end('returned'); // B12：终态后不再请求模型
       } catch (e) {
         if (signal?.aborted) { finish('cancelled', '用户已停止'); return end('cancelled'); }
         finish('failed', `执行失败：${e?.message || e}`, true);
+        if (guardReturned()) return end('returned'); // B12：终态后不再请求模型
       }
     }
   }

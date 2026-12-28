@@ -639,3 +639,22 @@ test('nav-guard 四轮 B08①：先闭合事件的失败键在幕收场一并收
   assert.ok(!g.openFailures.has('open_tab https://vela.test/go?x=1'), 'A 的创建键照旧收口');
   assert.equal(g.settle('end').terminal, 'completed', '正常态收尾不误交还');
 });
+
+test('nav-guard 四轮 B14①：失败 / 超时的空落地地址不覆写最近观察——交还面 current_url 不丢', async () => {
+  const g = mk();
+  g.noteNavigation(ARRIVED('https://vela.test/ok', 3)); // 成功导航建立 tab 3 的观察
+  assert.equal(g.lastObserved.get(3).url, 'https://vela.test/ok');
+  const tsBefore = g.lastObserved.get(3).ts;
+  // 失败 / 超时落地地址为空：不覆写既有观察，ts 也不刷新（新鲜度属于地址，地址没换不假装刚看过）
+  g.noteNavigation({ requestedUrl: 'https://vela.test/next', landedUrl: '', tabId: 3, navStatus: 'timeout', reachedOutside: false });
+  assert.equal(g.lastObserved.get(3).url, 'https://vela.test/ok', '空地址不抹掉已知地址（旧实现覆写成空串）');
+  assert.equal(g.lastObserved.get(3).ts, tsBefore, 'ts 不随空地址刷新');
+  // 没有观察的 tab 也不因失败凭空建空档
+  g.noteNavigation({ requestedUrl: 'https://vela.test/next', landedUrl: '', tabId: 4, navStatus: 'timeout', reachedOutside: false });
+  assert.equal(g.lastObserved.get(4), undefined, '无观察的 tab 不凭空建档');
+  // 交还归属该 tab 时 current_url 用保留的成功地址
+  g.recordAttempt('click_element #1', true, 3);
+  const s = g.settle('end');
+  assert.equal(s.terminal, 'returned');
+  assert.equal(JSON.parse(s.message).current_url, 'https://vela.test/ok', '交还归属用保留的成功地址，不被空地址洗掉');
+});

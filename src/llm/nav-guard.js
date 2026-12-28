@@ -132,7 +132,10 @@ export function createNavGuard(deps = {}) {
   // failed 位，否则同事件的「成功」回写会把刚记的未闭环失败洗掉（重定向改路径的保守交还永不触发）
   g.noteNavigation = ({ requestedUrl, landedUrl, tabId, navStatus, reachedOutside, expectUrl, expectKey }) => {
     const req = normNavUrl(requestedUrl);
-    if (tabId != null) g.lastObserved.set(tabId, { url: String(landedUrl || ''), ts: now() });
+    // 最近观察只在有真实落地地址时刷新（修复轮 4 ⑤ B14①）：失败 / 超时的落地地址是空，
+    // 不能拿空串覆写该 tab 既有的成功观察——否则交还面 current_url 把已知地址抹成空，
+    // 归属信息丢失。ts 同样不刷新：观察新鲜度属于地址本身，地址没换就不假装刚看过
+    if (tabId != null && landedUrl) g.lastObserved.set(tabId, { url: String(landedUrl), ts: now() });
     // 到达态期望：优先调用方自带的（B07 待确认记录按自身期望结算，不占用单一槽位）；
     // 没带时用 planNav 登记的单一期望（open_tab 直通路径）
     const exp = expectUrl != null

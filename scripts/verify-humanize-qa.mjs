@@ -16,9 +16,10 @@
 //   3. 目标切换三位置：facts 前（绑定跟着当前活动标签走）/ 审批期间切走（focusedAway 拒绝）/
 //      执行前绑定标签被关（绑定复核拒绝，焦点失效与标签消失同一句文案）——被拒的导航零发生
 //   4. 场景 A 正路径：开页面 → 关浮层 → 搜索提交 → 快照确认（调用序列 + 页面后置条件 + data-marker；
-//      提交回执不作证据 → 收尾按「操作结果未得到确认」交还，与 T3 声明的保守方向一致）
-//   5. 场景 B 双轨迹：换路成功回正常态（答案不带交还 JSON）；换路用尽 returned（五字段 JSON 进工具结果
-//      并随收尾追加进回答，字段顺序 / step / tried_paths 次数 0/1/2 / current_url / suggested_action 逐项钉）
+//      B11① 修复后确认快照结算提交待验证——正常收尾，不出交还 JSON）
+//   5. 场景 B 双轨迹：换路成功回正常态（答案不带交还 JSON；B10③ 配套的阻断幕收口保证这点）；
+//      换路用尽 returned（五字段 JSON 经 B13① 统一通道进持久化正文，B12 终局即停模型不再被请求；
+//      字段顺序 / step / tried_paths 全程 / current_url / suggested_action 逐项钉）
 //   6. 场景 C 闸门轨：manual_step_required 停下交还 → 阻断范围内 read / snapshot / click / fetch 全被闸门拒
 //      （零二次探测、零绕过、换路 0 次），收尾交还 JSON
 //   7. 主域变体：www / 子域 / 多跳 / 端口 各一组——跨主域边界不触发信号 A（合同无「注意」），
@@ -72,10 +73,15 @@ const searchPage = () => page('商城搜索',
        '<div data-marker="result-ok">已为「' + v + '」找到结果</div><ul><li><a href="/mall/item/1">骑行头盔 A款</a></li></ul>';
    });`);
 
-// §8 身份段 fixture：两个输入框一个按钮，main world 里被脚本改结构
+// §8 身份段 fixture：两个输入框一个按钮，main world 里被脚本改结构。
+// lab-c / lab-d（S05 / B01 探针维度）：c 是验证码形态但名字中性的数字框（初始空 → 不敏感，
+// 带六位写入探针 → 按「写入后的最终值」判敏感）；d 的 aria-labelledby 指向不存在的 id，
+// 解析为空须回退 aria-label（与 sensitiveFieldView 同口径）——两条都在 §8 真浏览器里钉住
 const labPage = (title) => page(title,
   '<input id="lab-a" aria-label="甲输入框" style="width:160px;height:26px">'
   + '<input id="lab-b" aria-label="乙输入框" style="width:160px;height:26px">'
+  + '<input id="lab-c" inputmode="numeric" maxlength="6" aria-label="辅助输入框" style="width:160px;height:26px">'
+  + '<input id="lab-d" aria-labelledby="lab-gone" aria-label="密码输入框" style="width:160px;height:26px">'
   + '<button id="lab-go" type="button">执行</button>');
 
 // 迟到导航：加载完成 1.2s 后页面自己跳到 late2（管线早已收尾）
@@ -182,8 +188,8 @@ SC('S1c', async (i) => (i === 0 ? { toolCalls: [ot('/mall/a3', { target: 'side' 
 SC('S1d', async (i) => (i === 0 ? { toolCalls: [ot('/mall/b1')] } : { text: '已打开页面B一。' }));
 SC('S1e', async (i) => (i === 0 ? { toolCalls: [ot('/mall/e1')] } : { text: '已打开页面E一。' }));
 SC('S1f', async (i) => (i === 0
-  ? { toolCalls: [call('f1', 'fetch_url', { url: `${PUB}/mall/f1` })] }
-  : i === 1 ? { toolCalls: [ot('/mall/f2')] } : { text: '读取并打开完成。' }));
+  ? { toolCalls: [ot('/mall/f1', { target: 'new' })] }
+  : i === 1 ? { toolCalls: [ot('/mall/f2')] } : { text: '新开并同页打开完成。' }));
 SC('S1g', async (i) => (i === 0
   ? { toolCalls: [ot('/mall/g1', { target: 'new' })] }
   : i === 1 ? { toolCalls: [ot('/mall/g2', { target: 'new' })] } : { text: '新标签页额度已用。' }));
@@ -218,12 +224,15 @@ SC('S5a', async (i) => (i === 0
   : i === 2 ? { toolCalls: [ot('/mall/home')] }
   : i === 3 ? { toolCalls: [call('r2', 'snapshot_interactive', {})] }
   : { text: '换路后已完成读取。' }));
-SC('S5b', async (i) => (i === 0
-  ? { toolCalls: [ot('/mall/deep2')] }
-  : i === 1 ? { toolCalls: [ot('/mall/deep3')] }
-  : i === 2 ? { toolCalls: [ot('/mall/deep4')] }
-  : i === 3 ? { toolCalls: [ot('/mall/home')] }
-  : { text: '换路额度用尽，交还。' }));
+let s5bTurns = 0; // B12 观测：终局后模型不再被请求（剧本的收尾文本轮不可达）
+SC('S5b', async (i) => {
+  s5bTurns++;
+  if (i === 0) return { toolCalls: [ot('/mall/deep2')] };
+  if (i === 1) return { toolCalls: [ot('/mall/deep3')] };
+  if (i === 2) return { toolCalls: [ot('/mall/deep4')] };
+  if (i === 3) return { toolCalls: [ot('/mall/home')] };
+  return { text: '换路额度用尽，交还。' }; // B12 后不可达：planNav 终局即停，不再有下一轮
+});
 SC('S6', async (i) => (i === 0
   ? { toolCalls: [ot('/mall/wall')] }
   : i === 1 ? { toolCalls: [call('r1', 'get_current_page', {})] }
@@ -561,17 +570,24 @@ try {
         await sleep(300);
       }
     }
-    // (f) 本对话已允许（勾选框过闸的写操作在前）：导航确认卡照样出
+    // (f) 本对话已允许（S04：先 open_tab target:'new' 勾选过闸——建立的就是 open_tab 本身的
+    //     本对话允许）：同页导航确认卡照样出——force-nav 不吃本对话允许，同工具的允许也不行
     {
+      const beforeSet = new Set((await browser.targets()).filter((t) => t.type === 'page').map((t) => t.targetId));
       const n = await U.newConv('default');
-      await U.start('【S1f】读取 f1 再打开 f2');
+      await U.start('【S1f】新开打开 f1，再打开 f2');
       await U.waitCard((c) => c.checkboxes === 1);
       await U.tickAndAllow();
-      await sleep(400);
+      await waitFor(async () => (await browser.targets()).filter((t) => t.type === 'page').length === beforeSet.size + 1, { timeout: 15000 });
       await allowNav(n);
       const cards = await U.cards();
-      check('1f 本对话已允许下仍弹导航确认卡', cards.length === 2 && expectNavConfirm(cards[1])
+      check('1f open_tab 本对话已允许下仍弹导航确认卡', cards.length === 2 && cards[0].checkboxes === 1 && expectNavConfirm(cards[1])
         && JSON.parse(toolResultsFor('S1f').filter((x) => x.includes('"requested_url"')).at(-1) || '{}').nav_status === 'completed', cards);
+      // 收尾关掉本组新开的标签页（第二次 open_tab 走默认 target=当时活动标签，f1 已被导航成
+      // f2——按 targetId 差集找，不能按 URL 找）
+      const newTab = (await browser.targets()).find((t) => t.type === 'page' && !beforeSet.has(t.targetId));
+      if (newTab) await closeTab(newTab);
+      await sleep(400);
       await goto('/mall/home');
     }
     // (g) target:'new'：写档普通卡（有勾选框），允许 → 新开标签页；第二个新开在 run 内的
@@ -716,7 +732,7 @@ try {
       && steps.every((s) => s.status !== 'failed'), steps);
     check('4 本轮只有一张导航确认卡（bypass 下点击 / 输入不弹卡）', (await U.cards()).length === 1 && expectNavConfirm((await U.cards())[0]), await U.cards());
     const j = extractJson(r.text);
-    check('4 收尾交还：提交回执不作证据，等待快照确认未完成', j?.step === '操作结果未得到确认' && j.suggested_action === '请检查地址或手动操作', j);
+    check('4 正常收尾：提交经确认快照结算（B11①）——不出「操作结果未得到确认」交还', j === null && r.text.includes('搜索完成，结果已确认'), r.text.slice(-200));
     await goto('/mall/home');
   });
 
@@ -738,26 +754,24 @@ try {
       check('5a 换路后快照可读（回正常态）', tr.some((x) => x.includes('home-锚点')), tr);
       check('5a 正常收尾：答案不带交还 JSON', !r.text.includes('"step"'), r.text.slice(-200));
     }
-    // (b) 换路用尽：三次越域落地 → 第四次换路在 planNav 被拒 → returned 五字段
+    // (b) 换路用尽：初始越域落地 + 两次绕路落地 → 第四张导航卡（open home）允许后 tool.run 里
+    //     planNav 拒（额度用尽；卡在 gate 就弹，planNav 是卡之后的 run 阶段检查）→
+    //     returned 五字段经 B13① 统一通道进持久化正文；B12 终局即停——不再有模型收尾轮
     {
       const n = await U.newConv('bypassPermissions');
       await fixture('/mall/home');
       await U.start('【S5b】依次打开 deep2/deep3/deep4，最后试首页');
       await pressNav(4);
       const r = await U.done(n, 90000);
-      const tr = toolResultsFor('S5b');
-      const j = extractJson(r.text);
-      const returned = tr.find((x) => x.includes('"step"'));
-      let five = null;
-      try { five = JSON.parse(returned); } catch { /* 非五字段 */ }
-      check('5b 第四次换路被 planNav 拒（工具结果即五字段 JSON）', !!five && Array.isArray(five.tried_paths), five);
+      const j = extractJson(r.text); // B15：终局状态以持久化正文为准（终局后模型不再被请求，工具结果进不了任何请求）
+      const five = j && Array.isArray(j.tried_paths) ? j : null;
+      check('5b 第四次换路被 planNav 拒（五字段 JSON 在持久化正文里）', !!five, j);
       check('5b 五字段键序与冻结一致', five && JSON.stringify(Object.keys(five)) === JSON.stringify(['step', 'expected_vs_actual', 'tried_paths', 'current_url', 'suggested_action']), five && Object.keys(five));
       check('5b step=换路次数用尽，建议=通用建议', five?.step === '换路次数用尽' && five?.suggested_action === '请在页面上完成所需的人工步骤后继续', five);
-      check('5b tried_paths 记三次越域（次数递增 0/1/2，结果 postcond-failed）', five && five.tried_paths.length === 3
-        && JSON.stringify(five.tried_paths.map((p) => p.count)) === JSON.stringify([0, 1, 2])
-        && five.tried_paths.every((p) => p.outcome === 'postcond-failed'), five?.tried_paths);
+      check('5b tried_paths 记越域全程（B13③：初始落地 + 绕路提交与落地各占一条）', five
+        && JSON.stringify(five.tried_paths.map((p) => [p.count, p.outcome])) === JSON.stringify([[0, 'postcond-failed'], [1, 'detour-committed'], [1, 'postcond-failed'], [2, 'detour-committed'], [2, 'postcond-failed']]), five?.tried_paths);
       check('5b current_url=最后落地的闸门页', five?.current_url === `http://pay.test:${PORT}/mall/gate4`, five?.current_url);
-      check('5b 回答尾部带同一份交还 JSON（settle 在 end 收尾追加）', j && j.step === '换路次数用尽' && JSON.stringify(j.tried_paths?.map((p) => p.count)) === JSON.stringify([0, 1, 2]), j);
+      check('5b B12 终局即停：模型恰好 4 轮，收尾文本轮不可达', s5bTurns === 4 && !r.text.includes('换路额度用尽'), { turns: s5bTurns, tail: r.text.slice(-120) });
     }
   });
 
@@ -809,7 +823,9 @@ try {
       check('7-端口 跨端口重定向不触发信号 A（主域只看主机名）', v.okContract, v.contract);
       check('7-端口 收尾交还（保守到达态）', v.j?.step === '存在未完成的导航或未确认的操作结果', v.j);
     }
-    check('7 协议变体按申报跳过（本地无 TLS；主域算法只取主机名，由单测钉住）', true);
+    // 协议变体（https→http 降级等）本地 fixture 无 TLS，跑不了：显式申报跳过，不产出假 PASS
+    //（S05：恒真断言等于没测）。主域归一只看主机名、协议不参与——由 test-perm-unit 样例集钉住
+    console.log('SKIP 7 协议变体（本地无 TLS，主域算法只取主机名——单测已钉）');
   });
 
   // ---------- 8. CDP 真注入身份段 ----------
@@ -847,6 +863,16 @@ try {
     const aTok = s1.tokens[aRef];
     check('8 快照带回 ref→token 身份映射', aRef !== 'omx-0' && bRef !== 'omx-0' && aRef !== bRef && aTok && String(aTok).length >= 4, { aRef, bRef, tokens: Object.keys(s1.tokens || {}) });
     check('8 快照给页面打 ref 属性', (await pageRefs()) === s1.items.length, { refs: await pageRefs(), items: s1.items.length });
+
+    // pageFacts 探针维度（S05 / B01）：真浏览器里钉「写入后的最终值」敏感判定与 aria 回退
+    console.log('  §8— pageFacts 探针：最终值敏感 + labelledby 回退');
+    const cRef = `omx-${s1.items.find((it) => it.path.includes('#lab-c'))?.n || 0}`;
+    const dRef = `omx-${s1.items.find((it) => it.path.includes('#lab-d'))?.n || 0}`;
+    const pc0 = await probe(cRef);
+    const pc1 = await ex('pageFacts', [{ probe: { ref: cRef, writeText: '123456' } }]);
+    check('8-pageFacts 空箱裸探针不敏感、带六位写入判敏感（B01 最终值）', pc0?.probe?.sensitiveHit === false && pc1?.probe?.sensitiveHit === true, { c0: pc0?.probe?.sensitiveHit, c1: pc1?.probe?.sensitiveHit });
+    const pd = await probe(dRef);
+    check('8-pageFacts labelledby 解析为空回退 aria-label（密码词命中）', pd?.probe?.sensitiveHit === true, pd?.probe);
 
     // ① 克隆：同 ref 出现两份 → ref-stale；移除克隆 → 恢复成功
     console.log('  §8—① 克隆失效');

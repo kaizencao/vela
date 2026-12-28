@@ -261,7 +261,8 @@ SC('S7port', async (i) => (i === 0 ? { toolCalls: [ot('/mall/x-port')] } : { tex
 // 带 id 的元素整段路径就是 `#id`。文本会吃掉 aria（× 按钮的行文本是「×」），所以按路径提示找。
 function xRef(snapshotText, pathHint) {
   const esc = String(pathHint).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const m = String(snapshotText || '').match(new RegExp(`#(\\d+) <[a-z]+[^>]*>[^\\n]*\\| ${esc}$`, 'm'));
+  // 快照末行带「（可交互元素共 N 个）」尾注：目标恰是最后一个元素时路径后跟尾注，须容许（S4b 实测）
+  const m = String(snapshotText || '').match(new RegExp(`#(\\d+) <[a-z]+[^>]*>[^\\n]*\\| ${esc}(?:（[^）]*）)?$`, 'm'));
   if (!m) throw new Error(`快照里找不到路径含 ${pathHint} 的元素：${String(snapshotText || '').slice(0, 400)}`);
   return Number(m[1]);
 }
@@ -753,9 +754,12 @@ try {
       const nb = await U.newConv('bypassPermissions');
       await fixture('/mall/search');
       await U.start('【S4b】在搜索页点搜索按钮');
-      const rb = await U.done(nb, 60000);
+      // open_tab 的导航确认卡 bypass 下照弹（§1d），不点卡片整轮挂死、答案为空
+      const rb = await allowNav(nb, { timeout: 60000 });
       const jb = extractJson(rb.text);
-      check('4b 遮罩验证失败：收尾交还「存在未完成的导航或未确认的操作结果」', jb && jb.step === '存在未完成的导航或未确认的操作结果', rb.text.slice(-300));
+      // 空答案 / 无 JSON 时把工具序列与末段工具结果带出来，失败可自诊断（卡片没点、脚本抛错都能看出来）
+      const diag = () => JSON.stringify({ seq: toolCallSeq('S4b'), tr: toolResultsFor('S4b').slice(-2), text: rb.text.slice(-200) });
+      check('4b 遮罩验证失败：收尾交还「存在未完成的导航或未确认的操作结果」', jb && jb.step === '存在未完成的导航或未确认的操作结果', jb ? rb.text.slice(-300) : diag());
       check('4b tried_paths[0] 带 overlay-verify-failed 明细', jb && Array.isArray(jb.tried_paths) && jb.tried_paths[0] && jb.tried_paths[0].outcome === 'overlay-verify-failed', jb);
       check('4b 浮层仍在页面上（没被误报清掉）', Number(await tab.evaluate(`document.querySelectorAll('.promo-mask').length`)) === 1, await pageUrl());
       await goto('/mall/home');

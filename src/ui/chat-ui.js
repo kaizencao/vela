@@ -2097,17 +2097,21 @@ export async function createChatView() {
           // judge→run，§3.8），守卫结论优先于权限判定（returned 终局 / 禁试 URL / 阻断范围 /
           // 待确认复核 / 重试超限）；守卫自己出错按「全拒」收口——每个工具都拒，不悄悄放行
           gate: async ({ tool, args, bag }) => {
+            // 守卫挂在状态袋上（§3.8：守卫实例在上方 toolsMode 声明块里构造，作用域到不了这里，
+            // 经 bag 贯穿；袋上没有守卫 = 接线断了，按「全拒」同款收口，不悄悄放行）
+            const guard = bag && bag.navGuard;
             let target = null;
             try {
               target = await resolveTarget(tool, args);
               if (bag) bag.target = target;
-              const gv = await navGuard.gateTool({ tool, args, target });
+              if (!guard) throw new Error('导航守卫不在状态袋上');
+              const gv = await guard.gateTool({ tool, args, target });
               if (gv) return gv;
             } catch {
               return { action: 'block', reason: 'guard-error', message: NAV_MESSAGES.guardError };
             }
             // r42 §3.8：nav = 任务级导航守卫，工具 facts（type_text 写前探针的代次 / ref 身份分类）要查它
-            return permGate({ tool, args, target, nav: navGuard });
+            return permGate({ tool, args, target, nav: guard });
           },
           // 走到这里的都是闸门要问的（含闸门自己出错时按「问」收口的）：自动放行 / 自动接受编辑的放行
           // 在闸门里判，这里不再按档位拦一道
@@ -2144,7 +2148,7 @@ export async function createChatView() {
         } else if (result.stopReason === 'max_steps') {
           localContent += `${localContent ? '\n\n' : ''}> 已达到单轮最多 ${toolMaxSteps} 步工具调用，任务暂停。回复「继续」可从中断处接着做，或在设置页调大步数上限（已开的聊天窗即时生效）。`;
           // 「继续」=同一任务延续（owner 2026-12-28 裁决③）：守卫三本账跨轮保留，下一轮接回
-          navGuards.set(conv.id, { guard: navGuard, paused: true });
+          navGuards.set(conv.id, { guard: turnState?.navGuard, paused: true });
         }
         // r42 导航守卫收尾结算（TRD §3.8）：'end' 收尾但守卫状态不干净（阻断态 / 未解除的
         // 待验证动作 / 未闭环失败 / 待确认导航）→ 机器交还结果在此渲染并持久化；

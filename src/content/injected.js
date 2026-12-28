@@ -235,8 +235,9 @@ export function collectAnchors() {
 // 可交互元素快照：编号 + 打 data-om-ref。只列可见元素，本扩展自己的浮层跳过
 // 第 2 参 verifies（r42 B11①）：扩展侧从 nav.pendingFor 带进来的待验证探针
 // [{ key, kind: 'submit'|'overlay', baseline }]——在页内就地对照后置条件，结果随回执带回：
-//   submit  当前 { title, chars, nodes } 与基线不同 = 页面动了 = 提交生效
-//   overlay 基线 maskCount>0 且当前计数 0 = 弹层关了 = 点击生效
+//   submit  结构变化 + 内容增长 + 无错误页线索 = 提交生效（修复轮 2 B03；旧基线无 sig ≈ 旧行为）
+//   overlay 遮罩清零 + 目标落点成立 + 目标中心点不被遮罩盖住 = 点击生效（修复轮 2 B04；
+//           旧基线无 target ≈ 只看计数）
 // 未知 kind 不产结果（扩展侧按「验证未过」保守收口）；verifies 未带 = 行为与旧版一致
 export function snapInteractive(maxItems, verifies) {
   // 短 CSS 路径（id 优先截断，否则同标签兄弟 nth-of-type，最多 5 层）——给模型当结构线索
@@ -400,19 +401,35 @@ export function snapInteractive(maxItems, verifies) {
       path: omPathOf(el),
     });
   }
-  // 验证结算（r42 B11①）：遮罩计数逻辑与 overlayProbe 同款内联（自包含红线：不引用外部作用域）
+  // 验证结算（r42 B11①）：遮罩计数逻辑与 overlayProbe 同款内联（自包含红线：不引用外部作用域）。
+  // 修复轮 2 口径：
+  //   submit  结构变化 + 内容增长 + 无错误页线索 三条同时成立才算提交生效（B03）——
+  //           任一数字变了会把「提交失败清了个节点」也当生效；错误页线索（可见的
+  //           alert/error 元素）直接否决。旧基线没带 sig 时结构项恒真 ≈ 旧行为
+  //   overlay 遮罩清零 + 点击目标落点成立 + 目标中心点不被遮罩盖住 三条同时成立（B04）——
+  //           只看计数会把「关了一个又开了个新弹层」也当通过。目标落点成立 = 目标可见，
+  //           或目标已随弹层移除（× 关闭钮模式），或目标整条祖先链（到 body 为止）都不可见
+  //           （藏在弹层后面的合法态）；旧基线没带 target 时退回只看计数 ≈ 旧行为
   let verifyOut;
   if (Array.isArray(verifies) && verifies.length) {
+    const MASK_SEL = '[class*="modal" i],[class*="overlay" i],[class*="dialog" i],[class*="popup" i],[class*="mask" i],[role="dialog"],[role="alertdialog"]';
     const maskCount = () => {
       let n = 0;
-      for (const el of document.querySelectorAll('[class*="modal" i],[class*="overlay" i],[class*="dialog" i],[class*="popup" i],[class*="mask" i],[role="dialog"],[role="alertdialog"]')) {
+      for (const el of document.querySelectorAll(MASK_SEL)) {
         try { if (el.checkVisibility && !el.checkVisibility()) continue; } catch { /* 判不了按可见算 */ }
         const r = el.getBoundingClientRect();
         if (r.width >= 8 && r.height >= 8) n++;
       }
       return n;
     };
-    const nowTitle = document.title || '';
+    const visibleEl = (x) => {
+      try { if (x.checkVisibility && !x.checkVisibility()) return false; } catch { /* 判不了按可见算 */ }
+      const r = x.getBoundingClientRect();
+      return r.width >= 8 && r.height >= 8;
+    };
+    const bodySig = () => [...((document.body && document.body.children) || [])]
+      .map((c) => `${String(c.tagName || '').toLowerCase()}#${c.id || ''}.${String(c.className && c.className.baseVal !== undefined ? c.className.baseVal : c.className) || ''};`)
+      .join('');
     const nowChars = String((document.body && document.body.innerText) || '').length;
     const nowNodes = document.querySelectorAll('*').length;
     const nowMask = maskCount();
@@ -421,10 +438,37 @@ export function snapInteractive(maxItems, verifies) {
       if (!v || typeof v !== 'object' || typeof v.key !== 'string') continue;
       const b = v.baseline && typeof v.baseline === 'object' ? v.baseline : {};
       if (v.kind === 'submit' && typeof b.chars === 'number') {
-        const moved = (b.title || '') !== nowTitle || b.chars !== nowChars || b.nodes !== nowNodes;
-        verifyOut.push({ key: v.key, ok: moved });
+        const struct = nowNodes !== b.nodes || bodySig() !== b.sig;
+        const grew = nowChars > b.chars; // 严格增长：内容没多出来不算「提交生效」
+        const errClue = (() => {
+          for (const x of document.querySelectorAll('[role="alert"],[class*="error" i],[class*="alert" i]')) {
+            if (visibleEl(x)) return true;
+          }
+          return false;
+        })();
+        verifyOut.push({ key: v.key, ok: struct && grew && !errClue });
       } else if (v.kind === 'overlay' && typeof b.maskCount === 'number') {
-        verifyOut.push({ key: v.key, ok: b.maskCount > 0 && nowMask === 0 });
+        const t = b.target && typeof b.target === 'object' && b.target.sel ? document.querySelector(b.target.sel) : null;
+        let targetOk;
+        if (!b.target || typeof b.target.sel !== 'string') targetOk = true; // 旧基线没带目标
+        else if (!t) targetOk = true; // 目标已随弹层一起移除（× 关闭钮模式）
+        else if (visibleEl(t)) targetOk = true;
+        else {
+          // 目标不可见：整条祖先链（到 body 为止）都不可见才算「藏在弹层后面」的合法态
+          let hiddenWith = true;
+          for (let a = t.parentElement; a && a !== document.body; a = a.parentElement) {
+            if (visibleEl(a)) { hiddenWith = false; break; }
+          }
+          targetOk = hiddenWith;
+        }
+        const hitMask = (() => {
+          if (!b.target || typeof b.target.x !== 'number' || typeof b.target.y !== 'number') return false;
+          let p = null;
+          try { p = document.elementFromPoint(b.target.x, b.target.y); } catch { p = null; }
+          if (!p || typeof p.closest !== 'function') return false;
+          try { return !!p.closest(MASK_SEL); } catch { return false; }
+        })();
+        verifyOut.push({ key: v.key, ok: nowMask === 0 && targetOk && !hitMask });
       }
     }
   }
@@ -441,16 +485,39 @@ export function snapInteractive(maxItems, verifies) {
 
 // 弹层基线探针（r42 B11①）：click_element 点之前数一遍可见的遮罩类元素（modal / overlay /
 // dialog / popup / mask 命名的类 + dialog 无障碍角色），计数 > 0 = 页面上开着弹层。扩展侧
-// 据此登记 expectOverlay：点击后 snapshot_interactive 复查计数归零才算「点击真的关了弹层」。
-// 只数不用——不改页面任何状态
-export function overlayProbe() {
+// 据此登记 expectOverlay：点击后 snapshot_interactive 复查才算「点击真的关了弹层」。
+// 修复轮 2 B04：带 ref 时基线一并记下点击目标的短 CSS 路径与视口中心点（5 层 omPathOf
+// 同款内联——自包含红线），验证时「目标可见 / 随弹层移除 / 藏在弹层后面」与「中心点不被
+// 遮罩盖住」一并复核，不再只看遮罩计数。只数不用——不改页面任何状态
+export function overlayProbe(ref) {
   let n = 0;
   for (const el of document.querySelectorAll('[class*="modal" i],[class*="overlay" i],[class*="dialog" i],[class*="popup" i],[class*="mask" i],[role="dialog"],[role="alertdialog"]')) {
     try { if (el.checkVisibility && !el.checkVisibility()) continue; } catch { /* 判不了按可见算 */ }
     const r = el.getBoundingClientRect();
     if (r.width >= 8 && r.height >= 8) n++;
   }
-  return { maskCount: n };
+  const out = { maskCount: n };
+  const hits = /^omx-\d+$/.test(String(ref || '')) ? document.querySelectorAll(`[data-om-ref="${String(ref)}"]`) : [];
+  if (hits.length === 1) {
+    const t = hits[0];
+    const parts = [];
+    let m = t;
+    for (let d = 0; m && m.nodeType === 1 && d < 5; d++, m = m.parentElement) {
+      if (m.id && /^[A-Za-z][\w-]*$/.test(m.id)) { parts.unshift('#' + m.id); break; }
+      let s = m.tagName.toLowerCase();
+      const p = m.parentElement;
+      if (p) {
+        const same = [...p.children].filter((c) => c.tagName === m.tagName);
+        if (same.length > 1) s += `:nth-of-type(${same.indexOf(m) + 1})`;
+      }
+      parts.unshift(s);
+    }
+    const rect = t.getBoundingClientRect();
+    const cx = Math.min(Math.max(rect.left + rect.width / 2, 0), Math.max((window.innerWidth || 0) - 1, 0));
+    const cy = Math.min(Math.max(rect.top + rect.height / 2, 0), Math.max((window.innerHeight || 0) - 1, 0));
+    out.target = { sel: parts.join(' > '), x: Math.round(cx), y: Math.round(cy) };
+  }
+  return out;
 }
 
 // 按 ref 真实点击：完整鼠标事件序列（pointer/mouse down-up-click，中心点坐标，事件冒泡穿透
@@ -805,10 +872,24 @@ export function typeByRef(ref, text, clearFirst, submit, expect) {
     if (isSensitiveInput(attrs2) || type2 === 'password' || type2 === 'email' || type2 === 'tel') {
       return { ok: false, error: 'sensitive' };
     }
+    // 现值同样查敏（修复轮 2 B01）：预置值本身像验证码 / 卡号的框，最终值表达式在
+    // clear_first 缺省清空时把预置值洗掉会漏判——现值与最终值任一命中即硬拒绝（保守侧）。
+    // 值只进判定不出页面：回执零回显，语义与上方敏感拒绝一致
+    if (type2 !== 'password') {
+      const curValue = String(el.value || '');
+      if (curValue) {
+        const attrsNow = { ...attrs2, value: curValue };
+        if (isSensitiveInput(attrsNow)) return { ok: false, error: 'sensitive' };
+      }
+    }
   }
   const next = (clearFirst === false ? String(el.value || '') : '') + String(text == null ? '' : text);
   let wrote = true;
   try { if (setter) setter.call(el, next); else el.value = next; } catch { wrote = false; /* 写不进照常回执 */ }
+  // 写后回读实值（修复轮 2 B06）：number / date / time 的原生 setter 对非法输入静默清空不抛，
+  // 只以 setter 异常判成功会把「写了但页面没收」当 ok 回执还派发提交事件。回读按空 / 非空比对
+  //（不比精确值：原生归一化差异不算失败）；不符按写失败收口，不派发任何事件。仅 hardened 路径
+  if (hardened && (next ? String(el.value || '') === '' : String(el.value || '') !== '')) wrote = false;
   if (hardened && !wrote) {
     // B02③：写入已失败还派发 input/change/Enter，会把半失败状态当提交推给页面——
     // hardened 路径立即按 write-failed 返回，不再派发任何事件；旧路径行为不变（照常回执）
@@ -823,6 +904,11 @@ export function typeByRef(ref, text, clearFirst, submit, expect) {
       title: document.title || '',
       chars: String((document.body && document.body.innerText) || '').length,
       nodes: document.querySelectorAll('*').length,
+      // 结构签名（修复轮 2 B03）：body 直接子元素 tag#id.class; 序列——提交后置条件从
+      // 「任一数字变了」收紧为「结构变化 + 内容增长 + 无错误页线索」三条件
+      sig: [...((document.body && document.body.children) || [])]
+        .map((c) => `${String(c.tagName || '').toLowerCase()}#${c.id || ''}.${String(c.className && c.className.baseVal !== undefined ? c.className.baseVal : c.className) || ''};`)
+        .join(''),
     }
     : null;
   if (submit) {
@@ -1200,9 +1286,10 @@ export function pageFacts(spec) {
   //（布尔，值零回显）/ 隔离世界身份 token / 审批卡元素描述。ref 与身份对不上按分类码报
   //（ref-stale / identity-changed / probe-failed），扩展侧换算成对应固定文案。
   // writeText / clearFirst（B01）：探针按「本次写入后的最终值」判敏——只看现有值时，写之前
-  // 为空的验证码框首写六位数字会漏判；密码框掩码口径不变（仍按空算）。与 typeByRef 写入
-  // 用的是同一个表达式。无障碍名：labelled-by 解析不出文字时回退 aria-label——与
-  // sensitiveFieldView 口径一致，不存在「带着 labelledby 属性但解析为空就当无标签」的缝隙
+  // 为空的验证码框首写六位数字会漏判；修复轮 2 起现值也一并判（最终值在 clear_first 缺省时
+  // 会把预置值洗掉——预置值本身像敏感值的框不能漏）；密码框掩码口径不变（仍按空算）。
+  // 与 typeByRef 写入用的是同一套表达式。无障碍名：labelled-by 解析不出文字时回退 aria-label
+  //——与 sensitiveFieldView 口径一致，不存在「带着 labelledby 属性但解析为空就当无标签」的缝隙
   // describe 的 value 不进 desc——审批卡只看标签与文字线索，不看值
   if (want.probe && typeof want.probe === 'object') {
     const pref = String(want.probe.ref || '');
@@ -1241,7 +1328,11 @@ export function pageFacts(spec) {
             inputmode: pel.getAttribute('inputmode'),
             pattern: pel.getAttribute('pattern'),
           };
-          const sensitive = isSensitiveInput(attrs) === true || ptype === 'password' || ptype === 'email' || ptype === 'tel';
+          const sensitive = isSensitiveInput(attrs) === true || ptype === 'password' || ptype === 'email' || ptype === 'tel'
+            // 现值同样查敏（修复轮 2 B01）：预置值本身像验证码 / 卡号的框，最终值表达式在
+            // clear_first 缺省清空时把预置值洗掉会漏判——现值与最终值任一命中即报敏感（保守侧，
+            // 值只进判定不出页面）
+            || (ptype !== 'password' && !!String(pel.value || '') && isSensitiveInput({ ...attrs, value: String(pel.value || '') }) === true);
           const d = describe(pel);
           out.probe = {
             ok: true,

@@ -513,6 +513,13 @@ test('内核结构钉（typeByRef）：五参签名 + hardened 三段次序—�
   assert.ok(iSensitive > marks[1] && iSensitive < marks[2], 'sensitive 分类码只在复核二段（旧路径不触发）');
   assert.ok(KERNEL.includes('isSensitiveInput(attrs2)'));
   assert.ok(KERNEL.includes("type2 === 'email'") && KERNEL.includes("type2 === 'tel'"));
+  // 修复轮 2 B01：现值同样查敏——预置值本身像验证码 / 卡号的框，最终值表达式在 clear_first
+  // 缺省清空时把预置值洗掉会漏判；现值与最终值任一命中即硬拒绝（值只进判定零回显）
+  assert.ok(KERNEL.includes('const attrsNow = { ...attrs2, value: curValue };'), '现值复判用同一份 attrs 换值');
+  assert.ok(KERNEL.includes("if (type2 !== 'password') {"), '现值复判跳过密码框（掩码口径不变）');
+  // 修复轮 2 B06：写后回读实值——number / date / time 原生 setter 静默清空不抛，
+  // 空写不进（写了变空 / 清了没清）按写失败收口，不派发事件
+  assert.ok(KERNEL.includes("if (hardened && (next ? String(el.value || '') === '' : String(el.value || '') !== '')) wrote = false;"), '回读按空/非空比对（原生归一化差异不算失败），仅 hardened 路径');
   // ⑥段：写入失败立即早退（不再派发 input/change/Enter，半失败状态不当提交推给页面）+ 提交前基线 + 双回执分岔
   const iWrote = KERNEL.indexOf('if (hardened && !wrote) {');
   assert.ok(iWrote > marks[1] && iWrote < marks[2], 'write-failed 早退在复核二段之后、hardened 回执之前');
@@ -547,6 +554,7 @@ test('内核结构钉（pageFacts 探针）：omx 序号白名单、三种分类
   assert.ok(PROBE.includes('isSensitiveInput(attrs) === true || ptype === \'password\' || ptype === \'email\' || ptype === \'tel\''), '敏感 = 全规则 + password/email/tel 类型');
   assert.ok(PROBE.includes('value: ptype === \'password\' ? \'\' : pValue'), '密码框的值不出页面；非密码用本次写入后的最终值');
   assert.ok(PROBE.includes("(pClear ? '' : String(pel.value || '')) + pWrite"), 'B01：探针敏感判定按写入后的最终值——空验证码框写六位也算敏感');
+  assert.ok(PROBE.includes("isSensitiveInput({ ...attrs, value: String(pel.value || '') })"), 'B01 修复轮 2：现值同样查敏——预置值像敏感值的框，最终值洗掉预置值也不能漏');
   assert.ok(PROBE.includes("clean(pel.getAttribute('aria-label'))"), 'aria-labelledby 解析为空回退 aria-label（与 sensitiveFieldView 同判）');
   assert.ok(PROBE.includes('describe 的 value 不进 desc'), '审批卡元素描述只看标签与文字线索');
   assert.ok(PROBE.includes('desc: d ?'));
@@ -559,6 +567,16 @@ test('内核结构钉（snapInteractive）：隔离世界身份账本——token
   assert.ok(SNAP.includes('tokens[`omx-${n}`] = token;'), 'token 表随快照结果带回（refIdentity 账本的数据源）');
   assert.ok(/items,\s*tokens,/.test(SNAP), '返回形状带 tokens');
   assert.ok(SNAP.includes('...(verifyOut ? { verifies: verifyOut } : {})'), 'B11①：待验证探针的核对结果随快照带回');
-  assert.ok(SNAP.includes('ok: b.maskCount > 0 && nowMask === 0'), 'overlay 验证 = 基线有遮罩且现在归零');
-  assert.ok(SNAP.includes("const moved = (b.title || '') !== nowTitle"), 'submit 验证 = 页面统计有移动');
+  // 修复轮 2 B04：overlay 验证从「只看遮罩计数」收紧为三条——遮罩清零 + 目标落点成立 +
+  // 目标中心点不被遮罩盖住（换了个新弹层不再当通过）
+  assert.ok(SNAP.includes('ok: nowMask === 0 && targetOk && !hitMask'), 'overlay 验证 = 遮罩清零 + 目标落点成立 + 中心点不被盖住');
+  assert.ok(SNAP.includes("else if (!t) targetOk = true; // 目标已随弹层一起移除（× 关闭钮模式）"), '目标随弹层移除是合法通过态');
+  assert.ok(SNAP.includes('let hiddenWith = true;'), '目标不可见时按祖先链判「藏在弹层后面」');
+  assert.ok(SNAP.includes('p.closest(MASK_SEL)'), 'elementFromPoint 命中遮罩类元素即判盖住');
+  assert.ok(SNAP.includes("out.target = { sel: parts.join(' > '), x: Math.round(cx), y: Math.round(cy) };"), '基线探针带点击目标短路径与视口中心点');
+  // 修复轮 2 B03：submit 验证从「任一数字变了」收紧为 结构变化 + 内容增长 + 无错误页线索
+  assert.ok(SNAP.includes('const struct = nowNodes !== b.nodes || bodySig() !== b.sig;'), '结构项 = 节点数或 body 子元素签名变化');
+  assert.ok(SNAP.includes('const grew = nowChars > b.chars;'), '内容严格增长（没多出内容不算提交生效）');
+  assert.ok(SNAP.includes('ok: struct && grew && !errClue'), '三条件同时成立才算提交生效');
+  assert.ok(SNAP.includes('[role="alert"],[class*="error" i],[class*="alert" i]'), '错误页线索（可见的 alert/error）直接否决');
 });

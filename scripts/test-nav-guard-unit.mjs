@@ -2,7 +2,10 @@
 // 分段（对应 TRD §6.7B 组名申报）：
 //   nav-guard 转移表与阻断事件分组   信号 A/B 进入口、范围分表、换路闭环与计数、复核与账本
 //   nav-guard 终局与五字段           settle 全分支、交还 JSON 五字段、文本等值标识不出扩展
+// 修复轮钉住的行为（B07 待确认按记录自身期望结算 / B09 到达只闭相关事件 / B10②③ 额度只在
+// 阻断态限、失败按键结算 / B13②③ 五字段归属与去查询串）都用断言钉死。
 // 守卫不碰浏览器全局（tabs.get / 时间经 deps 注入），Node 直接 import。
+// 域名口径：脚本样例一律用 *.test 占位域名（零站点定制守卫 B16），区域后缀算法用例除外。
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createNavGuard, normNavUrl, pathPrefixMatch, crossMainDomain } from '../src/llm/nav-guard.js';
@@ -13,7 +16,7 @@ const mk = (deps = {}) => createNavGuard({ now: () => 1000 + tick++, ...deps });
 // 信号 A 的标准触发：请求与落地跨主域
 const SIGA = (over = {}) => ({
   requestedUrl: 'https://vela.test/go?x=1',
-  landedUrl: 'https://other.example.org/land',
+  landedUrl: 'https://other.test/land',
   tabId: 1,
   navStatus: 'completed',
   reachedOutside: true,
@@ -21,6 +24,7 @@ const SIGA = (over = {}) => ({
 });
 // 成功换路的到达回写（落地与请求一致 → 路径前缀匹配成立）
 const ARRIVED = (url, tabId = 1) => ({ requestedUrl: url, landedUrl: url, tabId, navStatus: 'completed', reachedOutside: false });
+const unclosedCount = (g) => g.blockedEvents.filter((e) => !e.closed).length;
 
 // ---------- nav-guard 转移表与阻断事件分组 ----------
 
@@ -30,13 +34,13 @@ test('nav-guard 转移表：信号 A 进入 blocked——两 URL 进永久禁试
   g.noteNavigation(SIGA());
   assert.equal(g.state, 'blocked');
   assert.ok(g.blockedUrls.has('https://vela.test/go?x=1'), '请求 URL 进禁试集');
-  assert.ok(g.blockedUrls.has('https://other.example.org/land'), '落地 URL 进禁试集');
+  assert.ok(g.blockedUrls.has('https://other.test/land'), '落地 URL 进禁试集');
   assert.equal(g.blockedEvents.length, 1);
   const ev = g.blockedEvents[0];
   assert.equal(ev.origin, 'signal-a');
   assert.equal(ev.closed, false);
   assert.deepEqual([...ev.tabIds], [1]);
-  assert.ok(ev.urls.has('https://vela.test/go?x=1') && ev.urls.has('https://other.example.org/land'));
+  assert.ok(ev.urls.has('https://vela.test/go?x=1') && ev.urls.has('https://other.test/land'));
   assert.equal(g.candidate, null);
 });
 
@@ -45,7 +49,7 @@ test('nav-guard 转移表：永久禁试集任何状态先查——open_tab / fe
   g.noteNavigation(SIGA());
   for (const [tool, args] of [
     ['open_tab', { url: 'https://vela.test/go?x=1#top' }],
-    ['fetch_url', { url: 'https://other.example.org/land' }],
+    ['fetch_url', { url: 'https://other.test/land' }],
   ]) {
     const v = await g.gateTool({ tool, args, target: { tabId: 2 } });
     assert.deepEqual({ action: v.action, reason: v.reason }, { action: 'block', reason: 'nav-blocked-url' }, `${tool} 对禁试地址`);
@@ -74,7 +78,7 @@ test('nav-guard 转移表：阻断态范围分表——页面工具按 tabId、U
   assert.equal(v.reason, 'nav-blocked-scope', '事件范围内的地址按范围拦（hash 归一）');
 });
 
-test('nav-guard 转移表：成功换路闭环——候选落账计数、到达匹配闭事件回 normal，禁试集与计数保留', () => {
+test('nav-guard 转移表：成功换路闭环——候选落账计数（detour-committed 进尝试明细）、到达匹配闭事件回 normal，禁试集与计数保留', () => {
   const g = mk();
   g.noteNavigation(SIGA());
   assert.equal(g.planNav('https://vela.test/fix', { tabId: 1 }), null);
@@ -90,43 +94,54 @@ test('nav-guard 转移表：成功换路闭环——候选落账计数、到达�
   assert.equal(g.blockedEvents[0].closed, true, '触发事件闭合（范围不再拦截）');
   assert.equal(g.detour.count, 1, '计数保留');
   assert.equal(g.blockedUrls.size, 2, '禁试集保留（任务级不清）');
+  // B13③：换路尝试进 tried_paths 账本（不只到达失败才记）
+  assert.deepEqual(g.detour.attempts, [{ url: 'https://vela.test/fix', count: 1, outcome: 'detour-committed' }]);
 });
 
-test('nav-guard 转移表：换路落地不符到达期望——记失败与尝试明细，状态不回正常', () => {
+test('nav-guard 转移表：换路落地不符到达期望——按键记失败与尝试明细（B10③），状态不回正常', () => {
   const g = mk();
   g.noteNavigation(SIGA());
   g.planNav('https://vela.test/fix', { tabId: 1 });
   g.commitDetour('https://vela.test/fix');
-  g.noteNavigation({ requestedUrl: 'https://vela.test/fix', landedUrl: 'https://other.example.org/x', tabId: 1, navStatus: 'completed', reachedOutside: false });
+  g.noteNavigation({ requestedUrl: 'https://vela.test/fix', landedUrl: 'https://other.test/x', tabId: 1, navStatus: 'completed', reachedOutside: false });
   assert.equal(g.state, 'blocked', '后置条件不成立不回正常');
-  assert.equal(g.openFailed, 1, '未闭环失败 +1');
-  assert.deepEqual(g.detour.attempts, [{ url: 'https://other.example.org/x', count: 1, outcome: 'postcond-failed' }]);
+  assert.equal(g.openFailures.size, 1, '未闭环失败按键记 1 个');
+  assert.ok(g.openFailures.has('open_tab https://vela.test/fix'), '失败键=该次导航自己的重试键');
+  assert.deepEqual(g.detour.attempts, [
+    { url: 'https://vela.test/fix', count: 1, outcome: 'detour-committed' },
+    { url: 'https://other.test/x', count: 1, outcome: 'postcond-failed' },
+  ]);
 });
 
 test('nav-guard 转移表：到达期望按 origin + 路径前缀匹配（PRD 冻结口径）', () => {
   assert.equal(pathPrefixMatch('https://vela.test/docs', 'https://vela.test/docs/page2'), true);
   assert.equal(pathPrefixMatch('https://vela.test/docs', 'https://vela.test/other'), false);
   assert.equal(pathPrefixMatch('https://vela.test/', 'https://vela.test/anything'), true, '期望路径为根只比 origin');
-  assert.equal(pathPrefixMatch('https://vela.test/a', 'https://other.example.org/a'), false, 'origin 不同不算');
+  assert.equal(pathPrefixMatch('https://vela.test/a', 'https://other.test/a'), false, 'origin 不同不算');
   assert.equal(pathPrefixMatch('https://vela.test/a/b', 'https://vela.test/a'), false, '落地比期望浅不算');
   assert.equal(pathPrefixMatch('', 'https://vela.test/'), false, '解析不了保守 false');
 });
 
-test('nav-guard 转移表：换路计数用尽（>2）→ planNav 拒绝并 markReturned（terminal + 五字段）', () => {
+test('nav-guard 转移表：换路额度只在阻断态限（B10②）——正常态导航不占额度不限流；回到阻断态额度用尽才终局', () => {
   const g = mk();
   assert.equal(NAV_DETOUR_LIMIT, 2);
   g.noteNavigation(SIGA());
   g.planNav('https://vela.test/fix1', { tabId: 1 });
   g.commitDetour('https://vela.test/fix1');
   g.noteNavigation(ARRIVED('https://vela.test/fix1'));
-  g.noteNavigation(SIGA({ requestedUrl: 'https://vela.test/go2', landedUrl: 'https://second.example.org/l2' }));
+  g.noteNavigation(SIGA({ requestedUrl: 'https://vela.test/go2', landedUrl: 'https://second.test/l2' }));
   assert.equal(g.state, 'blocked', '再次越域新事件');
   g.planNav('https://vela.test/fix2', { tabId: 1 });
   g.commitDetour('https://vela.test/fix2');
   g.noteNavigation(ARRIVED('https://vela.test/fix2'));
   assert.equal(g.state, 'normal');
   assert.equal(g.detour.count, 2);
-  const v = g.planNav('https://vela.test/third', { tabId: 1 });
+  // 正常态：历史额度用尽不影响普通导航（B10②——额度是「阻断态下允许的绕路次数」）
+  assert.equal(g.planNav('https://vela.test/third', { tabId: 1 }), null, '正常态 planNav 放行');
+  // 再次越域回到阻断态：额度已用尽 → 终局交还
+  g.noteNavigation(SIGA({ requestedUrl: 'https://vela.test/go3', landedUrl: 'https://third.test/l3' }));
+  assert.equal(g.state, 'blocked');
+  const v = g.planNav('https://vela.test/fix3', { tabId: 1 });
   assert.deepEqual({ action: v.action, terminal: v.terminal, reason: v.reason }, { action: 'block', terminal: true, reason: 'returned' });
   assert.equal(v.note, NAV_MESSAGES.returned);
   assert.equal(g.state, 'returned');
@@ -139,10 +154,27 @@ test('nav-guard 转移表：信号 B——有候选进阻断（signalBAck）+ �
   assert.deepEqual(g.signalB(3), { message: NAV_MESSAGES.signalBAck });
   assert.equal(g.state, 'blocked');
   assert.equal(g.blockedEvents[0].origin, 'signal-b');
-  assert.ok(g.blockedEvents[0].urls.has('https://vela.test/obs'), '观察地址进事件范围');
+  assert.ok(g.blockedEvents[0].urls.has('https://vela.test/obs'), '观察地址进事件范围（B08：来源 URL 也拦）');
   assert.deepEqual(g.signalB(3), { message: NAV_MESSAGES.signalBAcked }, '同范围幂等：合并不重置');
   assert.deepEqual(g.signalB(9), { message: NAV_MESSAGES.signalBAck }, '别的 tab：新事件并存');
   assert.equal(g.blockedEvents.length, 2);
+});
+
+test('nav-guard 转移表：信号 B 归属（B08）——无调用目标按最近观察 tab；无目标也无观察 → 保守交还如实说明', async () => {
+  // 两个 tab 都有观察：取观察时间序最近的那个（tab 4）
+  const g = mk();
+  await g.noteObservation({ tabId: 3, url: 'https://vela.test/a' });
+  await g.noteObservation({ tabId: 4, url: 'https://vela.test/b' });
+  g.signalB(null);
+  assert.equal(g.state, 'blocked');
+  assert.ok([...g.blockedEvents.at(-1).tabIds].includes(4), '归属最近观察的 tab');
+  // 保守路径：没有调用目标、也没有任何观察记录 → 不造无范围事件，直接交还
+  const g2 = mk();
+  assert.deepEqual(g2.signalB(null), { message: NAV_MESSAGES.returned });
+  assert.equal(g2.state, 'returned');
+  const obj = JSON.parse(g2.returnMessage());
+  assert.equal(obj.step, '声明了人工步骤，但无法定位卡点所在页面，交还人工处理');
+  assert.equal(obj.current_url, '', '无观察地址：current_url 如实留空');
 });
 
 test('nav-guard 转移表：信号 B 无换路候选 → 任务终态交还（returned）；returned 后 signalB 无动作', () => {
@@ -151,7 +183,7 @@ test('nav-guard 转移表：信号 B 无换路候选 → 任务终态交还（re
   g.planNav('https://vela.test/f1', { tabId: 1 });
   g.commitDetour('https://vela.test/f1');
   g.noteNavigation(ARRIVED('https://vela.test/f1'));
-  g.noteNavigation(SIGA({ requestedUrl: 'https://vela.test/go2', landedUrl: 'https://second.example.org/l2' }));
+  g.noteNavigation(SIGA({ requestedUrl: 'https://vela.test/go2', landedUrl: 'https://second.test/l2' }));
   g.planNav('https://vela.test/f2', { tabId: 1 });
   g.commitDetour('https://vela.test/f2');
   g.noteNavigation(ARRIVED('https://vela.test/f2'));
@@ -161,27 +193,50 @@ test('nav-guard 转移表：信号 B 无换路候选 → 任务终态交还（re
   assert.equal(g.signalB(1), undefined, 'returned 后无动作');
 });
 
-test('nav-guard 转移表：timeout 待确认复核——loading 拒绝保留 / 同主域放行结算 / 跨主域结算成信号 A / 关页清记录放行 / 无 getTab 保守拒绝', async () => {
+test('nav-guard 转移表：成功换路只闭合相关事件（B09）——到达 tab 的闭，别的 tab 的未闭合事件保持阻断', async () => {
+  const g = mk();
+  g.noteNavigation(SIGA()); // tab 1 的信号 A 事件
+  await g.noteObservation({ tabId: 5, url: 'https://vela.test/obs5' });
+  g.signalB(5); // tab 5 的信号 B 事件并存（并集拦截）
+  assert.equal(g.blockedEvents.length, 2);
+  assert.equal(unclosedCount(g), 2);
+  g.planNav('https://vela.test/fix', { tabId: 1 });
+  g.commitDetour('https://vela.test/fix');
+  g.noteNavigation(ARRIVED('https://vela.test/fix')); // tab 1 到达成功
+  assert.equal(g.blockedEvents[0].closed, true, '到达 tab 的事件闭合');
+  assert.equal(g.blockedEvents[1].closed, false, '别的 tab 的事件不被无关成功放行');
+  assert.equal(g.state, 'blocked', '还有未闭合事件不回正常');
+  // 第二次绕路把 tab 5 的事件也闭掉 → 回正常
+  g.planNav('https://vela.test/fix5', { tabId: 5 });
+  g.commitDetour('https://vela.test/fix5');
+  g.noteNavigation(ARRIVED('https://vela.test/fix5', 5));
+  assert.equal(g.blockedEvents[1].closed, true);
+  assert.equal(g.state, 'normal', '全部事件闭合才回正常');
+});
+
+test('nav-guard 转移表：timeout 待确认复核——loading 拒绝保留 / 按记录自身期望结算 / 跨主域结算成信号 A / 关页清记录放行 / 无 getTab 保守拒绝', async () => {
   // loading：拒绝且记录保留
   let tab = { url: 'https://vela.test/now', status: 'loading' };
   let g = mk({ getTab: async () => tab });
-  g.pendingNavConfirms.push({ requestedUrl: 'https://vela.test/x', preNavUrl: 'https://vela.test/', tabId: 5, gen: 1, ts: 1 });
+  g.pendingNavConfirms.push({ requestedUrl: 'https://vela.test/x', preNavUrl: 'https://vela.test/', tabId: 5, gen: 1, ts: 1, key: 'open_tab https://vela.test/x' });
   assert.deepEqual(await g.confirmPendingNav(5), { ok: false, reason: NAV_MESSAGES.navigating });
   assert.equal(g.pendingNavConfirms.length, 1, 'loading 保留记录');
   const gateLoading = await g.gateTool({ tool: 'get_current_page', target: { tabId: 5 } });
   assert.equal(gateLoading.reason, 'navigating', 'gate 注入前复核 loading → 拒绝');
 
-  // 同主域完成：放行并清记录；落地按 noteNavigation(completed) 结算（清未闭环失败）
-  tab = { url: 'https://vela.test/landed', status: 'complete' };
-  g.noteArrival('nav', false, 'u'); // 造一个未闭环失败
-  assert.deepEqual(await g.confirmPendingNav(5), { ok: true, landedUrl: 'https://vela.test/landed' });
+  // 同主域完成：放行并清记录；落地按记录自身期望结算（B07）——本次导航的键收口，
+  // 别的键的未闭环失败不被洗（B10③）
+  tab = { url: 'https://vela.test/x/ok', status: 'complete' };
+  g.noteArrival('nav', false, { key: 'u' }); // 造一个别的键的未闭环失败
+  assert.deepEqual(await g.confirmPendingNav(5), { ok: true, landedUrl: 'https://vela.test/x/ok' });
   assert.equal(g.pendingNavConfirms.length, 0);
-  assert.equal(g.openFailed, 0, '可确认落地清未闭环失败');
-  assert.equal(g.lastObserved.get(5), 'https://vela.test/landed');
+  assert.equal(g.openFailures.has('open_tab https://vela.test/x'), false, '到达成功收口本次导航自己的键');
+  assert.ok(g.openFailures.has('u'), '无关键的失败不被别的成功洗掉');
+  assert.equal(g.lastObserved.get(5).url, 'https://vela.test/x/ok', '观察记 { url, ts }');
 
   // 跨主域完成：结算成信号 A（记录先清、事件落账）
-  g.pendingNavConfirms.push({ requestedUrl: 'https://vela.test/y', preNavUrl: 'https://vela.test/', tabId: 5, gen: 1, ts: 2 });
-  tab = { url: 'https://third.example.org/x', status: 'complete' };
+  g.pendingNavConfirms.push({ requestedUrl: 'https://vela.test/y', preNavUrl: 'https://vela.test/', tabId: 5, gen: 1, ts: 2, key: 'open_tab https://vela.test/y' });
+  tab = { url: 'https://third.test/x', status: 'complete' };
   const c3 = await g.confirmPendingNav(5);
   assert.equal(c3.ok, false);
   assert.equal(c3.reason, NAV_MESSAGES.reachedOutside);
@@ -202,7 +257,7 @@ test('nav-guard 转移表：timeout 待确认复核——loading 拒绝保留 / 
   assert.equal(g3.pendingNavConfirms.length, 1);
 
   // gate 内复核撞跨主域：nav-reached-outside 结论
-  const g4 = mk({ getTab: async () => ({ url: 'https://fourth.example.org/z', status: 'complete' }) });
+  const g4 = mk({ getTab: async () => ({ url: 'https://fourth.test/z', status: 'complete' }) });
   g4.pendingNavConfirms.push({ requestedUrl: 'https://vela.test/z', preNavUrl: '', tabId: 8, gen: 0, ts: 0 });
   const gateV4 = await g4.gateTool({ tool: 'get_current_page', target: { tabId: 8 } });
   assert.deepEqual({ action: gateV4.action, reason: gateV4.reason }, { action: 'block', reason: 'nav-reached-outside' });
@@ -210,14 +265,12 @@ test('nav-guard 转移表：timeout 待确认复核——loading 拒绝保留 / 
 });
 
 test('nav-guard 转移表：读类观察自动复核待确认——完成态落地即结算（跨主域补触发信号 A）', async () => {
-  const g = mk({ getTab: async () => ({ url: 'https://fifth.example.org/w', status: 'complete' }) });
+  const g = mk({ getTab: async () => ({ url: 'https://fifth.test/w', status: 'complete' }) });
   g.pendingNavConfirms.push({ requestedUrl: 'https://vela.test/w', preNavUrl: '', tabId: 2, gen: 0, ts: 0 });
   await g.noteObservation({ tabId: 2, url: 'https://vela.test/obs2' });
-  // 复核是顺带的（fire-and-forget，不拖观察路径）：让出一个宏任务等它结算
-  await new Promise((r) => setTimeout(r, 0));
-  assert.equal(g.pendingNavConfirms.length, 0, '观察回写顺带复核');
+  assert.equal(g.pendingNavConfirms.length, 0, '观察回写等待结算完成（B07）');
   assert.equal(g.state, 'blocked', '跨主域落地 → 信号 A');
-  assert.equal(g.lastObserved.get(2), 'https://fifth.example.org/w', '落地地址覆盖观察');
+  assert.equal(g.lastObserved.get(2).url, 'https://fifth.test/w', '落地地址覆盖观察');
 });
 
 test('nav-guard 转移表：提交待验证——非快照工具 resnapshot-first 拒绝，snapshot_interactive 豁免，别的 tab 不拦', async () => {
@@ -245,23 +298,27 @@ test('nav-guard 转移表：遮罩基线 0 不登记；>0 按 tab:gen 登记 ove
   assert.equal(g.pendingFor(4).length, 1);
 });
 
-test('nav-guard 转移表：快照回写判定——verify ok 结算 noteArrival、fail 记重试账本、没带 verify 的 pending 保留', () => {
+test('nav-guard 转移表：快照回写判定——verify ok 按键结算（B11④）、fail 记重试账本与尝试明细、没带 verify 的 pending 保留', () => {
   const g = mk();
-  // ok：pending 解除 + noteArrival(true)（清未闭环失败）
-  g.noteArrival('nav', false, 'u'); // openFailed 1
+  // ok：pending 解除 + 同键未闭环失败收口（别的键不洗）；B11④ 的 recordAttempt(false) 在此一并钉住
+  g.recordAttempt('ok1', true); // 造 ok1 的未闭环失败（attempts count 1 + openFailures）
+  g.recordAttempt('unrelated', true); // 别的键的失败
   g.expectSubmit({ tabId: 7, baseline: { title: 't', chars: 1, nodes: 1 }, key: 'ok1' });
   g.noteSnapshot({ tabId: 7, docId: 'd2', refIdentity: new Map([['omx-1', 't1']]), verify: [{ key: 'ok1', kind: 'submit', ok: true, evidence: 'https://vela.test/after' }] });
   assert.equal(g.pendingFor(7).length, 0, '已解除');
-  assert.equal(g.openFailed, 0, '结算走 noteArrival(true)');
+  assert.ok(!g.openFailures.has('ok1'), '结算走 noteArrival(true)：同键收口');
+  assert.ok(g.openFailures.has('unrelated'), '无关键的失败不洗');
+  assert.deepEqual([g.attempts.get('ok1').count, g.attempts.get('ok1').lastFailed], [0, false], '验证成功补记 recordAttempt(false)');
   assert.equal(g.snapshotOf(7).gen, 1);
   assert.equal(g.snapshotOf(7).docId, 'd2');
   assert.equal(g.snapshotOf(7).refIdentity.get('omx-1'), 't1');
 
-  // verify 在场但 ok:false：pending 解除 + recordAttempt(failed)
+  // verify 在场但 ok:false：pending 解除 + recordAttempt(failed) + 尝试明细进 tried_paths
   g.expectSubmit({ tabId: 7, baseline: {}, key: 'fail1' });
   g.noteSnapshot({ tabId: 7, docId: 'd2', refIdentity: new Map(), verify: [{ key: 'fail1', kind: 'submit', ok: false }] });
   assert.equal(g.pendingFor(7).length, 0);
   assert.deepEqual([g.attempts.get('fail1').count, g.attempts.get('fail1').lastFailed], [1, true], '验证失败写重试账本');
+  assert.deepEqual(g.detour.attempts.at(-1), { url: '', count: 0, outcome: 'submit-verify-failed' }, '验证失败进尝试明细（B13③）');
 
   // 没带 verify：pending 保留，等下一次快照；代次照常推进
   g.expectSubmit({ tabId: 7, baseline: {}, key: 'keep1' });
@@ -270,25 +327,28 @@ test('nav-guard 转移表：快照回写判定——verify ok 结算 noteArrival
   assert.equal(g.snapshotOf(7).gen, 3, '代次每快照 +1');
 });
 
-test('nav-guard 转移表：重试账本——1 次失败不终局、第 2 次失败即终局 markReturned、checkRetry 出 terminal、成功清零', async () => {
+test('nav-guard 转移表：重试账本——1 次失败不终局、第 2 次失败即终局 markReturned、checkRetry 出 terminal、成功按键清零', async () => {
   const g = mk();
   assert.equal(g.checkRetry('k'), null);
   g.recordAttempt('k', true);
   assert.equal(g.checkRetry('k'), null, '失败 1 次：≤1 次重试预算内');
-  assert.equal(g.openFailed, 1);
+  assert.equal(g.openFailures.size, 1, '未闭环失败按键记');
   g.recordAttempt('k', true);
   assert.equal(g.state, 'returned', '同动作原样重试 ≤1：第 2 次失败即超限');
   const v = g.checkRetry('k');
   assert.deepEqual({ action: v.action, terminal: v.terminal, reason: v.reason }, { action: 'block', terminal: true, reason: 'returned' });
   assert.equal(v.note, NAV_MESSAGES.retryExhausted);
+  assert.equal(JSON.parse(v.message).step, '同一操作已重试超限', '超限 step 不回显键内容（B13③）');
   assert.equal(JSON.parse(v.message).suggested_action, '请检查地址或手动操作', '超限建议动作');
-  // 成功清零
+  // 成功按键清零（B10③：只清自己键的未闭环失败）
   const g2 = mk();
   g2.recordAttempt('k', true);
+  g2.recordAttempt('other', true);
   g2.recordAttempt('k', false);
   assert.deepEqual([g2.attempts.get('k').count, g2.attempts.get('k').lastFailed], [0, false]);
   assert.equal(g2.checkRetry('k'), null);
-  assert.equal(g2.openFailed, 0);
+  assert.ok(!g2.openFailures.has('k'), '同键成功清自己的失败');
+  assert.ok(g2.openFailures.has('other'), '别的键的失败保留');
   // URL 工具在 gate 的重试预检：同地址（hash 归一同键）超限 → terminal
   const g3 = mk();
   const urlKey = `open_tab ${normNavUrl('https://vela.test/same')}`;
@@ -341,7 +401,7 @@ test('nav-guard 转移表：returned 终局最先——gateTool / planNav 一律
 });
 
 test('nav-guard 转移表：crossMainDomain——同主域子域不算跨、多段公共后缀按主体、两段国别域与 IP 各算各、解析不了 false', () => {
-  assert.equal(crossMainDomain('https://a.example.com/', 'https://b.example.com/'), false, '同主域子域');
+  assert.equal(crossMainDomain('https://a.pub.test/', 'https://b.pub.test/'), false, '同主域子域');
   assert.equal(crossMainDomain('https://vela.test/', 'https://vela.test/page2'), false);
   assert.equal(crossMainDomain('https://a.example.co.uk/', 'https://b.example.co.uk/'), false, '同主体');
   assert.equal(crossMainDomain('https://a.example.co.uk/', 'https://a.other.co.uk/'), true, '不同主体');
@@ -352,11 +412,17 @@ test('nav-guard 转移表：crossMainDomain——同主域子域不算跨、多�
 
 // ---------- nav-guard 终局与五字段 ----------
 
-test('nav-guard 终局：settle——非 end 不结算（guard 随实例消亡）；正常收尾 completed；blocked 收尾转 returned', () => {
+test('nav-guard 终局：settle——暂停类不结算（guard 随实例消亡）；正常收尾 completed；blocked 收尾转 returned；returned（B12）按交还结算', () => {
   assert.equal(mk().settle('max_steps'), null);
   assert.equal(mk().settle('cancelled'), null);
   assert.equal(mk().settle('error'), null);
   assert.deepEqual(mk().settle('end'), { terminal: 'completed' }, '干净正常收尾');
+  // stopReason 'returned'（守卫终态停轮）也按交还结算，五字段 JSON 是唯一正文通道（B13①）
+  const g0 = mk();
+  const s0 = g0.settle('returned');
+  assert.equal(s0.terminal, 'returned');
+  assert.deepEqual(Object.keys(JSON.parse(s0.message)), [...RETURN_SCHEMA_KEYS]);
+  assert.equal(g0.state, 'returned');
   const g = mk();
   g.signalB(1);
   const s = g.settle('end');
@@ -375,14 +441,14 @@ test('nav-guard 终局：未验证 pending / 未闭环失败 / 待确认导航 �
   assert.equal(a.attempts.get('p1').count, 1, 'pending 结算为未验证失败');
   assert.equal(JSON.parse(sa.message).step, '操作结果未得到确认');
   const b = mk();
-  b.noteArrival('nav', false, 'u');
+  b.noteArrival('nav', false, { key: 'u' });
   assert.equal(JSON.parse(b.settle('end').message).step, '存在未完成的导航或未确认的操作结果');
   const c = mk();
   c.pendingNavConfirms.push({ requestedUrl: 'https://vela.test/u', preNavUrl: '', tabId: 1, gen: 0, ts: 0 });
   assert.equal(c.settle('end').terminal, 'returned');
 });
 
-test('nav-guard 终局：到达态 postcond 失败不被同事件回写洗掉——noteNavigation 带回判定，接线层并进 failed 位（重定向改路径 → settle 交还）', () => {
+test('nav-guard 终局：到达态 postcond 失败不被同事件成功回写洗掉——按键留存（B10③），同键恢复成功才干净收尾', () => {
   const g = mk();
   assert.equal(g.planNav('https://vela.test/x-www'), null, '正常态 planNav 放行并登记到达态期望');
   // 302 改路径落到 www 域：completed 但 postcond 不符（origin 都不一样了）
@@ -391,37 +457,39 @@ test('nav-guard 终局：到达态 postcond 失败不被同事件回写洗掉—
   assert.equal(g.state, 'normal', '同主域不算越域，不进阻断态');
   // browser-tools open_tab 接线：把 postcond 失败并进重试账本的 failed 位（不再被成功回写清掉）
   g.recordAttempt(`open_tab ${normNavUrl('https://vela.test/x-www')}`, true);
+  assert.ok(g.openFailures.has('open_tab https://vela.test/x-www'), '失败按键留存');
   const s = g.settle('end');
   assert.equal(s.terminal, 'returned', 'postcond 失败留存 → 正常收尾也交还');
   assert.equal(JSON.parse(s.message).step, '存在未完成的导航或未确认的操作结果');
-  // 对照：postcond 真成功的导航照常结算既有失败（recordAttempt(false) 清当前键 + 成功回写 closeFailure）
+  // 对照：同键的导航成功照常结算既有失败（noteArrival 按键收口 + recordAttempt(false) 清当前键）
   const g2 = mk();
   g2.planNav('https://vela.test/p1');
   g2.noteNavigation({ requestedUrl: 'https://vela.test/p1', landedUrl: 'https://vela.test/p1', tabId: 1, navStatus: 'failed', reachedOutside: false });
   g2.recordAttempt(`open_tab ${normNavUrl('https://vela.test/p1')}`, true);
-  g2.planNav('https://vela.test/p2');
-  const v2 = g2.noteNavigation({ requestedUrl: 'https://vela.test/p2', landedUrl: 'https://vela.test/p2/sub', tabId: 1, navStatus: 'completed', reachedOutside: false });
+  g2.planNav('https://vela.test/p1');
+  const v2 = g2.noteNavigation({ requestedUrl: 'https://vela.test/p1', landedUrl: 'https://vela.test/p1/sub', tabId: 1, navStatus: 'completed', reachedOutside: false });
   assert.equal(v2 && v2.postcondOk, true, '同源路径前缀匹配=到达成功');
-  g2.recordAttempt(`open_tab ${normNavUrl('https://vela.test/p2')}`, false);
-  assert.deepEqual(g2.settle('end'), { terminal: 'completed' }, '恢复成功后干净收尾');
+  g2.recordAttempt(`open_tab ${normNavUrl('https://vela.test/p1')}`, false);
+  assert.deepEqual(g2.settle('end'), { terminal: 'completed' }, '同键恢复成功后干净收尾');
 });
 
-test('nav-guard 终局：五字段 JSON——RETURN_SCHEMA_KEYS 键序、tried_paths 数组对象、current_url 按触发 tab、suggested_action 固定映射', async () => {
+test('nav-guard 终局：五字段 JSON——键序契约、tried_paths 覆盖换路与失败且去查询串（B13③）、current_url 按触发 tab 且去查询串（B13②）', async () => {
   const g = mk();
   g.noteNavigation(SIGA());
   g.planNav('https://vela.test/f1', { tabId: 1 });
   g.commitDetour('https://vela.test/f1');
-  g.noteNavigation({ requestedUrl: 'https://vela.test/f1', landedUrl: 'https://miss.example.org/x', tabId: 1, navStatus: 'completed', reachedOutside: false });
-  await g.noteObservation({ tabId: 9, url: 'https://vela.test/cur' });
+  g.noteNavigation({ requestedUrl: 'https://vela.test/f1', landedUrl: 'https://miss.test/x?q=1', tabId: 1, navStatus: 'completed', reachedOutside: false });
+  await g.noteObservation({ tabId: 9, url: 'https://vela.test/cur?token=abc' });
   g.markReturned({ kind: 'nav-block', tabId: 9, step: '卡在第二步', expectedVsActual: '期望表单页，落在错误页' });
   const obj = JSON.parse(g.returnMessage());
   assert.deepEqual(Object.keys(obj), [...RETURN_SCHEMA_KEYS], '键名与键序 = 契约单一源');
   assert.equal(obj.step, '卡在第二步');
   assert.equal(obj.expected_vs_actual, '期望表单页，落在错误页');
-  assert.equal(obj.current_url, 'https://vela.test/cur', '取触发 tab 的最近观察');
+  assert.equal(obj.current_url, 'https://vela.test/cur', '取触发 tab 的最近观察，查询串不回显');
   assert.equal(obj.suggested_action, '请检查地址或手动操作', 'nav-block 固定建议');
-  assert.ok(Array.isArray(obj.tried_paths) && obj.tried_paths.length === 1, 'tried_paths 是数组');
-  assert.deepEqual(obj.tried_paths[0], { url: 'https://miss.example.org/x', count: 1, outcome: 'postcond-failed' });
+  assert.ok(Array.isArray(obj.tried_paths) && obj.tried_paths.length === 2, 'tried_paths 覆盖换路尝试与到达失败（B13③）');
+  assert.deepEqual(obj.tried_paths[0], { url: 'https://vela.test/f1', count: 1, outcome: 'detour-committed' });
+  assert.deepEqual(obj.tried_paths[1], { url: 'https://miss.test/x', count: 1, outcome: 'postcond-failed' });
   // suggested_action：映射 / 缺省 / 显式覆盖
   const g2 = mk();
   g2.markReturned({ kind: 'login-wall' });

@@ -12,7 +12,6 @@ export const RETRY_LIMIT = 1;             // 同动作原样重试上限（≤1 
 
 export const NAV_MESSAGES = Object.freeze({
   reachedOutside: '到达了请求之外的地址',
-  blockedRetry: '同一地址的重复导航已被拒绝（重试上限）',
   blockedScope: '任务已被阻断：到达了请求之外的地址，已停止并交还用户',
   tabChanged: '目标标签页已切换或关闭，本次操作未执行',
   navigating: '页面正在跳转，请稍后重试',

@@ -73,14 +73,14 @@ export function createNavGuard(deps = {}) {
     state: 'normal', // 'normal' | 'blocked' | 'returned'
     blockedUrls: new Set(), // 规范 URL（去 hash）：任务级永久禁试，任何状态先查
     blockedEvents: [], // [{ tabIds: Set, urls: Set, origin: 'signal-a'|'signal-b', ts, closed }]
-    pendingNavConfirms: [], // [{ requestedUrl, preNavUrl, tabId, gen, ts }] 导航 timeout 一律待确认
+    pendingNavConfirms: [], // [{ requestedUrl, preNavUrl, tabId, gen, key?, ts }] 导航 timeout 一律待确认；每条自带重试键按自身结算（B07）
     detour: { count: 0, attempts: [] }, // attempts: [{ url, count, outcome }]
     attempts: new Map(), // 键 → { count, lastFailed }
     pendingActions: new Map(), // `${tabId}:${gen}` → { kind: 'overlay'|'submit', baseline, key }
     snapshotState: new Map(), // tabId → { docId, gen, refIdentity: Map }
-    lastObserved: new Map(), // tabId → 最近观察 URL（五字段 current_url 与信号 B 定位用）
-    openFailed: 0, // 未闭环失败数（失败后无成功结算）
-    navExpect: null, // { tabId, url } 最近一次 planNav 的到达态期望
+    lastObserved: new Map(), // tabId → { url, ts } 最近观察（五字段 current_url、信号 B 定位与归属时间序用）
+    openFailures: new Set(), // 未闭环失败的动作键（失败后无对应成功结算）；按键结算，无关成功不洗别的键
+    navExpect: null, // { tabId, url, key } 最近一次 planNav 的到达态期望（key=同事件重试账本键）
     candidate: null, // 阻断态换路候选（未计数；commitDetour 时落账）
     returnedInfo: null, // markReturned 的触发描述（五字段生成输入）
     textIds: new Map(), // type_text 文本等值标识：文本 → 内部 ID（键不落盘不出扩展，等长不同文本不同键）
@@ -98,25 +98,42 @@ export function createNavGuard(deps = {}) {
 
   const hasCandidates = () => g.detour.count < NAV_DETOUR_LIMIT;
 
-  const noteFailure = () => { g.openFailed += 1; };
-  const closeFailure = () => { g.openFailed = 0; };
+  // 未闭环失败按动作键记账（失败后必须由「对应成功」按键解除——无关动作的成功不洗别的键的失败）
+  const noteFailure = (key) => { if (key) g.openFailures.add(String(key)); };
+  const closeFailure = (key) => { if (key) g.openFailures.delete(String(key)); };
+
+  // 最近观察的读取（url / 时间序）
+  const obsUrl = (tabId) => {
+    const r = tabId != null ? g.lastObserved.get(tabId) : null;
+    return r && r.url ? r.url : '';
+  };
+
+  // 输出面 URL 统一去查询串：tried_paths / current_url 是交还给人看的信息，查询串可能带
+  // token / 单号这类参数，交还面不回显（B13③）
+  const outUrl = (u) => {
+    try { const x = new URL(u); return `${x.origin}${x.pathname}`; } catch { return String(u || '').split('?')[0]; }
+  };
 
   // ---------- 观察与导航回写 ----------
 
   // open_tab 全路径回写：触发事件的三元组增广；reachedOutside → enterBlocked('signal-a')。
   // 返回 { postcondOk }（navStatus 非 completed 时为 null）——接线层必须把它并进重试账本的
   // failed 位，否则同事件的「成功」回写会把刚记的未闭环失败洗掉（重定向改路径的保守交还永不触发）
-  g.noteNavigation = ({ requestedUrl, landedUrl, tabId, navStatus, reachedOutside }) => {
+  g.noteNavigation = ({ requestedUrl, landedUrl, tabId, navStatus, reachedOutside, expectUrl, expectKey }) => {
     const req = normNavUrl(requestedUrl);
-    if (tabId != null) g.lastObserved.set(tabId, String(landedUrl || ''));
+    if (tabId != null) g.lastObserved.set(tabId, { url: String(landedUrl || ''), ts: now() });
+    // 到达态期望：优先调用方自带的（B07 待确认记录按自身期望结算，不占用单一槽位）；
+    // 没带时用 planNav 登记的单一期望（open_tab 直通路径）
+    const exp = expectUrl != null
+      ? { url: normNavUrl(expectUrl), key: expectKey || `open_tab ${normNavUrl(expectUrl)}` }
+      : g.navExpect;
     // 到达态后置条件：navStatus completed 前置 + origin+路径前缀匹配
-    const expectOk = navStatus === 'completed' && (!g.navExpect || pathPrefixMatch(g.navExpect.url, landedUrl));
-    if (g.navExpect && navStatus === 'completed') {
-      if (expectOk) g.noteArrival('nav', true, landedUrl);
-      else g.noteArrival('nav', false, landedUrl);
-      g.navExpect = null;
+    const expectOk = navStatus === 'completed' && (!exp || pathPrefixMatch(exp.url, landedUrl));
+    if (exp && navStatus === 'completed') {
+      if (expectUrl == null) g.navExpect = null; // 单一槽位只被自己的到达消费
+      g.noteArrival('nav', expectOk, { key: exp.key, evidence: landedUrl, tabId });
     } else if (navStatus === 'completed') {
-      closeFailure();
+      closeFailure(`open_tab ${req}`); // 只收口本次导航自己的键（按键结算）
     }
     if (reachedOutside) {
       // 信号 A：新阻断事件（三元组=该 tab + 请求/落地两 URL），两 URL 进永久禁试
@@ -140,15 +157,16 @@ export function createNavGuard(deps = {}) {
     return { postcondOk: navStatus === 'completed' ? expectOk : null };
   };
 
-  // 读类 / click 成功回写最近观察；存在待确认时先复核落地（异步）
+  // 读类 / click 成功回写最近观察；存在待确认时复核落地并**等待结算完成**（B07：闸门在
+  // noteObservation 之后做范围判定，结算不能滞后到判定之后）
   g.noteObservation = async ({ tabId, url }) => {
-    if (tabId != null && url) g.lastObserved.set(tabId, String(url));
+    if (tabId != null && url) g.lastObserved.set(tabId, { url: String(url), ts: now() });
     const pending = g.pendingNavConfirms.find((r) => r.tabId === tabId);
     if (pending && getTab) {
       const t = await getTab(tabId).catch(() => null);
       if (t && t.status !== 'loading') {
         // 可确认：按当前 URL 结算（跨主域补触发信号 A）
-        g.confirmPendingNav(tabId);
+        await g.confirmPendingNav(tabId);
       }
     }
     // 增广未闭合事件（该 tab 的新观察地址进事件范围）；已闭合事件不改
@@ -160,11 +178,12 @@ export function createNavGuard(deps = {}) {
     }
   };
 
-  // facts 注入前复核：loading → 拒绝；可确认 → 主域比较 + guard 更新 → 清记录放行
+  // facts 注入前复核：loading → 拒绝；可确认 → 主域比较 + guard 更新 → 清记录放行。
+  // 同 tab 多条待确认记录逐条结算（B07）：每条带自己的 requestedUrl/key，按自身期望到达，
+  // 一条记录的结算不再消费别的导航的期望；跨主域按记录各自触发信号 A
   g.confirmPendingNav = async (tabId) => {
-    const at = g.pendingNavConfirms.findIndex((r) => r.tabId === tabId);
-    if (at < 0) return { ok: true };
-    const rec = g.pendingNavConfirms[at];
+    const recs = g.pendingNavConfirms.filter((r) => r.tabId === tabId);
+    if (!recs.length) return { ok: true };
     if (!getTab) {
       // 读不到标签页（无注入依赖）：保守当还在跳，拒绝但不移除记录
       return { ok: false, reason: NAV_MESSAGES.navigating };
@@ -172,37 +191,65 @@ export function createNavGuard(deps = {}) {
     const t = await getTab(tabId).catch(() => null);
     if (!t) {
       // 标签页已关：记录清掉，放行（后续工具会因页面读不到而自然失败）
-      g.pendingNavConfirms.splice(at, 1);
+      g.pendingNavConfirms = g.pendingNavConfirms.filter((r) => r.tabId !== tabId);
       return { ok: true, settled: 'failed' };
     }
     if (t.status === 'loading') return { ok: false, reason: NAV_MESSAGES.navigating };
-    g.pendingNavConfirms.splice(at, 1);
-    const outside = crossMainDomain(rec.requestedUrl, t.url);
-    g.noteNavigation({ requestedUrl: rec.requestedUrl, landedUrl: t.url, tabId, navStatus: 'completed', reachedOutside: outside });
+    let outside = false;
+    for (const rec of recs) {
+      const at = g.pendingNavConfirms.indexOf(rec);
+      if (at >= 0) g.pendingNavConfirms.splice(at, 1);
+      const out = crossMainDomain(rec.requestedUrl, t.url);
+      outside = outside || out;
+      g.noteNavigation({
+        requestedUrl: rec.requestedUrl, landedUrl: t.url, tabId, navStatus: 'completed', reachedOutside: out,
+        expectUrl: rec.requestedUrl, expectKey: `open_tab ${normNavUrl(rec.requestedUrl)}`,
+      });
+    }
     if (outside) return { ok: false, reason: NAV_MESSAGES.reachedOutside };
     return { ok: true, landedUrl: t.url };
   };
 
   // ---------- 信号 ----------
 
-  // 信号 A 的进入口在 noteNavigation(reachedOutside)；这里是信号 B（manual_step_required）
+  // 信号 A 的进入口在 noteNavigation(reachedOutside)；这里是信号 B（manual_step_required）。
+  // 归属必须可靠（B08）：调用级 target.tabId，或最近一次观察所在的 tab（按观察时间序取最近）；
+  // 两者皆无 → 保守交还（如实说明无法定位卡点页面），绝不造无范围的阻断事件
   g.signalB = (tabId) => {
     if (g.state === 'returned') return;
+    let at = tabId != null ? tabId : null;
+    if (at == null) {
+      let best = null;
+      for (const [tid, rec] of g.lastObserved) {
+        if (rec && rec.url && (!best || (rec.ts || 0) > best.ts)) best = { tabId: tid, ts: rec.ts || 0 };
+      }
+      if (best) at = best.tabId;
+    }
+    if (at == null) {
+      g.markReturned({
+        kind: 'signal-b', tabId,
+        step: '声明了人工步骤，但无法定位卡点所在页面，交还人工处理',
+        expectedVsActual: '没有可用的人工步骤页面归属（没有调用目标，也没有任何页面观察记录）',
+        suggestedAction: '请确认卡在哪一个页面后手动处理，或重新发起任务',
+      });
+      return { message: NAV_MESSAGES.returned };
+    }
     // 已阻断：同范围幂等（合并不重置）
     if (g.state === 'blocked') {
-      const ev = unclosedEvents().find((e) => tabId == null || e.tabIds.has(tabId));
+      const ev = unclosedEvents().find((e) => e.tabIds.has(at));
       if (ev) return { message: NAV_MESSAGES.signalBAcked };
       // 别的 tab 的阻断：新事件并存
     }
     if (!hasCandidates()) {
-      g.markReturned({ kind: 'signal-b', tabId, step: '页面要求人工步骤，且没有可用的换路路径' });
+      g.markReturned({ kind: 'signal-b', tabId: at, step: '页面要求人工步骤，且没有可用的换路路径' });
       return { message: NAV_MESSAGES.returned };
     }
-    // 阻断态（新事件=该 tab 触发三元组+观察）
+    // 阻断态（新事件=该 tab 触发三元组+观察；事件 urls 带上来源观察地址——
+    // blocked 期间对来源 URL 的 open_tab/fetch_url 按事件 urls 范围拒绝）
     const urls = new Set();
-    const obs = tabId != null ? g.lastObserved.get(tabId) : '';
+    const obs = obsUrl(at);
     if (obs) urls.add(normNavUrl(obs));
-    g.blockedEvents.push({ tabIds: new Set([tabId]), urls, origin: 'signal-b', ts: now(), closed: false });
+    g.blockedEvents.push({ tabIds: new Set([at]), urls, origin: 'signal-b', ts: now(), closed: false });
     g.state = 'blocked';
     g.candidate = null;
     return { message: NAV_MESSAGES.signalBAck };
@@ -220,20 +267,24 @@ export function createNavGuard(deps = {}) {
   // 同动作原样重试预检（open_tab / fetch_url 的键在 gate 就能算；type_text / click_element 在 run 内探针后查）
   const urlRetryKey = (tool, args) => `${tool} ${normNavUrl(args && args.url)}`;
 
-  // returned 终局的工具结果：五字段 JSON（机器生成）
+  // returned 终局的工具结果：五字段 JSON（机器生成）。
+  // current_url 按 returnedInfo 记下的触发事件 tab 取该 tab 最近观察（TRD 冻结口径）；
+  // 无法归属（tab 没有观察记录）→ 空串如实标注，不取别的 tab 的地址充数；
+  // tried_paths / current_url 的地址统一去查询串（交还面不回显查询参数）
   g.returnMessage = () => {
     const info = g.returnedInfo || {};
     const step = info.step || '任务停止';
     const expected = info.expectedVsActual || '未到达预期状态';
     const tried = Array.isArray(g.detour.attempts) ? g.detour.attempts : [];
     const tabId = info.tabId;
-    const currentUrl = (tabId != null && g.lastObserved.get(tabId)) || (g.lastObserved.size ? [...g.lastObserved.values()].at(-1) : '') || '';
+    const obs = tabId != null ? obsUrl(tabId) : '';
+    const currentUrl = obs ? outUrl(obs) : '';
     const suggested = info.suggestedAction || '请在页面上完成所需的人工步骤后继续';
     const out = {};
     for (const k of RETURN_SCHEMA_KEYS) out[k] = '';
     out.step = step;
     out.expected_vs_actual = expected;
-    out.tried_paths = tried;
+    out.tried_paths = tried.map((t) => ({ ...t, url: t && t.url ? outUrl(t.url) : '' }));
     out.current_url = currentUrl;
     out.suggested_action = suggested;
     return JSON.stringify(out);
@@ -309,13 +360,15 @@ export function createNavGuard(deps = {}) {
     if (g.blockedUrls.has(u)) {
       return { action: 'block', reason: 'nav-blocked-url', note: NAV_MESSAGES.reachedOutside, message: NAV_MESSAGES.blockedScope };
     }
-    if (g.detour.count >= NAV_DETOUR_LIMIT) {
+    // 换路次数只在阻断态里限（B10②）：额度语义是「阻断态下允许的绕路次数」，
+    // 恢复正常后普通导航不占额度、也不因历史额度用尽而终局
+    if (g.state === 'blocked' && g.detour.count >= NAV_DETOUR_LIMIT) {
       g.markReturned({ kind: 'detour-limit', tabId, step: '换路次数用尽' });
       return { action: 'block', terminal: true, reason: 'returned', note: NAV_MESSAGES.returned, message: g.returnMessage() };
     }
-    // 记换路候选（阻断态）与到达态期望（正常 + 换路共用）
+    // 记换路候选（阻断态）与到达态期望（正常 + 换路共用）；期望带同事件重试键，到达结算按键收口
     g.candidate = g.state === 'blocked' ? u : g.candidate;
-    g.navExpect = { tabId: tabId != null ? tabId : null, url: u };
+    g.navExpect = { tabId: tabId != null ? tabId : null, url: u, key: `open_tab ${u}` };
     return null;
   };
 
@@ -339,38 +392,51 @@ export function createNavGuard(deps = {}) {
     if (g.candidate && g.candidate === u) {
       g.candidate = null;
       g.detour.count += 1;
+      // 换路尝试进 tried_paths（B13③：交还面覆盖换路尝试，不只到达失败）
+      g.detour.attempts.push({ url: u, count: g.detour.count, outcome: 'detour-committed' });
     }
   };
 
-  // 到达态判定回写：postcondOk 缺省=false 保守
-  g.noteArrival = (kind, postcondOk, evidence) => {
+  // 到达态判定回写：postcondOk 缺省=false 保守。
+  // 失败/成功都按 key 结算未闭环失败（B10③）；成功换路只关闭与本次到达相关的未闭合事件
+  //（B09：到达 tab 的事件、或 urls 含候选 / 落地地址的事件；其余未闭合事件保持阻断——
+  // 跨 tab 多事件并存=并集拦截，一个 tab 的绕路成功不放行别的 tab 的读取）。
+  // 闭合只由 kind==='nav' 的到达触发：submit / overlay 的验证成功不动阻断事件
+  g.noteArrival = (kind, postcondOk, { key, evidence, tabId } = {}) => {
     const ok = postcondOk === true;
     if (ok) {
-      closeFailure();
-      // 成功换路：触发事件 closed + 回正常态（blockedUrls、detour.count 保留）
-      if (g.state === 'blocked') {
+      closeFailure(key);
+      if (kind === 'nav' && g.state === 'blocked') {
+        const arr = normNavUrl(evidence || '');
+        let closedAny = false;
+        const closedNow = [];
         for (const e of unclosedEvents()) {
-          if (g.candidate && e.urls.has(g.candidate)) {
-            e.closed = true;
-            break;
-          }
+          const related = (tabId != null && e.tabIds.has(tabId))
+            || (g.candidate && e.urls.has(g.candidate))
+            || (arr && e.urls.has(arr));
+          if (related) { e.closed = true; closedAny = true; closedNow.push(e); }
         }
-        // 没有 URL 匹配的候选（如信号 B 的阻断被真实路径解除）：把该 tab 的未闭合事件一并闭合
-        g.blockedEvents.forEach((e) => { if (!e.closed) e.closed = true; });
-        g.state = 'normal';
         g.candidate = null;
+        if (closedAny && unclosedEvents().length === 0) {
+          g.state = 'normal';
+          // 阻断幕收场（B10③ 配套）：幕里各事件的请求 / 落地地址对应的 open_tab 键一并收口——
+          // 这些导航的结果已由「落地越域 → 阻断 → 绕路恢复」整条链路确认，不再是未闭环失败；
+          // 不收口的话换路成功回正常态后收尾仍按「存在未完成的导航」交还，与恢复语义矛盾
+          for (const e of closedNow) for (const u of e.urls) closeFailure(`open_tab ${u}`);
+        }
       }
     } else {
-      noteFailure();
+      noteFailure(key);
       g.detour.attempts.push({ url: String(evidence || g.candidate || ''), count: g.detour.count, outcome: 'postcond-failed' });
     }
   };
 
-  // 重试账本：≥2 次同键失败 → 超限（markReturned）。PRD：普通失败同动作原样重试 ≤1
+  // 重试账本：≥2 次同键失败 → 超限（markReturned）。PRD：普通失败同动作原样重试 ≤1。
+  // step 不回显键内容（B13③：键里可能带 URL / 元素描述原文，交还面不回显）
   g.checkRetry = (key) => {
     const rec = g.attempts.get(key);
     if (rec && rec.count >= RETRY_LIMIT + 1) {
-      g.markReturned({ kind: 'retry', step: `同一操作已重试超限（${key}）` });
+      g.markReturned({ kind: 'retry', step: '同一操作已重试超限' });
       return { action: 'block', terminal: true, reason: 'returned', note: NAV_MESSAGES.retryExhausted, message: g.returnMessage() };
     }
     return null;
@@ -380,14 +446,14 @@ export function createNavGuard(deps = {}) {
     if (failed) {
       rec.count += 1;
       rec.lastFailed = true;
-      noteFailure();
+      noteFailure(key); // 按键记未闭环失败：只有同键的成功才解除
       if (rec.count >= RETRY_LIMIT + 1) {
-        g.markReturned({ kind: 'retry', step: `同一操作已重试超限（${key}）`, suggestedAction: '请检查地址或手动操作' });
+        g.markReturned({ kind: 'retry', step: '同一操作已重试超限', suggestedAction: '请检查地址或手动操作' });
       }
     } else {
       rec.count = 0;
       rec.lastFailed = false;
-      closeFailure();
+      closeFailure(key);
     }
     g.attempts.set(key, rec);
   };
@@ -421,7 +487,7 @@ export function createNavGuard(deps = {}) {
   g.snapshotOf = (tabId) => g.snapshotState.get(tabId) || null;
 
   // snapshot 成功回写：先后置条件、后清 pending；snapshotState 更新（gen+1+refIdentity 重建）
-  // verify = 待验证动作的探针结果数组 [{ key, kind, ok }]
+  // verify = 待验证动作的探针结果数组 [{ key, kind, ok, evidence? }]
   g.noteSnapshot = ({ tabId, docId, refIdentity, verify }) => {
     const prev = g.snapshotState.get(tabId);
     const gen = (prev ? prev.gen : 0) + 1;
@@ -433,11 +499,14 @@ export function createNavGuard(deps = {}) {
       if (v && v.ok === true) {
         p.verified = true;
         g.pendingActions.delete(`${p.tabId}:${p.gen}`);
-        g.noteArrival(p.kind, true, v.evidence || '');
+        // 提交验证成功：结算 pending 的未闭环失败（同键解除——B11④ 提交类成功在此收口）
+        g.noteArrival(p.kind, true, { key: p.key, evidence: v.evidence || '', tabId: p.tabId });
+        if (p.key) g.recordAttempt(p.key, false);
       } else if (v) {
-        // 提交验证失败写重试账本
+        // 提交验证失败写重试账本 + 尝试明细进 tried_paths（B13③）
         g.pendingActions.delete(`${p.tabId}:${p.gen}`);
         if (p.key) g.recordAttempt(p.key, true);
+        g.detour.attempts.push({ url: outUrl(obsUrl(tabId)), count: g.detour.count, outcome: `${p.kind}-verify-failed` });
       }
       // 没带 verify 结果的 pending 保留（等下一次快照）
     }
@@ -464,13 +533,31 @@ export function createNavGuard(deps = {}) {
 
   /**
    * 收尾结算（chat-ui 收到 stopReason 后调用）。返回 null = 无需额外渲染；
-   * { terminal:'completed' } = 正常收尾；{ terminal:'returned', message } = 渲染并持久化交还结果
+   * { terminal:'completed' } = 正常收尾；{ terminal:'returned', message } = 渲染并持久化交还结果。
+   * stopReason 'returned'（B12：循环在守卫终态立即停轮）与 state returned 都按交还结算——
+   * 五字段 JSON 由这里统一进正文并持久化（B13①：唯一正文通道，不靠步骤详情）
    */
+  // 收尾时的触发事件 tab 归属（B13②）：调用方没带 tabId 的 markReturned（settle 各分支）
+  // 按账本推断——最近一个未闭合阻断事件的 tab → 待确认导航 → 待验证动作；都推不出才空串
+  //（TRD 冻结口径：current_url 按触发事件 tab 的最新观察，无法归属不取别的 tab 充数）
+  const inferReturnedTab = () => {
+    const evs = unclosedEvents();
+    if (evs.length) { const ids = [...evs.at(-1).tabIds]; if (ids.length) return ids.at(-1); }
+    const nc = g.pendingNavConfirms.at(-1);
+    if (nc && nc.tabId != null) return nc.tabId;
+    const pend = [...g.pendingActions.values()].filter((p) => !p.verified && p.tabId != null).at(-1);
+    if (pend) return pend.tabId;
+    return null;
+  };
+
   g.settle = (stopReason) => {
+    if (stopReason === 'returned' || g.state === 'returned') {
+      if (g.state !== 'returned') g.markReturned({ kind: 'nav-block', step: '任务已停止并交还用户处理', tabId: inferReturnedTab() });
+      return { terminal: 'returned', message: g.returnMessage() };
+    }
     if (stopReason !== 'end') return null; // cancelled / error / max_steps：guard 随实例消亡
-    if (g.state === 'returned') return { terminal: 'returned', message: g.returnMessage() };
     if (g.state === 'blocked') {
-      g.markReturned({ kind: 'nav-block', step: '任务在阻断状态下收尾' });
+      g.markReturned({ kind: 'nav-block', step: '任务在阻断状态下收尾', tabId: inferReturnedTab() });
       return { terminal: 'returned', message: g.returnMessage() };
     }
     // 正常态收尾：有未解除的待验证动作 / 未闭环失败 / 待确认导航 → 交还
@@ -478,11 +565,11 @@ export function createNavGuard(deps = {}) {
     if (hasPending) {
       // pending 结算为未验证失败
       for (const p of g.pendingActions.values()) if (p.key) g.recordAttempt(p.key, true);
-      g.markReturned({ kind: 'nav-block', step: '操作结果未得到确认' });
+      g.markReturned({ kind: 'nav-block', step: '操作结果未得到确认', tabId: inferReturnedTab() });
       return { terminal: 'returned', message: g.returnMessage() };
     }
-    if (g.openFailed > 0 || g.pendingNavConfirms.length > 0) {
-      g.markReturned({ kind: 'nav-block', step: '存在未完成的导航或未确认的操作结果' });
+    if (g.openFailures.size > 0 || g.pendingNavConfirms.length > 0) {
+      g.markReturned({ kind: 'nav-block', step: '存在未完成的导航或未确认的操作结果', tabId: inferReturnedTab() });
       return { terminal: 'returned', message: g.returnMessage() };
     }
     return { terminal: 'completed' };

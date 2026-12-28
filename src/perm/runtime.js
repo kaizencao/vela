@@ -123,7 +123,7 @@ export function sameOrigin(a, b) {
 
 // 通用多段公共后缀（r42 主域算法）：只信显式表，表外一律回退两段。全部是各区域注册体系的通用
 // 条目，没有站点相关条目。表外的罕见区域体系归一过粗=漏阻断（危险侧），如实披露（R9）——
-// 不做「误阻断面=零」的绝对承诺，不同注册主体的边界由用例验证（a.co.uk vs b.co.uk / a.uk vs b.uk）
+// 不做「误阻断面=零」的绝对承诺，不同注册主体的边界由用例验证（a.example.co.uk vs b.example.co.uk / x.test vs y.test）
 const MULTI_SUFFIX = new Set([
   // uk
   'co.uk', 'org.uk', 'ac.uk', 'gov.uk', 'me.uk', 'net.uk', 'ltd.uk', 'plc.uk', 'sch.uk',

@@ -124,6 +124,8 @@ export const SUITES = [
   ['agent 读页质量判断：目录页 / iframe·canvas 线索触发 / 普通页与取到帧页零行为 / 旧扩展模拟走 <200（mock bridge）', ['scripts/verify-page-quality.mjs']],
   ['agent 页面操作原语：快照编号与敏感掩码 / 点击等待信号 / 同页拦截注明 / navigate 真跳失效注明 / 新标签拦截 / 拒绝可续聊 / 旧扩展升级提示（mock bridge）', ['scripts/verify-page-act.mjs']],
   ['agent 页面输入原语：覆盖 / 追加 / 敏感框审批卡与零回显 / 非 input 拒写 / 等待信号 / Enter 提交导航注明 / 旧 ref 失效 / 拒绝可续聊（mock bridge）', ['scripts/verify-page-type.mjs']],
+  // r42 车道八段（stub 三反例 + 目标切换 + 场景 A/B/C + 主域变体 + CDP 真注入），全跑约 10 分钟：放宽到 900 秒。
+  ['r42 拟人四件套：open_tab 导航管线 stub 三反例 / 目标切换三位置 / 场景 A 浮层搜索 / 场景 B 换路与交还 / 场景 C 登录墙交还 / 主域边界变体 / CDP 真注入身份失效（mock LLM）', ['scripts/verify-humanize-qa.mjs'], { timeoutSec: 900 }],
 
   // ---- 浏览器组：需要 bridge 在线（入口确认 127.0.0.1:39217，不在线就拉起本仓库 bridge）----
   ['知识库同步到 Agent 工作区（bridge）', ['scripts/verify-kb-agent-sync.mjs'], { bridge: true }],

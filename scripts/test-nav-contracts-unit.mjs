@@ -4,10 +4,12 @@
 //   mainDomain 四类用例           主域算法四类边界（同站子域 / 同主体分类二级 / 不同主体 / 直接二级对照）
 //   decide force-nav 矩阵         任何档位都出卡；红线命中不出卡直接拒绝；与 force-confirm 互斥不串扰
 //   judge navConfirm 与绑定贯穿   导航确认卡结论 / 探针绑定三路径贯穿 / 截图 bind 不串扰
+//   零站点定制守卫               r42 diff 域名白名单 / src/ 无 data-marker 与测试域名 / bridge 与 selection-popup 零改动
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { readFileSync, readdirSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
+import { execFileSync } from 'node:child_process';
 import {
   NAV_TIMEOUT_MS, NAV_QUIET_MS, NAV_DETOUR_LIMIT, RETRY_LIMIT,
   NAV_MESSAGES, NAV_REDLINE_MESSAGE, RETURN_SCHEMA_KEYS, TERMINAL_STATES, TYPE_TEXT_MESSAGES,
@@ -81,10 +83,10 @@ test('mainDomain：③多段公共后缀不同主体不同主域（阻断）+ �
   assert.notEqual(mainDomain('site.a.co.uk'), mainDomain('site.b.co.uk'), '表命中但主体不同');
 });
 
-test('mainDomain：④不同注册主体不同主域（两段国别域各算各的，阻断）', () => {
-  assert.notEqual(mainDomain('x.cn'), mainDomain('y.cn'));
-  assert.notEqual(mainDomain('a.uk'), mainDomain('b.uk'));
-  assert.notEqual(mainDomain('x.jp'), mainDomain('y.jp'));
+test('mainDomain：④不同注册主体不同主域（两段表外后缀各算各的，阻断）', () => {
+  assert.notEqual(mainDomain('x.test'), mainDomain('y.test'));
+  assert.notEqual(mainDomain('a.test'), mainDomain('b.test'));
+  assert.notEqual(mainDomain('p.test'), mainDomain('q.test'));
 });
 
 test('mainDomain：边界——IP / IPv6 原样、单标签、空串、表外回退、通用表条目在场', () => {
@@ -250,4 +252,80 @@ test('judge：sameOrigin 既有行为不变（force-nav 加法不收缩同源豁
   assert.equal(sameOrigin('https://a.example.com/x', 'https://a.example.com/y'), true);
   assert.equal(sameOrigin('https://a.example.com/x', 'http://a.example.com/y'), false);
   assert.equal(sameOrigin('', 'https://a.example.com/'), false);
+});
+
+// ---------- 零站点定制守卫（红线②①的可执行面） ----------
+
+test('nav-contracts：零站点定制守卫——r42 diff 新增行不出现白名单外域名字面量；src/ 生产源无 data-marker、无测试域名；bridge/ 与 selection-popup.js 零改动', () => {
+  const git = (...args) => { try { return execFileSync('git', args, { encoding: 'utf8' }); } catch { return ''; } };
+  const mb = git('merge-base', 'main', 'HEAD').trim();
+  const base = mb || 'd2703e4'; // r42 主线基线；浅克隆（CI）无历史时退化——守卫为本地红线执行面，CI 里近似免检
+  if (!mb) console.log('    （守卫降级：无 git 历史基线，仅扫描未跟踪新文件与 src/ 全量字面量）');
+  const changed = new Set();
+  for (const out of [git('diff', '--name-only', base), git('ls-files', '--others', '--exclude-standard')])
+    for (const l of out.split('\n')) { const p = l.trim().replaceAll('\\', '/'); if (p) changed.add(p); }
+
+  // 红线①：bridge/ 目录零 diff；selection-popup.js 整文件冻结
+  const bridgeHits = [...changed].filter((p) => p.startsWith('bridge/'));
+  assert.deepEqual(bridgeHits, [], `bridge/ 目录零改动（红线①）：${bridgeHits.join(', ')}`);
+  assert.ok(!changed.has('src/content/selection-popup.js'), 'selection-popup.js 整文件冻结（红线①）');
+
+  // 域名白名单：IP / IPv6 / localhost / example.* / 区域通用公共后缀；*.test（IANA 保留测试 TLD）只进 scripts/
+  const REGION_SUFFIX = /^(com|co|net|org|edu|gov|ac|me|ltd|plc|sch|ne|or|go|ed|gr|ad|lg|re|firm|gen|ind|res|mil|id|asn|idv|govt|school|geek|maori|web)\.(cn|uk|jp|kr|in|au|nz|br|mx|ar|tr|sa|za|ke|ng|eg|sg|my|ph|vn|th|hk|tw|ua|pl|pt|gr|il|id)$/;
+  const okHost = (host, file) => {
+    const s = String(host).toLowerCase().replace(/\.+$/, '');
+    if (!s || /^[\d.]+$/.test(s) || s.includes(':')) return true; // IP / IPv6 字面量
+    if (s === 'localhost' || s.endsWith('.localhost')) return true;
+    if (/(^|\.)example\./.test(s) || s.endsWith('.example')) return true;
+    if (REGION_SUFFIX.test(s.split('.').slice(-2).join('.'))) return true; // 区域公共后缀表条目形状
+    if (/(^|\.)test$/.test(s)) return file.startsWith('scripts/'); // 测试占位 TLD 不进生产源
+    return false;
+  };
+  const problems = [];
+  const scanLine = (file, line) => {
+    for (const m of line.matchAll(/https?:\/\/([a-z0-9][a-z0-9.-]*[a-z0-9])/gi)) {
+      if (!okHost(m[1], file)) problems.push(`${file}: 白名单外域名 https://${m[1]}`);
+    }
+    for (const m of line.matchAll(/www\.([a-z0-9][a-z0-9.-]*[a-z0-9])/gi)) {
+      if (!okHost(m[1], file)) problems.push(`${file}: 白名单外域名 www.${m[1]}`);
+    }
+    if (file.startsWith('src/')) {
+      if (line.includes('data-marker')) problems.push(`${file}: 生产源出现 data-marker（数据标记 fixture 禁入 src/）`);
+      if (/vela\.test|pay\.test/.test(line)) problems.push(`${file}: 生产源出现测试域名`);
+    }
+  };
+  // diff 新增行（`git diff <基线>` 已含已暂存与未暂存改动；不要叠 --cached——那会拿索引回放已提交旧内容）
+  let cur = null;
+  for (const diff of [git('diff', '-U0', base)]) {
+    for (const l of diff.split('\n')) {
+      if (l.startsWith('+++ ')) cur = l.slice(4).trim().replace(/^b\//, '').replaceAll('\\', '/');
+      else if (l.startsWith('+') && !l.startsWith('+++') && cur) scanLine(cur, l.slice(1));
+    }
+  }
+  // 未跟踪新文件全文（diff 看不到它们）
+  for (const l of git('ls-files', '--others', '--exclude-standard').split('\n')) {
+    const p = l.trim().replaceAll('\\', '/');
+    if (!p || (!p.startsWith('scripts/') && !p.startsWith('src/'))) continue;
+    let text = '';
+    try { text = read(`../${p}`); } catch { continue; } // 二进制 / 已消失跳过
+    for (const line of text.split('\n')) scanLine(p, line);
+  }
+  // src/ 全量兜底：两个固定字面量与改动无关，一直成立
+  const srcRoot = fileURLToPath(new URL('../src/', import.meta.url));
+  const walk = (dir, out = []) => {
+    for (const e of readdirSync(dir, { withFileTypes: true })) {
+      const p = `${dir.endsWith('/') ? dir : `${dir}/`}${e.name}`;
+      if (e.isDirectory()) walk(p, out); else out.push(p);
+    }
+    return out;
+  };
+  for (const abs of walk(srcRoot)) {
+    if (!/\.(js|mjs|html|css|json)$/.test(abs)) continue;
+    const rel = `src/${abs.slice(srcRoot.length).replace(/^[/\\]+/, '').replaceAll('\\', '/')}`;
+    let text = '';
+    try { text = readFileSync(abs, 'utf8'); } catch { continue; }
+    if (text.includes('data-marker')) problems.push(`${rel}: 生产源出现 data-marker`);
+    if (/vela\.test|pay\.test/.test(text)) problems.push(`${rel}: 生产源出现测试域名`);
+  }
+  assert.ok(!problems.length, `零站点定制守卫命中 ${problems.length} 处：\n${problems.join('\n')}`);
 });

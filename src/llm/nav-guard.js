@@ -434,10 +434,9 @@ export function createNavGuard(deps = {}) {
       g.recordAttempt(key, false, tabId);
       if (kind === 'nav' && g.state === 'blocked') {
         let closedAny = false;
-        const closedNow = [];
         for (const e of unclosedEvents()) {
           const related = (tabId != null && e.tabIds.has(tabId)) || (key && e.keys.has(String(key)));
-          if (related) { e.closed = true; closedAny = true; closedNow.push(e); }
+          if (related) { e.closed = true; closedAny = true; }
         }
         g.candidate = null;
         if (closedAny && unclosedEvents().length === 0) {
@@ -445,8 +444,12 @@ export function createNavGuard(deps = {}) {
           // 阻断幕收场（B08）：幕里各事件归属集里的动作键一并收口——失败进账时登记的键、
           // 事件创建时自持的键。这些动作的结果已由「失败 → 阻断 → 绕路恢复」整条链路确认，
           // 不再是未闭环失败；不收口的话换路成功回正常态后收尾仍按「存在未完成的导航」交还，
-          // 与恢复语义矛盾。只碰归属键，不再按事件 urls 里的地址逐个推断 open_tab 键
-          for (const e of closedNow) for (const k of e.keys) closeFailure(k);
+          // 与恢复语义矛盾。只碰归属键，不再按事件 urls 里的地址逐个推断 open_tab 键。
+          // 收口遍历所有已闭合事件、不限于本次闭合的 closedNow（修复轮 4 ① B08）：多事件
+          // 并存时，先闭合的那个事件当时幕未收场（别的 tab 事件还开着）、它的键没被清扫，
+          // 等最后一个事件闭合进正常态若只扫 closedNow，先闭合事件的失败键就残留到收尾
+          // 误交还。closeFailure 幂等，已收口过的键重复收口无害
+          for (const e of g.blockedEvents) if (e.closed) for (const k of e.keys) closeFailure(k);
         }
       }
     } else {

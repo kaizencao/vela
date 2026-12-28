@@ -616,3 +616,26 @@ test('nav-guard 二轮 B14：失败账本兜底 returned 归属——current_url
   await g2.noteObservation({ tabId: 5, url: 'https://vela.test/other' });
   assert.equal(JSON.parse(g2.settle('end').message).current_url, '');
 });
+
+// ---------- 四轮修复追加钉（R4） ----------
+
+test('nav-guard 四轮 B08①：先闭合事件的失败键在幕收场一并收口——多事件并存到正常态不误交还', async () => {
+  // 事件 A（tab 1）先闭合：当时事件 B 还开着、幕未收场 → A 的归属键没被清扫（旧实现残留）
+  const g = mk();
+  g.noteNavigation(SIGA()); // 事件 A：tab 1，keys={open_tab go?x=1}
+  g.recordAttempt('click_element #3', true, 1); // A 归属键（tabId 对上，登记进 A.keys）
+  await g.noteObservation({ tabId: 5, url: 'https://other.test/land' });
+  g.signalB(5); // 事件 B：tab 5，与 A 并存
+  assert.equal(g.state, 'blocked');
+  // 到达 tab 1 自己的创建键：闭合事件 A；B 仍开 → 幕不收场，A 的键暂留
+  g.noteArrival('nav', true, { key: 'open_tab https://vela.test/go?x=1', evidence: 'https://vela.test/go?x=1', tabId: 1 });
+  assert.equal(g.blockedEvents[0].closed, true, '事件 A 闭合');
+  assert.equal(g.state, 'blocked', 'B 仍开 → 还在阻断态');
+  assert.ok(g.openFailures.has('click_element #3'), 'A 的归属键在幕未收场时暂留（此刻收口才是错）');
+  // B 后闭合进入正常态：幕收场要扫所有已闭合事件，A 暂留的键一并收口
+  g.noteArrival('nav', true, { key: 'open_tab https://other.test/land', evidence: 'https://other.test/land', tabId: 5 });
+  assert.equal(g.state, 'normal', 'B 闭合 → 幕收场回正常');
+  assert.ok(!g.openFailures.has('click_element #3'), '先闭合事件的归属键随幕收口（旧实现只扫 closedNow，这里残留）');
+  assert.ok(!g.openFailures.has('open_tab https://vela.test/go?x=1'), 'A 的创建键照旧收口');
+  assert.equal(g.settle('end').terminal, 'completed', '正常态收尾不误交还');
+});

@@ -2106,7 +2106,8 @@ export async function createChatView() {
             } catch {
               return { action: 'block', reason: 'guard-error', message: NAV_MESSAGES.guardError };
             }
-            return permGate({ tool, args, target });
+            // r42 §3.8：nav = 任务级导航守卫，工具 facts（type_text 写前探针的代次 / ref 身份分类）要查它
+            return permGate({ tool, args, target, nav: navGuard });
           },
           // 走到这里的都是闸门要问的（含闸门自己出错时按「问」收口的）：自动放行 / 自动接受编辑的放行
           // 在闸门里判，这里不再按档位拦一道
@@ -2490,7 +2491,7 @@ export async function createChatView() {
       // 导航确认卡短路这条异步管道（标题防覆写——「导航确认」是钉死的）
       if (tool.approvalDetail && !navConfirm) {
         detailSum.textContent = `${tool.name} · 正在读取详情…`;
-        Promise.resolve(tool.approvalDetail(args, decision?.target)).then((d) => {
+        Promise.resolve(tool.approvalDetail(args, decision?.target, decision)).then((d) => {
           title.textContent = `请求执行：${d.title}`;
           fillDetail(d.diff != null ? diffEl(d.diff || '（无改动）') : plainDetailEl(d.detail || '（无详情）'));
         }).catch((e) => {
@@ -2597,7 +2598,7 @@ export async function createChatView() {
     if (decision.card.url) ui.setTarget(decision.card.url);
     else if (typeof tool.approvalDetail === 'function') {
       Promise.resolve()
-        .then(() => tool.approvalDetail(args, decision.target))
+        .then(() => tool.approvalDetail(args, decision.target, decision))
         .then((d) => ui.setTarget(d?.detail || ''))
         .catch((e) => ui.setTarget(`（读取目标失败：${e?.message || e}）`));
     }

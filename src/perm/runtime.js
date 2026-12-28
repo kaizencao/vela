@@ -32,7 +32,7 @@ import { decide, siteKey } from './decide.js';
 import { detectRedLine, pageTypeName, riskyWord, sensitivePage } from './redline.js';
 import { isPrivateAddress } from './private-address.js';
 import { GATE_FAILED } from '../llm/tool-loop.js';
-import { NAV_REDLINE_MESSAGE } from '../llm/nav-contracts.js';
+import { NAV_REDLINE_MESSAGE, TYPE_TEXT_MESSAGES } from '../llm/nav-contracts.js';
 
 // ---------- 工具分类 ----------
 // tier  read 只读 / write 有副作用
@@ -59,6 +59,11 @@ const TOOL_POLICY = Object.freeze({
   load_skill: { tier: 'read' },
 
   click_element: { tier: 'write', site: 'page', red: 'click' },
+  // r42 type_text：按所在页面算、cue 判定用点击类（页面敏感 + 目标文字）；敏感输入框在 judge
+  // 里前置硬拒绝（在红线之前——探针带回 sensitiveHit 就直接 block，零回显）
+  type_text: { tier: 'write', site: 'page', red: 'click' },
+  // r42 manual_step_required：模型的「这步我做不了，交还用户」声明——只读、不碰页面
+  manual_step_required: { tier: 'read' },
   // r37 截图外发：不是 read 也不是普通 write——强制确认类（forceConfirm），
   // 每张都要用户在确认卡上批准；档位 / 网站规则「总是允许」/「本对话不再询问」都不放行。
   // red 'shot' 查页面敏感（网址关键词 + 页面信号）与页面地址本机 / 内网，命中不出卡直接拒绝
@@ -232,6 +237,13 @@ export function judge(o) {
     return { action: 'block', reason: 'no-target', note: '没有可截图的目标页面', message: '当前页不可用：请切到目标页面后重试' };
   }
 
+  // r42 type_text：探针判出敏感输入框（isSensitiveInput 全规则命中，或 inputType 是
+  // password / email / tel 这类）——前置硬拒绝（在红线之前）：审批卡都不出、内容零回显。
+  // 分类在 facts 侧做好（sensitiveHit 一个布尔），这里只认结论不给原因细节
+  if (page.sensitiveHit === true) {
+    return { action: 'block', reason: 'type-sensitive', note: '已按敏感输入规则拦截，未弹确认卡', message: TYPE_TEXT_MESSAGES.sensitive };
+  }
+
   // 1. 作用在哪个网站：按参数里的地址，或者按工具作用的那个网页。地址要带协议头，siteKey 才认得出
   const url = policy.site === 'url' ? String(args.url || '') : policy.site === 'page' ? String(page.url || '') : '';
   const site = siteKey(url);
@@ -338,6 +350,9 @@ export function judge(o) {
   // ask / redline / run 三种结论统一携带，bypass / 站点允许 / 对话允许等自动放行路径执行端可复核；
   // 绑定不可缺省——facts 带不出来时没有 target 字段，工具执行端自己兜底拒绝
   const probe = probeBindOf(page);
+  // type_text：结论 target 统一是探针绑定（TRD §3.6「三路径统一携带绑定」）。page.target 槽位对
+  // type_text 装的是待输入文本（第 2 类红线的判定线索），不是点击目标，不进结论
+  const carried = name === 'type_text' && probe ? probe : passed;
   // 闸门读到了页面才有基线；没读到让工具开跑前自己现读一次（那一版只用来比页面级，见 pageOnlyBaseline）
   const withBase = (v) => (policy.red === 'recipe' && page.ok === true ? { ...v, baseline: recipeBaseline(page) } : v);
   if (verdict.action === 'run') {
@@ -346,7 +361,10 @@ export function judge(o) {
       reason: verdict.reason,
       note: NOTE_TEXT[verdict.reason] || '',
       ...(site ? { site } : {}),
-      ...(probe && !passed ? { target: probe } : {}),
+      // 探针绑定贯穿；type_text 的结论 target 统一换绑（page.target 槽位装的是待输入文本线索）
+      ...((probe && !passed) || (name === 'type_text' && probe) ? { target: probe } : {}),
+      // 探针失败分类透传（r42 type_text）：refStale / probeFailed——执行端据此给对应固定文案
+      ...(page.probeError ? { probeError: String(page.probeError) } : {}),
     });
   }
   if (verdict.action === 'block') {
@@ -369,15 +387,23 @@ export function judge(o) {
       ...(site ? { site } : {}),
       redLine: verdict.redLine,
       card: cardText({ tool, args, policy, redLine: verdict.redLine, site, url, address, signals, cue, word }),
-      // 配方里命中在第 2 项起（或是「下一页」）时把那一个点出来：审批卡原来的预览只列首个目标和翻页控件
-      target: hitPart && passed ? { ...passed, hit: { part: hitPart.part, index: hitPart.index, address } } : passed,
+      // 配方里命中在第 2 项起（或是「下一页」）时把那一个点出来：审批卡原来的预览只列首个目标和翻页控件。
+      // carried 对非 type_text 就是 passed（同一结论形状不动）；type_text 是探针绑定
+      target: hitPart && carried ? { ...carried, hit: { part: hitPart.part, index: hitPart.index, address } } : carried,
       // 探针绑定贯穿（r42 type_text）：红线结论同样带上（点击目标与探针绑定不会同现——type_text 没有点击目标）
       ...(probe && !passed ? { target: probe } : {}),
     });
   }
   // ask 结论带上 sitePrivate（只在这一种结论上带）：审批卡据此不画「在本网站总是允许」。
   // run 结论不带——站点规则自动允许本来就不会在私密网站上发生；block、redline 的卡上也没有这个按钮
-  const askV = withBase({ action: 'ask', target: passed, ...(site ? { site } : {}), ...(sitePrivate ? { sitePrivate: true } : {}) });
+  const askV = withBase({
+    action: 'ask',
+    target: carried,
+    ...(site ? { site } : {}),
+    ...(sitePrivate ? { sitePrivate: true } : {}),
+    // 探针失败分类透传（r42 type_text）：refStale / probeFailed——执行端据此给对应固定文案
+    ...(page.probeError ? { probeError: String(page.probeError) } : {}),
+  });
   // 探针绑定贯穿（r42 type_text）：ask 结论同样带上（没有点击目标时才占 target——type_text 没有点击目标）
   if (probe && !passed) askV.target = probe;
   // 截图外发（r37）：结论带 forceConfirm（确认卡据此画成「截图外发确认」、不记「本对话不再询问」、
@@ -453,19 +479,23 @@ const linkRedLine = (t, pageUrl) => {
 function cardText({ tool, args, policy, redLine, site, url, address, signals, cue, word }) {
   const fallback = typeof tool.approvalText === 'function' ? String(tool.approvalText(args) || tool.name) : String(tool.name || '');
   const recipe = policy.red === 'recipe';
+  // r42 type_text（§3.9 展示面脱敏）：判定 cue 是待输入文本原文，展示 cue 换分类名——
+  // 标题不引原文、不回显命中词，第 1 类直接用工具自己的审批标题
+  const typeTool = String(tool.name || '') === 'type_text';
   const quote = (s) => `「${s}」`;
   let title = fallback;
   let siteLine = site ? `网站 ${site}` : '';
   if (redLine.kind === 1) {
     const typeName = pageTypeName((sensitivePage({ url, signals }) || {}).type);
     if (typeName) siteLine = siteLine ? `${siteLine} · ${typeName}` : `网站 ${typeName}`;
-    if (cue) title = recipe ? `批量点击采集，会点到${quote(head(cue))}` : `点击${quote(head(cue))}`;
+    if (cue && !typeTool) title = recipe ? `批量点击采集，会点到${quote(head(cue))}` : `点击${quote(head(cue))}`;
   } else if (redLine.kind === 2) {
-    title = recipe ? `批量点击采集，会点到${quote(around(cue, word))}` : `点击${quote(around(cue, word))}`;
+    title = typeTool ? '输入内容命中敏感词规则'
+      : recipe ? `批量点击采集，会点到${quote(around(cue, word))}` : `点击${quote(around(cue, word))}`;
   } else if (redLine.kind === 3) {
     // 点击（含配方）落到这一类时标题说的是那次点击，没有文字线索就用原来的标题；地址的主机名写在
     // 「网站」一行。「目标」一栏里的地址由审批详情带上（tool.approvalDetail 读 decision.target）
-    if (policy.red !== 'open' && cue) title = recipe ? `批量点击采集，会点到${quote(head(cue))}` : `点击${quote(head(cue))}`;
+    if (policy.red !== 'open' && cue && !typeTool) title = recipe ? `批量点击采集，会点到${quote(head(cue))}` : `点击${quote(head(cue))}`;
     const host = hostOf(address);
     if (host) siteLine = `网站 ${host}`;
   }
@@ -620,14 +650,15 @@ export function allowedLocalAddress(decision) {
  *   别的禁止网站也不放行
  */
 export function createPermGate({ getMode, isAllowed, getSiteState, touchSiteRule, userSite } = {}) {
-  return async ({ tool, args, target } = {}) => {
+  return async ({ tool, args, target, nav } = {}) => {
     try {
       const name = String(tool?.name || '');
       const a = args && typeof args === 'object' ? args : {};
       let page = {};
       // r42：调用级 target 贯穿（§3.8 同一 target 对象走 resolveTarget→guard→facts→judge→run）——
-      // 工具 facts 要用就取第二参的 { target }；不带这个参数的旧工具 / 旧测试不受影响
-      try { page = (await tool?.facts?.(a, { target })) || {}; } catch { page = {}; }
+      // 工具 facts 要用就取第二参的 { target }；nav = 任务级导航守卫（快照代次与 ref 身份映射
+      // 的权威账本，type_text 的探针分类要查它）；不带这些参数的旧工具 / 旧测试不受影响
+      try { page = (await tool?.facts?.(a, { target, nav })) || {}; } catch { page = {}; }
       if (!page || typeof page !== 'object') page = {};
       const policy = classify(name);
       const url = policy.site === 'url' ? String(a.url || '') : String(page.url || '');

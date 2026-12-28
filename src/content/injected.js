@@ -362,6 +362,11 @@ export function snapInteractive(maxItems) {
   for (const old of document.querySelectorAll('[data-om-ref^="omx-"]')) old.removeAttribute('data-om-ref');
   const SEL = 'a[href],button,input,select,textarea,summary,[role="button"],[role="link"],[role="tab"],[role="menuitem"],[onclick],[tabindex]:not([tabindex="-1"])';
   const items = [];
+  const tokens = {};
+  // 隔离世界身份（r42 type_text）：每个编了号的元素挂一对 (token, ref)。隔离世界按文档存活，
+  // 这个 WeakMap 在后续注入（pageFacts 探针 / typeByRef 写前复核）里读得到——对象同一 + 成对
+  // 校验（防互换属性）就是「还是那个元素」的机器证据
+  const S = (globalThis.__omState ||= { elems: new WeakMap() });
   let total = 0;
   for (const el of document.querySelectorAll(SEL)) {
     if (el.closest('[id^="om-"]')) continue; // 本扩展浮窗 / 悬停弹层等自有宿主
@@ -372,6 +377,9 @@ export function snapInteractive(maxItems) {
     if (items.length >= cap) continue;
     const n = items.length + 1;
     el.setAttribute('data-om-ref', `omx-${n}`);
+    const token = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 10)}`;
+    S.elems.set(el, { token, ref: `omx-${n}` });
+    tokens[`omx-${n}`] = token;
     const aria = el.getAttribute('aria-label') || el.getAttribute('title') || el.getAttribute('placeholder') || '';
     // 敏感输入框（密码 / 验证码 / 卡号这一类）的值不给原文：换成「（已隐藏）」，元素照常列出并标注
     const isField = el.tagName === 'INPUT' || el.tagName === 'TEXTAREA';
@@ -387,7 +395,7 @@ export function snapInteractive(maxItems) {
       path: omPathOf(el),
     });
   }
-  return { title: document.title || '', url: location.href.split('#')[0], total, truncated: total > cap, items };
+  return { title: document.title || '', url: location.href.split('#')[0], total, truncated: total > cap, items, tokens };
 }
 
 // 按 ref 真实点击：完整鼠标事件序列（pointer/mouse down-up-click，中心点坐标，事件冒泡穿透
@@ -552,9 +560,32 @@ export function clickByRef(ref, suppressNav) {
 // 写了什么不出扩展页这条链；敏感框另带遮罩标注）。clearFirst=false 保留原值追加。
 // 下面两个函数是 src/perm/sensitive-input.js 与 src/perm/sensitive-view.js 的源码原样嵌入
 //（规则只留一份：那边改了，单测会比较五个出口嵌入的文字，不一致就红）。除此之外完全自包含
-export function typeByRef(ref, text, clearFirst, submit) {
-  const el = document.querySelector(`[data-om-ref="${ref}"]`);
-  if (!el) return { ok: false, error: 'ref 已过期（页面可能已重渲染或已跳转），请重新 snapshot_interactive' };
+// r42 type_text：第 5 参 expect（{ token, ref } 写前复核载荷）非空 = LLM 工具路径——写前复核
+// 按固定次序走：①ref 全量唯一命中（多个 / 没有都算过期）②身份（isConnected + 隔离世界
+// __omState.elems 的 (token, ref) 成对校验，防互换属性）④focus ⑤复核二段（focus 重渲染后重新
+// 按 ref 查询：对象同一 + 成对一致 + 完整敏感复核——inputType∈{password,email,tel} 与
+// isSensitiveInput 全规则重算）⑥写入（失败 = write-failed）。失败一律 { ok:false, error:分类码 }，
+// 零写入零回显；回执只回字符数（URL 不回执）。expect 为空（桥 page_type / SW om:page-type 的
+// 四参旧路径）保持既有行为逐字节不变：write 失败仍回 ok:true、敏感复核不触发
+export function typeByRef(ref, text, clearFirst, submit, expect) {
+  const hardened = expect != null && typeof expect === 'object';
+  let el = null;
+  let S = null;
+  let rec = null;
+  if (hardened) {
+    // ①ref 查询：全量唯一命中——多个同 ref（重打编号撞车）与没有都按过期拒
+    const hits = document.querySelectorAll(`[data-om-ref="${ref}"]`);
+    if (hits.length !== 1) return { ok: false, error: 'ref-stale' };
+    el = hits[0];
+    if (!el || !el.isConnected) return { ok: false, error: 'ref-stale' };
+    // ②身份：对象同一（WeakMap 按元素对象记，换新对象就没有记录）+ token/ref 成对一致
+    S = (globalThis.__omState ||= { elems: new WeakMap() });
+    rec = S.elems.get(el);
+    if (!rec || rec.token !== expect.token || rec.ref !== expect.ref) return { ok: false, error: 'identity-changed' };
+  } else {
+    el = document.querySelector(`[data-om-ref="${ref}"]`);
+    if (!el) return { ok: false, error: 'ref 已过期（页面可能已重渲染或已跳转），请重新 snapshot_interactive' };
+  }
   if (el.tagName !== 'INPUT' && el.tagName !== 'TEXTAREA') {
     return { ok: false, error: '该元素不是文本输入框（page_type 只支持 input 与 textarea）' };
   }
@@ -675,15 +706,63 @@ export function typeByRef(ref, text, clearFirst, submit) {
   const view = sensitiveFieldView(el);
   const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
   const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+  // ④focus（既有行为）：触发可能的友重渲染，复核二段在它之后
   try { if (typeof el.focus === 'function') el.focus(); } catch { /* 不可聚焦元素 */ }
+  if (hardened) {
+    // ⑤复核二段：focus 重渲染后重新按 ref 查询——唯一命中 + isConnected + 对象同一 + 成对一致，
+    // 再加完整敏感复核（inputType 重读 + isSensitiveInput 全规则重算，label 文字一并算）。
+    // 值只进判定不出页面：分类是布尔，回执零回显
+    const hits2 = document.querySelectorAll(`[data-om-ref="${ref}"]`);
+    if (hits2.length !== 1 || hits2[0] !== el || !el.isConnected) return { ok: false, error: 'ref-stale' };
+    const rec2 = S.elems.get(el);
+    if (!rec2 || rec2.token !== rec.token || rec2.ref !== rec.ref) return { ok: false, error: 'identity-changed' };
+    const type2 = String(el.type || '').toLowerCase();
+    const byId = el.getAttribute('aria-labelledby');
+    const aria2 = byId
+      ? byId.split(/\s+/).map((id) => { const n = document.getElementById(id); return n ? n.textContent || '' : ''; }).join(' ')
+      : (el.getAttribute('aria-label') || '');
+    const attrs2 = {
+      type: type2,
+      autocomplete: el.getAttribute('autocomplete'),
+      name: el.getAttribute('name'),
+      id: el.getAttribute('id'),
+      placeholder: el.getAttribute('placeholder'),
+      ariaLabel: aria2,
+      label: [...(el.labels || [])].map((l) => l.textContent || '').join(' '),
+      maxlength: typeof el.maxLength === 'number' ? el.maxLength : -1,
+      value: type2 === 'password' ? '' : String(el.value || ''),
+      inputmode: el.getAttribute('inputmode'),
+      pattern: el.getAttribute('pattern'),
+    };
+    if (isSensitiveInput(attrs2) || type2 === 'password' || type2 === 'email' || type2 === 'tel') {
+      return { ok: false, error: 'sensitive' };
+    }
+  }
   const next = (clearFirst === false ? String(el.value || '') : '') + String(text == null ? '' : text);
-  try { if (setter) setter.call(el, next); else el.value = next; } catch { /* 写不进照常回执 */ }
+  let wrote = true;
+  try { if (setter) setter.call(el, next); else el.value = next; } catch { wrote = false; /* 写不进照常回执 */ }
   el.dispatchEvent(new Event('input', { bubbles: true }));
   el.dispatchEvent(new Event('change', { bubbles: true }));
   if (submit) {
     const opts = { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true };
     el.dispatchEvent(new KeyboardEvent('keydown', opts));
     el.dispatchEvent(new KeyboardEvent('keyup', opts));
+  }
+  if (hardened) {
+    // ⑥写入失败的 expect 路径：明确报错（旧路径保持 ok:true 的既有行为不变）。
+    // 回执只回字符数 + 提交标记 + 提交前基线（标题 / 全文字符数 / 节点数，后置条件对照用，
+    // 机器消费不出扩展；URL 不回执——路径段也可能含搜索文本）
+    if (!wrote) return { ok: false, error: 'write-failed' };
+    return {
+      ok: true,
+      typedLen: String(text == null ? '' : text).length,
+      ...(submit ? { submit: true } : {}),
+      baseline: {
+        title: document.title || '',
+        chars: String((document.body && document.body.innerText) || '').length,
+        nodes: document.querySelectorAll('*').length,
+      },
+    };
   }
   return {
     ok: true,
@@ -700,8 +779,8 @@ export function typeByRef(ref, text, clearFirst, submit) {
 //   target   要点到的目标（按 ref 的单个元素，或者配方会点到的元素）和它的文字
 // 每个框架各跑一遍（卡号输入框常在跨域框架里），由 src/llm/browser-tools.js 合并：
 // 页面信号各框架并起来；页面地址和点击目标只取顶层框架的（快照序号和配方只在顶层文档里）。
-// spec = { signals?: true, ref?: string, recipe?: { items, scope, click, next, limit }, one?: { items, scope, click, index } | { next } }
-// 返回 { top, url, signals, target }
+// spec = { signals?: true, ref?: string, recipe?: { items, scope, click, next, limit }, one?: { items, scope, click, index } | { next }, probe?: { ref } }
+// 返回 { top, url, signals, target, probe? }——probe 是 r42 type_text 的写前探针（仅带它的调用才有）
 //   signals  没要是 null；要了是 { password, otpInputs, oneCharInputs, cardNumber }
 //   target   没要是 undefined；按 ref 是 { kind:'element', ok, … }；配方是 { kind:'recipe', … }；
 //            one 是配方里某一个点击目标的 { kind:'element', ok, … }（批量点击采集执行中途的复查用）
@@ -1040,6 +1119,60 @@ export function pageFacts(spec) {
     }
     return el ? { kind: 'element', ok: true, ...describe(el) } : { kind: 'element', ok: false };
   };
+
+  // r42 type_text 探针：按 ref 找目标输入框，带回机器复核载荷——tag / inputType / 是否敏感
+  //（布尔，值零回显）/ 隔离世界身份 token / 审批卡元素描述。ref 与身份对不上按分类码报
+  //（ref-stale / identity-changed / probe-failed），扩展侧换算成对应固定文案。
+  // describe 的 value 不进 desc——审批卡只看标签与文字线索，不看值
+  if (want.probe && typeof want.probe === 'object') {
+    const pref = String(want.probe.ref || '');
+    try {
+      const hits = /^omx-\d+$/.test(pref) ? document.querySelectorAll(`[data-om-ref="${pref}"]`) : [];
+      if (hits.length !== 1) out.probe = { ok: false, error: 'ref-stale' };
+      else if (!hits[0].isConnected) out.probe = { ok: false, error: 'ref-stale' };
+      else {
+        const pel = hits[0];
+        const S = (globalThis.__omState ||= { elems: new WeakMap() });
+        const prec = S.elems.get(pel);
+        if (!prec || prec.ref !== pref || !prec.token) out.probe = { ok: false, error: 'identity-changed' };
+        else {
+          const ptag = pel.tagName.toLowerCase();
+          const ptype = ptag === 'input' ? String(pel.type || '').toLowerCase() : '';
+          const labelText = clean([...(pel.labels || [])].map((l) => l.textContent || '').join(' '));
+          const byId = pel.getAttribute('aria-labelledby');
+          const ariaL = byId
+            ? clean(byId.split(/\s+/).map((id) => { const n = document.getElementById(id); return n ? n.textContent || '' : ''; }).join(' '))
+            : clean(pel.getAttribute('aria-label'));
+          const attrs = {
+            type: ptype,
+            autocomplete: pel.getAttribute('autocomplete'),
+            name: pel.getAttribute('name'),
+            id: pel.getAttribute('id'),
+            placeholder: pel.getAttribute('placeholder'),
+            ariaLabel: ariaL,
+            label: labelText,
+            maxlength: typeof pel.maxLength === 'number' ? pel.maxLength : -1,
+            value: ptype === 'password' ? '' : String(pel.value || ''),
+            inputmode: pel.getAttribute('inputmode'),
+            pattern: pel.getAttribute('pattern'),
+          };
+          const sensitive = isSensitiveInput(attrs) === true || ptype === 'password' || ptype === 'email' || ptype === 'tel';
+          const d = describe(pel);
+          out.probe = {
+            ok: true,
+            ref: pref,
+            tag: ptag,
+            inputType: ptype,
+            sensitiveHit: sensitive,
+            elemToken: prec.token,
+            desc: d ? `<${d.tag}${d.aria ? `「${d.aria}」` : ''}>` : `<${ptag}>`,
+          };
+        }
+      }
+    } catch {
+      out.probe = { ok: false, error: 'probe-failed' };
+    }
+  }
 
   try {
     if (typeof want.ref === 'string') {

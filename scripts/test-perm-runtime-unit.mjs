@@ -102,8 +102,8 @@ const fakeNode = (tagName, attrs = {}, outer = null) => ({
 
 // ---------- 工具类别 ----------
 
-test('工具类别：12 个浏览器工具 + 6 个文件工具逐个登记，与设计一致', () => {
-  assert.equal(BROWSER_TOOLS.length, 12);
+test('工具类别：14 个浏览器工具 + 6 个文件工具逐个登记，与设计一致', () => {
+  assert.equal(BROWSER_TOOLS.length, 14);
   const fs = fsTools();
   assert.deepEqual(fs.map((t) => t.name), ['list_files', 'search_files', 'read_file', 'write_file', 'edit_file', 'load_skill']);
   const table = {
@@ -113,11 +113,13 @@ test('工具类别：12 个浏览器工具 + 6 个文件工具逐个登记，与
     snapshot_interactive: { tier: 'read', site: 'page' },
     wait_for: { tier: 'read', site: 'page' },
     list_tabs: { tier: 'read' },
+    manual_step_required: { tier: 'read' },
     list_files: { tier: 'read' },
     search_files: { tier: 'read' },
     read_file: { tier: 'read' },
     load_skill: { tier: 'read' },
     click_element: { tier: 'write', site: 'page', red: 'click' },
+    type_text: { tier: 'write', site: 'page', red: 'click' },
     capture_viewport: { tier: 'write', site: 'page', red: 'shot', forceConfirm: true },
     extract_click_collect: { tier: 'write', site: 'page', red: 'recipe' },
     open_tab: { tier: 'write', site: 'url', red: 'open' },

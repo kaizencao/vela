@@ -14,7 +14,7 @@ import { isPrivateAddress } from '../perm/private-address.js';
 import { siteKey } from '../perm/decide.js';
 import { loadSiteRules } from '../perm/site-rules.js';
 import { allowedLocalAddress, openTabTargetOf, pageOnlyBaseline, recheckStep, sameOrigin } from '../perm/runtime.js';
-import { NAV_MESSAGES, NAV_TIMEOUT_MS, NAV_QUIET_MS } from './nav-contracts.js';
+import { NAV_MESSAGES, NAV_TIMEOUT_MS, NAV_QUIET_MS, TYPE_TEXT_MESSAGES } from './nav-contracts.js';
 import { crossMainDomain, normNavUrl } from './nav-guard.js';
 import {
   SHOT_HINT_TEXT, buildShotAttachment, buildShotResultText, checkBinding, checkShotBudget,
@@ -259,6 +259,24 @@ async function runIn(tabId, fn, args = [], budgetMs = 8000) {
   }
 }
 
+// 与 runIn 同款预算与错误包装，但把外层 results[0].documentId 一并带回（r42 type_text）：
+// 执行契约把「快照时看到的那个文档」也钉进复核（代次 + 文档 + 元素标识三重一致才动手）。
+// mergePageFacts 只合并各框架的 result，带不出外层 documentId，所以 documentIds 定点注入的
+// 工具从这里取（TRD §3.6：不依赖 mergePageFacts 提取结构）
+async function runInDoc(tabId, fn, args = [], budgetMs = 8000) {
+  try {
+    const r = await Promise.race([
+      chrome.scripting.executeScript({ target: { tabId }, func: fn, args }),
+      new Promise((_, rej) => setTimeout(() => rej(new Error(`页面注入超时（${budgetMs}ms，标签页可能正在跳转）`)), budgetMs)),
+    ]);
+    const res = r?.[0];
+    if (res?.error) throw new Error(String(res.error));
+    return { result: res?.result, documentId: res?.documentId };
+  } catch (e) {
+    throw new Error(`无法操作该页面（${e.message}）`);
+  }
+}
+
 // ---------- 权限闸门的页面事实 ----------
 // 每个工具的 facts(args) 返回 { ok, url, signals, target, partial? }：
 //   ok        页面事实读到了没有（读不到 = 闸门拿不准，只按网址判、并且不自动执行）
@@ -349,6 +367,68 @@ const clickFacts = async (spec) => {
   // 页面读不了（注入超时、不可注入的页面）时地址也留着：网站规则和网址上的红线还判得了
   return facts.ok ? facts : { ...noFacts(), url: String(tab.url || '') };
 };
+
+// type_text 的闸门事实（r42 §3.6 写前探针）：一次注入同时拿页面信号与目标输入框探针
+//（injected.pageFacts 的 probe 分支）。与 clickFacts 的差别：直接读原始注入行——顶层框架那一行
+// 的 documentId 和探针结果 mergePageFacts 都带不出来（TRD 明说不依赖它提取结构）。
+// 探针有效时组装绑定 bind { tabId, docId, elemToken, gen, desc }（judge 三路径统一携带，
+// 执行端三重复核用）：gen = 守卫里该标签页快照的代次（E1：ref 不在当前代次快照的 refIdentity
+// 映射 → refStale，不必注探针；二次快照重编号后的旧 ref 在这里就判出）。探针失败 → probeFailed；
+// 敏感命中 → sensitiveHit（judge 前置硬拒绝）。待输入文本作为第 2 类红线的判定线索放进
+// target.cues（判定用原文；展示面 runtime.cardText 对 type_text 换分类名，不回显）。不抛错
+async function typeFacts(a, ctx = {}) {
+  let tab;
+  try { tab = await currentTab(); } catch { return noFacts(); }
+  const url = String(tab.url || '');
+  const nav = ctx?.nav;
+  const ref = omxRef(a.ref);
+  const text = typeof a.text === 'string' && a.text ? a.text : '';
+  const cueTarget = text ? { kind: 'element', ok: false, cues: [text] } : undefined;
+  const out = { ...noFacts(), url, ...(cueTarget ? { target: cueTarget } : {}) };
+  let snap = null;
+  try { snap = typeof nav?.snapshotOf === 'function' ? nav.snapshotOf(tab.id) : null; } catch { snap = null; }
+  const inMap = !!(snap && snap.refIdentity instanceof Map && snap.refIdentity.has(ref));
+  if (!inMap) {
+    out.probeError = 'refStale';
+    return out;
+  }
+  const spec = { signals: true, probe: { ref } };
+  const first = await injectFacts(tab, spec, true);
+  let rows = null;
+  let partial = false;
+  if (!first.failed && !errored(first.rows)) {
+    rows = first.rows;
+  } else if (first.timedOut) {
+    return out; // probeError 不设：注入超时按「读不到」收口，闸门照常按网址判
+  } else {
+    // 有框架注入不了：退一步只读顶层框架（快照序号与输入都只在顶层文档里执行）
+    const top = await injectFacts(tab, spec, false);
+    if (top.failed || errored(top.rows)) {
+      out.probeError = 'probeFailed';
+      return out;
+    }
+    rows = top.rows;
+    partial = true;
+  }
+  const facts = mergePageFacts(url, rows, partial);
+  const merged = { ...(facts.ok ? facts : { ...noFacts(), url }), ...(cueTarget ? { target: cueTarget } : {}) };
+  // 顶层框架那一行：探针与 documentId 都从原始行取（快照序号打在顶层文档里）
+  const topRow = (Array.isArray(rows) ? rows : []).find((r) => r && typeof r === 'object' && r.result && r.result.top);
+  const probe = topRow && topRow.result && topRow.result.probe && typeof topRow.result.probe === 'object' ? topRow.result.probe : null;
+  if (!probe || !probe.ok) {
+    merged.probeError = probe && probe.error === 'ref-stale' ? 'refStale' : 'probeFailed';
+    return merged;
+  }
+  if (probe.sensitiveHit === true) merged.sensitiveHit = true;
+  merged.bind = {
+    tabId: tab.id,
+    docId: topRow.documentId,
+    elemToken: probe.elemToken,
+    gen: snap.gen,
+    desc: String(probe.desc || ''),
+  };
+  return merged;
+}
 
 // 批量点击采集执行中途的复查读的那一次页面事实：页面信号 + 配方里某一个点击目标
 // （injected.pageFacts 的 one：第 index 个列表项的点击目标，或者「下一页」控件）。不抛错：
@@ -1093,8 +1173,18 @@ export const BROWSER_TOOLS = [
     run: async (args, ctx = {}) => {
       const tab = await targetTabOf(ctx, currentTab);
       const max = Math.min(Math.max(Number(args.max_items) || 80, 10), 300);
-      const r = await runIn(tab.id, injected.snapInteractive, [max]);
+      // r42：documentId 一并带回（守卫的快照代次要钉住「看到的那个文档」，type_text 三重复核用）
+      const { result: r, documentId } = await runInDoc(tab.id, injected.snapInteractive, [max]);
       if (!r) throw new Error('页面没有返回内容');
+      // 快照成功回写实例账本：gen+1、ref→元素标识映射重建、按 tab 判定未解除的待验证动作。
+      // 账本没接（旧接线 / 单测不传守卫）时照旧出快照，不受影响
+      try {
+        ctx?.state?.navGuard?.noteSnapshot?.({
+          tabId: tab.id,
+          docId: documentId,
+          refIdentity: new Map(Object.entries(r.tokens || {})),
+        });
+      } catch { /* 账本故障不影响快照输出 */ }
       // 敏感输入框（密码 / 验证码 / 卡号这一类）：值是「（已隐藏）」，行内标注「这是敏感输入框」（PS-3）
       const lines = (r.items || []).map((it) => `#${it.n} <${it.tag}${it.role ? ` role=${it.role}` : ''}> ${it.text || it.aria || it.value || '（无文本）'}${it.note ? `（${it.note}）` : ''} | ${it.path}`);
       const tail = r.truncated
@@ -1200,6 +1290,131 @@ export const BROWSER_TOOLS = [
         if (g) note += `\n${g}`;
       }
       return note;
+    },
+  },
+  {
+    name: 'type_text',
+    description: '在页面输入框里代输入文本（先 snapshot_interactive 拿序号，传序号数字）。输入前会复核元素身份：页面重渲染或跳转后序号过期会直接拒绝，不会输错框。密码 / 验证码 / 银行卡号等敏感输入框不能代填。输入的内容不会显示在步骤和卡片上（只显示字符数）。submit=true 时输入后按回车提交——提交是否生效要用 snapshot_interactive 重新快照确认，回车本身不算证据。页面有副作用，需要用户批准。',
+    parameters: {
+      type: 'object',
+      properties: {
+        ref: { type: 'number', description: 'snapshot_interactive 返回的序号数字，如 3' },
+        text: { type: 'string', description: '要输入的文本' },
+        clear_first: { type: 'boolean', description: '输入前清空原有内容，默认 true；false = 在现有内容后追加' },
+        submit: { type: 'boolean', description: 'true = 输入后按回车提交。提交后要用 snapshot_interactive 确认页面变化' },
+      },
+      required: ['ref', 'text'],
+    },
+    needsApproval: true,
+    // 审批卡与步骤行只见字符数，不见内容（r42 §3.9 展示面脱敏；展示副本另有 buildDisplayArgs 单点）
+    approvalText: (a) => `在页面输入框 #${typeof a.ref === 'number' ? a.ref : '?'} 输入文本（${typeof a.text === 'string' ? a.text.length : 0} 字符）`,
+    approvalEffect: () => 'AI 会在这个输入框里代输入内容',
+    // 闸门用：页面信号 + 目标输入框探针一次注入同时拿（见 typeFacts；bind 给执行端三重复核）
+    facts: (a, ctx) => typeFacts(a, ctx),
+    approvalDetail: async (a, known, decision) => {
+      const refTxt = `#${typeof a.ref === 'number' ? a.ref : '?'}`;
+      const chars = typeof a.text === 'string' ? a.text.length : 0;
+      const lines = [];
+      const bind = known && typeof known === 'object' && known.tabId != null && known.desc ? known : null;
+      if (bind) {
+        lines.push(`目标元素：${bind.desc}`);
+      } else if (decision?.probeError === 'refStale') {
+        lines.push('（ref 已过期：页面可能已重渲染或跳转，执行会直接失败，请先重新 snapshot_interactive）');
+      } else if (decision?.probeError === 'probeFailed') {
+        lines.push('（无法读取目标输入框信息；执行时会重新复核，读取失败会直接拒绝）');
+      } else {
+        lines.push('（无法预览目标输入框；执行时会复核元素身份，不一致会直接拒绝，不会输错框）');
+      }
+      lines.push(`输入内容：${chars} 字符（内容不展示）`);
+      if (a.clear_first === false) lines.push('不清空原有内容，在现有内容后追加');
+      if (a.submit === true) lines.push('输入后按回车提交');
+      return { title: `在页面输入框 ${refTxt} 输入文本（${chars} 字符）`, detail: lines.join('\n') };
+    },
+    summarize: (a) => `输入 #${typeof a.ref === 'number' ? a.ref : '?'}${a.submit === true ? ' 并提交' : ''}`,
+    run: async (args, ctx = {}) => {
+      const nav = ctx?.state?.navGuard;
+      const decision = ctx?.decision && typeof ctx.decision === 'object' ? ctx.decision : {};
+      const ref = omxRef(args.ref);
+      const text = String(args.text ?? '');
+      // 复核 1：探针绑定（facts 探针没读到 / 分类失败时没有绑定，按分类给固定文案）
+      const bind = decision.target && typeof decision.target === 'object'
+        && decision.target.tabId != null && decision.target.docId != null ? decision.target : null;
+      if (!bind) {
+        return { text: decision.probeError === 'refStale' ? TYPE_TEXT_MESSAGES.refStale : TYPE_TEXT_MESSAGES.probeFailed, isError: true };
+      }
+      // 复核 2：目标标签页还在不在（tabs.get 复核在扩展调用端执行，R3 #05-③）
+      let tabNow = null;
+      try { tabNow = await chrome.tabs.get(bind.tabId); } catch { tabNow = null; }
+      if (!tabNow) return { text: TYPE_TEXT_MESSAGES.identityChanged, isError: true };
+      // 复核 3：代次 / 文档 / 元素标识三重一致（快照重编号、文档切换、元素替换都拒；
+      // E2：ref 还在映射里但代次不匹配同样按 refStale 拒）
+      const snap = typeof nav?.snapshotOf === 'function' ? nav.snapshotOf(bind.tabId) : null;
+      if (!snap || snap.gen !== bind.gen || snap.docId !== bind.docId
+        || !(snap.refIdentity instanceof Map) || snap.refIdentity.get(ref) !== bind.elemToken) {
+        return { text: TYPE_TEXT_MESSAGES.refStale, isError: true };
+      }
+      // 重试账本预检（同键失败 ≥2 → guard 已入终态，返回五字段 JSON）
+      const key = typeof nav?.typeTextKey === 'function' ? nav.typeTextKey({ desc: bind.desc, text }) : null;
+      if (key && typeof nav.checkRetry === 'function') {
+        const blocked = nav.checkRetry(key);
+        if (blocked) return { text: blocked.message || TYPE_TEXT_MESSAGES.writeFailed, isError: true };
+      }
+      // 写入注入：documentIds 钉住「快照时看到的那个文档」，文档已切换时注入直接失败
+      const expect = { token: bind.elemToken, ref };
+      let r = null;
+      try {
+        r = await runIn(bind.tabId, injected.typeByRef, [ref, text, args.clear_first !== false, args.submit === true, expect]);
+      } catch {
+        if (key) nav.recordAttempt(key, true);
+        return { text: TYPE_TEXT_MESSAGES.identityChanged, isError: true };
+      }
+      if (!r || r.ok !== true) {
+        const code = r && typeof r.error === 'string' ? r.error : 'write-failed';
+        if (code !== 'sensitive' && key) nav.recordAttempt(key, true);
+        const msg = code === 'ref-stale' ? TYPE_TEXT_MESSAGES.refStale
+          : code === 'identity-changed' ? TYPE_TEXT_MESSAGES.identityChanged
+            : code === 'sensitive' ? TYPE_TEXT_MESSAGES.sensitive
+              : TYPE_TEXT_MESSAGES.writeFailed;
+        return { text: msg, isError: true };
+      }
+      // 成功：清重试键 + 最近观察回写；回执只回字符数（URL 不回执，§3.6 零回显）
+      if (key) nav.recordAttempt(key, false);
+      try { nav?.noteObservation?.({ tabId: bind.tabId, url: String(tabNow.url || '') })?.catch?.(() => {}); } catch { /* 账本故障不拦回执 */ }
+      // submit=true：登记待验证 expect（提交前基线由内核回执带回）；Enter 回执不作证据（§3.8）
+      if (args.submit === true && typeof nav?.expectSubmit === 'function') {
+        try {
+          nav.expectSubmit({ tabId: bind.tabId, key, baseline: r.baseline && typeof r.baseline === 'object' ? r.baseline : {} });
+        } catch { /* 登记失败不影响本次回执 */ }
+      }
+      const n = Number.isFinite(Number(r.typedLen)) ? Number(r.typedLen) : text.length;
+      return args.submit === true
+        ? `已在 #${typeof args.ref === 'number' ? args.ref : '?'} 输入 ${n} 个字符并按回车提交。提交是否生效需重新 snapshot_interactive 确认（回车本身不算证据）。`
+        : `已在 #${typeof args.ref === 'number' ? args.ref : '?'} 输入 ${n} 个字符。`;
+    },
+  },
+  {
+    // r42 §3.7：模型的「这步我做不了，交还用户」声明——只读、不碰页面，闸门直接放行。
+    // 副作用全在守卫账本里：有换路候选 → 阻断态（signalBAck）；没有 → 任务终态交还（returned）
+    name: 'manual_step_required',
+    description: '向用户声明当前遇到了必须由人完成的手工步骤（登录墙、验证码、扫码确认等），停止这条路径的自动操作并交还。声明后：还有其他真实路径可走时任务转入阻断状态（可以尝试别的路径），没有时任务直接结束并把结果交还用户。note 写清卡在哪一步、需要用户做什么（不要粘贴页面原文）。',
+    parameters: {
+      type: 'object',
+      properties: {
+        note: { type: 'string', description: '卡点说明：卡在哪一步、需要用户做什么（200 字以内，不要粘贴页面原文）' },
+      },
+    },
+    summarize: () => '声明人工步骤',
+    approvalEffect: () => 'AI 会声明卡点并把这一步交还给你',
+    run: async (args, ctx = {}) => {
+      const nav = ctx?.state?.navGuard;
+      // 信号来源 = 调用级 target.tabId（§3.8 贯穿）；没有导航记录时守卫内部按最近观察推导
+      const tabId = ctx?.target?.tabId ?? null;
+      const note = typeof args?.note === 'string' ? args.note.slice(0, 200) : '';
+      // 没接守卫（旧接线 / 单测不传 state）：照常收下声明，不动循环
+      if (!nav || typeof nav.signalB !== 'function') return note ? `已记录：${note}` : '已交还用户处理。';
+      const v = nav.signalB(tabId);
+      const msg = v && v.message ? v.message : NAV_MESSAGES.signalBAck;
+      return note ? `${msg}\n卡点：${note}` : msg;
     },
   },
   {

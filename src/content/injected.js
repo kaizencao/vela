@@ -233,7 +233,12 @@ export function collectAnchors() {
 // 由调用方识别并提示模型重新快照。ref 值固定 omx-<n> 前缀，方便清理与防串。
 
 // 可交互元素快照：编号 + 打 data-om-ref。只列可见元素，本扩展自己的浮层跳过
-export function snapInteractive(maxItems) {
+// 第 2 参 verifies（r42 B11①）：扩展侧从 nav.pendingFor 带进来的待验证探针
+// [{ key, kind: 'submit'|'overlay', baseline }]——在页内就地对照后置条件，结果随回执带回：
+//   submit  当前 { title, chars, nodes } 与基线不同 = 页面动了 = 提交生效
+//   overlay 基线 maskCount>0 且当前计数 0 = 弹层关了 = 点击生效
+// 未知 kind 不产结果（扩展侧按「验证未过」保守收口）；verifies 未带 = 行为与旧版一致
+export function snapInteractive(maxItems, verifies) {
   // 短 CSS 路径（id 优先截断，否则同标签兄弟 nth-of-type，最多 5 层）——给模型当结构线索
   // 用，不保证全局唯一。函数定义在体内：executeScript 只序列化函数本体，模块内辅助函数
   // 不会跟着进页面（自包含红线）
@@ -395,7 +400,57 @@ export function snapInteractive(maxItems) {
       path: omPathOf(el),
     });
   }
-  return { title: document.title || '', url: location.href.split('#')[0], total, truncated: total > cap, items, tokens };
+  // 验证结算（r42 B11①）：遮罩计数逻辑与 overlayProbe 同款内联（自包含红线：不引用外部作用域）
+  let verifyOut;
+  if (Array.isArray(verifies) && verifies.length) {
+    const maskCount = () => {
+      let n = 0;
+      for (const el of document.querySelectorAll('[class*="modal" i],[class*="overlay" i],[class*="dialog" i],[class*="popup" i],[class*="mask" i],[role="dialog"],[role="alertdialog"]')) {
+        try { if (el.checkVisibility && !el.checkVisibility()) continue; } catch { /* 判不了按可见算 */ }
+        const r = el.getBoundingClientRect();
+        if (r.width >= 8 && r.height >= 8) n++;
+      }
+      return n;
+    };
+    const nowTitle = document.title || '';
+    const nowChars = String((document.body && document.body.innerText) || '').length;
+    const nowNodes = document.querySelectorAll('*').length;
+    const nowMask = maskCount();
+    verifyOut = [];
+    for (const v of verifies) {
+      if (!v || typeof v !== 'object' || typeof v.key !== 'string') continue;
+      const b = v.baseline && typeof v.baseline === 'object' ? v.baseline : {};
+      if (v.kind === 'submit' && typeof b.chars === 'number') {
+        const moved = (b.title || '') !== nowTitle || b.chars !== nowChars || b.nodes !== nowNodes;
+        verifyOut.push({ key: v.key, ok: moved });
+      } else if (v.kind === 'overlay' && typeof b.maskCount === 'number') {
+        verifyOut.push({ key: v.key, ok: b.maskCount > 0 && nowMask === 0 });
+      }
+    }
+  }
+  return {
+    title: document.title || '',
+    url: location.href.split('#')[0],
+    total,
+    truncated: total > cap,
+    items,
+    tokens,
+    ...(verifyOut ? { verifies: verifyOut } : {}),
+  };
+}
+
+// 弹层基线探针（r42 B11①）：click_element 点之前数一遍可见的遮罩类元素（modal / overlay /
+// dialog / popup / mask 命名的类 + dialog 无障碍角色），计数 > 0 = 页面上开着弹层。扩展侧
+// 据此登记 expectOverlay：点击后 snapshot_interactive 复查计数归零才算「点击真的关了弹层」。
+// 只数不用——不改页面任何状态
+export function overlayProbe() {
+  let n = 0;
+  for (const el of document.querySelectorAll('[class*="modal" i],[class*="overlay" i],[class*="dialog" i],[class*="popup" i],[class*="mask" i],[role="dialog"],[role="alertdialog"]')) {
+    try { if (el.checkVisibility && !el.checkVisibility()) continue; } catch { /* 判不了按可见算 */ }
+    const r = el.getBoundingClientRect();
+    if (r.width >= 8 && r.height >= 8) n++;
+  }
+  return { maskCount: n };
 }
 
 // 按 ref 真实点击：完整鼠标事件序列（pointer/mouse down-up-click，中心点坐标，事件冒泡穿透
@@ -717,10 +772,23 @@ export function typeByRef(ref, text, clearFirst, submit, expect) {
     const rec2 = S.elems.get(el);
     if (!rec2 || rec2.token !== rec.token || rec2.ref !== rec.ref) return { ok: false, error: 'identity-changed' };
     const type2 = String(el.type || '').toLowerCase();
+    // 可写类型复核（B02②）：focus 重渲染可能把元素换成不可写的 input 子类型（text→hidden
+    // 一类），白名单只在入口查过一次——这里按重读的 type 再查一遍，不符按 identity-changed 拒
+    if (el.tagName === 'INPUT' && !['text', 'password', 'email', 'search', 'tel', 'url', 'number', 'date', 'month', 'week', 'time', 'datetime-local'].includes(type2)) {
+      return { ok: false, error: 'identity-changed' };
+    }
+    // 无障碍名（B01）：labelled-by 指到的 id 解析不出文字时回退 aria-label——与
+    // sensitiveFieldView 的 accName 口径一致，不存在「带着 labelledby 属性但解析为空
+    // 就当无标签」的缝隙
     const byId = el.getAttribute('aria-labelledby');
-    const aria2 = byId
-      ? byId.split(/\s+/).map((id) => { const n = document.getElementById(id); return n ? n.textContent || '' : ''; }).join(' ')
-      : (el.getAttribute('aria-label') || '');
+    const aria2 = (() => {
+      if (!byId) return el.getAttribute('aria-label') || '';
+      const t = byId.split(/\s+/).map((id) => { const n = document.getElementById(id); return n ? n.textContent || '' : ''; }).join(' ').trim();
+      return t || (el.getAttribute('aria-label') || '');
+    })();
+    // 判敏取「本次写入后的最终值」（B01）：只看现有值时，写之前为空的验证码框首写六位
+    // 数字会漏判；密码框掩码口径不变（仍按空算）。与下方写入用的是同一个表达式
+    const nextValue = (clearFirst === false ? String(el.value || '') : '') + String(text == null ? '' : text);
     const attrs2 = {
       type: type2,
       autocomplete: el.getAttribute('autocomplete'),
@@ -730,7 +798,7 @@ export function typeByRef(ref, text, clearFirst, submit, expect) {
       ariaLabel: aria2,
       label: [...(el.labels || [])].map((l) => l.textContent || '').join(' '),
       maxlength: typeof el.maxLength === 'number' ? el.maxLength : -1,
-      value: type2 === 'password' ? '' : String(el.value || ''),
+      value: type2 === 'password' ? '' : nextValue,
       inputmode: el.getAttribute('inputmode'),
       pattern: el.getAttribute('pattern'),
     };
@@ -741,27 +809,35 @@ export function typeByRef(ref, text, clearFirst, submit, expect) {
   const next = (clearFirst === false ? String(el.value || '') : '') + String(text == null ? '' : text);
   let wrote = true;
   try { if (setter) setter.call(el, next); else el.value = next; } catch { wrote = false; /* 写不进照常回执 */ }
+  if (hardened && !wrote) {
+    // B02③：写入已失败还派发 input/change/Enter，会把半失败状态当提交推给页面——
+    // hardened 路径立即按 write-failed 返回，不再派发任何事件；旧路径行为不变（照常回执）
+    return { ok: false, error: 'write-failed' };
+  }
   el.dispatchEvent(new Event('input', { bubbles: true }));
   el.dispatchEvent(new Event('change', { bubbles: true }));
+  // 提交前基线（B11③）：在 Enter 派发之前读——同步更新页面的「提交后状态」不能当基线，
+  // 否则后置条件对照（页面统计是否变化）永远判「没变化」。旧路径不采基线
+  const baseline = hardened
+    ? {
+      title: document.title || '',
+      chars: String((document.body && document.body.innerText) || '').length,
+      nodes: document.querySelectorAll('*').length,
+    }
+    : null;
   if (submit) {
     const opts = { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true };
     el.dispatchEvent(new KeyboardEvent('keydown', opts));
     el.dispatchEvent(new KeyboardEvent('keyup', opts));
   }
   if (hardened) {
-    // ⑥写入失败的 expect 路径：明确报错（旧路径保持 ok:true 的既有行为不变）。
-    // 回执只回字符数 + 提交标记 + 提交前基线（标题 / 全文字符数 / 节点数，后置条件对照用，
-    // 机器消费不出扩展；URL 不回执——路径段也可能含搜索文本）
-    if (!wrote) return { ok: false, error: 'write-failed' };
+    // ⑥expect 路径回执：只回字符数 + 提交标记 + 提交前基线（标题 / 全文字符数 / 节点数，
+    // 后置条件对照用，机器消费不出扩展；URL 不回执——路径段也可能含搜索文本）
     return {
       ok: true,
       typedLen: String(text == null ? '' : text).length,
       ...(submit ? { submit: true } : {}),
-      baseline: {
-        title: document.title || '',
-        chars: String((document.body && document.body.innerText) || '').length,
-        nodes: document.querySelectorAll('*').length,
-      },
+      baseline,
     };
   }
   return {
@@ -779,7 +855,7 @@ export function typeByRef(ref, text, clearFirst, submit, expect) {
 //   target   要点到的目标（按 ref 的单个元素，或者配方会点到的元素）和它的文字
 // 每个框架各跑一遍（卡号输入框常在跨域框架里），由 src/llm/browser-tools.js 合并：
 // 页面信号各框架并起来；页面地址和点击目标只取顶层框架的（快照序号和配方只在顶层文档里）。
-// spec = { signals?: true, ref?: string, recipe?: { items, scope, click, next, limit }, one?: { items, scope, click, index } | { next }, probe?: { ref } }
+// spec = { signals?: true, ref?: string, recipe?: { items, scope, click, next, limit }, one?: { items, scope, click, index } | { next }, probe?: { ref, writeText?, clearFirst? } }
 // 返回 { top, url, signals, target, probe? }——probe 是 r42 type_text 的写前探针（仅带它的调用才有）
 //   signals  没要是 null；要了是 { password, otpInputs, oneCharInputs, cardNumber }
 //   target   没要是 undefined；按 ref 是 { kind:'element', ok, … }；配方是 { kind:'recipe', … }；
@@ -1123,6 +1199,10 @@ export function pageFacts(spec) {
   // r42 type_text 探针：按 ref 找目标输入框，带回机器复核载荷——tag / inputType / 是否敏感
   //（布尔，值零回显）/ 隔离世界身份 token / 审批卡元素描述。ref 与身份对不上按分类码报
   //（ref-stale / identity-changed / probe-failed），扩展侧换算成对应固定文案。
+  // writeText / clearFirst（B01）：探针按「本次写入后的最终值」判敏——只看现有值时，写之前
+  // 为空的验证码框首写六位数字会漏判；密码框掩码口径不变（仍按空算）。与 typeByRef 写入
+  // 用的是同一个表达式。无障碍名：labelled-by 解析不出文字时回退 aria-label——与
+  // sensitiveFieldView 口径一致，不存在「带着 labelledby 属性但解析为空就当无标签」的缝隙
   // describe 的 value 不进 desc——审批卡只看标签与文字线索，不看值
   if (want.probe && typeof want.probe === 'object') {
     const pref = String(want.probe.ref || '');
@@ -1140,9 +1220,14 @@ export function pageFacts(spec) {
           const ptype = ptag === 'input' ? String(pel.type || '').toLowerCase() : '';
           const labelText = clean([...(pel.labels || [])].map((l) => l.textContent || '').join(' '));
           const byId = pel.getAttribute('aria-labelledby');
-          const ariaL = byId
-            ? clean(byId.split(/\s+/).map((id) => { const n = document.getElementById(id); return n ? n.textContent || '' : ''; }).join(' '))
-            : clean(pel.getAttribute('aria-label'));
+          const ariaL = (() => {
+            if (!byId) return clean(pel.getAttribute('aria-label'));
+            const t = clean(byId.split(/\s+/).map((id) => { const n = document.getElementById(id); return n ? n.textContent || '' : ''; }).join(' '));
+            return t || clean(pel.getAttribute('aria-label'));
+          })();
+          const pWrite = typeof want.probe.writeText === 'string' ? want.probe.writeText : '';
+          const pClear = want.probe.clearFirst !== false;
+          const pValue = (pClear ? '' : String(pel.value || '')) + pWrite;
           const attrs = {
             type: ptype,
             autocomplete: pel.getAttribute('autocomplete'),
@@ -1152,7 +1237,7 @@ export function pageFacts(spec) {
             ariaLabel: ariaL,
             label: labelText,
             maxlength: typeof pel.maxLength === 'number' ? pel.maxLength : -1,
-            value: ptype === 'password' ? '' : String(pel.value || ''),
+            value: ptype === 'password' ? '' : pValue,
             inputmode: pel.getAttribute('inputmode'),
             pattern: pel.getAttribute('pattern'),
           };

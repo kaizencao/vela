@@ -19,6 +19,7 @@ import {
   NOTE_TEXT, BLOCK_NOTE, BLOCK_MESSAGE, classify, judge, createPermGate, recipeBaseline, pageOnlyBaseline, recheckRecipe, recheckStep,
   allowedLocalAddress, sameOrigin,
 } from '../src/perm/runtime.js';
+import { NAV_REDLINE_MESSAGE } from '../src/llm/nav-contracts.js';
 import { detectRedLine } from '../src/perm/redline.js';
 import { isPrivateAddress } from '../src/perm/private-address.js';
 import { isSensitiveInput } from '../src/perm/sensitive-input.js';
@@ -221,28 +222,52 @@ test('第二类红线：点击目标写着危险操作', () => {
   assert.equal(judge({ tool: click, args: { ref: '#9' }, page: page({ target: el(['下一页']) }) }).action, 'ask');
 });
 
-test('第三类红线：联网读取 / 打开标签页的地址是本机或内网', () => {
+test('第三类红线：联网读取 / 打开标签页的地址是本机或内网（r42：open_tab 本 tab 导航撞红线改为 redline-nav 硬拒绝，不出卡；target=new 红线卡照旧）', () => {
   const privateUrls = [
     'http://127.0.0.1:8080/admin', 'http://192.168.1.1/', 'http://localhost:3000/api', 'http://10.0.0.5:8443/x',
     'http://169.254.169.254/latest/meta-data', 'http://nas:5000/', 'http://[::1]:8080/x', 'https://user:pw@10.0.0.5:8443/x', 'http://2130706433/',
   ];
-  for (const name of ['fetch_url', 'open_tab']) {
-    const tool = byName(name);
-    const v = judge({ tool, args: { url: LOOPBACK }, mode: 'bypassPermissions' });
-    assert.equal(v.action, 'redline', name);
-    assert.equal(v.redLine.kind, 3);
-    assert.equal(v.card.title, tool.approvalText({ url: LOOPBACK }), name, '没有页面目标，标题用工具自己的说法');
-    assert.equal(v.card.site, '网站 127.0.0.1:8080', name);
-    assert.equal(v.card.url, LOOPBACK, name, '卡上「目标」一栏显示的是这个地址');
-    assert.equal(v.target, undefined, name);
-    assert.equal(v.card.reason, '这个地址是本机或内网地址，可能连到你电脑或内网里的服务，建议你确认后再打开。' + TAIL);
-    for (const url of privateUrls) assert.equal(judge({ tool, args: { url }, mode: 'bypassPermissions' }).action, 'redline', `${name} ${url}`);
-    // 公网地址不是红线
-    for (const url of ['https://example.com/page', 'https://www.example.com:8443/x', 'http://wiki.example.com/']) {
-      assert.equal(judge({ tool, args: { url }, mode: 'default' }).action, 'ask', `${name} ${url}`);
-    }
+  // 联网读取：红线卡（可审批）照旧
+  const fetchTool = byName('fetch_url');
+  const v = judge({ tool: fetchTool, args: { url: LOOPBACK }, mode: 'bypassPermissions' });
+  assert.equal(v.action, 'redline', 'fetch_url');
+  assert.equal(v.redLine.kind, 3);
+  assert.equal(v.card.title, fetchTool.approvalText({ url: LOOPBACK }), '没有页面目标，标题用工具自己的说法');
+  assert.equal(v.card.site, '网站 127.0.0.1:8080');
+  assert.equal(v.card.url, LOOPBACK, '卡上「目标」一栏显示的是这个地址');
+  assert.equal(v.target, undefined);
+  assert.equal(v.card.reason, '这个地址是本机或内网地址，可能连到你电脑或内网里的服务，建议你确认后再打开。' + TAIL);
+  for (const url of privateUrls) assert.equal(judge({ tool: fetchTool, args: { url }, mode: 'bypassPermissions' }).action, 'redline', `fetch_url ${url}`);
+  // 打开标签页 target=current（省略）：force-nav 撞红线不出卡直接拒绝（独立固定文案）
+  const openTool = byName('open_tab');
+  const blocked = judge({ tool: openTool, args: { url: LOOPBACK }, mode: 'bypassPermissions' });
+  assert.deepEqual([blocked.action, blocked.reason], ['block', 'redline-nav'], 'open_tab 本 tab 导航硬拒绝');
+  assert.equal(blocked.note, NAV_REDLINE_MESSAGE);
+  assert.equal(blocked.message, NAV_REDLINE_MESSAGE);
+  assert.equal(blocked.card, undefined, '不出导航确认卡');
+  assert.equal(blocked.site, '127.0.0.1');
+  assert.equal(blocked.target, undefined);
+  for (const url of privateUrls) {
+    const b = judge({ tool: openTool, args: { url }, mode: 'bypassPermissions' });
+    assert.equal(b.action, 'block', `open_tab(本 tab) ${url}`);
+    assert.equal(b.message, NAV_REDLINE_MESSAGE, `open_tab(本 tab) ${url}`);
   }
-  assert.equal(judge({ tool: byName('open_tab'), args: { url: 'http://[::1]:8080/x' } }).card.site, '网站 [::1]:8080');
+  // 打开标签页 target=new：新开标签页不替换任何页面，红线卡（可审批）照旧
+  const newTab = judge({ tool: openTool, args: { url: LOOPBACK, target: 'new' }, mode: 'bypassPermissions' });
+  assert.equal(newTab.action, 'redline', 'open_tab target=new 红线卡照旧');
+  assert.equal(newTab.redLine.kind, 3);
+  assert.equal(newTab.card.title, openTool.approvalText({ url: LOOPBACK }), '没有页面目标，标题用工具自己的说法');
+  assert.equal(newTab.card.site, '网站 127.0.0.1:8080');
+  assert.equal(newTab.card.url, LOOPBACK, '卡上「目标」一栏显示的是这个地址');
+  assert.equal(newTab.card.reason, '这个地址是本机或内网地址，可能连到你电脑或内网里的服务，建议你确认后再打开。' + TAIL);
+  for (const url of privateUrls) assert.equal(judge({ tool: openTool, args: { url, target: 'new' }, mode: 'bypassPermissions' }).action, 'redline', `open_tab(new) ${url}`);
+  // 公网地址不是红线（open_tab 本 tab 导航到这里是导航确认卡，也是 ask）
+  for (const url of ['https://example.com/page', 'https://www.example.com:8443/x', 'http://wiki.example.com/']) {
+    assert.equal(judge({ tool: fetchTool, args: { url }, mode: 'default' }).action, 'ask', `fetch_url ${url}`);
+    assert.equal(judge({ tool: openTool, args: { url }, mode: 'default' }).action, 'ask', `open_tab(本 tab) ${url}`);
+    assert.equal(judge({ tool: openTool, args: { url, target: 'new' }, mode: 'default' }).action, 'ask', `open_tab(new) ${url}`);
+  }
+  assert.equal(judge({ tool: byName('open_tab'), args: { url: 'http://[::1]:8080/x', target: 'new' } }).card.site, '网站 [::1]:8080');
   // 下载的是模型生成的文本，没有地址可判：不出红线（页面在内网也一样），自动放行照常放行
   const dl = byName('download_file');
   for (const mode of ['default', 'acceptEdits']) assert.equal(judge({ tool: dl, args: WRITE_ARGS, mode, page: page({ url: LOOPBACK }) }).action, 'ask', mode);
@@ -569,17 +594,26 @@ test('页面地址为空或解析不了：判不了同源，本机的链接地�
   assert.equal(judge({ tool: click, args, page: { ok: false, url: '', signals: null, target }, mode: 'bypassPermissions' }).redLine.kind, 3);
 });
 
-test('同源的豁免只给点击目标带着的链接地址：联网读取、打开标签页去本机地址照旧弹红线卡（哪怕当前网页就是同一个站）', () => {
+test('同源的豁免只给点击目标带着的链接地址：联网读取照旧弹红线卡；打开标签页本 tab 导航改硬拒绝（r42 force-nav），target=new 红线卡照旧（哪怕当前网页就是同一个站）', () => {
   const ADMIN = 'http://localhost:3000/admin';
-  for (const name of ['fetch_url', 'open_tab']) {
-    const tool = byName(name);
-    const extras = [{}, { conversationAllowed: true }, { siteState: 'allow' }, { page: page({ url: LOCAL_DOC }) }, { page: page({ url: ADMIN }) }];
-    for (const mode of MODES) {
-      for (const extra of extras) {
-        const v = judge({ tool, args: { url: ADMIN }, mode, ...extra });
-        assert.deepEqual([v.action, v.redLine.kind, v.target], ['redline', 3, undefined], `${name} ${mode} ${JSON.stringify(extra)}`);
-        assert.deepEqual(v.card, { title: tool.approvalText({ url: ADMIN }), site: '网站 localhost:3000', reason: LOCAL_REASON + TAIL, url: ADMIN }, `${name} ${mode}`);
-      }
+  const fetchTool = byName('fetch_url');
+  const openTool = byName('open_tab');
+  const extras = [{}, { conversationAllowed: true }, { siteState: 'allow' }, { page: page({ url: LOCAL_DOC }) }, { page: page({ url: ADMIN }) }];
+  for (const mode of MODES) {
+    for (const extra of extras) {
+      // 联网读取：红线卡（可审批）不受同源豁免
+      const v = judge({ tool: fetchTool, args: { url: ADMIN }, mode, ...extra });
+      assert.deepEqual([v.action, v.redLine.kind, v.target], ['redline', 3, undefined], `fetch_url ${mode} ${JSON.stringify(extra)}`);
+      assert.deepEqual(v.card, { title: fetchTool.approvalText({ url: ADMIN }), site: '网站 localhost:3000', reason: LOCAL_REASON + TAIL, url: ADMIN }, `fetch_url ${mode}`);
+      // 打开标签页 target=new：红线卡照旧
+      const nv = judge({ tool: openTool, args: { url: ADMIN, target: 'new' }, mode, ...extra });
+      assert.deepEqual([nv.action, nv.redLine.kind, nv.target], ['redline', 3, undefined], `open_tab(new) ${mode} ${JSON.stringify(extra)}`);
+      assert.deepEqual(nv.card, { title: openTool.approvalText({ url: ADMIN }), site: '网站 localhost:3000', reason: LOCAL_REASON + TAIL, url: ADMIN }, `open_tab(new) ${mode}`);
+      // 打开标签页 target=current（省略）：force-nav 撞红线硬拒绝，任何档位都不出卡
+      const cv = judge({ tool: openTool, args: { url: ADMIN }, mode, ...extra });
+      assert.deepEqual([cv.action, cv.reason, cv.target], ['block', 'redline-nav', undefined], `open_tab(本 tab) ${mode} ${JSON.stringify(extra)}`);
+      assert.equal(cv.message, NAV_REDLINE_MESSAGE);
+      assert.equal(cv.card, undefined);
     }
   }
   // 同一个地址作为点击目标带着的链接、页面就在这个站上：不弹

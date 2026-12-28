@@ -32,6 +32,7 @@ import { decide, siteKey } from './decide.js';
 import { detectRedLine, pageTypeName, riskyWord, sensitivePage } from './redline.js';
 import { isPrivateAddress } from './private-address.js';
 import { GATE_FAILED } from '../llm/tool-loop.js';
+import { NAV_REDLINE_MESSAGE } from '../llm/nav-contracts.js';
 
 // ---------- 工具分类 ----------
 // tier  read 只读 / write 有副作用
@@ -115,6 +116,66 @@ export function sameOrigin(a, b) {
   }
 }
 
+// 通用多段公共后缀（r42 主域算法）：只信显式表，表外一律回退两段。全部是各区域注册体系的通用
+// 条目，没有站点相关条目。表外的罕见区域体系归一过粗=漏阻断（危险侧），如实披露（R9）——
+// 不做「误阻断面=零」的绝对承诺，不同注册主体的边界由用例验证（a.co.uk vs b.co.uk / a.uk vs b.uk）
+const MULTI_SUFFIX = new Set([
+  // uk
+  'co.uk', 'org.uk', 'ac.uk', 'gov.uk', 'me.uk', 'net.uk', 'ltd.uk', 'plc.uk', 'sch.uk',
+  // jp
+  'co.jp', 'ne.jp', 'or.jp', 'ac.jp', 'go.jp', 'ed.jp', 'gr.jp', 'ad.jp', 'lg.jp',
+  // cn
+  'com.cn', 'net.cn', 'org.cn', 'gov.cn', 'edu.cn', 'ac.cn', 'mil.cn',
+  // kr
+  'co.kr', 'com.kr', 'or.kr', 'ne.kr', 're.kr', 'go.kr', 'edu.kr', 'mil.kr',
+  // in
+  'co.in', 'net.in', 'org.in', 'firm.in', 'gen.in', 'ind.in', 'ac.in', 'edu.in', 'res.in', 'gov.in', 'mil.in',
+  // au
+  'com.au', 'net.au', 'org.au', 'edu.au', 'gov.au', 'id.au', 'asn.au',
+  // nz
+  'co.nz', 'net.nz', 'org.nz', 'govt.nz', 'ac.nz', 'school.nz', 'geek.nz', 'gen.nz', 'maori.nz',
+  // br
+  'com.br', 'net.br', 'org.br', 'gov.br', 'edu.br',
+  // 区域通用体系：com/net/org/edu/gov × 各区域
+  ...['mx', 'ar', 'tr', 'sa', 'za', 'ke', 'ng', 'eg', 'sg', 'my', 'ph', 'vn', 'th', 'hk', 'tw', 'ua', 'pl', 'pt', 'gr', 'il', 'id']
+    .flatMap((cc) => ['com', 'net', 'org', 'edu', 'gov'].map((s) => `${s}.${cc}`)),
+  // 常见补充（逐条枚举）
+  'co.il', 'idv.hk', 'com.sg', 'com.my', 'com.ph',
+  'co.th', 'or.th', 'in.th', 'ac.th', 'co.id', 'or.id', 'web.id', 'sch.id', 'go.id', 'mil.id',
+  'com.tr', 'com.ar', 'com.ua', 'com.pl', 'com.pt', 'com.gr', 'com.vn', 'com.mx',
+  'net.vn', 'edu.vn', 'org.vn', 'gov.vn',
+]);
+
+/**
+ * 主域归一（r42 F1 导航契约）：只比 hostname 的主域，协议与端口变化不算跨主域。
+ * 算法=去 www.、去末尾点、小写；IPv4 / IPv6 原样比较不经分段；两段以内原样返回（含
+ * localhost / 单标签 / example.cn 这类直接二级）；两段以上查显式多段公共后缀表——命中取
+ * 末三段（a.example.co.uk → example.co.uk），表外一律回退两段（a.example.com → example.com）
+ * @param {string} hostname 主机名（不带协议与端口；解析过的新 URL 直接取 hostname）
+ * @returns {string} 归一后的主域；输入为空返回空串
+ */
+export function mainDomain(hostname) {
+  let h = String(hostname || '').toLowerCase().replace(/\.+$/, '');
+  if (h.startsWith('www.')) h = h.slice(4);
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(h) || h.includes(':')) return h; // IPv4 / IPv6 原样比较，不经分段
+  const parts = h.split('.').filter(Boolean);
+  if (parts.length <= 2) return h;                    // 含 localhost / 单标签 / 直接二级（example.cn 类）
+  const last2 = parts.slice(-2).join('.');
+  return MULTI_SUFFIX.has(last2) ? parts.slice(-3).join('.') : last2;  // 表外一律回退两段
+}
+
+/**
+ * open_tab 的 target 语义（r42 F1）：省略 / undefined → 'current'（默认在本标签页导航，当前页面
+ * 会被替换）。'new' = 前台新标签页。非法枚举值不进这里——tool-loop 的 validateArgs（schema enum）
+ * 在 gate 之前就拒绝了，避免把错误参数默认成具有替换当前页面副作用的行为
+ * @param {object} args
+ * @returns {'current' | 'new' | *}
+ */
+export function openTabTargetOf(args) {
+  const a = args && typeof args === 'object' ? args : {};
+  return a.target === undefined || a.target === null ? 'current' : a.target;
+}
+
 // 红线卡原因行的后半句：红线每次都问，勾了「本对话不再询问」也不放过
 const REDLINE_TAIL = '付款、删除、登录这类操作每次都会问你，建议你自己操作。';
 const TITLE_CHARS = 40; // 标题里引用的页面原话最多这么长
@@ -154,8 +215,13 @@ export function judge(o) {
   const input = o && typeof o === 'object' ? o : {};
   const tool = input.tool && typeof input.tool === 'object' ? input.tool : { name: String(input.tool || '') };
   const name = String(tool.name || '');
-  const policy = classify(name);
   const args = input.args && typeof input.args === 'object' ? input.args : {};
+  // classify 是纯名查表契约（签名不动）；force-nav 在 judge 内派生：open_tab 要在本标签页导航
+  // （target='current'，省略也是 current）时——当前页面会被替换，语义对照截图 forceConfirm
+  // （独立字段独立文案，互不串扰；TOOL_POLICY 表 open_tab 条目的 tier/site/red 字段不动）。
+  // 'new' 不派生：新开标签页不替换任何页面，走既有 write 档
+  let policy = classify(name);
+  if (name === 'open_tab' && openTabTargetOf(args) === 'current') policy = { ...policy, forceNav: true };
   const page = input.page && typeof input.page === 'object' ? input.page : {};
   const target = page.target && typeof page.target === 'object' ? page.target : null;
   const clickTool = policy.red === 'click' || policy.red === 'recipe';
@@ -259,6 +325,7 @@ export function judge(o) {
     fileEdit: policy.fileEdit === true,
     redLine,
     forceConfirm: policy.forceConfirm === true,
+    forceNav: policy.forceNav === true,
   });
   // 点击类工具的页面信号拿不到（或不全）时，上面只按网址判了——网址干净不等于页面上没有密码框。
   // 结论是直接执行的一律改成问一次（block、redline 不变）
@@ -266,12 +333,28 @@ export function judge(o) {
 
   // 4. 翻成工具循环认得的结论
   const passed = page.target === undefined ? undefined : target;
+  // 探针绑定贯穿（r42 type_text）：facts 带回的 bind 形状是 { tabId, docId, elemToken, gen, desc }——
+  // 带 docId 的才算探针绑定（截图的 bind 是 { tabId, gen }，另一种形状，两条线各走各的）。
+  // ask / redline / run 三种结论统一携带，bypass / 站点允许 / 对话允许等自动放行路径执行端可复核；
+  // 绑定不可缺省——facts 带不出来时没有 target 字段，工具执行端自己兜底拒绝
+  const probe = probeBindOf(page);
   // 闸门读到了页面才有基线；没读到让工具开跑前自己现读一次（那一版只用来比页面级，见 pageOnlyBaseline）
   const withBase = (v) => (policy.red === 'recipe' && page.ok === true ? { ...v, baseline: recipeBaseline(page) } : v);
   if (verdict.action === 'run') {
-    return withBase({ action: 'run', reason: verdict.reason, note: NOTE_TEXT[verdict.reason] || '', ...(site ? { site } : {}) });
+    return withBase({
+      action: 'run',
+      reason: verdict.reason,
+      note: NOTE_TEXT[verdict.reason] || '',
+      ...(site ? { site } : {}),
+      ...(probe && !passed ? { target: probe } : {}),
+    });
   }
   if (verdict.action === 'block') {
+    // 导航目标撞红线（r42 force-nav）：不出导航确认卡、执行端直接拒绝——独立文案，与截图
+    // redline-hard 同构（审批不能覆盖硬拒绝）、独立 reason 互不串扰
+    if (verdict.reason === 'redline-nav') {
+      return { action: 'block', reason: 'redline-nav', note: NAV_REDLINE_MESSAGE, message: NAV_REDLINE_MESSAGE, ...(site ? { site } : {}) };
+    }
     // 截图外发撞上红线（r37）：不出确认卡、执行端直接拒绝——审批不能覆盖硬拒绝
     if (verdict.reason === 'redline-hard') {
       return { action: 'block', reason: 'redline-hard', note: SHOT_BLOCK_NOTE, message: SHOT_REJECT_MESSAGE, ...(site ? { site } : {}) };
@@ -288,18 +371,40 @@ export function judge(o) {
       card: cardText({ tool, args, policy, redLine: verdict.redLine, site, url, address, signals, cue, word }),
       // 配方里命中在第 2 项起（或是「下一页」）时把那一个点出来：审批卡原来的预览只列首个目标和翻页控件
       target: hitPart && passed ? { ...passed, hit: { part: hitPart.part, index: hitPart.index, address } } : passed,
+      // 探针绑定贯穿（r42 type_text）：红线结论同样带上（点击目标与探针绑定不会同现——type_text 没有点击目标）
+      ...(probe && !passed ? { target: probe } : {}),
     });
   }
   // ask 结论带上 sitePrivate（只在这一种结论上带）：审批卡据此不画「在本网站总是允许」。
   // run 结论不带——站点规则自动允许本来就不会在私密网站上发生；block、redline 的卡上也没有这个按钮
   const askV = withBase({ action: 'ask', target: passed, ...(site ? { site } : {}), ...(sitePrivate ? { sitePrivate: true } : {}) });
+  // 探针绑定贯穿（r42 type_text）：ask 结论同样带上（没有点击目标时才占 target——type_text 没有点击目标）
+  if (probe && !passed) askV.target = probe;
   // 截图外发（r37）：结论带 forceConfirm（确认卡据此画成「截图外发确认」、不记「本对话不再询问」、
   // 不画网站相关按钮），并把闸门读页时绑定的页面代次（bind）带给执行端——执行前 / 外发前照它复核
   if (policy.forceConfirm === true) {
     askV.forceConfirm = true;
     if (page.bind && typeof page.bind === 'object' && page.bind.tabId != null) askV.bind = page.bind;
   }
+  // r42 force-nav：导航确认卡（chat-ui 据此画「导航确认」，不复用截图 forceConfirm 变量）。
+  // requestedUrl 用 facts 带回的规范化目标地址（卡面 host 与实际导航同一份；facts 没带回时按参数
+  // 原文兜底），bind=出卡时记录的 tab/窗口/宿主快照（执行前复核用，可缺省——解析失败时绑定缺省，
+  // 执行端复核再拒）
+  if (policy.forceNav === true) {
+    askV.forceNav = true;
+    askV.navConfirm = true;
+    askV.requestedUrl = String(page.requestedUrl || args.url || '');
+    const b = page.bind && typeof page.bind === 'object' && page.bind.tabId != null ? page.bind : null;
+    if (b) askV.bind = b;
+  }
   return askV;
+}
+
+// 探针绑定（r42 type_text）：facts 带回的 bind 形状是 { tabId, docId, elemToken, gen, desc }——
+// 带 docId 的才算探针绑定；截图的 bind 是 { tabId, gen }（另一种形状），两条线各走各的
+function probeBindOf(page) {
+  const b = page.bind && typeof page.bind === 'object' ? page.bind : null;
+  return b && b.tabId != null && b.docId != null ? b : null;
 }
 
 // 截图外发的红线（r37）：先判页面敏感（kind 1，网址关键词 + 页面信号），再判页面地址本机 / 内网

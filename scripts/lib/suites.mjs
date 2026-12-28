@@ -46,6 +46,7 @@ export const SUITES = [
   ['权限判定层：网站归一 / 审批判定 / 红线识别 / 敏感输入框 / 网站规则 纯函数 单元', ['scripts/test-perm-unit.mjs'], { offline: true }],
   ['capture_viewport 纯函数：代次绑定矩阵 / 截图预算 / 附件形状 / forceConfirm 判定 单元', ['scripts/test-viewport-unit.mjs'], { offline: true }],
   ['权限闸门接线：红线卡文字 / 工具循环四种结论 / 自动接受编辑 单元', ['scripts/test-perm-runtime-unit.mjs'], { offline: true }],
+  ['r42 拟人导航单元：nav-contracts 常量单一源 / mainDomain 四类用例 / decide force-nav 矩阵 / judge navConfirm 与绑定贯穿', ['scripts/test-nav-contracts-unit.mjs'], { offline: true }],
   ['审批卡按网站放开：网站行 / 做了会怎样 / 总是允许落定 单元', ['scripts/test-perm-card-unit.mjs'], { offline: true }],
   ['自动放行：生效档位 / session 键名 / 确认框与提示文案 / 设置归一 单元', ['scripts/test-perm-mode-unit.mjs'], { offline: true }],
   ['敏感输入框脱敏：识别规则 / 遮罩视图 / 五个取值出口嵌入一致性 单元', ['scripts/test-sensitive-input.mjs'], { offline: true }],

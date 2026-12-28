@@ -3,6 +3,15 @@
 // 纯逻辑零 DOM / chrome 依赖：模型调用与工具执行都由调用方注入，Node 下可直接单测。
 // 事件沿用 agent 归一化词汇（message_chunk / tool_call / tool_call_update / turn_end），
 // UI 直接复用 agent/render.js 的状态归并与步骤渲染。
+// r42（§9C）：步骤标题 / 明细统一消费 buildDisplayArgs 展示副本（type_text 的写入内容
+// 永不进卡片）；__invalid 的 UI 展示用固定错误（模型协议面保留截断原文）；run 结果支持
+// {text, isError:true}；gate verdict 支持 terminal:true（nav-guard returned 终局，立即停止
+// 模型循环，stopReason='returned'）；gate 链首步的 resolveTarget 结果经 state 袋贯穿进 run ctx。
+// buildDisplayArgs 在 browser-tools.js（展示脱敏单点，TRD §3.9）；该模块顶部无 chrome
+// 访问（都在函数内），Node 单测可导入；经它 → perm/runtime.js → 本模块的环形引用
+// 全部是函数体内取值，模块求值期不解引用，安全。
+
+import { buildDisplayArgs } from './browser-tools.js';
 
 const RESULT_LIMIT = 24000; // 回填给模型的单个工具结果上限（字符）
 const DISPLAY_LIMIT = 2000; // 步骤卡片里展示的结果上限
@@ -94,7 +103,9 @@ function validVerdict(v) {
  *   规则没存上（stored 缺省或 false）就没有这一帧，其余处理和布尔完全一样
  * @param {Function} [o.gate] 权限闸门（界面侧提供）：每次工具调用在参数校验之后、审批之前问一次，返回
  *   { action:'run', note? } 直接执行（note 写进步骤行）| { action:'ask' } 普通审批卡 |
- *   { action:'redline', redLine, card, target } 红线卡 | { action:'block', message, note? } 不执行。
+ *   { action:'redline', redLine, card, target } 红线卡 | { action:'block', message, note? } 不执行 |
+ *   { action:'block', terminal:true, message } r42 nav-guard returned 终局（立即停止模型循环）。
+ *   调用时带 bag（调用方状态袋原样传入，界面闸门在其中写 resolveTarget 结果供 run ctx 取回）。
  *   结论带 site 且是「网站规则自动放行」（run + site-allowed）或「网站禁止」（block + site-blocked）时，
  *   循环随 note 一起发 rowAction { kind: 'site-allowed' | 'site-blocked', site }，界面据此在步骤行上放
  *   「撤销」/「解除禁止」按钮；结论没带 site 就没有 rowAction。
@@ -104,9 +115,9 @@ function validVerdict(v) {
  * @param {Function} o.onEvent 归一化事件回调
  * @param {AbortSignal} o.signal
  * @param {number} o.maxSteps 最多请求模型的轮数
- * @param {object} [o.state] 调用方（界面层）为本轮建的共享状态袋（如截图预算 shotUsed），
- *        只读透传给 tool.run 的 ctx——循环本身不读写它
- * @returns {Promise<{stopReason:'end'|'cancelled'|'max_steps'|'error', error?:string, messages}>}
+ * @param {object} [o.state] 调用方（界面层）为本轮建的共享状态袋（如截图预算 shotUsed、r42 导航
+ *        守卫与 resolveTarget 结果 target），只读透传给 tool.run 的 ctx（target 除外）——循环本身不写它
+ * @returns {Promise<{stopReason:'end'|'cancelled'|'max_steps'|'error'|'returned', error?:string, messages}>}
  */
 export async function runToolLoop({ messages, tools, callModel, approve, gate, onEvent, signal, maxSteps = 12, state = null }) {
   const history = [...messages];
@@ -168,8 +179,11 @@ export async function runToolLoop({ messages, tools, callModel, approve, gate, o
       const tool = byName.get(call.name);
       const id = call.id;
       const args = call.arguments ?? {};
-      const title = stepTitle(tool || { name: call.name }, args);
-      const detail = JSON.stringify(args, null, 2);
+      // 展示面统一走 buildDisplayArgs 单点（r42 §3.9）：type_text 只出字符数掩码、__invalid
+      // 固定错误；未知工具经可选访问不抛（§9C-1）。模型协议面（validateArgs / history）仍用原始 args
+      const display = buildDisplayArgs(tool || { name: call.name }, args);
+      const title = stepTitle(tool || { name: call.name }, display);
+      const detail = JSON.stringify(display, null, 2);
       emit({ kind: 'tool_call', id, title, detail });
       const t0 = Date.now();
       // attachments：PDF / 图片等原文件（base64），由适配器按协议放进工具结果或随后的用户消息
@@ -190,7 +204,9 @@ export async function runToolLoop({ messages, tools, callModel, approve, gate, o
       let verdict = null;
       if (gate) {
         let got = null;
-        try { got = await gate({ tool, args, title }); } catch { /* 抛错：下面同样按「问」收口 */ }
+        // bag：调用方的状态袋原样带给界面侧组合闸门（r42：界面闸门在其中写 resolveTarget
+        // 的结果，run ctx 经同一袋取回贯穿——§9C-5）
+        try { got = await gate({ tool, args, title, bag: state }); } catch { /* 抛错：下面同样按「问」收口 */ }
         if (signal?.aborted) { finish('cancelled', '用户已停止'); return end('cancelled'); }
         verdict = validVerdict(got) ? got : GATE_FAILED;
       }
@@ -205,7 +221,15 @@ export async function runToolLoop({ messages, tools, callModel, approve, gate, o
         if (verdict.note || rowAction) {
           emit({ kind: 'tool_call_update', id, ...(verdict.note ? { note: verdict.note } : {}), ...(rowAction ? { rowAction } : {}) });
         }
-        if (act === 'block') { finish('failed', verdict.message || '用户不允许执行这个操作。', true); continue; }
+        if (act === 'block') {
+          // terminal:true（r42 nav-guard returned 终局）：作为工具结果落库后立即停止模型循环
+          //（不再请求模型直至 max_steps），stopReason='returned'；剩余调用由 end() 补「未执行」
+          if (verdict.terminal === true) {
+            finish('failed', verdict.message || verdict.note || '任务已交还用户。', true);
+            return end('returned');
+          }
+          finish('failed', verdict.message || '用户不允许执行这个操作。', true); continue;
+        }
       }
       if (act !== 'run' && (tool.needsApproval || act === 'ask' || act === 'redline')) {
         // 审批落定：布尔（允许 / 拒绝）或「在本网站总是允许」的对象 { ok, stored, site, note }。
@@ -235,16 +259,23 @@ export async function runToolLoop({ messages, tools, callModel, approve, gate, o
       try {
         // decision：闸门的结论原样交给工具（没交闸门时没有）。
         // step / maxSteps：本次调用在循环里的位置（r37 截图预算「剩余轮数不足不发起」用，只读）；
-        // state：调用方的本轮共享状态袋（截图额度记账），循环不读写，只透传
+        // state：调用方的本轮共享状态袋（截图额度记账 / r42 导航守卫与 resolveTarget 结果），
+        // 循环除读 state.target 贯穿外不读写，只透传；target：界面闸门 resolveTarget 的结果
+        //（没交闸门 / 没解析出就没有，向后兼容）
         const out = await tool.run(args, {
           signal,
           step,
           maxSteps,
           ...(state ? { state } : {}),
           ...(verdict ? { decision: verdict } : {}),
+          ...(state?.target ? { target: state.target } : {}),
         });
-        // 工具可返回字符串，或 { text, attachments } 带原文件附件
-        if (out && typeof out === 'object' && typeof out.text === 'string') finish('completed', out.text, false, out.attachments);
+        // 工具可返回字符串，或 { text, attachments } 带原文件附件；
+        // r42（§9C-3）：{ text, isError:true } = 执行前复核失败 → 按 failed 落库（模型协议面同失败）
+        if (out && typeof out === 'object' && typeof out.text === 'string') {
+          if (out.isError === true) finish('failed', out.text, true);
+          else finish('completed', out.text, false, out.attachments);
+        }
         else finish('completed', typeof out === 'string' ? out : JSON.stringify(out, null, 2));
       } catch (e) {
         if (signal?.aborted) { finish('cancelled', '用户已停止'); return end('cancelled'); }

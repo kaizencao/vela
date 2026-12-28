@@ -620,12 +620,14 @@ export function allowedLocalAddress(decision) {
  *   别的禁止网站也不放行
  */
 export function createPermGate({ getMode, isAllowed, getSiteState, touchSiteRule, userSite } = {}) {
-  return async ({ tool, args }) => {
+  return async ({ tool, args, target } = {}) => {
     try {
       const name = String(tool?.name || '');
       const a = args && typeof args === 'object' ? args : {};
       let page = {};
-      try { page = (await tool?.facts?.(a)) || {}; } catch { page = {}; }
+      // r42：调用级 target 贯穿（§3.8 同一 target 对象走 resolveTarget→guard→facts→judge→run）——
+      // 工具 facts 要用就取第二参的 { target }；不带这个参数的旧工具 / 旧测试不受影响
+      try { page = (await tool?.facts?.(a, { target })) || {}; } catch { page = {}; }
       if (!page || typeof page !== 'object') page = {};
       const policy = classify(name);
       const url = policy.site === 'url' ? String(a.url || '') : String(page.url || '');

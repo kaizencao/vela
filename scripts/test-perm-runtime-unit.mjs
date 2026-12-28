@@ -256,7 +256,7 @@ test('第三类红线：联网读取 / 打开标签页的地址是本机或内�
   const newTab = judge({ tool: openTool, args: { url: LOOPBACK, target: 'new' }, mode: 'bypassPermissions' });
   assert.equal(newTab.action, 'redline', 'open_tab target=new 红线卡照旧');
   assert.equal(newTab.redLine.kind, 3);
-  assert.equal(newTab.card.title, openTool.approvalText({ url: LOOPBACK }), '没有页面目标，标题用工具自己的说法');
+  assert.equal(newTab.card.title, openTool.approvalText({ url: LOOPBACK, target: 'new' }), '没有页面目标，标题用工具自己的说法');
   assert.equal(newTab.card.site, '网站 127.0.0.1:8080');
   assert.equal(newTab.card.url, LOOPBACK, '卡上「目标」一栏显示的是这个地址');
   assert.equal(newTab.card.reason, '这个地址是本机或内网地址，可能连到你电脑或内网里的服务，建议你确认后再打开。' + TAIL);
@@ -608,7 +608,7 @@ test('同源的豁免只给点击目标带着的链接地址：联网读取照�
       // 打开标签页 target=new：红线卡照旧
       const nv = judge({ tool: openTool, args: { url: ADMIN, target: 'new' }, mode, ...extra });
       assert.deepEqual([nv.action, nv.redLine.kind, nv.target], ['redline', 3, undefined], `open_tab(new) ${mode} ${JSON.stringify(extra)}`);
-      assert.deepEqual(nv.card, { title: openTool.approvalText({ url: ADMIN }), site: '网站 localhost:3000', reason: LOCAL_REASON + TAIL, url: ADMIN }, `open_tab(new) ${mode}`);
+      assert.deepEqual(nv.card, { title: openTool.approvalText({ url: ADMIN, target: 'new' }), site: '网站 localhost:3000', reason: LOCAL_REASON + TAIL, url: ADMIN }, `open_tab(new) ${mode}`);
       // 打开标签页 target=current（省略）：force-nav 撞红线硬拒绝，任何档位都不出卡
       const cv = judge({ tool: openTool, args: { url: ADMIN }, mode, ...extra });
       assert.deepEqual([cv.action, cv.reason, cv.target], ['block', 'redline-nav', undefined], `open_tab(本 tab) ${mode} ${JSON.stringify(extra)}`);

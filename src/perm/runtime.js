@@ -122,8 +122,8 @@ export function sameOrigin(a, b) {
 }
 
 // 通用多段公共后缀（r42 主域算法）：只信显式表，表外一律回退两段。全部是各区域注册体系的通用
-// 条目，没有站点相关条目。表外的罕见区域体系归一过粗=漏阻断（危险侧），如实披露（R9）——
-// 不做「误阻断面=零」的绝对承诺，不同注册主体的边界由用例验证（a.example.co.uk vs b.example.co.uk / x.test vs y.test）
+// 条目，没有站点相关条目（算法数据，非站点定制）。表外的罕见区域体系归一过粗=漏阻断（危险侧），
+// 如实披露（R9）——不做「误阻断面=零」的绝对承诺，不同注册主体的边界由测试样例验证
 const MULTI_SUFFIX = new Set([
   // uk
   'co.uk', 'org.uk', 'ac.uk', 'gov.uk', 'me.uk', 'net.uk', 'ltd.uk', 'plc.uk', 'sch.uk',
@@ -154,7 +154,7 @@ const MULTI_SUFFIX = new Set([
 /**
  * 主域归一（r42 F1 导航契约）：只比 hostname 的主域，协议与端口变化不算跨主域。
  * 算法=去 www.、去末尾点、小写；IPv4 / IPv6 原样比较不经分段；两段以内原样返回（含
- * localhost / 单标签 / example.cn 这类直接二级）；两段以上查显式多段公共后缀表——命中取
+ * localhost / 单标签 / example.com 这类直接二级）；两段以上查显式多段公共后缀表——命中取
  * 末三段（a.example.co.uk → example.co.uk），表外一律回退两段（a.example.com → example.com）
  * @param {string} hostname 主机名（不带协议与端口；解析过的新 URL 直接取 hostname）
  * @returns {string} 归一后的主域；输入为空返回空串
@@ -164,7 +164,7 @@ export function mainDomain(hostname) {
   if (h.startsWith('www.')) h = h.slice(4);
   if (/^\d{1,3}(\.\d{1,3}){3}$/.test(h) || h.includes(':')) return h; // IPv4 / IPv6 原样比较，不经分段
   const parts = h.split('.').filter(Boolean);
-  if (parts.length <= 2) return h;                    // 含 localhost / 单标签 / 直接二级（example.cn 类）
+  if (parts.length <= 2) return h;                    // 含 localhost / 单标签 / 直接二级（example.com 类）
   const last2 = parts.slice(-2).join('.');
   return MULTI_SUFFIX.has(last2) ? parts.slice(-3).join('.') : last2;  // 表外一律回退两段
 }

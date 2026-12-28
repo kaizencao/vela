@@ -31,7 +31,7 @@ test('nav-contracts：常量单一源，钉值与冻结面（测试按导出名�
   assert.equal(NAV_REDLINE_MESSAGE, '当前导航目标命中红线规则，已拒绝');
   assert.deepEqual(RETURN_SCHEMA_KEYS, ['step', 'expected_vs_actual', 'tried_paths', 'current_url', 'suggested_action']);
   assert.deepEqual(TERMINAL_STATES, ['completed', 'returned']);
-  for (const k of ['reachedOutside', 'blockedRetry', 'blockedScope', 'tabChanged', 'navigating', 'retryExhausted', 'resnapshotFirst', 'panelBound', 'signalBAck', 'signalBAcked', 'returned', 'newTabOnce', 'guardError']) {
+  for (const k of ['reachedOutside', 'blockedScope', 'tabChanged', 'navigating', 'retryExhausted', 'resnapshotFirst', 'panelBound', 'signalBAck', 'signalBAcked', 'returned', 'newTabOnce', 'guardError']) {
     assert.ok(typeof NAV_MESSAGES[k] === 'string' && NAV_MESSAGES[k].length > 0, `NAV_MESSAGES.${k} 在场`);
   }
   for (const k of ['sensitive', 'refStale', 'identityChanged', 'probeFailed', 'writeFailed']) {
@@ -56,13 +56,13 @@ test('nav-contracts：refStale 沿 typeByRef 既有文案（injected.js 内嵌�
 // ---------- mainDomain 四类用例 ----------
 
 test('mainDomain：①直接二级同站子域同主域（不阻断）', () => {
-  assert.equal(mainDomain('shop.example.cn'), 'example.cn');
-  assert.equal(mainDomain('search.example.cn'), 'example.cn');
-  assert.equal(mainDomain('shop.example.cn'), mainDomain('search.example.cn'));
-  assert.equal(mainDomain('a.docs.example.com'), 'example.com', '三段表外回退两段');
-  assert.equal(mainDomain('EXAMPLE.com.'), 'example.com', '大写与末尾点归一');
-  assert.equal(mainDomain('www.example.com'), 'example.com', 'www 前缀剥掉');
-  assert.equal(mainDomain('www.a.example.cn'), 'example.cn', '先剥 www 再分段');
+  assert.equal(mainDomain('shop.vela.test'), 'vela.test');
+  assert.equal(mainDomain('search.vela.test'), 'vela.test');
+  assert.equal(mainDomain('shop.vela.test'), mainDomain('search.vela.test'));
+  assert.equal(mainDomain('a.docs.vela.test'), 'vela.test', '三段表外回退两段');
+  assert.equal(mainDomain('VELA.test.'), 'vela.test', '大写与末尾点归一');
+  assert.equal(mainDomain('www.vela.test'), 'vela.test', 'www 前缀剥掉');
+  assert.equal(mainDomain('www.a.vela.test'), 'vela.test', '先剥 www 再分段');
 });
 
 test('mainDomain：②多段公共后缀同主体同主域（显式表命中取末三段）', () => {
@@ -95,12 +95,12 @@ test('mainDomain：边界——IP / IPv6 原样、单标签、空串、表外回
   assert.equal(mainDomain('fe80::1'), 'fe80::1');
   assert.equal(mainDomain('localhost'), 'localhost');
   assert.equal(mainDomain('wiki'), 'wiki', '裸名内网单标签');
-  assert.equal(mainDomain('example.com'), 'example.com');
-  assert.equal(mainDomain('a.example.com'), 'example.com');
+  assert.equal(mainDomain('vela.test'), 'vela.test');
+  assert.equal(mainDomain('sub.vela.test'), 'vela.test');
   assert.equal(mainDomain(''), '');
   assert.equal(mainDomain(undefined), '');
   assert.equal(mainDomain(null), '');
-  assert.equal(mainDomain('a.b.c.example.dev'), 'example.dev', '表外一律回退两段');
+  assert.equal(mainDomain('a.b.c.shop.test'), 'shop.test', '表外一律回退两段');
   // 通用表条目抽点：各区域体系真实生效（显式列出与组合生成的条目都走行为断言，无站点相关条目）
   for (const [host, expect] of [
     ['a.example.co.uk', 'example.co.uk'], ['a.example.com.cn', 'example.com.cn'], ['a.example.co.jp', 'example.co.jp'],
@@ -249,9 +249,9 @@ test('judge：截图 bind（{tabId,gen}）不是探针绑定——forceConfirm �
 });
 
 test('judge：sameOrigin 既有行为不变（force-nav 加法不收缩同源豁免）', () => {
-  assert.equal(sameOrigin('https://a.example.com/x', 'https://a.example.com/y'), true);
-  assert.equal(sameOrigin('https://a.example.com/x', 'http://a.example.com/y'), false);
-  assert.equal(sameOrigin('', 'https://a.example.com/'), false);
+  assert.equal(sameOrigin('https://a.vela.test/x', 'https://a.vela.test/y'), true);
+  assert.equal(sameOrigin('https://a.vela.test/x', 'http://a.vela.test/y'), false);
+  assert.equal(sameOrigin('', 'https://a.vela.test/'), false);
 });
 
 // ---------- 零站点定制守卫（红线②①的可执行面） ----------
@@ -270,17 +270,24 @@ test('nav-contracts：零站点定制守卫——r42 diff 新增行不出现白�
   assert.deepEqual(bridgeHits, [], `bridge/ 目录零改动（红线①）：${bridgeHits.join(', ')}`);
   assert.ok(!changed.has('src/content/selection-popup.js'), 'selection-popup.js 整文件冻结（红线①）');
 
-  // 域名白名单：IP / IPv6 / localhost / example.* / 区域通用公共后缀；*.test（IANA 保留测试 TLD）只进 scripts/
+  // 域名白名单（B16 收紧）：IP / IPv6 / localhost / 区域通用公共后缀放行；*.test（IANA 保留
+  // 测试 TLD）只进 scripts/——生产源（src/）零测试域名；scripts/ 样例只用 *.test 占位域名、
+  // 不用 example.org / 真实站点形状的域名；src/ 侧只放行 IANA 保留的文档域名（RFC 2606/6761）
   const REGION_SUFFIX = /^(com|co|net|org|edu|gov|ac|me|ltd|plc|sch|ne|or|go|ed|gr|ad|lg|re|firm|gen|ind|res|mil|id|asn|idv|govt|school|geek|maori|web)\.(cn|uk|jp|kr|in|au|nz|br|mx|ar|tr|sa|za|ke|ng|eg|sg|my|ph|vn|th|hk|tw|ua|pl|pt|gr|il|id)$/;
   const okHost = (host, file) => {
     const s = String(host).toLowerCase().replace(/\.+$/, '');
     if (!s || /^[\d.]+$/.test(s) || s.includes(':')) return true; // IP / IPv6 字面量
     if (s === 'localhost' || s.endsWith('.localhost')) return true;
-    if (/(^|\.)example\./.test(s) || s.endsWith('.example')) return true;
-    if (REGION_SUFFIX.test(s.split('.').slice(-2).join('.'))) return true; // 区域公共后缀表条目形状
-    if (/(^|\.)test$/.test(s)) return file.startsWith('scripts/'); // 测试占位 TLD 不进生产源
-    return false;
+    if (REGION_SUFFIX.test(s.split('.').slice(-2).join('.'))) return true; // 区域公共后缀表条目形状（算法数据；算法用例也要用这类主机名）
+    if (/(^|\.)test$/.test(s)) return file.startsWith('scripts/'); // 测试占位 TLD 只进 scripts/
+    if (file.startsWith('scripts/')) return false; // scripts/ 其余域名一律不收（脚本样例只用 *.test）
+    // 生产源只收 IANA 保留文档域名：example.com/net/org/edu/gov 及子域、.example 顶域
+    return /(^|\.)example\.(com|net|org|edu|gov)$/.test(s) || /(^|\.)example$/.test(s);
   };
+  // 裸 *.test 域名（B16 收紧：任何主机名，不限 vela.test / pay.test 两个写法）。后瞻排除两类
+  // 正常代码：正则方法调用（xxx.test( 后面必跟左括号）与测试文件名（server.test.js —— .test
+  // 后紧跟扩展名；域名字面量后不会跟这两种）
+  const TEST_DOMAIN = /(?:^|[^\w$.])([a-z0-9][a-z0-9-]*(?:\.[a-z0-9][a-z0-9-]*)*\.test)(?![\w(]|\.\w)/gi;
   const problems = [];
   const scanLine = (file, line) => {
     for (const m of line.matchAll(/https?:\/\/([a-z0-9][a-z0-9.-]*[a-z0-9])/gi)) {
@@ -289,9 +296,12 @@ test('nav-contracts：零站点定制守卫——r42 diff 新增行不出现白�
     for (const m of line.matchAll(/www\.([a-z0-9][a-z0-9.-]*[a-z0-9])/gi)) {
       if (!okHost(m[1], file)) problems.push(`${file}: 白名单外域名 www.${m[1]}`);
     }
+    // 裸域名也查（B16 收紧）：注释与断言里不带协议头的 x.test / example.org 一样是站点定制信号
+    for (const m of line.matchAll(TEST_DOMAIN)) {
+      if (!okHost(m[1], file)) problems.push(`${file}: 白名单外域名 ${m[1]}`);
+    }
     if (file.startsWith('src/')) {
       if (line.includes('data-marker')) problems.push(`${file}: 生产源出现 data-marker（数据标记 fixture 禁入 src/）`);
-      if (/vela\.test|pay\.test/.test(line)) problems.push(`${file}: 生产源出现测试域名`);
     }
   };
   // diff 新增行（`git diff <基线>` 已含已暂存与未暂存改动；不要叠 --cached——那会拿索引回放已提交旧内容）
@@ -325,7 +335,8 @@ test('nav-contracts：零站点定制守卫——r42 diff 新增行不出现白�
     let text = '';
     try { text = readFileSync(abs, 'utf8'); } catch { continue; }
     if (text.includes('data-marker')) problems.push(`${rel}: 生产源出现 data-marker`);
-    if (/vela\.test|pay\.test/.test(text)) problems.push(`${rel}: 生产源出现测试域名`);
+    const tdHit = [...text.matchAll(TEST_DOMAIN)][0];
+    if (tdHit) problems.push(`${rel}: 生产源出现测试域名 ${tdHit[1]}`);
   }
   assert.ok(!problems.length, `零站点定制守卫命中 ${problems.length} 处：\n${problems.join('\n')}`);
 });

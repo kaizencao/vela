@@ -264,7 +264,7 @@ test('第三类红线：联网读取 / 打开标签页的地址是本机或内�
   assert.equal(newTab.card.reason, '这个地址是本机或内网地址，可能连到你电脑或内网里的服务，建议你确认后再打开。' + TAIL);
   for (const url of privateUrls) assert.equal(judge({ tool: openTool, args: { url, target: 'new' }, mode: 'bypassPermissions' }).action, 'redline', `open_tab(new) ${url}`);
   // 公网地址不是红线（open_tab 本 tab 导航到这里是导航确认卡，也是 ask）
-  for (const url of ['https://example.com/page', 'https://www.example.com:8443/x', 'http://wiki.example.com/']) {
+  for (const url of ['https://example.test/page', 'https://www.example.test:8443/x', 'http://wiki.test/']) {
     assert.equal(judge({ tool: fetchTool, args: { url }, mode: 'default' }).action, 'ask', `fetch_url ${url}`);
     assert.equal(judge({ tool: openTool, args: { url }, mode: 'default' }).action, 'ask', `open_tab(本 tab) ${url}`);
     assert.equal(judge({ tool: openTool, args: { url, target: 'new' }, mode: 'default' }).action, 'ask', `open_tab(new) ${url}`);

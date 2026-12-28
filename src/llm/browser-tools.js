@@ -1557,8 +1557,13 @@ export const BROWSER_TOOLS = [
       }
       // 重试账本预检（同键失败 ≥2 → guard 已入终态，返回五字段 JSON）
       const key = typeof nav?.typeTextKey === 'function' ? nav.typeTextKey({ desc: bind.desc, text }) : null;
-      if (key && typeof nav.checkRetry === 'function') {
-        const blocked = nav.checkRetry(key, bind.tabId);
+      // 账本身份（修复轮 4 ② B10）：submit=true 时本函数所有失败记录点都记 `submit ${key}`——
+      // 与 expectSubmit 登记、快照结算（noteSnapshot → noteArrival）清除的是同一身份。
+      // 旧实现写失败记 plain 键、结算只清 `submit ${key}`，plain 残留到收尾误交还；
+      // 非 submit 维持 plain 语义（敏感拒绝两种身份都不记，见下方 code !== 'sensitive'）
+      const ledgerKey = key && args.submit === true ? `submit ${key}` : key;
+      if (ledgerKey && typeof nav.checkRetry === 'function') {
+        const blocked = nav.checkRetry(ledgerKey, bind.tabId);
         if (blocked) return { text: blocked.message || TYPE_TEXT_MESSAGES.writeFailed, isError: true };
       }
       // 写入注入：经 documentIds 定点到快照时的那个文档（B02① / TRD §3.6——注入只落「看到的
@@ -1572,12 +1577,12 @@ export const BROWSER_TOOLS = [
           ? (await runInDoc(bind.tabId, injected.typeByRef, writeArgs, 8000, [bind.docId])).result
           : await runIn(bind.tabId, injected.typeByRef, writeArgs);
       } catch {
-        if (key) nav.recordAttempt(key, true, bind.tabId);
+        if (ledgerKey) nav.recordAttempt(ledgerKey, true, bind.tabId);
         return { text: TYPE_TEXT_MESSAGES.identityChanged, isError: true };
       }
       if (!r || r.ok !== true) {
         const code = r && typeof r.error === 'string' ? r.error : 'write-failed';
-        if (code !== 'sensitive' && key) nav.recordAttempt(key, true, bind.tabId);
+        if (code !== 'sensitive' && ledgerKey) nav.recordAttempt(ledgerKey, true, bind.tabId);
         const msg = code === 'ref-stale' ? TYPE_TEXT_MESSAGES.refStale
           : code === 'identity-changed' ? TYPE_TEXT_MESSAGES.identityChanged
             : code === 'sensitive' ? TYPE_TEXT_MESSAGES.sensitive
@@ -1587,14 +1592,15 @@ export const BROWSER_TOOLS = [
       // 成功：非提交路径即时清重试键；提交路径推迟到快照验证结算时再清（B11④）——
       // Enter 回执不作证据，此刻就记成功会把该键的历史失败洗掉，提交没生效时重试上限永不触发。
       // 最近观察回写；回执只回字符数（URL 不回执，§3.6 零回显）
-      if (key && args.submit !== true) nav.recordAttempt(key, false, bind.tabId);
+      if (ledgerKey && args.submit !== true) nav.recordAttempt(ledgerKey, false, bind.tabId);
       await noteObsBounded(nav, { tabId: bind.tabId, url: String(tabNow.url || '') });
       // submit=true：登记待验证 expect（提交前基线由内核回执带回）；Enter 回执不作证据（§3.8）。
       // 账本键加 submit 前缀（修复轮 2 B10）：提交验证与普通代输入是两条账——不分开的话，
-      // 非提交成功会解除同键提交失败的历史，重试上限永不触发
+      // 非提交成功会解除同键提交失败的历史，重试上限永不触发。登记身份与本函数失败记录点
+      // 一致（修复轮 4 ②：都走 ledgerKey，不再各自拼）
       if (args.submit === true && typeof nav?.expectSubmit === 'function') {
         try {
-          nav.expectSubmit({ tabId: bind.tabId, key: key ? `submit ${key}` : key, baseline: r.baseline && typeof r.baseline === 'object' ? r.baseline : {} });
+          nav.expectSubmit({ tabId: bind.tabId, key: ledgerKey, baseline: r.baseline && typeof r.baseline === 'object' ? r.baseline : {} });
         } catch { /* 登记失败不影响本次回执 */ }
       }
       const n = Number.isFinite(Number(r.typedLen)) ? Number(r.typedLen) : text.length;

@@ -212,6 +212,61 @@ test('type_text 执行链：同动作原样重试 ≤1——两次失败后第�
   assert.equal(injectCalls(env3.calls).length, 0, '重试预检在注入前拦下');
 });
 
+test('type_text 执行链（修复轮 4 ② B10）：submit=true 的失败记录点统一 `submit ${key}`——无 plain 残留，提交结算后收尾不交还', async () => {
+  // 写入注入抛错：失败记在 submit 身份下，plain 键零残留（旧实现记 plain 键 → 收尾被残留带进误交还）
+  let env = fakeChromeForRun({ kernel: 'throw' });
+  const s1 = setup();
+  const args = { ref: 3, text: '张三', submit: true };
+  const r1 = await withChrome(env, () => TYPE_TOOL.run({ ...args }, s1.ctx));
+  assert.deepEqual(r1, { text: TYPE_TEXT_MESSAGES.identityChanged, isError: true });
+  const plain1 = s1.nav.typeTextKey({ desc: '<input「收件人」>', text: '张三' });
+  assert.equal(s1.nav.attempts.get(plain1), undefined, 'plain 键无残留（旧实现在这里记了失败）');
+  assert.deepEqual(s1.nav.attempts.get(`submit ${plain1}`), { count: 1, lastFailed: true }, '失败记在 submit 身份下');
+  assert.ok(s1.nav.openFailures.has(`submit ${plain1}`), '未闭环失败与结算键同身份');
+
+  // 内核 ok:false（write-failed）：同样记 submit 身份
+  env = fakeChromeForRun({ kernel: { ok: false, error: 'write-failed' } });
+  const s2 = setup();
+  const r2 = await withChrome(env, () => TYPE_TOOL.run({ ...args }, s2.ctx));
+  assert.deepEqual(r2, { text: TYPE_TEXT_MESSAGES.writeFailed, isError: true });
+  const plain2 = s2.nav.typeTextKey({ desc: '<input「收件人」>', text: '张三' });
+  assert.equal(s2.nav.attempts.get(plain2), undefined, 'plain 键无残留');
+  assert.equal(s2.nav.attempts.get(`submit ${plain2}`).count, 1, '失败记在 submit 身份下');
+
+  // 提交成功 → 快照验证 ok 结算 → settle('end') completed；先前同身份的失败一并收口
+  env = fakeChromeForRun({ kernel: { ok: true, typedLen: 2, baseline: { title: 't', chars: 4, nodes: 9 } } });
+  const s3 = setup();
+  const sk3 = `submit ${s3.nav.typeTextKey({ desc: '<input「收件人」>', text: '张三' })}`;
+  s3.nav.recordAttempt(sk3, true, 7); // 前一轮提交失败留下的同身份未闭环键
+  const out3 = await withChrome(env, () => TYPE_TOOL.run({ ...args }, s3.ctx));
+  assert.ok(out3.includes('并按回车提交'), '提交回执');
+  assert.equal(s3.nav.pendingFor(7).length, 1, '登记待验证');
+  assert.equal(s3.nav.pendingFor(7)[0].key, sk3, '登记身份=失败记录身份（同一把键）');
+  s3.nav.noteSnapshot({ tabId: 7, docId: 'doc-A', refIdentity: new Map([['omx-3', 'tok-1']]), verify: [{ key: sk3, kind: 'submit', ok: true, evidence: 'https://vela.test/after' }] });
+  assert.ok(!s3.nav.openFailures.has(sk3), '结算收口 submit 身份（连带先前失败）');
+  assert.equal(s3.nav.settle('end').terminal, 'completed', '提交结算后收尾不交还');
+});
+
+test('type_text 执行链（修复轮 4 ② B10）：submit=false 失败仍记 plain 键（语义不回归），sensitive 两种身份都不记', async () => {
+  // 非提交写失败：plain 键（既有语义），submit 身份不被触碰
+  let env = fakeChromeForRun({ kernel: { ok: false, error: 'write-failed' } });
+  const s1 = setup();
+  const r1 = await withChrome(env, () => TYPE_TOOL.run({ ref: 3, text: '张三' }, s1.ctx));
+  assert.deepEqual(r1, { text: TYPE_TEXT_MESSAGES.writeFailed, isError: true });
+  const plain1 = s1.nav.typeTextKey({ desc: '<input「收件人」>', text: '张三' });
+  assert.equal(s1.nav.attempts.get(plain1).count, 1, '非提交失败记 plain 键');
+  assert.equal(s1.nav.attempts.get(`submit ${plain1}`), undefined, '非提交不碰 submit 身份');
+
+  // 敏感拒绝：submit=true 也不进账本（硬拒绝零回显语义不变，不算失败动作）
+  env = fakeChromeForRun({ kernel: { ok: false, error: 'sensitive' } });
+  const s2 = setup();
+  const r2 = await withChrome(env, () => TYPE_TOOL.run({ ref: 3, text: '张三', submit: true }, s2.ctx));
+  assert.deepEqual(r2, { text: TYPE_TEXT_MESSAGES.sensitive, isError: true });
+  const plain2 = s2.nav.typeTextKey({ desc: '<input「收件人」>', text: '张三' });
+  assert.equal(s2.nav.attempts.get(plain2), undefined);
+  assert.equal(s2.nav.attempts.get(`submit ${plain2}`), undefined, '敏感拒绝两种身份都不记');
+});
+
 test('typeFacts：探针成功组装绑定五元组 + 待输入文本作第 2 类线索进 target；注入 spec 带 signals 与 probe', async () => {
   const nav = mkNav();
   nav.noteSnapshot({ tabId: 7, docId: 'doc-A', refIdentity: new Map([['omx-3', 'tok-1']]) });

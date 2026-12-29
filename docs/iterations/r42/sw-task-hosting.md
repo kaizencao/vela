@@ -1,12 +1,30 @@
-# r42 步骤 C 设计：LLM 任务循环搬 SW 后台托管（v3）
+# r42 步骤 C 设计：LLM 任务循环搬 SW 后台托管（v4）
 
-> **v3 修订（2026-12-30，第 3/3 轮）**：吸收 Codex R2 的 B01–B08 未闭合缺口与新 B09（优先级最高）、
-> 建议 S05–S07——启动协议三态化（回落只允许「确定不存在」态）、§2.3 改 SW 权威全量快照 + 增量补发
-> （缺口重取全量，buffer.slice 不是全量）、终态归并三道写保护、SW 以 port.sender.tab 权威解析来源、
-> 三类出口数据白名单（trail 改脱敏摘要）、托管轮同页链接拦截降级为明确能力限制、验收夹具口径修正
-> （get_current_page 断言正文 / 红线第 1 类）。
-> v2 修订吸收 R1 的 8 阻塞（B01–B08）与 4 建议（S01–S04），逐工具矩阵重写可行性。
-> 修订通过前不向步骤 1 深处堆实现；R3 仍有阻塞分歧则按 SOUL 升级 owner。
+> **v4 全量修订（2026-12-30，owner 特批第 4 轮）**：R3 结论「不通过」——B 项 3/9 闭合
+> （B03/B08/B09）、S 项 2/3（S05/S07；S06 升格阻塞）、新增阻塞 N01/N02。owner 裁决：不砍范围，
+> 补完暂停/续跑完整契约出 v4，R4 把关通过后才进步骤 1 实现；生产维持回滚，不赶工期。
+> v3 吸收 R2（B01–B08 补漏 + B09 + S05–S07）；v2 吸收 R1（B01–B08 + S01–S04）。
+> 实现继续冻结，本文档-only。
+
+## v4 修订记录（逐项闭合位置）
+
+| 项 | 闭合条件 | 条款位置 |
+|---|---|---|
+| B01 | hosted 工具定义**整体替换**（顶层描述不再宣传原位读取）+ 模型侧验收断言 | §1「hosted 工具描述契约」；§5 验收 11 |
+| B02 | start 前身份落盘**回读确认**（读 storage 非内存）；两类中断主体分立 | §2.1「start 前身份落盘回读」；§2.2「两类中断主体分立」 |
+| B04 | saveConversations 与 unsaved 自动重试纳入终态保护；等序幂等重 ACK；ACK 丢失恢复 | §3「第二条保存路径纳入保护」「等序与 ACK 丢失恢复」；§5 单测清单 |
+| B05 | 三宿主「接回来源 vs 执行目标」定位表；聊天页目标另行解析或明确拒绝 | §4「三宿主定位表」 |
+| B06 | hosted 路径同样挂 `windows.onFocusChanged`（窗口切换不触发 tab 事件） | §2.5「焦点失效与绑定复核移 SW」 |
+| B07 | forceConfirm / navConfirm 限 allow/deny；普通 ask 按实际卡面；红线卡载荷补脱敏 reason | §2.4「outcome 按 kind 校验」「红线卡 reason 传输契约」 |
+| S06 | 同 sourceTabId 守卫所有权互斥（同源串行）+ capture/capture、capture/block 断言 | §2.5「同源 tab 并发互斥」；§5 单测清单 |
+| N01 | paused 权限迁移表（释放占用、输入可用、R.send 变发送）+ resume/接管 SW 原子裁决 | §2.6「paused 权限迁移」；§7.3 |
+| N02 | SW 持完整模型历史；resume 复用历史追加指令；终态后追问走会话历史 | §7.3「续跑上下文（N02）」 |
+| N03 | 旧链回落明确排除 busy / final-pending（三态表①收窄） | §2.1 启动协议三态表① |
+| N04 | 查表措辞改按 name 建 Map（BROWSER_TOOLS 为导出数组） | §2.4「视图渲染」 |
+
+建议采纳理由——N03：不排除则三态表①与 busy/final-pending 处置自相矛盾（①会暗示回落旧链，而任务
+实际已存在）。N04：`BROWSER_TOOLS` 实为导出数组（browser-tools.js:1018），「可索引对象查表」措辞
+会诱导实现期误读，设计措辞必须与代码真实形态一致。
 
 ## 0 问题与目标
 
@@ -62,6 +80,18 @@ offscreen 通道（步骤 2）：复用 `src/background/offscreen-lease.js` 的 
 显式 `on_same_tab:'navigate'` 不受影响（§2.5 放行接线，真跳照常）；offscreen 代解析接入（步骤 2）后
 恢复缺省就地读取。
 
+**hosted 工具描述契约（B01，v4 新增）**：托管轮发给模型的工具定义**整体替换受影响描述**，只改失败
+文案与系统提示不够——openai.js `toOpenAiTools`（:99-104）与 anthropic.js 工具序列化把
+`{name, description, parameters}` **原样**透传给模型，模型对能力的预期来自工具定义本身。闭合：
+`buildHostedToolDefs(HOSTED_TOOLS)` 产出 hosted 版定义（name / parameters schema 不动，仅替换
+description）：click_element 顶层描述（browser-tools.js:1370 现文「链接目标内容直接读取进结果」）
+换 hosted 版——**不再宣传原位读取**，明确「同页链接按 navigate 模式真跳转；读取走 open_tab 或等
+offscreen 通道补齐」；on_same_tab 参数描述（:1380 现文「链接内容直接读取进结果」）换 hosted 版——
+「fetch（缺省）拦截跳转并明确报能力限制；navigate 真跳转」。其余工具描述逐条核对，凡宣传
+「直接读取进结果」类能力的一并换 hosted 版。非托管轮定义逐字节不变（`toOpenAiTools` /
+anthropic 序列化吃哪套由发起侧按 hosted 选定）；**最终发送给模型的工具定义清单（mock 收到的
+tools 数组）不再含原位读取宣传**是 §5 验收 11 的硬断言。
+
 ## 2 运行架构
 
 ### 2.1 task-host 模块与状态所有权（B03）
@@ -79,6 +109,15 @@ offscreen 通道（步骤 2）：复用 `src/background/offscreen-lease.js` 的 
 - **任务身份**：taskId 由视图生成（`th<随机>` 前缀，客户端生成惯例同 `conv:`/`msg:`）；start 携带
   taskId + convId + answerId + model/providerId + permMode + source（视图上报 variant 与 `tabs.query` active tab）
   + messages 历史 + tools 模式参数。**start 按 taskId 幂等**：同 taskId 重发，已注册 → 返回现有状态，不重跑。
+- **start 前身份落盘回读（B02，本轮最关键）**：发送 start **之前**，视图从 `chrome.storage.local`
+  **回读**（get 存储，不是内存副本）该会话记录，核验三点一致才准发 start：①记录存在且 id === convId；
+  ②items 含目标 answerId；③该 answer 的 `meta.hosted.taskId === 待发送 taskId`。任一不一致或回读
+  失败 → **不得发送 start**，按三态①回落旧链或中止（此时任务确定未启动）。依据：写失败会被吞——
+  saveConversations / updateConversation 的失败在视图侧只标 unsaved 不抛错（chat-ui.js:230-249、
+  conversations.js:252-267 failedIds 结构化返回），内存真值 ≠ 已持久化，回读是唯一可信确认。
+  死局闭合：身份没落盘 → start 不发 → SW 永不受理执行 → 不存在「SW 已执行完写好 omHostFinal 而
+  reopen 时落盘记录没有 hosted.taskId、§3 归并永不可达」的丢失路径。回读失败本身按三态①处置，
+  不静默重试后照发。
 - **每 conv 单 runner**：同 convId 已有非终态任务时 start 拒绝（返回 busy + 现有 taskId），视图转为 attach。
   同 conv 存在**未归并的 `omHostFinal`**（§3）→ start 同样拒绝（reason `final-pending`），视图先走 §3 归并
   再重试——**新 start 不删旧终态**。
@@ -86,7 +125,7 @@ offscreen 通道（步骤 2）：复用 `src/background/offscreen-lease.js` 的 
 
   | 态 | 判定 | 处置 |
   |---|---|---|
-  | ① 未发送 / 明确未受理 | 启动前判定不通过；或 start 被明确拒绝；或 Port 连接失败、请求未送达 | 任务确定不存在 → **整轮回落旧链**，步骤行注明 |
+  | ① 未发送 / 明确未受理 | 启动前判定不通过；或 start 因**托管前提不满足**被明确拒绝（N03：**busy 与 final-pending 不属此态**——busy 走③ attach，final-pending 走 §3 先归并）；或 Port 连接失败、请求未送达；或 B02 身份回读不通过 | 任务确定不存在 → **整轮回落旧链**，步骤行注明 |
   | ② 已发送、受理未知 | start 3s 无 ack | 只允许 status 查询 / 重连 / 按 §2.2 对账标 interrupted——**禁止本地执行同一轮**（SW 可能已受理，本地重跑 = 双执行） |
   | ③ 已受理 / busy | 收到 ack 或 busy 应答 | attach 已有任务（busy 按返回的现有 taskId） |
 - **终态清理与回收**：视图归并完成 ack（§3 回读核验通过）后 SW 删镜像与 `omHostFinal:<taskId>`；
@@ -94,7 +133,8 @@ offscreen 通道（步骤 2）：复用 `src/background/offscreen-lease.js` 的 
   其回收只走归并或步骤 4 的过期回收策略。
 
 **占用代维与交接（B03）**：托管期间 SW 以 5s 间隔代写现有占用键 `omOccupancy:<convId>`（协议与
-chat-ui.js:473-504 一致，15s 过期判定天然兼容；SW 侧 viewId 用固定值如 `sw-task-host`），终态即删键。
+chat-ui.js:473-504 一致，15s 过期判定天然兼容；SW 侧 viewId 用固定值如 `sw-task-host`），
+**paused 或终态即删键**（N01：paused 释放占用让用户能发「继续」/新指令，见 §2.6 迁移表）。
 **交接不删键**：`hold()` 句柄现有 `release()` 在引用计数归零时**直接删共享键**（occupancy.js:140-153）——
 视图把占用让给 SW 走新增的 `relinquish()`：停本地心跳、引用计数归零但**不删键**，SW 的下一拍心跳
 原键覆盖（短暂双写窗口以 last-writer-wins 收敛，视图侧不因半拍旧值误判）。判定兼容照旧：
@@ -112,6 +152,13 @@ chat-ui.js:473-504 一致，15s 过期判定天然兼容；SW 侧 viewId 用固�
   无镜像 + 无终态快照 + SW 对 status 查询明确返回 not-found**——三者齐备才标，查询无应答（SW 死 /
   重启中）不算 not-found，按「后台恢复中」退避重试；④**中断快照没有正文字段时，视图归并保留原记录
   已有内容**（视图节流写入的部分正文），只追加中断注记——不因快照缺正文清空已渲染内容。
+- **两类中断主体分立（B02，v4 新增）**：v3 的「interrupted」混了两种主体，处置不同，分立定义——
+  ①**SW 冷启动残留镜像**（镜像在场且非终态、SW 内存无此任务）：SW 对账收敛（上文②），置
+  interrupted + 写中断快照，走 §3 归并；②**视图侧孤儿**（镜像不在场——镜像写失败或 SW 在受理前
+  死亡，但落盘记录含 `answer.meta.hosted.taskId`）：视图 status 查询得明确 not-found（三条件齐备）→
+  **视图就地**落「已中断」注记（保留已有内容，同④），不经 SW 快照、不写 omHostFinal。两条路径的
+  判据（有无镜像）与处置主体（SW / 视图）互不混用；孤儿路径因 B02 回读门槛存在，只能产生于
+  「回读通过后 SW 侧镜像写失败」的窄窗口，注定无终态可归并。
 - **托管轮身份持久化**：镜像在 storage.session，整个浏览器会话期存活（SW 回收不清 session 存储）——
   跨 SW 生死识别未结束 answer 的锚 = `mirror.taskId` + `mirror.answerId`。视图打开会话时，对
   `answer.meta.hosted.taskId` 存在且状态非终态的 answer 主动对账（status 查询）。
@@ -141,8 +188,8 @@ chat-ui.js:473-504 一致，15s 过期判定天然兼容；SW 侧 viewId 用固�
 
 审批不是布尔问答——分支全保留，协议按「展示数据 SW 现算、决策视图回传、副作用 SW 统一执行」重构：
 
-- **SW 生成脱敏展示数据**：gate/approve 产卡时 SW 调 `BROWSER_TOOLS[name]` 的
-  `approvalText`/`approvalEffect`/`approvalDetail` 现算展示串，广播 payload：
+- **SW 生成脱敏展示数据**：gate/approve 产卡时 SW 按 name 从建好的 Map 查得工具对象（N04 同款，
+  `BROWSER_TOOLS` 是数组），调其 `approvalText`/`approvalEffect`/`approvalDetail` 现算展示串，广播 payload：
   `{approvalId, taskId, kind: 'ask'|'redline'|'forceConfirm'|'navConfirm', toolName, title, effect?, detailLines[], site?, sitePrivate?, targetText?, navConfirm?}`。
   **原始 args 不出 SW**：type_text 的 `text`、完整模型轨迹、执行绑定一律不广播；
   明细只含目标元素描述与已脱敏页面事实（敏感零回显边界保持在工具函数内，敏感硬拒 block 在 SW 内短路、
@@ -153,13 +200,27 @@ chat-ui.js:473-504 一致，15s 过期判定天然兼容；SW 侧 viewId 用固�
   finalSeq / guardHandoff；③模型上下文——不出 SW，无白名单问题。凡出 SW 的展示轨迹先过工具自带
   脱敏函数；v2 `end` 帧的 `trail` **改为脱敏摘要** `{stepsCount, toolsUsed[], attachmentsStripped}`
   （原始工具轨迹不出 SW）——与「禁完整模型轨迹出 SW」不再冲突。
+- **红线卡 reason 传输契约（v4 新增——R3 指认红线卡缺 reason 传输契约）**：v3 payload 没有
+  reason 字段，但红线卡必须显示
+  脱敏原因（断言「密码输入框」就画在卡上——perm/runtime.js `cardText` :502-527 生成
+  `{title, site, reason}`，perm-card.js:57-58 消费）。闭合：redline payload 增 **`reason`** 与
+  **`targetDisplay?`**——`reason` 是 cardText 现算的脱敏原因句（标题不引原文；type_text 类触发把
+  原文换成分类名如「密码输入框」，零回显边界保持在 cardText 内、SW 产卡时现算并入）；`targetDisplay`
+  是 approvalDetail 反查的目标展示行（含链接地址，同 §2.4 既有明细脱敏口径）。视图按现有
+  perm-card 语义渲染，不新增文案分支；§5 验收 9 的 reason 断言即走此字段传输。
 - **分支保全**：ask 普通卡（含「本对话不再询问」勾选与网站行按钮组）、redline 红线卡（只有允许一次/拒绝，
   kind 驱动、永不记 remember）、forceConfirm、navConfirm 全在 kind 枚举内；block 不出卡（SW 内直接跳过该步）。
 - **原子认领**：每次审批唯一 approvalId；视图 `decide {approvalId, taskId, outcome: 'allow'|'deny'|'allowSite'|'allowRemember', remember?}` →
   SW 校验该 approvalId 仍待答 → 先到先答结算；迟到/重复 decide 回 `approval-gone`，视图静默撤卡。
-- **outcome 按 kind 校验（B07④）**：redline 只接受 allow / deny（永不 allowRemember / allowSite）；
-  navConfirm 只接受 allow / deny；forceConfirm 与 ask 接受全集（allow / deny / allowRemember /
-  allowSite 按卡面能力）；非法组合 SW 拒绝（回 `approval-invalid`，视图撤卡不报错）。
+- **outcome 按 kind 校验（B07④，v4 收窄对齐实际卡面——R3 指认 v3 把 forceConfirm 写成全集、ask
+  未按卡面能力）**：redline → 只 allow / deny（永不
+  allowRemember / allowSite，红线卡永不记 remember）；**forceConfirm → 只 allow / deny**——
+  「允许本次」语义，实际卡面只画「允许 / 拒绝」两钮且**不画**「本对话不再询问」勾选
+  （chat-ui.js:2627 `forceConfirm || navConfirm` 才走两钮分支、:2636 无勾选，perm/runtime.js:410-415
+  置 forceConfirm）；**navConfirm → 只 allow / deny**（同款卡面）；普通 **ask → 按实际卡面能力**：
+  基础 allow / deny，「本对话不再询问」勾选在场才接受 allowRemember，网站行在场且非
+  sitePrivate 才接受 allowSite（chat-ui.js:2623-2629 按条件 append）。v3 的「forceConfirm 与 ask
+  接受全集」是**写宽了**，作废；非法组合一律 SW 拒绝（回 `approval-invalid`，视图撤卡不报错）。
 - **审批无超时**：任务保持 awaiting（在 20s 心跳保活范围内），任一 attach 视图可作答，任一视图 stop 即按 stopped 终态收口；不做自动超时或自动拒绝。
 - **副作用统一 SW 执行**：allowRemember → `task.allow.add(toolName)`；allowSite → SW 调
   `setSiteRule(site,'allow')` + `touchSiteRule`（失败只放行本次，文案同现约定）；本机/内网
@@ -169,8 +230,10 @@ chat-ui.js:473-504 一致，15s 过期判定天然兼容；SW 侧 viewId 用固�
   `omBypass:<convId>` 被删 → abort 对应托管任务（等价于视图里「切回每步审批即停本轮」语义，
   chat-ui.js:5305-5329；不依赖原视图存活）；受理 start 之后、**首次执行之前**复查 bypass 档
   （对齐 chat-ui.js:2091-2096 启动前二次读取——视图发送后档位可能已变）；撤销只中止以该权限启动的任务。
-- **视图渲染**：本地工具对象按 toolName 从本视图 `BROWSER_TOOLS` 查表取（函数不跨 Port），
-  复用既有 askToolApproval/askRedlineApproval 卡渲染；托管卡不写本地 toolAllow/navGuards（SW 持有）。
+- **视图渲染（N04，v4 措辞对齐代码真实形态）**：本地工具对象**按 name 构建 Map 查取**（tool-loop.js:126
+  同款模式；`BROWSER_TOOLS` 是导出**数组** browser-tools.js:1018，不是可索引对象——v3 的
+  「按 toolName 查表」措辞作废；SW 侧与视图侧同款建 Map；函数不跨 Port），复用既有
+  askToolApproval/askRedlineApproval 卡渲染；托管卡不写本地 toolAllow/navGuards（SW 持有）。
 
 ### 2.5 托管感知导航放行（B06，登记项）
 
@@ -196,13 +259,27 @@ Port 传出的副本改了不回传。
   facts 里同样必须用 bag.nav.tabId）、open_tab run 在无绑定时就地处一版的重解析（:1248）、
   reviewNavBind 原 tab 消失后的最近访问回退（:173-180）：**托管路径一律禁止隐式重选页面**，
   bag.nav.tabId 存活才放行，没了如实报错。
-- **焦点失效与绑定复核移 SW**：托管轮的绑定复核（现 markBindAway 焦点监听）由 SW 的
-  `tabs.onActivated`/`tabs.onUpdated` 对 source.tabId 判定（失焦/离开 → task.bind.focusedAway），
-  复核读 SW 侧权威；Port 传出的 bind 是只读展示副本，单向不回传。非托管路径的
-  `windows.onFocusChanged` 焦点监听与原绑定复核（chat-ui.js:2442-2443）**原样保留**。
-- **保留不动**：导航确认卡本身、目标身份核验、重试账本、跨域阻断。guardNewTabs 护栏现状已是
-  **调用级闭包 + finally 拆监听**（S06 修正 v2「模块级全局需实例化」的误判）——**不做实例化重构**；
-  设计只要求断言覆盖**同 sourceTabId 并发多任务**的护栏互不串扰（每任务闭包天然独立，验证写入 §5 单测清单）。
+- **焦点失效与绑定复核移 SW（B06，v4 补全）**：托管轮审批期间 SW **逐任务**挂焦点监听——
+  **`tabs.onActivated` 与 `windows.onFocusChanged` 都挂**：现行语义就是双监听（chat-ui.js:2438-2451
+  armFocusWatch 两个都加，browser-tools.js:164-172 reviewNavBind 对 focusedAway 直接拒绝），且
+  **窗口切换不触发任何 tab 事件**——只挂 tab 事件会漏「用户切到另一个窗口」这一最常见的失焦；
+  v3 只写 tabs.onActivated/tabs.onUpdated 是缺口，作废。任一焦点变化（tab 激活切走、窗口焦点
+  切走）或 `tabs.onUpdated` 导航离开 → 该任务待审批 bind.focusedAway = true；审批结算（decide
+  处理完毕，allow/deny 均算）解除该任务的监听与标记。复核读 SW 侧权威；Port 传出的 bind 是只读
+  展示副本，单向不回传。非托管路径的焦点监听与原绑定复核（chat-ui.js:2438-2451）**原样保留**。
+- **保留不动**：导航确认卡本身、目标身份核验、重试账本、跨域阻断。guardNewTabs 护栏内部现状已是
+  **调用级闭包 + finally 拆监听**（S06 修正 v2「模块级全局需实例化」的误判）——**不做实例化重构**。
+- **同源 tab 并发互斥（S06 升格阻塞，v4 新增）**：guardNewTabs 的 onCreated 过滤**只有 openerTabId
+  维度**（browser-tools.js:681 `tab.openerTabId !== sourceTabId || tab.id === sourceTabId` 即返回），
+  处置在 onCreated（:682-691 block 即关）与 finish（:714-740 capture 读正文后处置），调用点
+  click_element（:1443 附近）与 extract_click_collect（:1607、:1770）——**没有任务维度**：同
+  sourceTabId 两个任务并发（A capture、B block）时两个守卫收到同批 onCreated，**B 的 block 会关掉
+  A 正在读取的标签页**，A 读到空。闭合：task-host 持 **per-sourceTabId 守卫所有权表**
+  （`Map<sourceTabId, taskId>`）：同一来源标签页同时至多一个活跃护栏窗口；第二个任务的点击/配方
+  步骤在该表上**排队等待**（同源串行——互斥的等价实现，不并行；前任务终态/守卫拆除时放行队首）。
+  护栏闭包自身不改（调用级闭包天然独立），SW 只在宿主层按所有权路由与排队；旧链（非托管）不经过
+  此表，行为不变。断言：capture/capture 并发互不干扰、capture/block 并发 B 不关 A 的目标
+  （§5 单测清单）。
 - **系统提示分模式**：TOOLS_SYSTEM_PROMPT（browser-tools.js:1989）抽
   `buildToolsSystemPrompt({hosted})` 纯函数：托管轮不出现「页内聊天卡里的任务会随宿主页销毁中止」句，
   改为「本任务在后台运行，宿主页跳转不会中断它」。
@@ -217,6 +294,24 @@ Port 传出的副本改了不回传。
   禁用 R.send（chat-ui.js:496-503），而 R.send 兼任 LLM 轮「停止」键（setStreamingUi，chat-ui.js:1831-1837）
   ——托管会话的占用禁用**豁免发送钮**（占用只读守卫放行 stop 语义），任一 attach 视图都能停；
   该会话其余写操作（改名 / 删除 / 切引擎 / 换模型 / 发送新消息）照常只读。
+- **paused 权限迁移表（N01，v4 新增，修正 v3「SW 占用至终态」与「用户发继续/新指令」的自相矛盾）**：
+  v3 §2.1 让 SW 占用持续到终态（含 paused），但 §7.3 要求 paused 态用户发「继续」或全新指令——
+  而占用会禁输入禁发送（chat-ui.js:496-503 syncOccupancyUi 禁 R.input/R.send/R.attachBtn/R.kbBtn；
+  发送门控先停当前轮才走发送，chat-ui.js:3148-3156），用户根本发不出来。闭合——paused 即**释放占用**
+  （paused 无人在跑，模型轮已停）：
+
+  | 维度 | running / awaiting | paused | 终态 |
+  |---|---|---|---|
+  | SW 占用（omOccupancy:<convId>） | 持有（写禁用生效） | **释放** | 释放 |
+  | 视图输入框 | 禁用（占用只读） | **可用** | 可用 |
+  | R.send 语义 | 「停止」（豁免占用禁用，上文 B07③） | **发送**（发「继续」或全新指令） | 发送 |
+  | SW keepalive 心跳 | 保 | 保（持 guard 与完整历史，§7.3） | 停 |
+  | 流式门控 | stopLlmTurn → stop op | 正常 send 路径（§7.3 supersede / resume） | 正常 |
+
+  §2.1「占用代维」的删键时机同步改为「**paused 或终态**即删键」。resume 与全新指令并发到达 SW：
+  按到达序**原子仲裁**（§2.1 每 conv 单 runner 串行化）——先收 resume（`start{resume:taskId}`，S05
+  优先于 busy 判定）则后续新指令按 busy 拒（返回现有 taskId，attach 语义）；先收新指令则旧 paused
+  置 superseded 终态（guard 随任务废弃）再开新任务——两请求**不双受理**。
 - **pagehide 托管早退**：chat-ui.js:5455-5473 头部加 `if (streaming?.kind === 'hosted') return;`
   ——托管轮不取消不落「已中断」（SW 继续跑、终态走 §3）。两条非托管 pagehide 路径（agent / llm）
   语义与断言原样保留（S01）。
@@ -241,6 +336,21 @@ conversations**（流式持久化红线不动，视图仍是 conversations 唯�
   ②**已归并终态拒绝后续普通帧覆盖**——finalAppliedSeq 在场时普通增量帧不得整记录覆盖正文，
   `updateConversation` 整记录保存路径（chat-ui.js:1972-1974 writeChain）同样遵守（防旧帧覆盖正文后
   保留 finalAppliedSeq 造成归并跳过）；③ack 只在写入成功且核验通过后发。
+- **第二条保存路径纳入保护（B04，v4 新增）**：v3 三道保护只罩住 `updateConversation` 一条路；
+  实际还有两条绕开它的路：①`saveConversations` 逐条直写、**不经** navigator.locks
+  （conversations.js:252-264 对比 ：292-307 updateConversation 的 withLock）；②`retryUnsavedSaves`
+  自动重试把**整表内存副本**重放给 saveConversations（chat-ui.js:5356-5366）。陈旧视图经这两条路
+  写回，会用旧 content/steps 覆盖归并正文与 finalAppliedSeq，而 SW 侧 omHostFinal 已在 ack 后删除
+  → 不可恢复。闭合：两条路径写入含托管 answer 的会话前，逐 answer 检查
+  `meta.hosted.finalAppliedSeq`——**在场**则该 answer 以存储现值为准（内存副本的 content/steps
+  **不得覆盖**，只允许追加式字段如 stopped 兜底），或整条跳过延后（unsaved 下一拍重试自然收敛）；
+  检查放在 `saveConversations` 实现层（两条路径共用同一入口，一处守全守）。
+- **等序与 ACK 丢失恢复（B04，v4 新增）**：归并成功但 ACK 丢失（视图写完没来得及发 ack 即销毁）
+  → SW 侧 `omHostFinal` **保留**、镜像标 `merged-ack-pending`。恢复链：①等序事件到达任一视图
+  （终态快照再次被读到、或另一视图打开该会话）→ 视图核验 `finalAppliedSeq === snapshot.finalSeq`
+  成立即**幂等重发 ACK**（SW 删键容忍重复 ACK，不报错）；②期间任何视图打开该会话都重走 §3 归并
+  流程（seq 相等跳过内容应用、只补 ACK）；③`merged-ack-pending` 镜像参与 24h 过期回收兜底，
+  保证键不永挂。断言：模拟 ACK 丢失 → 第二视图打开 → 补 ACK → 键删、无重复应用（§5 单测清单）。
 - **迟到写防护**：死亡视图的 writeChain 遗留写只含 ≤ finalSeq 的内容且 stopped 兜底仍在
   （c71af7b 机制：convRecordKey 直写 + stopped 真值回填）；归并后所有活视图看到同一事件集，
   后续旧写被写保护②收敛；**新 start 不删未归并 omHostFinal**（§2.1 final-pending 拒绝，先归并再开新轮）。
@@ -252,11 +362,24 @@ conversations**（流式持久化红线不动，视图仍是 conversations 唯�
 
 「最近活跃托管会话优先」作废，收窄为来源锚定：
 
-- **来源解析（B05）**：SW 以 Port 连接的 `port.sender.tab` **权威确认**来源（先例
-  service-worker.js:181-183 `om:chat-page-open` 记 `sender?.tab`），视图上报仅辅助校验（不一致以
-  sender 为准）；三宿主分别定义——卡 iframe（sender.tab = 宿主标签页）、侧栏（sender.tab = 侧栏
-  所附的标签页）、独立聊天页（sender.tab = 聊天页标签页本身，「本 tab」即聊天页 tab）。
-  镜像 source = {tabId, windowId, pageKey, origin, hostType}。
+- **三宿主定位表（B05，v4 全量版：来源 = 接回锚，执行目标 = 工具可读页，两列必须分开定义）**：
+  v3 只定义了来源、把三宿主的「本 tab」混为一谈，但独立聊天页的「本 tab」是 chrome-extension://
+  页面——**不可读**（browser-tools.js:28 readable 白名单只认 http/https/file），拿来当执行目标
+  工具必然打空。SW 以 Port 连接的 `port.sender.tab` 权威确认来源（先例
+  service-worker.js:181-183 `om:chat-page-open` 记 `sender?.tab`；fullpage.js:129-155 已有同款
+  三宿主解析先例：sender.frameId>0 → sender.tab、扩展页 tab（frameId 0）→ 取所在窗口活动标签、
+  无 sender.tab（侧栏）→ 走 windowId；:254-256 port.sender），视图上报仅辅助校验（不一致以
+  sender 为准）：
+
+  | 宿主 | 来源（接回锚） | 执行目标（bag.nav.tabId） |
+  |---|---|---|
+  | 审批卡 iframe | sender.tab = 宿主标签页（frameId > 0） | 宿主网页（即来源 tab） |
+  | 原生侧栏 | 无 sender.tab → **windowId**（chat-ui.js:4571-4575 `windows.getCurrent` 上报，SW 校验该窗口存在） | **启动时解析并固定的可读标签页**：按 windowId 取活动可读页；解析失败 → 按 §2.1 三态①回落，**不发 start** |
+  | 独立聊天页 | sender.tab = 聊天页自身 tab | 聊天页自身不可读 → **另行确定**：启动时显式解析一个可读标签页（该窗口活动可读页）固定进 bag.nav.tabId；解析不到 → 明确拒绝托管并按三态①回落（或启动前即回落），**不隐式选页、不拿聊天页自己当目标** |
+
+  镜像 source = {tabId（来源锚）, windowId, pageKey, origin, hostType, targetTabId（执行目标）}。
+  执行目标一经 start 固定，运行时禁隐式换页（§2.5 贯穿全链）；验收先例
+  verify-fullpage-qa.mjs:663-677（无 sender 路径按 windowId 定位）。
 - **卡接回优先级**：①`source.tabId === 本 tab` 的非终态托管任务**恰好一个** → 重开卡自动 attach；
   ②同 tab **多个**非终态任务 → 不自动认领，会话列表显式选择（status / attach 应答带同 tab 任务清单；
   每 conv 单 runner 已约束同 conv 唯一，跨 conv 同 tab 靠此条）；③本 tab 无 → **不自动认领跨 tab
@@ -292,7 +415,14 @@ CN1 closePop 不点搜索，其余小节不受影响；popup-otp / popup-promo �
    随后重开会话归并，answer.content 全文 + `finalAppliedSeq` 一致；
 9. 审批链路保全：点 `#qbtn` 前的红线卡弹出——**第 1 类敏感页面**（密码浮层在场），断言 reason 含
    「密码输入框」（与 verify-card-nav-guard.mjs:400-409 CN2 同口径）、允许一次后执行；
-10. **开关关侧对照**（同一夹具）：跳转后 pagehide 落「已中断」+ answer.stopped + 无 `omHostTask:*` 镜像。
+10. **开关关侧对照**（同一夹具）：跳转后 pagehide 落「已中断」+ answer.stopped + 无 `omHostTask:*` 镜像；
+11. **B01 工具描述断言**：截获 mock 收到的最终工具定义清单（tools 数组），断言 click_element 与
+    on_same_tab 的 description **不含**「直接读取进结果」类原位读取宣传（hosted 版替换生效；
+    开关关侧对照组不含此断言、原文不变）；
+12. **B02 身份回读断言**：模拟写失败（假 storage 故障 / 回读不一致）→ start 不发出：无
+    `omHostTask:*` 镜像、无托管执行、视图按三态①回落旧链并在步骤行注明；
+13. **N01 paused 断言**：max_steps 暂停后 SW 占用键删除、输入框可用；并发注入 resume 与全新指令
+    （同 conv）→ SW 只受理其一（另一按 busy / superseded 语义应答），不出现双任务。
 
 **单测清单**（test-task-host-unit.mjs，登记 offline 组）：task-host 工厂 ops（start 幂等/busy/
 attach 全量快照与缺口重取/decide 先到先答+迟到 gone/decide 非法 outcome 拒绝/stop）、缓冲 >500 帧补发、
@@ -301,6 +431,14 @@ bag.nav 三处放行判定（runHostOf 纯逻辑）、buildToolsSystemPrompt 两
 多任务并发镜像分键不互覆。**六类边界断言（S07）**：镜像写失败收敛（§2.1 容忍路径）、终态写成功后
 SW 死亡（对账不降级覆盖，§2.2①）、归并 ACK 后旧帧迟写不覆盖（写保护②）、启动期间撤销 bypass 自停
 （§2.4 首执前复查）、同 tab 多任务显式选择（§4②）、超 500 帧首次接入走全量快照（§2.3）。
+**v4 新增单测**：身份回读三判据（缺记录 / 缺 answer / taskId 不符 → 拒发 start）（B02）、
+第二条保存路径写保护（saveConversations 直写与 unsaved 整表重放均不覆盖 finalAppliedSeq 在场的
+answer）（B04）、等序重 ACK 与 ACK 丢失恢复链（B04）、outcome 按 kind 收窄（forceConfirm /
+navConfirm 拒 allowRemember / allowSite；ask 按 payload 能力位校验）（B07①）、红线 payload 含
+脱敏 reason 且原文零出现（B07②）、三宿主定位（卡 sender.tab / 侧栏 windowId / 聊天页目标另行
+解析或拒）（B05）、焦点双监听失效标记（tab 切走 + 窗口切走都标 focusedAway，结算清除）（B06）、
+**同源 tab 守卫互斥**（capture/capture 并发互不干扰；capture/block 并发 B 不关 A 的目标）（S06）、
+paused 迁移（释放占用、resume/接管原子仲裁不双受理）（N01）。
 
 ## 6 断言矩阵（S01）
 
@@ -315,6 +453,8 @@ SW 死亡（对账不降级覆盖，§2.2①）、归并 ACK 后旧帧迟写不�
 | 任务执行中切开关 | 所有权不变：已托管轮在 SW 跑完；下一轮按新值 |
 | 启动协议三态（§2.1，B03） | ①未发送 / 明确未受理 → 回落旧链；②已发未决 → 查询 / 重连 / 必要时标 interrupted，**禁止本地执行**；③受理 / busy → attach |
 | 托管 pagehide | 早退不中断（新增断言） |
+| start 前身份回读失败（B02） | 不发送 start，按①回落旧链并注明 |
+| paused 态占用与发送（N01） | SW 释放占用键，输入可用，R.send = 发送；resume 与新指令原子仲裁不双受理 |
 | 非托管 pagehide | 既有两条断言（agent 落盘中断 / llm persistStopped）原样保留 |
 | 旧链卡导航拒绝 | 既有断言原样保留；新增托管放行断言并存（verify-card-nav-guard §6） |
 
@@ -328,7 +468,8 @@ SW 死亡（对账不降级覆盖，§2.2①）、归并 ACK 后旧帧迟写不�
 SW 唯一所有权：分键镜像 + 幂等 start + 每 conv 单 runner + 占用代维（§2.1）｜兼容工具面（§1 矩阵 ✅ 子集 +
 启动前判定整轮回落 + src/llm/store.js 静态导入 + 同页链接拦截降级）｜审批 port 协议（§2.4）｜
 全量快照协议（§2.3）｜
-保活尽力 + 冷启动对账 + 三连接态 + 不重放（§2.2）｜终态快照与幂等归并（§3）｜
+保活尽力 + 冷启动对账 + 两类中断主体 + 不重放（§2.2）｜终态快照与幂等归并含双路径保护与
+ACK 丢失恢复（§3）｜视图薄壳 + pagehide 早退 + 停止可达性 + paused 权限迁移（§2.6）｜
 真实跳转夹具与 §6 验收（§5）｜单测与登记（§5 清单）。
 卡片完整重连体验（跨 tab 显式选择流 UI、徽标）留步骤 2——步骤 1 的接回以本 tab 自动 attach + 会话列表
 手动进入为最小闭环。
@@ -353,7 +494,18 @@ max_steps 暂停：SW 持 guard（实例 + 镜像 `pausedGuardFlag` + omHostFina
 **同 conv 提交全新指令**：显式结束旧 paused 轮（置 superseded 终态 + 注记，guard 账本随任务废弃），
 再按新任务开跑（S05：允许全新指令终结暂停任务）。
 SW 回收致 guard 丢失 → 对账置 interrupted + 注记「后台账本已丢失，继续将按新守卫执行」（不静默重置）。
-接回/继续不重置任何账本。
+接回/继续不重置任何账本。resume 与全新指令并发的**原子仲裁见 §2.6 paused 权限迁移表（N01）**——
+同 conv 串行受理，不双受理。
+
+**续跑上下文（N02，v4 新增）**：完整模型历史（含已执行的工具调用与结果消息——读页正文在其中）
+**留 SW 任务对象**（tool-loop.js:125-143 的真实历史），不出 Port、不靠 trailSummary 还原——
+trailSummary 只是视图渲染摘要（§2.4①），还原不了读页正文与工具结果，v3 未定义 resume 的上下文
+来源是缺口。闭合三条：①**resume 复用 SW 持有的完整历史**：`start{resume:taskId}` 后 SW 以该历史
+**追加用户「继续」指令消息**再进 runToolLoop（不重放已执行工具、不重发原始 prompt——工具结果消息
+天然携带已读页面内容，续跑上下文完整）；②**终态后的追问不回 SW**：终态即退出托管，omHostFinal
+归并进会话后，追问按现有会话历史在视图本地走（trail 附件剥离照现约定 chat-ui.js:2203-2210，
+快照 content/steps 已含最终展示面；SW 不为追问保留上下文）；③**原始轨迹不跨 Port**重申：
+增量帧按 §2.4① 白名单走渲染必需字段，历史完整性由 SW 侧持有保证，不依赖帧传全量。
 
 ### 7.4 步骤表
 

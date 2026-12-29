@@ -1377,7 +1377,7 @@ export const BROWSER_TOOLS = [
         wait_ms: { type: 'integer', description: '等待超时毫秒数，默认 8000，上限 30000；不带等待信号时是点击后的固定延时' },
         gone: { type: 'boolean', description: 'true = 等待文本 / 选择器消失（如弹窗关闭）' },
         on_new_tab: { type: 'string', enum: NEW_TAB_MODES, description: '点击开出新标签页的处置：capture（默认）读取正文后自动关闭、正文附进结果；block 直接拦截关闭；allow 保留新标签页' },
-        on_same_tab: { type: 'string', enum: ['fetch', 'navigate'], description: '同页链接（点击会把当前页跳走的 <a>）的处置：fetch（默认）拦截跳转、原页面不动、链接内容直接读取进结果；navigate 真跳转当前页。页面 JS 处理器触发的跳转两种模式都拦不住，发生时结果会注明' },
+        on_same_tab: { type: 'string', enum: ['fetch', 'navigate'], description: '同页链接（点击会把当前页跳走的 <a>）的处置：fetch（默认）拦截跳转、原页面不动、链接内容直接读取进结果；navigate 真跳转当前页（页内聊天卡宿主下会被拒绝，卡随宿主页销毁）。页面 JS 处理器触发的跳转两种模式都拦不住，发生时结果会注明' },
       },
       required: ['ref'],
     },
@@ -1408,6 +1408,12 @@ export const BROWSER_TOOLS = [
       const nav = ctx?.state?.navGuard;
       const tab = await targetTabOf(ctx, currentTab);
       if (!tab) return { text: NAV_MESSAGES.tabChanged, isError: true }; // 目标已关：拒绝不回退（B04）
+      // 聊天卡宿主的同页真跳转拒绝（owner 2026-12-28 裁决①的 click 侧接线，与 open_tab target:'current'
+      // 的 panelBound 同一条规则）：卡依附于宿主页，本页跳走卡就随页面销毁、正在跑的任务静默中止。
+      // 默认的就地读取（fetch，不传 on_same_tab）不离开当前页，不受影响
+      if (args.on_same_tab === 'navigate' && currentNavHost() === 'card') {
+        return { text: NAV_MESSAGES.panelBoundClick, isError: true };
+      }
       const ref = omxRef(args.ref);
       if (!/^omx-\d+$/.test(ref)) throw new Error('ref 要用 snapshot_interactive 返回的序号，如 "#3"');
       // F4 浮层基线（B11②）：点击注入前先探一次遮罩数量，>0 才登记浮层验证——点击后模型

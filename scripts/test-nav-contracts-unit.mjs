@@ -31,9 +31,11 @@ test('nav-contracts：常量单一源，钉值与冻结面（测试按导出名�
   assert.equal(NAV_REDLINE_MESSAGE, '当前导航目标命中红线规则，已拒绝');
   assert.deepEqual(RETURN_SCHEMA_KEYS, ['step', 'expected_vs_actual', 'tried_paths', 'current_url', 'suggested_action']);
   assert.deepEqual(TERMINAL_STATES, ['completed', 'returned']);
-  for (const k of ['reachedOutside', 'blockedScope', 'tabChanged', 'navigating', 'retryExhausted', 'resnapshotFirst', 'panelBound', 'signalBAck', 'signalBAcked', 'returned', 'newTabOnce', 'guardError']) {
+  for (const k of ['reachedOutside', 'blockedScope', 'tabChanged', 'navigating', 'retryExhausted', 'resnapshotFirst', 'panelBound', 'panelBoundClick', 'signalBAck', 'signalBAcked', 'returned', 'newTabOnce', 'guardError']) {
     assert.ok(typeof NAV_MESSAGES[k] === 'string' && NAV_MESSAGES[k].length > 0, `NAV_MESSAGES.${k} 在场`);
   }
+  // 卡宿主 click navigate 的拒绝文案（S3 修复）：与 panelBound 同一裁决的两条接口文案，逐字钉住
+  assert.equal(NAV_MESSAGES.panelBoundClick, '当前会话面板依附于本页面，本页跳转会中断任务；请用默认的就地读取（不传 on_same_tab），或把任务移到侧栏 / 独立聊天页');
   for (const k of ['sensitive', 'refStale', 'identityChanged', 'probeFailed', 'writeFailed']) {
     assert.ok(typeof TYPE_TEXT_MESSAGES[k] === 'string' && TYPE_TEXT_MESSAGES[k].length > 0, `TYPE_TEXT_MESSAGES.${k} 在场`);
   }

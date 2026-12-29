@@ -8,7 +8,8 @@
 // 700ms 每次运行约 1.3 秒，总量可控）。域名口径照旧：一律 *.test 占位域名。
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { BROWSER_TOOLS } from '../src/llm/browser-tools.js';
+import { BROWSER_TOOLS, setNavHostProvider } from '../src/llm/browser-tools.js';
+import { NAV_MESSAGES } from '../src/llm/nav-contracts.js';
 import { createNavGuard } from '../src/llm/nav-guard.js';
 import * as injected from '../src/content/injected.js';
 
@@ -144,4 +145,43 @@ test('click 账本（修复轮 4 ④）：点击本身失败只记主键——�
   assert.deepEqual(nav.attempts.get('click_element omx-3'), { count: 1, lastFailed: true }, '点击失败记主键');
   assert.equal(nav.openFailures.size, 1, '只有主键一个未闭环失败');
   assert.equal(nav.settle('end').terminal, 'returned', '收尾按交还');
+});
+
+// ---------- 聊天卡宿主的同页真跳转拒绝（r42 线上 S3 修复） ----------
+
+test('click 卡宿主（S3）：on_same_tab navigate 在 card 宿主下拒绝，不注入、不挂护栏', async () => {
+  const nav = mkNav();
+  const env = fakeClickChrome({ clickResults: [{ ok: true, clicked: 'omx-2' }] });
+  setNavHostProvider(() => 'card');
+  try {
+    const out = await withChrome(env, () => CLICK_TOOL.run({ ref: 2, on_same_tab: 'navigate' }, mkCtx(nav)));
+    assert.equal(out.text, NAV_MESSAGES.panelBoundClick, '拒绝文案 = panelBoundClick（与 open_tab 的 panelBound 同一条裁决）');
+    assert.equal(out.isError, true, '按工具错误返回，模型能读到并换路');
+    assert.equal(env.calls.length, 0, '拒绝发生在任何注入之前（浮层探针 / 点击都没跑）');
+    assert.equal(nav.openFailures.size, 0, '拒绝不进账本（这步没做，不算失败重试）');
+  } finally {
+    setNavHostProvider(null);
+  }
+});
+
+test('click 卡宿主（S3）：默认就地读取（fetch）与侧栏宿主的 navigate 不受影响', async () => {
+  // card 宿主 + 不传 on_same_tab（默认 fetch）→ 照常执行
+  {
+    const nav = mkNav();
+    const env = fakeClickChrome({ clickResults: [{ ok: true, clicked: 'omx-2', url: TAB.url }] });
+    setNavHostProvider(() => 'card');
+    try {
+      await withChrome(env, () => CLICK_TOOL.run({ ref: 2 }, mkCtx(nav)));
+      assert.equal(env.calls.filter(([k]) => k === 'click').length, 1, '默认就地读取不受卡宿主拒绝影响');
+    } finally {
+      setNavHostProvider(null);
+    }
+  }
+  // 侧栏宿主（缺省）+ navigate → 照常执行（拒绝只落在卡宿主）
+  {
+    const nav = mkNav();
+    const env = fakeClickChrome({ clickResults: [{ ok: true, clicked: 'omx-2', url: TAB.url }] });
+    await withChrome(env, () => CLICK_TOOL.run({ ref: 2, on_same_tab: 'navigate' }, mkCtx(nav)));
+    assert.equal(env.calls.filter(([k]) => k === 'click').length, 1, '侧栏宿主的真跳转照常执行');
+  }
 });

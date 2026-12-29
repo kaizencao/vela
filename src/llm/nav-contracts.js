@@ -18,6 +18,9 @@ export const NAV_MESSAGES = Object.freeze({
   retryExhausted: '同一操作已重试超限，请改用其他方式或向用户说明',
   resnapshotFirst: '提交结果尚未确认，请先调用 snapshot_interactive 确认后再重试',
   panelBound: '当前会话面板依附于本页面，本页导航会中断任务；请改用 target:\'new\' 或把任务移到侧栏 / 独立聊天页',
+  // click_element on_same_tab:'navigate' 在聊天卡宿主下的同款拒绝（open_tab 的 panelBound 是 target:'new' 的口子，
+  // 点击没有这个参数——替代路径是默认的就地读取）
+  panelBoundClick: '当前会话面板依附于本页面，本页跳转会中断任务；请用默认的就地读取（不传 on_same_tab），或把任务移到侧栏 / 独立聊天页',
   signalBAck: '已停止该路径的自动操作；可尝试其他真实路径，或交还用户处理',
   signalBAcked: '该路径已停止，请改用其他方式',
   returned: '任务已停止并交还用户处理',

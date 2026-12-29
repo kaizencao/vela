@@ -64,6 +64,7 @@ offscreen 通道（步骤 2）：复用 `src/background/offscreen-lease.js` 的 
 - **镜像分键**：`chrome.storage.session` 键 `omHostTask:<taskId>`，**不做聚合键**（聚合键并发读-改-写互相覆盖，
   R1 点名 omHostTasks 方案作废）。SW 侧写镜像经本模块 promise 链串行。镜像字段：
   `{taskId, convId, answerId, status: 'running'|'awaiting'|'paused'|'ended'|'interrupted', startedAt, seq, finalSeq?, source: {tabId, windowId, pageKey, origin, hostType}, engine:'llm', model, providerId, permMode, pendingApproval?: {approvalId, kind, title}, pausedGuardFlag?: true, lastError?}`。
+- **镜像写失败容忍**：SW 内存仍是唯一权威，任务照常执行；后果仅是 SW 被回收后无从对账——此时视图 reopen 查 status 得 not-found，按 §2.2 既有分支渲染为 interrupted，不产生静默丢失。
 - **任务身份**：taskId 由视图生成（`th<随机>` 前缀，客户端生成惯例同 `conv:`/`msg:`）；start 携带
   taskId + convId + answerId + model/providerId + permMode + source（视图上报 variant 与 `tabs.query` active tab）
   + messages 历史 + tools 模式参数。**start 按 taskId 幂等**：同 taskId 重发，已注册 → 返回现有状态，不重跑。
@@ -118,6 +119,7 @@ offscreen 通道（步骤 2）：复用 `src/background/offscreen-lease.js` 的 
   kind 驱动、永不记 remember）、forceConfirm、navConfirm 全在 kind 枚举内；block 不出卡（SW 内直接跳过该步）。
 - **原子认领**：每次审批唯一 approvalId；视图 `decide {approvalId, taskId, outcome: 'allow'|'deny'|'allowSite'|'allowRemember', remember?}` →
   SW 校验该 approvalId 仍待答 → 先到先答结算；迟到/重复 decide 回 `approval-gone`，视图静默撤卡。
+- **审批无超时**：任务保持 awaiting（在 20s 心跳保活范围内），任一 attach 视图可作答，任一视图 stop 即按 stopped 终态收口；不做自动超时或自动拒绝。
 - **副作用统一 SW 执行**：allowRemember → `task.allow.add(toolName)`；allowSite → SW 调
   `setSiteRule(site,'allow')` + `touchSiteRule`（失败只放行本次，文案同现约定）；本机/内网
   `sitePrivate` 判定照旧在 gate（decide.js），payload 照带。视图侧不再为托管轮直写授权。

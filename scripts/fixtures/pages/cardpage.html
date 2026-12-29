@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>文档第一页</title>
+</head>
+<body>
+<h1>文档第一页</h1>
+<!-- r42 线上三缺陷夹具（S3 页）：聊天卡开在本页上。
+     #jump 是同页跳转链接（click_element on_same_tab:'navigate' 的对象，修复前真跳、卡随页面销毁）；
+     #jsjump 是页面脚本跳转（preventDefault 拦不住的残余路径，拒绝保底靠 pagehide 落「任务已中断」说明） -->
+<p id="mk">第一页正文标记</p>
+<p><a id="jump" href="cardpage2.html">下一页</a></p>
+<p><button id="jsjump" type="button">跳到第二页（脚本跳转）</button></p>
+<script>
+document.getElementById('jsjump').addEventListener('click', function () {
+  location.assign('cardpage2.html');
+});
+</script>
+</body>
+</html>

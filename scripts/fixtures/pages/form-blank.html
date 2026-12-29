@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>搜索页（表单新标签提交）</title>
+</head>
+<body>
+<h1>搜索页</h1>
+<!-- r42 线上三缺陷夹具（S1 证据页）：表单 target="_blank"——提交（回车）在「新标签页」打开结果，
+     这类新标签是页面自己开的（form 提交），不经过引擎的 tabs.create，方案 B 配额不计数，
+     type_text 的提交路径也没有挂新标签页护栏（click_element 的 capture 护栏只挂在点击上）——
+     结果标签页会一直留着。相对地址即可：action 解析到同目录的 results.html -->
+<form id="sform" action="results.html" method="get" target="_blank">
+  <p><input id="kw" name="kw" type="search" aria-label="站内搜索" placeholder="站内搜索"></p>
+  <button id="go" type="submit">搜索</button>
+</form>
+<script>
+// 真实商城（京东）的搜索框都有页面自己的回车监听再走 form.submit()；显式写出来还有个
+// 测试理由：合成回车（type_text submit 的 KeyboardEvent dispatchEvent）对「隐式提交」
+// 是否生效在 Blink 里没有契约，页面自己的监听器则对合成事件照常触发——夹具钉在
+// 「页面 JS 提交 target=_blank」这条真实路径上，不赌隐式提交
+document.getElementById('kw').addEventListener('keydown', function (e) {
+  if (e.key !== 'Enter') return;
+  e.preventDefault();
+  document.getElementById('sform').submit();
+});
+</script>
+</body>
+</html>

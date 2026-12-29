@@ -1,0 +1,17 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>商品列表（新标签链接）</title>
+</head>
+<body>
+<h1>商品列表</h1>
+<!-- r42 线上三缺陷夹具（S1 对照页）：target="_blank" 的商品链接——click_element 默认 capture
+     会等它加载完、读正文、自动关闭（既有护栏）。与 form-blank.html 一起钉住不对称：
+     点击开的页面自开标签有护栏，回车提交开的没有 -->
+<ul>
+  <li><a id="lk-a" href="results.html" target="_blank">儿童自行车 A 款</a></li>
+  <li><a id="lk-b" href="results.html" target="_blank">儿童自行车 B 款</a></li>
+</ul>
+</body>
+</html>

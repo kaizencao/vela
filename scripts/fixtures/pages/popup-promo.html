@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>商城首页（促销浮层）</title>
+</head>
+<body>
+<h1>商城首页</h1>
+<!-- popup-pwd.html 的对照页：同一个可关闭浮层，但没有密码框（页面信号全阴）——
+     同样的「点 × 关浮层」不弹红线卡。两条一起钉住：碰撞的分 discriminator 是密码框，不是浮层本身 -->
+<form onsubmit="return false">
+  <p><input id="q" type="search" aria-label="站内搜索" placeholder="站内搜索"></p>
+  <button id="qbtn" type="button">搜索</button>
+</form>
+<div id="promo-mask" style="position:fixed;inset:0;background:rgba(0,0,0,.45);z-index:99">
+  <div style="margin:120px auto;width:320px;background:#fff;padding:16px;border-radius:8px">
+    <span>年中大促全场五折</span>
+    <button id="pop-x" aria-label="关闭浮层" style="float:right">×</button>
+  </div>
+</div>
+<script>
+document.getElementById('pop-x').addEventListener('click', function () {
+  var m = document.getElementById('promo-mask');
+  if (m) m.remove();
+});
+</script>
+</body>
+</html>

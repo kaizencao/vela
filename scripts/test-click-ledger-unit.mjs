@@ -185,3 +185,90 @@ test('click 卡宿主（S3）：默认就地读取（fetch）与侧栏宿主的 
     assert.equal(env.calls.filter(([k]) => k === 'click').length, 1, '侧栏宿主的真跳转照常执行');
   }
 });
+
+// ---------- extract_click_collect 卡宿主配方翻页拒绝（r42 残余任务①） ----------
+
+const EXTRACT_TOOL = BROWSER_TOOLS.find((t) => t.name === 'extract_click_collect');
+assert.ok(EXTRACT_TOOL, '工具表里有 extract_click_collect');
+
+// 有效的顶层页面事实行（信号全清、无点击目标）：mergePageFacts 认的 pageFacts 注入形状
+const PAGE_FACTS_OK = { top: true, url: TAB.url, signals: { password: false, otpInputs: 0, oneCharInputs: 0, cardNumber: false }, target: null };
+// 带翻页 / 不带翻页的最小合法配方（intervalMs 0 免真实间隔等待）
+const RECIPE_NEXT = { items: '.row', click: '.row .title', fields: [{ name: 'title', selector: '.title' }], next: { click: '.pager .next', waitMs: 200 }, intervalMs: 0 };
+const RECIPE_PLAIN = { items: '.row', click: '.row .title', fields: [{ name: 'title', selector: '.title' }], intervalMs: 0 };
+
+// extract 执行链的假 chrome：pageFacts 回有效顶层事实；配方各注入函数按名分发（结果队列，
+// 超出队列长度复用最后一个）；tabs.get 恒回同一标签页（与 fakeClickChrome 同一口径）
+function fakeExtractChrome({ listResults = [{ count: 0 }], clickResults = [{ ok: true }], fieldResults = [{ title: 'x' }], nextResults = [{ ok: true }], factsResult = PAGE_FACTS_OK } = {}) {
+  const calls = [];
+  const pop = (arr) => (arr.length > 1 ? arr.shift() : arr[0]);
+  return {
+    calls,
+    chrome: {
+      tabs: {
+        get: async (id) => ({ id, url: TAB.url }),
+        remove: async () => {},
+        onCreated: { addListener() {}, removeListener() {} },
+        onUpdated: { addListener() {}, removeListener() {} },
+      },
+      scripting: {
+        executeScript: async (o) => {
+          const f = o.func;
+          if (f === injected.pageFacts) { calls.push(['facts', o]); return [{ result: factsResult }]; }
+          if (f === injected.listRecipeItems) { calls.push(['list', o]); return [{ result: pop(listResults) }]; }
+          if (f === injected.clickRecipeItem) { calls.push(['clickItem', o]); return [{ result: pop(clickResults) }]; }
+          if (f === injected.waitSignal) { calls.push(['wait', o]); return [{ result: { ok: true, ms: 5 } }]; }
+          if (f === injected.extractRecipeFields) { calls.push(['fields', o]); return [{ result: pop(fieldResults) }]; }
+          if (f === injected.clickRecipeNext) { calls.push(['next', o]); return [{ result: pop(nextResults) }]; }
+          if (f === injected.waitRecipeReady) { calls.push(['flip', o]); return [{ result: { ready: true, ms: 5 } }]; }
+          throw new Error(`unexpected inject fn: ${f && f.name}`);
+        },
+      },
+    },
+  };
+}
+
+test('extract 卡宿主（残余任务①）：配方翻页（next）在 card 宿主下拒绝，不注入、不挂护栏、不进账本', async () => {
+  const nav = mkNav();
+  const env = fakeExtractChrome({ listResults: [{ count: 1 }], clickResults: [{ ok: true }], fieldResults: [{ title: '产品A' }] });
+  setNavHostProvider(() => 'card');
+  try {
+    const out = await withChrome(env, () => EXTRACT_TOOL.run({ recipe: RECIPE_NEXT }, mkCtx(nav)));
+    assert.equal(out.text, NAV_MESSAGES.panelBoundRecipe, '拒绝文案 = panelBoundRecipe（与 click navigate 的 panelBoundClick 同一条裁决）');
+    assert.equal(out.isError, true, '按工具错误返回，模型能读到并换路（去 next 单页采集，或移到侧栏 / 独立聊天页）');
+    assert.equal(env.calls.length, 0, '拒绝发生在任何注入之前（页面事实 / 列表 / 点击 / 翻页控件都没碰）');
+    assert.equal(nav.openFailures.size, 0, '拒绝不进账本（这步没做，不算失败重试）');
+  } finally {
+    setNavHostProvider(null);
+  }
+});
+
+test('extract 卡宿主（残余任务①）：不带 next 的单页配方在 card 宿主下照常采集；侧栏宿主带 next 照常翻页', async () => {
+  // card 宿主 + 无 next：单页采集不离开当前页，不受拒绝影响（替代路径真实可用）
+  {
+    const nav = mkNav();
+    const env = fakeExtractChrome({ listResults: [{ count: 1 }], clickResults: [{ ok: true }], fieldResults: [{ title: '产品A' }] });
+    setNavHostProvider(() => 'card');
+    try {
+      const out = await withChrome(env, () => EXTRACT_TOOL.run({ recipe: RECIPE_PLAIN }, mkCtx(nav)));
+      assert.ok(out.includes('采集完成：1 行 / 1 页'), `单页配方照常执行（得：${out.slice(0, 80)}）`);
+      assert.ok(env.calls.some(([k]) => k === 'clickItem'), '列表项点击照常发生');
+      assert.ok(!env.calls.some(([k]) => k === 'next'), '无 next 配方不点「下一页」控件');
+    } finally {
+      setNavHostProvider(null);
+    }
+  }
+  // 侧栏宿主（缺省）+ next：照常走到「下一页」控件——拒绝只落在卡宿主
+  {
+    const nav = mkNav();
+    const env = fakeExtractChrome({
+      listResults: [{ count: 1 }, { count: 1, samples: [{ text: '第一页首项' }] }, { count: 1, samples: [{ text: '第一页首项' }] }],
+      clickResults: [{ ok: true }],
+      fieldResults: [{ title: '产品A' }],
+      nextResults: [{ ok: true }],
+    });
+    const out = await withChrome(env, () => EXTRACT_TOOL.run({ recipe: RECIPE_NEXT }, mkCtx(nav)));
+    assert.ok(env.calls.some(([k]) => k === 'next'), '侧栏宿主照常点「下一页」控件');
+    assert.ok(out.includes('采集完成：1 行 / 1 页'), '侧栏宿主采集照常收场（翻页后首项没变按末页处理）');
+  }
+});

@@ -1747,6 +1747,13 @@ export const BROWSER_TOOLS = [
       const p = normRecipe(args.recipe);
       const tab = await targetTabOf(ctx, currentTab);
       if (!tab) return { text: NAV_MESSAGES.tabChanged, isError: true }; // 目标已关：拒绝不回退（B04）
+      // 聊天卡宿主下配方翻页拒绝（r42 残余任务①，与 click on_same_tab:'navigate' 的
+      // panelBoundClick 同一条规则）：next 翻页多半是真跳转，宿主页跳走卡就随页面销毁、
+      // 正在跑的采集静默中止。放在护栏挂载与任何注入之前：页面一个字节没动，也不进账本。
+      // 没带 next 的配方（单页采集）不离开当前页，照常可用
+      if (p.next.click && currentNavHost() === 'card') {
+        return { text: NAV_MESSAGES.panelBoundRecipe, isError: true };
+      }
       // 配方循环是「在本页采集」：点击开出新标签页一律拦截（护挂在循环外，全程生效）
       const guard = guardNewTabs(tab.id, 'block');
       const rows = [];

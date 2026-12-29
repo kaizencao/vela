@@ -21,6 +21,10 @@ export const NAV_MESSAGES = Object.freeze({
   // click_element on_same_tab:'navigate' 在聊天卡宿主下的同款拒绝（open_tab 的 panelBound 是 target:'new' 的口子，
   // 点击没有这个参数——替代路径是默认的就地读取）
   panelBoundClick: '当前会话面板依附于本页面，本页跳转会中断任务；请用默认的就地读取（不传 on_same_tab），或把任务移到侧栏 / 独立聊天页',
+  // extract_click_collect 配方翻页（next）在聊天卡宿主下的同款拒绝（r42 残余任务①）：配方翻页
+  // 多半是真跳转，宿主页跳走卡随页面销毁、正在跑的采集静默中止。配方的替代路径是去掉 next
+  // （只采集当前页，单页采集不离开本页、照常可用），没有 on_same_tab 那样的参数可传
+  panelBoundRecipe: '当前会话面板依附于本页面，配方翻页会跳走本页、连任务一起中断；请去掉配方的 next（只采集当前页），或把任务移到侧栏 / 独立聊天页',
   signalBAck: '已停止该路径的自动操作；可尝试其他真实路径，或交还用户处理',
   signalBAcked: '该路径已停止，请改用其他方式',
   returned: '任务已停止并交还用户处理',

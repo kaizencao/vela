@@ -2059,8 +2059,16 @@ export async function createChatView() {
             if (localSteps) it.meta = { ...(it.meta || {}), tools: { steps: localSteps, ...(localTrail ? { trail: localTrail } : {}) } };
             it.stopped = true;
             await chrome.storage.local.set({ [`conv:${conv.id}`]: rec });
+            // 直写确认（诊断留痕）：走到这里说明 set 的 promise 兑现了——若存储里仍没有
+            // stopped 标记，就是「落了又被迟到链式写盖掉」，与「IPC 没赶上」是两种病
+            try { chrome.storage.session.set({ omStoppedWriteAck: `llm:${Date.now()}` }); } catch { /* 上下文已失效 */ }
           }
-        } catch { /* 页面正在销毁：后面的链式写同样来不及，尽力就好 */ }
+        } catch (e) {
+          // 页面正在销毁：后面的链式写同样来不及，尽力就好。但同步抛（比如 rec 序列化失败）
+          // 和 IPC 没赶上是两种病——落个痕迹到 storage.session（销毁窗口里它实测能落），
+          // 诊断「中断说明偶发没落盘」时不用再猜
+          try { chrome.storage.session.set({ omStoppedWriteErr: `llm:${e && e.message || e}` }); } catch { /* 上下文已失效 */ }
+        }
         await persistNow(true);
       },
     };
@@ -2819,7 +2827,44 @@ export async function createChatView() {
     // 与本轮引擎大类对上才算开；发 bridge 的档位与切回停轮都用它
     const turnKind = await readBypassFresh(conv.id);
     const turnBypass = turnKind === 'agent';
-    streaming = { kind: 'agent', convId: conv.id, bypass: turnBypass };
+    streaming = {
+      kind: 'agent',
+      convId: conv.id,
+      bypass: turnBypass,
+      // note：pagehide（宿主页跳转把卡带崩）收场时附的中断说明，落进回答正文并按已停止落盘
+      //（r42 残余任务②，与 LLM 轮 persistStopped 同款、同文案）。手动停止（stopAgentTurn）
+      // 不经这里——仍走 turn_end(cancelled) 的既有收尾，行为不变。agent 轮的内容权威值在
+      // agentTurn.state（没有 localContent 变量），单跳直写前先把内存条目同步齐
+      persistStopped: async (note) => {
+        if (typeof note === 'string' && note && agentTurn) {
+          agentTurn.state.content = agentTurn.state.content ? `${agentTurn.state.content}\n\n> ${note}` : `> ${note}`;
+        }
+        // 销毁窗口只有一跳 IPC 来得及（LLM 侧同款实测：pagehide 里单发 set 能落、链式写落不下）：
+        // 内存是权威值（流式持久化模型），先把改好的整条记录一次 set 落下去——只覆写本会话的
+        // 记录键，不碰 conversations.index。启动窗口 agentTurn 还没建时没有内容可补，只落 stopped
+        try {
+          const rec = conversations.find((c) => c.id === conv.id);
+          const it = rec?.items.find((i) => i.id === answer.id);
+          if (rec && it) {
+            if (agentTurn) {
+              it.content = agentTurn.state.content;
+              const meta = turnStateToMeta(agentTurn.state, agentId);
+              if (meta) it.meta = { ...(it.meta ?? {}), agent: meta };
+            }
+            it.error = localError;
+            if (rbAnchor) it.meta = { ...(it.meta ?? {}), agentRollback: rbAnchor };
+            it.stopped = true;
+            await chrome.storage.local.set({ [`conv:${conv.id}`]: rec });
+            // 直写确认（诊断留痕）：同 LLM 侧——「落了被盖」与「IPC 没赶上」靠它区分
+            try { chrome.storage.session.set({ omStoppedWriteAck: `agent:${Date.now()}` }); } catch { /* 上下文已失效 */ }
+          }
+        } catch (e) {
+          // 同 LLM 侧：销毁窗口里 storage.session 实测能落，留下同步抛的痕迹供诊断
+          try { chrome.storage.session.set({ omStoppedWriteErr: `agent:${e && e.message || e}` }); } catch { /* 上下文已失效 */ }
+        }
+        await persist(); // 链式写照常对齐存储层不变量；persist 不碰 stopped，已停标记不被洗掉
+      },
+    };
     notifyHostTask('running');
     setStreamingUi(true);
     const answerWrap = R.column.querySelector(`[data-item-id='${answer.id}']`);
@@ -5395,6 +5440,14 @@ export async function createChatView() {
   // 重连补帧」语义不动（扩展页重载重连靠它），帧丢失的残窗口接受。LLM 流式中止请求并
   // 尽力落盘尾部。全部 fire-and-forget，页面销毁路径里不能 await
   window.addEventListener('pagehide', () => {
+    if (streaming?.kind === 'agent') {
+      // 同款收场（r42 残余任务②）：agent 轮随宿主页跳转被带走时同样落一句中断说明并按
+      // 已停止落盘。落盘走 persistStopped 单跳直写（链式写赶不上销毁窗口，LLM 侧实测）。
+      // 排在 cancel 之前（车道实测：cancel 的 WS 帧插在存储写前面，销毁窗口收 IPC 时
+      // 存储写会被挤掉——中断记录才是要留下来的东西；cancel 是尽力而为，桥「断开不杀」
+      // 语义本来兜得住丢帧）。fire-and-forget：销毁路径里不能 await
+      try { streaming.persistStopped?.('宿主页面跳转，本轮任务已中断。'); } catch { /* 页面正在销毁 */ }
+    }
     if (agentTurn?.sessionId) {
       try { agentClient.cancel(agentTurn.sessionId).catch(() => { /* 已断开 */ }); } catch { /* 上下文已失效 */ }
     }

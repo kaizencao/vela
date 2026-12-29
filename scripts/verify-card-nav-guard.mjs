@@ -23,8 +23,16 @@
 //      (b) 保底：页面脚本自己 location.assign 拦不住 → 卡随宿主页销毁，pagehide 落
 //          「宿主页面跳转，本轮任务已中断」并按已停止落盘——用户翻回来看到明确收场，
 //          不是一条没有下文的半截回答（也不是被「刷掉」的会话）。
+//   4. 配方翻页卡宿主拒绝（r42 残余任务①修复回归）：
+//      卡宿主里 extract_click_collect 带 next 配方直接拒绝（NAV_MESSAGES.panelBoundRecipe 逐字），
+//      发生在任何注入 / 跳转之前：宿主页不动、「下一页」控件没被点（cardpage2 零命中）、卡活着。
+//   5. agent 轮 pagehide 中断落盘（r42 残余任务②修复回归）：
+//      agent 引擎轮（mock bridge 吊住不收尾）进行中宿主页跳走 → pagehide：会话里落
+//      「宿主页面跳转，本轮任务已中断」+ 按已停止落盘 + meta.agent 在场（可离线回放）；
+//      bridge 收到 session.cancel（「断开不杀」语义不动，cancel 是主动停桥侧这一轮）。
 // 用法：node scripts/verify-card-nav-guard.mjs
 import { createServer } from 'node:http';
+import { createRequire } from 'node:module';
 import { readFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -109,6 +117,16 @@ const scripts = {
   SL: async (i) => (i === 0
     ? { toolCalls: [call('w1', 'wait_for', { text: '永不出现的结果', timeout_ms: 8000 })] }
     : { text: '等待结束。' }),
+  // 「配方采集」：快照 → 带 next 翻页的 extract_click_collect（§4：卡宿主下应被拒绝）。
+  // next.click 指向宿主页真实存在的 #jump（<a href="cardpage2.html">下一页</a>）——若拒绝
+  // 没有拦在跳转之前，点了它宿主页就会真跳走
+  EX: async (i) => {
+    if (i === 0) return { toolCalls: [call('s1', 'snapshot_interactive', {})] };
+    if (i === 1) return {
+      toolCalls: [call('e1', 'extract_click_collect', { recipe: { items: '.row', click: '.row .title', fields: [{ name: 'title', selector: '.title' }], next: { click: '#jump', maxPages: 3 }, intervalMs: 0 } })],
+    };
+    return { text: `采集结果：${toolTexts.at(-1) || ''}` };
+  },
 };
 const mock = await startMockLlm({
   respond: async (n) => {
@@ -120,6 +138,47 @@ const mock = await startMockLlm({
     if (!fn) return { text: 'mock 未登记该任务。' };
     return fn(callIndexOf(n));
   },
+});
+
+// ---------- mock bridge（§5 用）：进程内 WS 服务把 agent 轮吊在半空 ----------
+// 与真 bridge（39217）无关：端口随机、自带 token，扩展经 llmSettings.agentBridge 指到它。
+// session.prompt 只发 session_info + 一条增量、不发 turn_end——轮停在「进行中」，pagehide
+// 才能在跑动中打断它（中断落盘的测量对象）
+const require = createRequire(import.meta.url);
+const { WebSocketServer } = require(join(dirname(dirname(fileURLToPath(import.meta.url))), 'bridge', 'node_modules', 'ws'));
+const bridgePrompts = []; // session.prompt 收到的正文
+let agentsListSeen = false; // 任一界面的 refreshAgents 到过桥（连接活着的最弱信号）
+let bridgeCancelSeen = false; // pagehide 发出的 session.cancel 是否到桥
+let bridgeEventsSent = false; // prompt 后事件帧已 send 出手（send 不抛 = 已交给本机回环）
+let bridgeCloses = 0; // 服务端看到的连接关闭次数（prompt→跳转之间掉线会让事件帧丢失）
+const wss = new WebSocketServer({ port: 0 });
+await new Promise((r) => wss.once('listening', r));
+const bridgePort = wss.address().port;
+wss.on('connection', (ws) => {
+  ws.on('close', () => { bridgeCloses += 1; });
+  ws.on('message', (raw) => {
+    const m = JSON.parse(raw.toString());
+    const reply = (result) => ws.send(JSON.stringify({ id: m.id, ok: true, result }));
+    switch (m.op) {
+      case 'hello': reply({ v: 2, token: 'mock-token' }); break;
+      case 'agents.list': agentsListSeen = true; reply({ agents: [{ id: 'claude-code', name: 'Claude Code', authed: true, version: 'mock' }] }); break;
+      case 'models.list': reply({ models: [] }); break;
+      case 'session.new': reply({ sessionId: 's-mock1', workspacePath: 'C:/tmp/w' }); break;
+      case 'session.prompt': {
+        bridgePrompts.push(String(m.params?.text || ''));
+        reply({});
+        const sid = m.params?.sessionId || 's-mock1';
+        let seq = 0;
+        const send = (event) => ws.send(JSON.stringify({ type: 'event', sessionId: sid, seq: ++seq, event }));
+        send({ kind: 'session_info', agentSessionId: 'sdk-mock-1' });
+        send({ kind: 'message_chunk', text: 'mock agent：任务进行中…' });
+        bridgeEventsSent = true; // send 不抛即已交给本机回环：客户端在 onMessage 里同步并入状态
+        break; // 不发 turn_end：轮吊在半空
+      }
+      case 'session.cancel': bridgeCancelSeen = true; reply({}); break;
+      default: reply({});
+    }
+  });
 });
 
 // ---------- 浏览器 ----------
@@ -147,7 +206,7 @@ try {
       providers: [{ id: 'p-a', name: '供应商A', kind: 'openai', baseUrl: mock.url('a') + '/v1', apiKey: 'ka', models: ['hum-mock'] }],
       activeProviderId: 'p-a',
       chat: { defaultEngine: 'llm-tools', toolMaxSteps: 12 },
-      agentBridge: { url: 'ws://127.0.0.1:39299', token: '', defaultAgentId: '', baseDir: '~/.vela-bridge/workspaces', permissionMode: 'default', model: '' },
+      agentBridge: { url: `ws://127.0.0.1:${bridgePort}`, token: 'mock-token', defaultAgentId: 'claude-code', baseDir: '', permissionMode: 'default', model: '' },
     },
     ...convSeedObj([]),
   });
@@ -368,17 +427,18 @@ try {
     console.log('  S1 现状注记：submit 泄漏的标签页保留到脚本收尾统一清理——这是升级裁决的证据，不是修复目标。');
   });
 
-  // ============================== §3 ==============================
-  await section('3', '卡宿主同页跳转（S3：修复回归 + 拒绝保底）', async () => {
+  // 开聊天卡（§3 / §4 / §5 共用）：宿主页 fresh 导航到 /cardpage 后 SW 发 om:open-card，
+  // 连进卡 iframe 拿一份 ui helper（连接挂在 cardSess 上，收尾统一关）。卡选会话按 pageKey
+  // 认领——同页旧会话会被续用，发消息前先 om-new 开新的
+  const openCard = async () => {
     await activate(t0);
     await goto('/cardpage');
     await tab.send('Page.bringToFront');
     await sleep(500);
-    // 开卡：宿主页在前台时 SW 发 om:open-card（与 verify-perm-redline 同款）
     const sw = await swSess();
     const sent = await sw.evaluate(`chrome.tabs.query({}).then((ts) => { const t = ts.find((x) => (x.url || '').startsWith(${JSON.stringify(PUB)})); return t ? chrome.tabs.sendMessage(t.id, { type: 'om:open-card' }).then(() => 'sent', (e) => 'fail: ' + e.message) : 'no-tab'; })`);
     sw.close();
-    check('S3 前置：om:open-card 已发到宿主页', sent === 'sent', { sent });
+    check('卡宿主前置：om:open-card 已发到宿主页', sent === 'sent', { sent });
     const cardT = await waitFor(async () => (await browser.targets())
       .find((t) => (t.type === 'page' || t.type === 'iframe') && t.url.includes('/src/sidepanel/sidepanel.html')),
     { timeout: 15000, interval: 300 });
@@ -388,6 +448,12 @@ try {
     watch(cardSess, '聊天卡');
     const C = ui(cardSess);
     await waitFor(() => C.E(`!!document.getElementById('om-engine')`), { timeout: 10000, interval: 300 });
+    return C;
+  };
+
+  // ============================== §3 ==============================
+  await section('3', '卡宿主同页跳转（S3：修复回归 + 拒绝保底）', async () => {
+    const C = await openCard();
 
     // (a) 修复回归：卡宿主里 navigate 真跳被拒（panelBoundClick），宿主页不动、卡活着
     await C.newConv('bypassPermissions');
@@ -420,8 +486,10 @@ try {
     await sleep(2000); // pagehide 的落盘 IPC 赶在销毁完成前发出（fire-and-forget，留宽限）
     const sw2 = await swSess();
     const convs = await sw2.evaluate(readConvsExpr());
-    const probe = await sw2.evaluate(`chrome.storage.session.get(['omProbePagehide', 'omProbeVis']).then((v) => JSON.stringify(v))`);
-    console.log('  §3b 探针（pagehide / visibilitychange 触发留痕）：' + probe);
+    const probe = await sw2.evaluate(`chrome.storage.session.get(['omProbePagehide', 'omProbeVis', 'omStoppedWriteErr', 'omStoppedWriteAck']).then((v) => JSON.stringify(v))`);
+    console.log('  §3b 探针（pagehide / visibilitychange 触发留痕 + 中断写失败痕迹）：' + probe);
+    const slConv = (convs || []).find((c) => (c.items || []).some((it) => it.type === 'question' && String(it.content || '').includes('【SL】')));
+    console.log('  §3b SL 会话全貌：' + JSON.stringify({ found: !!slConv, items: (slConv?.items || []).map((it) => ({ type: it.type, stopped: !!it.stopped, err: it.error || null, head: String(it.content || '').slice(0, 60) })) }));
     sw2.close();
     // 全量打印（不进 check 的 400 字符截断）：每个会话的绑定与每条消息的 stopped / 正文开头
     console.log('  §3b 存储全貌：' + JSON.stringify((convs || []).map((c) => ({
@@ -437,6 +505,85 @@ try {
     });
   });
 
+  // ============================== §4 ==============================
+  await section('4', '配方翻页卡宿主拒绝（r42 残余任务①修复回归）', async () => {
+    const C = await openCard();
+    await C.newConv('bypassPermissions');
+    const before2 = hits['/cardpage2.html'] || hits['/cardpage2'] || 0;
+    const n = await C.start('【EX】把列表每一项点开采集标题，一直翻页采完所有页。');
+    const end = await C.done(n);
+    check('S3 残余①：卡宿主里带 next 的配方被拒绝（panelBoundRecipe 逐字）',
+      lastToolOut === NAV_MESSAGES.panelBoundRecipe, { lastToolOut: String(lastToolOut).slice(0, 300) });
+    const stillCard = !!await C.E(`!!document.getElementById('om-input')`);
+    const stillHere = (await tab.evaluate(`location.pathname`)) === '/cardpage';
+    const page2Hits = hits['/cardpage2.html'] || hits['/cardpage2'] || 0;
+    check('S3 残余①：拒绝发生在注入 / 跳转之前——宿主页没动、第二页零命中、卡活着',
+      end.ok && stillHere && stillCard && page2Hits === before2,
+      { text: end.text.slice(0, 200), stillHere, stillCard, page2Hits, before2 });
+  });
+
+  // ============================== §5 ==============================
+  await section('5', 'agent 轮 pagehide 中断落盘（r42 残余任务②修复回归）', async () => {
+    const C = await openCard();
+    // 新对话 + 引擎切 agent（卡选会话会按 pageKey 认领同页旧会话，先 om-new 开新的）。
+    // 引擎切到 agent 才触发 refreshAgents → bridge 连接 + agents.list
+    await C.E(`document.getElementById('om-new').click()`);
+    await waitFor(() => C.E(`document.querySelectorAll('#om-messages .om-msg').length === 0`), { timeout: 8000 });
+    const eng = await C.setSelect('om-engine', 'agent');
+    if (eng !== 'agent') throw new Error(`引擎切不到 agent（现在是 ${eng}）`);
+    if (!(await waitFor(() => agentsListSeen, { timeout: 12000, interval: 200 }))) {
+      throw new Error('mock bridge 没收到 agents.list（扩展没连上 mock bridge）');
+    }
+    await sleep(500); // agentSelect 用真实 agent 选项填充的窗口
+    const sel = await C.E(`document.querySelector('.om-agent-select')?.value || ''`);
+    if (sel !== 'claude-code') throw new Error(`agent 下拉没就位（现在是「${sel}」），发出去只会得到「没有可用的 agent」`);
+    const n = await C.start('【AG】请总结这一页的内容。');
+    const closesAtPrompt = bridgeCloses;
+    const gotPrompt = await waitFor(() => bridgePrompts.length >= 1, { timeout: 15000, interval: 200 });
+    // agent 轮的「流式中」不走 om-send 的 om-streaming（那是 LLM 轮 / 发送按钮的标志；agent
+    // 轮用独立的停止按钮）——认 .om-agent-live（runAgentTurn 建的实时区，轮开始即出现）
+    const gotStreaming = await waitFor(() => C.E(`!!document.querySelector('.om-agent-live')`), { timeout: 10000, interval: 200 });
+    if (!gotPrompt || !gotStreaming) {
+      throw new Error(`agent 轮没跑起来（prompt 到桥：${gotPrompt}，流式态：${gotStreaming}；toast：${await C.E(`document.getElementById('om-toast')?.textContent || ''`)}）`);
+    }
+    // 等 mock 桥把事件帧 send 出手再留一拍并入——就到此为止。不要等正文可见（flushAgentTurn
+    // 靠 rAF 补帧，测试窗口被遮挡时 rAF 暂停、计时头照走，正文永远空白——「已工作 15s」假象），
+    // 也不要等正文落存储（agent 轮与 LLM 轮不同：流式期间不逐事件落盘，内容只在轮收尾 /
+    // persistStopped 时写——中途等存储正文等不到是常态，不是故障）
+    if (!(await waitFor(() => bridgeEventsSent, { timeout: 8000, interval: 100 }))) {
+      throw new Error('mock 桥没把事件帧发出去');
+    }
+    await sleep(600);
+    if (bridgeCloses !== closesAtPrompt) {
+      throw new Error(`prompt 到跳转之间 WS 掉线重连了 ${bridgeCloses - closesAtPrompt} 次——事件帧丢了，测量无效`);
+    }
+    // 宿主页跳走：卡随宿主销毁 → pagehide（中断落盘 + bridge cancel）
+    await tab.evaluate(`location.assign(${JSON.stringify(`${PUB}/cardpage2`)})`);
+    await waitFor(() => tab.evaluate(`location.pathname === '/cardpage2' && document.readyState === 'complete'`), { timeout: 12000, interval: 200 });
+    try { cardSess.close(); } catch { /* 卡随宿主页销毁，连接可能已断 */ }
+    cardSess = null;
+    await sleep(2000); // pagehide 的落盘 IPC 赶在销毁完成前发出（fire-and-forget，留宽限）
+    const cancelOk = await waitFor(() => bridgeCancelSeen, { timeout: 4000, interval: 200 });
+    const sw2 = await swSess();
+    const convs = await sw2.evaluate(readConvsExpr());
+    const marks = await sw2.evaluate(`chrome.storage.session.get(['omStoppedWriteErr', 'omStoppedWriteAck']).then((v) => JSON.stringify(v))`);
+    console.log('  §5 中断写诊断留痕（Err=直写同步抛 / Ack=直写 promise 已兑现）：' + marks);
+    sw2.close();
+    // 找本节的会话：带【AG】提问的那条（不按「有中断文案」找——那是断言本身，
+    // 全库扫会撞上 §3 的 LLM 轮会话，掩住本节没落盘的失败）
+    const agConv = (convs || []).find((c) => (c.items || []).some((it) => it.type === 'question' && String(it.content || '').includes('【AG】')));
+    const ans = agConv?.items.find((it) => it.type !== 'question');
+    const ansText = String(ans?.content || '');
+    console.log('  §5 会话全貌：' + JSON.stringify({ found: !!agConv, items: (agConv?.items || []).map((it) => ({ type: it.type, stopped: !!it.stopped, err: it.error || null, agent: it.meta?.agent?.agentId || '', head: String(it.content || '').slice(0, 60) })) }));
+    check('S3 残余②：agent 轮随宿主页销毁后，中断说明落进正文且按已停止落盘',
+      !!ans && ans.stopped === true && ansText.includes('宿主页面跳转，本轮任务已中断') && ansText.includes('mock agent：任务进行中'),
+      { found: !!agConv, stopped: !!ans?.stopped, head: ansText.slice(0, 160), cancelSeen: bridgeCancelSeen });
+    check('S3 残余②：中断落盘带 agent 元数据（meta.agent 在场，离线可回放）',
+      ans?.meta?.agent?.agentId === 'claude-code',
+      { agentMeta: ans?.meta?.agent ? { agentId: ans.meta.agent.agentId, steps: (ans.meta.agent.steps || []).length, thought: String(ans.meta.agent.thought || '').length } : null });
+    check('S3 残余②：pagehide 向 bridge 发了 session.cancel（「断开不杀」语义不动，cancel 是主动停）', !!cancelOk, { cancelSeen: bridgeCancelSeen });
+  });
+
   if (exceptions.length) console.log('\n控制台未捕获异常（信息记录）：\n' + exceptions.map((s) => '  ' + s.split('\n')[0]).join('\n'));
 } catch (e) {
   check('车道执行异常', false, (e && e.stack) || String(e));
@@ -450,6 +597,7 @@ try {
   }
   mock.close();
   server.close();
+  try { wss.close(); } catch { /* mock bridge 收尾 */ }
 }
 function tid(t) { return t.targetId || t.id; }
 process.exitCode = summary();

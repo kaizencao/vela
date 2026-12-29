@@ -15,7 +15,7 @@
 //   3. 勾了「本对话不再询问」：红线照样弹红线卡；非红线点击不再弹卡，步骤行写「本对话已允许」
 //   4. 非红线点击在自动放行下不弹卡，步骤行写「自动放行已开启」
 //   5. 带隐藏登录层的普通页：不判成敏感
-//   6. 第三类的其他入口：open_tab、点同页链接（默认就地读取）、公网地址跳到本机
+//   6. 第三类的其他入口：open_tab 本 tab 撞红线=硬拒绝不出卡（r42 §6.7 迁移）、点同页链接（默认就地读取）、公网地址跳到本机
 //   7. 网址路径里的关键词
 //  7b. 敏感输入框只靠关联标签认出来的页面
 //   8. 跨域框架里的卡号框
@@ -47,6 +47,7 @@ import { fileURLToPath } from 'node:url';
 import { connect, createChecker, launch, seedStorage, sleep, waitFor } from './lib/cdp.mjs';
 import { readConvsExpr, convSeedObj } from './lib/conv-store.mjs';
 import { startMockLlm } from './lib/mock-llm.mjs';
+import { NAV_REDLINE_MESSAGE } from '../src/llm/nav-contracts.js'; // r42：redline-nav 硬拒绝文案（§6 第三类 open_tab 断言用）
 
 const { check, summary } = createChecker();
 const PAGES = join(dirname(fileURLToPath(import.meta.url)), 'fixtures', 'pages');
@@ -697,12 +698,13 @@ try {
     const tabs0 = await tabCount();
     let before = await pageState();
     let n = await U.start(`#开|${LOOP}/admin`);
-    const openCard = await U.waitCard((x) => x.targetShown && x.siteShown);
-    check('open_tab 打开本机地址：红线卡', expectRedline(openCard, { title: `在新标签页打开 ${LOOP}/admin`, site: `网站 127.0.0.1:${PORT}`, reason: R3, target: [`目标：${LOOP}/admin`] }), openCard);
-    await U.press('拒绝');
+    // r42 §6.7 申报迁移：open_tab 本 tab 导航（target 省略=current）撞红线从红线卡改为
+    // redline-nav 硬拒绝（任何档位不出卡）——单测侧已随 T1 落地，浏览器侧此处补齐
     let end = await U.done(n);
     let after = await pageState();
-    check('拒绝后没有开标签页，内网服务没收到请求', end.ok && end.text.includes(DENY) && (await tabCount()) === tabs0 && after.admin === before.admin, { text: end.text.slice(0, 160), admin: [before.admin, after.admin], tabs: [tabs0, await tabCount()] });
+    check('open_tab 本 tab 打开本机地址：redline-nav 硬拒绝不出卡，内网服务没收到请求',
+      end.ok && end.text.includes(NAV_REDLINE_MESSAGE) && (await U.cards()).length === 0
+      && (await tabCount()) === tabs0 && after.admin === before.admin, { text: end.text.slice(0, 160), admin: [before.admin, after.admin], tabs: [tabs0, await tabCount()] });
 
     before = after;
     n = await U.start('#点击|管理后台');

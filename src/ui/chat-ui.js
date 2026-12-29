@@ -23,8 +23,10 @@ import { getAgentClient } from '../agent/client.js';
 import { buildAgentPrompt, buildConversationMarkdown, knowledgeLocalDirs } from '../agent/compose.js';
 import { createTurnState, applyEvent, markRendered, turnStateToMeta, stateFromMeta } from '../agent/render.js';
 import { runToolLoop, repairToolTrail } from '../llm/tool-loop.js';
-import { BROWSER_TOOLS, TOOLS_SYSTEM_PROMPT } from '../llm/browser-tools.js';
+import { BROWSER_TOOLS, TOOLS_SYSTEM_PROMPT, buildDisplayArgs, resolveTarget, setNavHostProvider } from '../llm/browser-tools.js';
 import { createPermGate } from '../perm/runtime.js';
+import { createNavGuard } from '../llm/nav-guard.js';
+import { NAV_MESSAGES } from '../llm/nav-contracts.js';
 import {
   BYPASS_PREFIX, bypassKey, isBypassKey, effectivePermMode, normalizeDefaultMode, normalizeBypassEngine, engineKind,
   bypassConfirmLines, bypassEnabledToast, bypassOffToast, BYPASS_CONFIRM_TITLE, BYPASS_ERROR_TOAST, BYPASS_OFF_ERROR_TOAST,
@@ -135,6 +137,9 @@ export async function createChatView() {
   let cardAdopt = null; // 卡续用的无页绑定会话 id：宿主页上下文回来后补挂上下文并绑页（settleAdopted 消费）
   const isCard = window.parent !== window;
   const cardParams = isCard ? new URLSearchParams(location.search) : null;
+  // r42 导航宿主形态（TRD §3.4 宿主矩阵）：浮窗（卡 iframe）本 tab 导航会被宿主导航销毁——
+  // open_tab target:'current' 在 'card' 宿主下由执行端拒绝（panelBound，owner 2026-12-28 裁决①）
+  setNavHostProvider(() => (isCard ? 'card' : variant === 'wide' ? 'standalone' : 'sidepanel'));
   const wantedConv = cardParams?.get('conv') || '';
   const cardPageKey = cardParams?.get('page') ? pageKey(cardParams.get('page')) : '';
   if (wantedConv) {
@@ -1894,8 +1899,15 @@ export async function createChatView() {
       const settings = await loadSettings();
       toolMaxSteps = Number(settings.chat?.toolMaxSteps) || 12;
       // 截图外发（r37）：每轮一个状态袋（capture_viewport 在上面记额度），确认卡的
-      // 「接收方」一行按会话路由到的供应商 / 模型写
-      turnState = { shotUsed: 0 };
+      // 「接收方」一行按会话路由到的供应商 / 模型写。r42 导航守卫也挂在袋上（TRD §3.8）。
+      // 接回条件收窄（B14）：只有真「继续」类消息（exact 匹配，见 isContinuationText）才接回
+      // 上一轮 max_steps 暂停留下的守卫（三本账）；其余一律新实例——同会话里的全新任务
+      // 不继承上一任务的禁试 URL / 失败计数 / 新标签页额度 / 待验证动作。判定不了按新任务算
+      const pausedGuard = navGuards.get(conv.id);
+      const isContinuation = pausedGuard?.paused && isContinuationText(userItem?.content);
+      const navGuard = isContinuation ? pausedGuard.guard : createNavGuard({ getTab: guardGetTab });
+      navGuards.delete(conv.id);
+      turnState = { shotUsed: 0, navGuard };
       const prov = settings.providers.find((p) => p.id === sel.providerId);
       turnReceiver = `${sel.model}${prov?.name ? `（${prov.name}）` : ''}`;
       // 生效权限档走唯一算法（perm-mode.js）：自动放行按 session 键现读；会话档位只认
@@ -2047,6 +2059,15 @@ export async function createChatView() {
       return;
     }
 
+    // 既有权限闸门（r42 起由组合闸门在守卫结论之后调用）：构造一次，每工具调用一次
+    const permGate = createPermGate({
+      getMode: () => permMode,
+      isAllowed: (name) => toolAllow.get(conv.id)?.has(name) === true,
+      getSiteState,
+      touchSiteRule,
+      ...(userSite ? { userSite } : {}),
+    });
+
     let finished = false;
     try {
       if (toolsMode) {
@@ -2073,14 +2094,27 @@ export async function createChatView() {
             return out;
           },
           // 权限闸门：每个工具调用先判（红线 > 网站规则 > 档位 > 本对话不再询问），结论决定直接执行 /
-          // 普通审批卡 / 红线卡 / 不执行。档位一轮读一次；「本对话不再询问」是勾在审批卡上的那份
-          gate: createPermGate({
-            getMode: () => permMode,
-            isAllowed: (name) => toolAllow.get(conv.id)?.has(name) === true,
-            getSiteState,
-            touchSiteRule,
-            ...(userSite ? { userSite } : {}),
-          }),
+          // 普通审批卡 / 红线卡 / 不执行。档位一轮读一次；「本对话不再询问」是勾在审批卡上的那份。
+          // r42 导航守卫：gate 链第一步 resolveTarget 算调用级目标（同一 target 贯穿守卫→facts→
+          // judge→run，§3.8），守卫结论优先于权限判定（returned 终局 / 禁试 URL / 阻断范围 /
+          // 待确认复核 / 重试超限）；守卫自己出错按「全拒」收口——每个工具都拒，不悄悄放行
+          gate: async ({ tool, args, bag }) => {
+            // 守卫挂在状态袋上（§3.8：守卫实例在上方 toolsMode 声明块里构造，作用域到不了这里，
+            // 经 bag 贯穿；袋上没有守卫 = 接线断了，按「全拒」同款收口，不悄悄放行）
+            const guard = bag && bag.navGuard;
+            let target = null;
+            try {
+              target = await resolveTarget(tool, args);
+              if (bag) bag.target = target;
+              if (!guard) throw new Error('导航守卫不在状态袋上');
+              const gv = await guard.gateTool({ tool, args, target });
+              if (gv) return gv;
+            } catch {
+              return { action: 'block', reason: 'guard-error', message: NAV_MESSAGES.guardError };
+            }
+            // r42 §3.8：nav = 任务级导航守卫，工具 facts（type_text 写前探针的代次 / ref 身份分类）要查它
+            return permGate({ tool, args, target, nav: guard });
+          },
           // 走到这里的都是闸门要问的（含闸门自己出错时按「问」收口的）：自动放行 / 自动接受编辑的放行
           // 在闸门里判，这里不再按档位拦一道
           approve: (req) => askToolApproval(conv.id, answer.id, { ...req, receiver: turnReceiver }, abort.signal),
@@ -2115,6 +2149,17 @@ export async function createChatView() {
             : result.error;
         } else if (result.stopReason === 'max_steps') {
           localContent += `${localContent ? '\n\n' : ''}> 已达到单轮最多 ${toolMaxSteps} 步工具调用，任务暂停。回复「继续」可从中断处接着做，或在设置页调大步数上限（已开的聊天窗即时生效）。`;
+          // 「继续」=同一任务延续（owner 2026-12-28 裁决③）：守卫三本账跨轮保留，下一轮接回
+          navGuards.set(conv.id, { guard: turnState?.navGuard, paused: true });
+        }
+        // r42 导航守卫收尾结算（TRD §3.8）：'end' 收尾但守卫状态不干净（阻断态 / 未解除的
+        // 待验证动作 / 未闭环失败 / 待确认导航）→ 机器交还结果在此渲染并持久化；
+        // stopReason 'returned'（守卫 terminal block / B12 终态停轮）也在此结算——五字段 JSON
+        // 的唯一正文通道就是这里（B13①：进正文并持久化，不靠步骤详情；finish 写进工具结果的
+        // 同一份 JSON 只落在步骤行 / 轨迹里，两者同源不矛盾）
+        const navSettled = turnState?.navGuard?.settle(result.stopReason);
+        if (navSettled && navSettled.terminal === 'returned' && navSettled.message) {
+          localContent += `${localContent ? '\n\n' : ''}${navSettled.message}`;
         }
         // 本轮新增的消息轨迹落 meta：下一轮（「继续」/追问）原样回传，模型才接得上进度。
         // base64 附件不落 storage（体积大且只在本轮在途有效），其余原样保留（结果已在
@@ -2322,6 +2367,20 @@ export async function createChatView() {
   // decision 是权限闸门的结论（src/perm/runtime.js）：红线走红线卡——不看、也不记「本对话不再询问」；
   // 「本对话不再询问」的放行也在闸门里判，这里不再自己放行（闸门要问的就是要问）
   const toolAllow = new Map(); // convId -> Set<toolName>
+  // r42 导航守卫实例池：convId -> { guard, paused }。「继续」接回上一轮 max_steps 暂停的守卫
+  // （三本账跨轮保留，TRD §3.8 owner 裁决③）；其余收尾一律丢弃——下轮新任务开新实例
+  const navGuards = new Map();
+  // 真「继续」类消息判定（B14）：exact 匹配收窄——只有这类消息才接回上一轮暂停的导航守卫
+  //（同一任务延续，三本账随任务走）；判定不了（追问、新指令、划词提问）一律按新任务开新实例。
+  // 提示语里给的「继续」是主入口；剥离尾部标点后再比对，中英各收几个明确变体
+  const CONTINUATION_WORDS = new Set(['继续', '继续做', '接着做', '接着来', '请继续', 'continue', 'go on', 'go ahead', 'keep going']);
+  const isContinuationText = (content) => {
+    const t = String(content ?? '').trim().replace(/[。.！!？?、,，\s]+$/g, '').toLowerCase();
+    return CONTINUATION_WORDS.has(t);
+  };
+  // 守卫的 tabs.get 收窄包装（待确认导航复核用）：只取 url / status，读不到返回 null（守卫按保守侧收口）
+  const guardGetTab = (tabId) =>
+    chrome.tabs.get(tabId).then((t) => ({ url: t?.url, status: t?.status })).catch(() => null);
   function askToolApproval(convId, answerId, { tool, args, decision, receiver }, signal) {
     if (decision?.action === 'redline') return askRedlineApproval(answerId, { tool, args, decision }, signal);
     // 闸门自己出错时按「问」收口（decision.reason === 'gate-failed'）：只读工具也会走到这里。
@@ -2330,7 +2389,34 @@ export async function createChatView() {
     // 截图外发（r37）：强制确认卡——标题钉死「截图外发确认」，不画网站行和「在本网站总是允许」
     //（站点规则不放行截图），不记「本对话不再询问」（每张都要问），按钮是「允许本次」
     const forceConfirm = decision?.forceConfirm === true;
-    const site = !forceConfirm && shouldShowSite(decision) ? decision.site : '';
+    // r42 导航确认卡（TRD §3.4，不复用 forceConfirm 变量）：标题钉死「导航确认」，正文一行
+    // 「AI 将在当前标签页打开 {host}，当前页面会被替换」（host=verdict.requestedUrl），按钮
+    // 「允许本次 / 拒绝」；不画网站行、「总是允许」、「本对话不再询问」，不记 toolAllow，
+    // 不重复显示 approvalEffect（正文已把后果说清）
+    const navConfirm = decision?.navConfirm === true;
+    // 绑定复核（§3.4 复核协议③）：审批期间挂焦点监听，任一焦点变化事件→绑定立即失效标记，
+    // run 前复核对已失效绑定直接拒绝（「切走再切回通过」的轨迹闭合）；监听在审批结算时清理
+    const navBind = navConfirm && decision?.bind && typeof decision.bind === 'object' ? decision.bind : null;
+    const markBindAway = () => { if (navBind) navBind.focusedAway = true; };
+    let focusArmed = false;
+    const armFocusWatch = () => {
+      if (!navConfirm || !navBind || focusArmed) return;
+      focusArmed = true;
+      try {
+        chrome.tabs.onActivated.addListener(markBindAway);
+        chrome.windows.onFocusChanged.addListener(markBindAway);
+      } catch { /* 监听不可用：执行端仍按 tabId+windowId 比对兜底 */ }
+    };
+    const disarmFocusWatch = () => {
+      if (!focusArmed) return;
+      focusArmed = false;
+      try {
+        chrome.tabs.onActivated.removeListener(markBindAway);
+        chrome.windows.onFocusChanged.removeListener(markBindAway);
+      } catch { /* 同上 */ }
+    };
+    armFocusWatch();
+    const site = !forceConfirm && !navConfirm && shouldShowSite(decision) ? decision.site : '';
     return new Promise((resolve) => {
       let settled = false; // 落定一次就收口：「停止」和「总是允许」的存储等待可能撞在一起
       const card = document.createElement('div');
@@ -2338,9 +2424,17 @@ export async function createChatView() {
       const title = document.createElement('div');
       title.className = 'om-perm-title';
       // 只读工具没有 approvalText（平时不弹卡）：标题用步骤行上的摘要
-      title.textContent = forceConfirm
-        ? '截图外发确认'
-        : `请求执行：${tool.approvalText?.(args) || tool.summarize?.(args) || tool.name}`;
+      title.textContent = navConfirm
+        ? '导航确认'
+        : forceConfirm
+          ? '截图外发确认'
+          : `请求执行：${tool.approvalText?.(args) || tool.summarize?.(args) || tool.name}`;
+      const mk = (t) => {
+        const d = document.createElement('div');
+        d.className = 'om-perm-effect';
+        d.textContent = t;
+        return d;
+      };
       // 截图外发确认卡的三行必备正文（规格 §四.2）：目标页（绑定的那个网页）、接收方（当前对话
       // 的模型）、第三方内容提示。绑定地址是闸门读页时记的那一版（decision.bind）
       const extraLines = [];
@@ -2348,17 +2442,13 @@ export async function createChatView() {
         const bind = decision?.bind && typeof decision.bind === 'object' ? decision.bind : null;
         let host = '';
         try { host = bind?.url ? new URL(bind.url).host : ''; } catch { host = ''; }
-        const mk = (t) => {
-          const d = document.createElement('div');
-          d.className = 'om-perm-effect';
-          d.textContent = t;
-          return d;
-        };
         extraLines.push(
           mk(`目标页：${host || '（未知）'}`),
           mk(`接收方：${receiver || '当前对话的模型'}`),
           mk('图片将包含页面上可见的第三方内容'),
         );
+      } else if (navConfirm) {
+        extraLines.push(mk(`AI 将在当前标签页打开 ${decision.requestedUrl || ''}，当前页面会被替换`));
       }
       const note = document.createElement('div');
       note.className = 'om-perm-note';
@@ -2377,6 +2467,8 @@ export async function createChatView() {
           ? String(tool.approvalEffect(args) || '')
           : String(tool.approvalEffect || '');
       } catch { effectText = ''; }
+      // 导航确认卡不重复显示 approvalEffect（「当前页面会被替换」正文已说清，互斥延伸断言）
+      if (navConfirm) effectText = '';
       if (effectText) effect.textContent = effectText;
       // 参数详情默认折叠（二十五轮）：details + summary 一行摘要（工具名 + 关键参数截断），
       // 点击 / Enter 展开，键盘可达；异步详情（diff / 目标反查）到达后自动展开并更新摘要。
@@ -2399,7 +2491,12 @@ export async function createChatView() {
         } catch { inner = ''; }
         return inner || '查看完整参数';
       };
-      detailSum.textContent = `${tool.name} · ${summarizeArgs(args)}`;
+      // 第一帧脱敏（B03）：待输入文本这类敏感线索不进 DOM——折叠摘要与参数 JSON 都按展示
+      // 副本单点（buildDisplayArgs）画，type_text 第一帧只见序号与字符数；其余工具副本与原
+      // 参数同形（行为不变）。异步 approvalDetail 随后替换（同为脱敏文案）。原文只存在于
+      // 模型协议面与轨迹，不进卡片
+      const displayArgs = buildDisplayArgs(tool, args);
+      detailSum.textContent = `${tool.name} · ${summarizeArgs(displayArgs)}`;
       const fillDetail = (node) => {
         detailBody.replaceChildren(node);
         detailSum.textContent = `${tool.name} · 已读取详情`;
@@ -2407,13 +2504,14 @@ export async function createChatView() {
       };
       const argsPre = document.createElement('pre');
       argsPre.className = 'om-perm-args';
-      argsPre.textContent = JSON.stringify(args, null, 2).slice(0, 1200);
+      argsPre.textContent = JSON.stringify(displayArgs, null, 2).slice(0, 1200);
       detailBody.appendChild(argsPre);
       // 写文件类工具换修改前后 diff（+/- 着色）；点击类工具换目标元素的纯文本描述
-      //（异步算好后替换默认的参数 JSON；闸门已经读过页面的话直接复用它读到的目标，不再注入一次）
-      if (tool.approvalDetail) {
+      //（异步算好后替换默认的参数 JSON；闸门已经读过页面的话直接复用它读到的目标，不再注入一次）。
+      // 导航确认卡短路这条异步管道（标题防覆写——「导航确认」是钉死的）
+      if (tool.approvalDetail && !navConfirm) {
         detailSum.textContent = `${tool.name} · 正在读取详情…`;
-        Promise.resolve(tool.approvalDetail(args, decision?.target)).then((d) => {
+        Promise.resolve(tool.approvalDetail(args, decision?.target, decision)).then((d) => {
           title.textContent = `请求执行：${d.title}`;
           fillDetail(d.diff != null ? diffEl(d.diff || '（无改动）') : plainDetailEl(d.detail || '（无详情）'));
         }).catch((e) => {
@@ -2431,7 +2529,7 @@ export async function createChatView() {
       actions.className = 'om-perm-actions';
       const allow = document.createElement('button');
       allow.className = 'om-perm-allow';
-      allow.textContent = forceConfirm ? '允许本次' : '允许一次';
+      allow.textContent = forceConfirm || navConfirm ? '允许本次' : '允许一次';
       const deny = document.createElement('button');
       deny.className = 'om-perm-deny';
       deny.textContent = '拒绝';
@@ -2444,6 +2542,7 @@ export async function createChatView() {
         if (settled) return;
         settled = true;
         signal?.removeEventListener('abort', onAbort);
+        disarmFocusWatch(); // 焦点监听在审批结算时清理（§3.4 复核协议③）
         if (ok && box.checked) {
           if (!toolAllow.has(convId)) toolAllow.set(convId, new Set());
           toolAllow.get(convId).add(tool.name);
@@ -2489,7 +2588,7 @@ export async function createChatView() {
       // 的边界，这类网站的存量 allow 规则在判定层也当没设规则算。网站行和「管理网站规则」照旧画——
       // 用户还能进去加「禁止」或清理不再生效的存量规则。
       // 截图外发确认卡（r37）：不画「本对话不再询问」勾选框（每张都要问），只有「允许本次 · 拒绝」
-      if (forceConfirm) actions.append(allow, deny);
+      if (forceConfirm || navConfirm) actions.append(allow, deny);
       else if (shouldShowSiteAllow(decision)) actions.append(allow, siteAllow, deny);
       else actions.append(allow, deny);
       card.append(
@@ -2498,7 +2597,7 @@ export async function createChatView() {
         ...extraLines,
         ...(site ? [siteLine] : []),
         ...(effectText ? [effect] : []),
-        detail, ...(forceConfirm ? [] : [always]), actions,
+        detail, ...((forceConfirm || navConfirm) ? [] : [always]), actions,
         ...(site ? [manage] : []),
       );
       const host = stepsHostOf(answerId);
@@ -2519,7 +2618,7 @@ export async function createChatView() {
     if (decision.card.url) ui.setTarget(decision.card.url);
     else if (typeof tool.approvalDetail === 'function') {
       Promise.resolve()
-        .then(() => tool.approvalDetail(args, decision.target))
+        .then(() => tool.approvalDetail(args, decision.target, decision))
         .then((d) => ui.setTarget(d?.detail || ''))
         .catch((e) => ui.setTarget(`（读取目标失败：${e?.message || e}）`));
     }

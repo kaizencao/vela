@@ -83,6 +83,10 @@ const AUTO_RUN = [
  *   forceConfirm       数据扩围操作的强制确认（r37 截图外发 capture_viewport）：不管档位、
  *                      网站规则「总是允许」还是「本对话不再询问」，都必须用户明确批准这一次——
  *                      判定排在只读放行与一切自动放行之前（报告 §6.1 grade 3 语义）。缺省当 false
+ *   forceNav           本 tab 导航的强制确认（r42 force-nav，open_tab target='current'）：语义对照
+ *                      forceConfirm——不管档位、网站规则「总是允许」还是「本对话不再询问」，
+ *                      都必须用户明确批准这一次（当前页面会被替换）；红线命中不出卡直接拒绝。
+ *                      缺省当 false
  * @returns {{ action: 'block' | 'run' | 'redline' | 'ask', reason?: string, redLine?: object }}
  *   reason 是稳定的英文代码，界面负责翻译成文案：
  *     site-blocked        网站被禁止
@@ -94,6 +98,8 @@ const AUTO_RUN = [
  *     site-allowed        已按网站规则自动允许
  *     redline-hard        截图外发撞上红线：不出卡、执行端直接拒绝（审批不能覆盖硬拒绝）
  *     force-confirm       数据扩围的强制确认
+ *     force-nav           本 tab 导航的强制确认（r42）
+ *     redline-nav         导航目标撞上红线：不出卡、执行端直接拒绝（独立文案，与 redline-hard 互不串扰）
  *   ask 不带 reason。
  */
 export function decide(facts) {
@@ -113,6 +119,12 @@ export function decide(facts) {
   if (f.forceConfirm === true) {
     if (f.redLine) return { action: 'block', reason: 'redline-hard', redLine: f.redLine };
     return { action: 'ask', reason: 'force-confirm' };
+  }
+  // 1.6 本 tab 导航的强制确认（r42 force-nav）：语义对照 1.5——任何档位都出卡，自动放行面收窄；
+  //     红线命中不出卡直接拒绝（独立文案，截图 redline-hard 同构、独立 reason 互不串扰）
+  if (f.forceNav === true) {
+    if (f.redLine) return { action: 'block', reason: 'redline-nav', redLine: f.redLine };
+    return { action: 'ask', reason: 'force-nav' };
   }
   // 2. 只读工具：直接做
   if (tier === 'read') return { action: 'run', reason: 'read-only' };

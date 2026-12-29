@@ -46,6 +46,10 @@ export const SUITES = [
   ['权限判定层：网站归一 / 审批判定 / 红线识别 / 敏感输入框 / 网站规则 纯函数 单元', ['scripts/test-perm-unit.mjs'], { offline: true }],
   ['capture_viewport 纯函数：代次绑定矩阵 / 截图预算 / 附件形状 / forceConfirm 判定 单元', ['scripts/test-viewport-unit.mjs'], { offline: true }],
   ['权限闸门接线：红线卡文字 / 工具循环四种结论 / 自动接受编辑 单元', ['scripts/test-perm-runtime-unit.mjs'], { offline: true }],
+  ['r42 拟人导航单元：nav-contracts 常量单一源 / mainDomain 四类用例 / decide force-nav 矩阵 / judge navConfirm 与绑定贯穿', ['scripts/test-nav-contracts-unit.mjs'], { offline: true }],
+  ['r42 拟人导航单元：nav-guard 转移表与阻断事件分组 / nav-guard 终局与五字段', ['scripts/test-nav-guard-unit.mjs'], { offline: true }],
+  ['r42 拟人输入单元：type_text 身份与复核 / type_text 脱敏矩阵', ['scripts/test-type-text-unit.mjs'], { offline: true }],
+  ['r42 修复轮 4 单元：click 子步骤失败账本键（wait_for / fetch_url 身份共键、证据闭合、主键只记点击）', ['scripts/test-click-ledger-unit.mjs'], { offline: true }],
   ['审批卡按网站放开：网站行 / 做了会怎样 / 总是允许落定 单元', ['scripts/test-perm-card-unit.mjs'], { offline: true }],
   ['自动放行：生效档位 / session 键名 / 确认框与提示文案 / 设置归一 单元', ['scripts/test-perm-mode-unit.mjs'], { offline: true }],
   ['敏感输入框脱敏：识别规则 / 遮罩视图 / 五个取值出口嵌入一致性 单元', ['scripts/test-sensitive-input.mjs'], { offline: true }],
@@ -121,6 +125,8 @@ export const SUITES = [
   ['agent 读页质量判断：目录页 / iframe·canvas 线索触发 / 普通页与取到帧页零行为 / 旧扩展模拟走 <200（mock bridge）', ['scripts/verify-page-quality.mjs']],
   ['agent 页面操作原语：快照编号与敏感掩码 / 点击等待信号 / 同页拦截注明 / navigate 真跳失效注明 / 新标签拦截 / 拒绝可续聊 / 旧扩展升级提示（mock bridge）', ['scripts/verify-page-act.mjs']],
   ['agent 页面输入原语：覆盖 / 追加 / 敏感框审批卡与零回显 / 非 input 拒写 / 等待信号 / Enter 提交导航注明 / 旧 ref 失效 / 拒绝可续聊（mock bridge）', ['scripts/verify-page-type.mjs']],
+  // r42 车道八段（stub 三反例 + 目标切换 + 场景 A/B/C + 主域变体 + CDP 真注入），全跑约 10 分钟：放宽到 900 秒。
+  ['r42 拟人四件套：open_tab 导航管线 stub 三反例 / 目标切换三位置 / 场景 A 浮层搜索 / 场景 B 换路与交还 / 场景 C 登录墙交还 / 主域边界变体 / CDP 真注入身份失效（mock LLM）', ['scripts/verify-humanize-qa.mjs'], { timeoutSec: 900 }],
 
   // ---- 浏览器组：需要 bridge 在线（入口确认 127.0.0.1:39217，不在线就拉起本仓库 bridge）----
   ['知识库同步到 Agent 工作区（bridge）', ['scripts/verify-kb-agent-sync.mjs'], { bridge: true }],

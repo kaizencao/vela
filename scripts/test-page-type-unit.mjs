@@ -320,7 +320,9 @@ test('接线结构钉：SW om:page-type 处理端（meta/do 同形复用 / typeB
 
 test('接线结构钉：injected.js typeByRef 只认输入框、回执零原文、原生 setter 写入', () => {
   const src = read('src/content/injected.js');
-  assert.ok(src.includes('export function typeByRef(ref, text, clearFirst, submit)'));
+  // r42：第 5 参 expect 是 LLM type_text 的复核通道（可选）；四参旧路径（桥 page_type / SW
+  // om:page-type，expect=undefined）行为逐字节不变，行为回归断言见 test-type-text-unit.mjs
+  assert.ok(src.includes('export function typeByRef(ref, text, clearFirst, submit, expect)'));
   assert.ok(src.includes("el.tagName !== 'INPUT' && el.tagName !== 'TEXTAREA'"), '只认 INPUT/TEXTAREA');
   assert.ok(src.includes("['text', 'password', 'email', 'search', 'tel', 'url', 'number', 'date', 'month', 'week', 'time', 'datetime-local']"), 'input 子类型白名单（checkbox / radio / submit / file 拒写，r41 复审第 3 条）');
   assert.ok(src.includes('该元素不是文本输入框（page_type 只支持 input 与 textarea）'), 'not-editable 中文报错');
@@ -428,9 +430,9 @@ test('B3/B4：do 回执 note 判敏合并 + 敏感时三个地址出口只留 or
   assert.ok(plainNav.includes(`https://vela.test/search?q=${CODE}`), '非敏感地址出口保持原样');
 });
 
-test('版本钉：manifest 1.20.0 / bridge 0.13.0', () => {
+test('版本钉：manifest 1.21.0 / bridge 0.13.0', () => {
   const manifest = JSON.parse(read('manifest.json'));
-  assert.equal(manifest.version, '1.20.0');
+  assert.equal(manifest.version, '1.21.0');
   const pkg = JSON.parse(read('bridge/package.json'));
   assert.equal(pkg.version, '0.13.0');
 });

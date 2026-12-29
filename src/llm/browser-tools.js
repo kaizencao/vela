@@ -1522,7 +1522,7 @@ export const BROWSER_TOOLS = [
   },
   {
     name: 'type_text',
-    description: '在页面输入框里代输入文本（先 snapshot_interactive 拿序号，传序号数字）。输入前会复核元素身份：页面重渲染或跳转后序号过期会直接拒绝，不会输错框。密码 / 验证码 / 银行卡号等敏感输入框不能代填。输入的内容不会显示在步骤和卡片上（只显示字符数）。submit=true 时输入后按回车提交——提交是否生效要用 snapshot_interactive 重新快照确认，回车本身不算证据。页面有副作用，需要用户批准。',
+    description: '在页面输入框里代输入文本（先 snapshot_interactive 拿序号，传序号数字）。输入前会复核元素身份：页面重渲染或跳转后序号过期会直接拒绝，不会输错框。密码 / 验证码 / 银行卡号等敏感输入框不能代填。输入的内容不会显示在步骤和卡片上（只显示字符数）。submit=true 时输入后按回车提交——提交是否生效要用 snapshot_interactive 重新快照确认，回车本身不算证据；提交意外开出的新标签页会等它加载完、提取正文附进结果后自动关闭。页面有副作用，需要用户批准。',
     parameters: {
       type: 'object',
       properties: {
@@ -1599,6 +1599,14 @@ export const BROWSER_TOOLS = [
       // 文档身份仍由 expect 在页面里复核（不一致按 identity-changed 拒）。注入失败 = 拒绝
       const expect = { token: bind.elemToken, ref };
       const writeArgs = [ref, text, args.clear_first !== false, args.submit === true, expect];
+      // r42 D 项：submit=true 的回车可能被页面 form（target=_blank）或 window.open 用来开出
+      // 新标签页（S1 线上缺陷）——沿用 click_element 默认同款 capture 护栏：等加载完提取正文
+      // 附进结果后自动关闭。护栏必须装在注入之前（回车的效果在注入返回前就可能发生）；
+      // 每条出口都收护栏（读不到正文也照关），只关新标签，不拦提交本身
+      const submitGuard = args.submit === true
+        ? guardNewTabs(bind.tabId, 'capture', allowedLocalAddress(decision), String(tabNow.url || ''))
+        : null;
+      let guardNotes = '';
       let r = null;
       try {
         r = bind.docId
@@ -1606,8 +1614,10 @@ export const BROWSER_TOOLS = [
           : await runIn(bind.tabId, injected.typeByRef, writeArgs);
       } catch {
         if (ledgerKey) nav.recordAttempt(ledgerKey, true, bind.tabId);
+        if (submitGuard) await submitGuard.finish().catch(() => '');
         return { text: TYPE_TEXT_MESSAGES.identityChanged, isError: true };
       }
+      if (submitGuard) guardNotes = await submitGuard.finish().catch(() => '');
       if (!r || r.ok !== true) {
         const code = r && typeof r.error === 'string' ? r.error : 'write-failed';
         if (code !== 'sensitive' && ledgerKey) nav.recordAttempt(ledgerKey, true, bind.tabId);
@@ -1632,9 +1642,11 @@ export const BROWSER_TOOLS = [
         } catch { /* 登记失败不影响本次回执 */ }
       }
       const n = Number.isFinite(Number(r.typedLen)) ? Number(r.typedLen) : text.length;
-      return args.submit === true
+      const base = args.submit === true
         ? `已在 #${typeof args.ref === 'number' ? args.ref : '?'} 输入 ${n} 个字符并按回车提交。提交是否生效需重新 snapshot_interactive 确认（回车本身不算证据）。`
         : `已在 #${typeof args.ref === 'number' ? args.ref : '?'} 输入 ${n} 个字符。`;
+      // 提交开出并被 capture 的新标签页：读取到的正文附在结果里（与 click_element 同款措辞）
+      return guardNotes ? `${base}\n\n${guardNotes}` : base;
     },
   },
   {
@@ -1975,7 +1987,7 @@ export const TOOLS_SYSTEM_PROMPT = [
   '点击元素开出的新标签页默认读取正文后自动关闭（capture），不必自己再开标签页去读——这类读了就关的临时新标签页不计入任务的新开标签页额度；新标签页纯属干扰时用 on_new_tab: block 拦截关闭；「帮用户打开某网页」这类要留下页面的操作用 open_tab 或 on_new_tab: allow。不要主动用 allow，除非任务明确需要保留点开的新页面。',
   'open_tab 的 target 省略时等于 current：任务会在当前标签页导航，当前页面会被替换，需要用户确认；target 只认 current / new，其他值会被直接拒绝。主动保留的新标签页只由 open_tab 承担，最多 1 个。',
   '读某个链接的内容：已知网址用 fetch_url；要从页面上的链接点进去读，直接 click_element——同页导航链接默认拦截跳转，原页面保持不动、链接内容直接进结果，不用传参。要让当前页真正跳转（翻页、多步流程）才传 on_same_tab: "navigate"，跳转后旧快照序号失效、结果会注明；页内聊天卡里的任务会随宿主页销毁中止，长任务优先放侧边栏 / 独立聊天页跑。',
-  '在页面输入框里代输入用 type_text：先用 snapshot_interactive 拿到序号，ref 传序号数字；密码 / 验证码 / 银行卡号一类的敏感输入框不能代填；带 submit 提交后回车本身不算证据，要重新 snapshot_interactive 确认提交是否生效。',
+  '在页面输入框里代输入用 type_text：先用 snapshot_interactive 拿到序号，ref 传序号数字；密码 / 验证码 / 银行卡号一类的敏感输入框不能代填；带 submit 提交后回车本身不算证据，要重新 snapshot_interactive 确认提交是否生效。提交意外开出的新标签页会自动读取正文后关闭（正文附在结果里），不必自己再开标签页去读。',
   '遇到必须由人完成的步骤时调用 manual_step_required 停下交还：到达了请求之外的地址时停；页面要求额外人工步骤（登录墙 / 验证墙）时停。',
   '页面弹出可关闭的浮层（弹窗 / 横幅）挡住任务时：先 snapshot_interactive 找关闭按钮（×、关闭、跳过一类），click_element 点掉，再快照确认浮层消失后继续任务；关闭钮找不到或点了不生效时，可以用 capture_viewport 截屏看清浮层遮住了什么再决定走法——截图只是看路，浮层挡住的关键内容仍要点掉浮层或走其他真实路径拿到。「未登录」这一条文案本身不构成停止任务的理由——先找能继续的路径，找不到再如实说明。',
   '红线：验证码不能代填，登录墙交还用户处理；拟真操作不等于绕过限制，优先走用户会走的真实路径，而不是直接猜深链地址。',

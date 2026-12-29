@@ -11,12 +11,11 @@
 //      (c) 点「关闭并清空已填信息」→ 照旧红线卡（第 2 类危险语义优先于关浮层词面）；
 //      (d) 验证码页（otp 信号）上点 × → 照旧红线卡，豁免只限密码框页面；
 //      (e) 对照组不变：同构浮层无密码框 → 普通审批卡，不误伤。
-//   2. 提交开新标签泄漏（S1 证据，现状钉住——升级裁决前不修）：
+//   2. 提交开新标签（r42 D 项修复回归——裁决：自动读取后关闭）：
 //      对照：点击开的 target=_blank 有 guardNewTabs（capture 读完自动关，转瞬即逝）；
-//      现状：type_text 回车提交开的 target=_blank 没有护栏，结果标签页持久留存。
-//      注意：这是「页面自己开的标签」，方案 B 的 1 张新标签配额不数它（裁决②）——泄漏
-//      与配额无关，是「点击有护栏、提交没有」的实现不对称。未来若裁决要修（如对齐
-//      capture 读+关），本节的「留存」断言要反转成「被关」。
+//      修复：type_text 回车提交开的 target=_blank 挂同款 capture 护栏——正文附进结果、
+//      标签页自动关闭，不再持久留存。注意：这是「页面自己开的标签」，方案 B 的 1 张
+//      新标签配额不数它（裁决②）——护栏与配额无关，是「点击有护栏、提交也有」的对称。
 //   3. 卡宿主同页跳转（S3：修复回归 + 拒绝保底）：
 //      (a) 修复：卡宿主里 click_element on_same_tab:'navigate' 被拒（NAV_MESSAGES.panelBoundClick，
 //          与 open_tab target:'current' 的 panelBound 同一条规则），宿主页不动、卡活着。
@@ -117,7 +116,7 @@ const scripts = {
     if (i === 1) return { toolCalls: [call('c1', 'click_element', { ref: `#${xRef(toolTexts.at(-1), '#lk-a')}` })] };
     return { text: '链接已点击。' };
   },
-  // 「提交搜索」：快照 → 搜索框输入 + 回车提交（§2 现状：提交开的标签没有护栏）
+  // 「提交搜索」：快照 → 搜索框输入 + 回车提交（§2 修复回归：提交开的标签被 capture 护栏收走）
   SUB: async (i) => {
     if (i === 0) return { toolCalls: [call('s1', 'snapshot_interactive', {})] };
     if (i === 1) return { toolCalls: [call('t1', 'type_text', { ref: xRef(toolTexts.at(-1), '#kw'), text: '儿童自行车', submit: true })] };
@@ -451,7 +450,7 @@ try {
   });
 
   // ============================== §2 ==============================
-  await section('2', '提交开新标签泄漏（S1 证据，现状钉住——升级裁决前不修）', async () => {
+  await section('2', '提交开新标签（r42 D 项：capture 护栏——自动读取后关闭）', async () => {
     // 对照：点击开的 target=_blank 有 guardNewTabs（capture 读完自动关）
     await goto('/links-blank');
     await activate(t0);
@@ -465,7 +464,8 @@ try {
       (hits['/results.html'] || 0) > before && clickLeaked.length === 0,
       { hitDelta: (hits['/results.html'] || 0) - before, leaked: clickLeaked.map((t) => t.url) });
 
-    // 现状即症状：回车提交开的 target=_blank 没有护栏，结果标签页持久留存
+    // 修复回归（裁决 D 项）：回车提交开的 target=_blank 挂同款 capture 护栏——
+    // 正文附进结果、标签页自动关闭；「留存」断言随裁决反转为「被关」
     await goto('/form-blank');
     await activate(t0);
     await U.newConv('bypassPermissions');
@@ -474,10 +474,11 @@ try {
     await U.done(n, 40000);
     await sleep(1500);
     const submitLeaked = await pageTargets('/results.html');
-    check('S1：type_text 提交开出的结果标签页持久留存（用户看到的「仍会新开 tab 页」）',
-      (hits['/results.html'] || 0) > before && submitLeaked.length === 1,
-      { hitDelta: (hits['/results.html'] || 0) - before, leaked: submitLeaked.map((t) => t.url) });
-    console.log('  S1 现状注记：submit 泄漏的标签页保留到脚本收尾统一清理——这是升级裁决的证据，不是修复目标。');
+    check('S1 修复：type_text 提交开出的结果标签页被 capture 护栏读取后关闭',
+      (hits['/results.html'] || 0) > before && submitLeaked.length === 0
+        && String(lastToolOut).includes('已读取并关闭'),
+      { hitDelta: (hits['/results.html'] || 0) - before, leaked: submitLeaked.map((t) => t.url), out: String(lastToolOut).slice(0, 240) });
+    console.log('  D 项注记：提交开出的标签由护栏读取正文后关闭——正文随 type_text 结果交给模型。');
   });
 
   // 开聊天卡（§3 / §4 / §5 共用）：宿主页 fresh 导航到 /cardpage 后 SW 发 om:open-card，

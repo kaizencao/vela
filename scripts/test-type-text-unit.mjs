@@ -56,24 +56,49 @@ async function withChrome(env, fn) {
     else globalThis.chrome = saved;
   }
 }
-// type_text 执行链的假 chrome：tabs.get + executeScript（func 必须是 injected.typeByRef 才回包）
-function fakeChromeForRun({ kernel = null, tabPresent = true, tabUrl = TAB.url } = {}) {
+// type_text 执行链的假 chrome：tabs.get / remove / onCreated / onUpdated + executeScript
+// （func 必须是 injected.typeByRef 或 injected.extractArticle 才回包）。fireNewTab = 模拟
+// 回车后页面自己开出新标签（form target=_blank）：typeByRef 回包时同步触发 capture 护栏的
+// onCreated + onUpdated(status complete)，护栏随后会去读它（extract）并关掉它
+function fakeChromeForRun({ kernel = null, tabPresent = true, tabUrl = TAB.url, fireNewTab = '', extract = null, extractThrow = false } = {}) {
   const calls = [];
+  const removed = [];
+  const tabListeners = { created: [], updated: [] };
+  const NEW_TAB_ID = 99;
   return {
     calls,
+    removed,
+    tabListeners,
     chrome: {
       tabs: {
         get: async (id) => {
           calls.push(['get', id]);
           if (!tabPresent) throw new Error(`No tab with id: ${id}`);
-          return { id, url: tabUrl };
+          return { id, url: id === NEW_TAB_ID ? fireNewTab : tabUrl };
+        },
+        remove: async (id) => { calls.push(['remove', id]); removed.push(id); },
+        onCreated: {
+          addListener: (fn) => tabListeners.created.push(fn),
+          removeListener: (fn) => { const i = tabListeners.created.indexOf(fn); if (i >= 0) tabListeners.created.splice(i, 1); },
+        },
+        onUpdated: {
+          addListener: (fn) => tabListeners.updated.push(fn),
+          removeListener: (fn) => { const i = tabListeners.updated.indexOf(fn); if (i >= 0) tabListeners.updated.splice(i, 1); },
         },
       },
       scripting: {
         executeScript: async (o) => {
           calls.push(['inject', o]);
+          if (o.func === injected.extractArticle) {
+            if (extractThrow) throw new Error('Cannot access contents of the page');
+            return [{ result: extract || { title: '搜索结果', url: fireNewTab || tabUrl, text: '儿童自行车 A 款 · 销量第一', stats: { iframes: 0 } } }];
+          }
           if (o.func !== injected.typeByRef) throw new Error('unexpected inject fn');
           if (kernel === 'throw') throw new Error('Frame with ID 0 is removed.');
+          if (fireNewTab && kernel && kernel.ok === true) {
+            for (const fn of tabListeners.created) fn({ id: NEW_TAB_ID, openerTabId: o.target.tabId, url: fireNewTab });
+            for (const fn of tabListeners.updated) fn(NEW_TAB_ID, { status: 'complete', url: fireNewTab });
+          }
           return [{ result: kernel }];
         },
       },
@@ -172,6 +197,41 @@ test('type_text 执行链：写入成功——回执只回字符数（零回显�
   assert.equal(out2, '已在 #3 输入 7 个字符。');
   assert.equal(s2.nav.pendingFor(7).length, 0);
   assert.deepEqual(s2.nav.attempts.get(s2.nav.typeTextKey({ desc: '<input「收件人」>', text: '张三的收货备注' })), { count: 0, lastFailed: false }, '非提交成功即时清重试键');
+});
+
+test('r42 D 项：type_text submit 意外开出的新标签页被 capture 护栏读取后关闭（正文附进结果）', async () => {
+  const kernel = { ok: true, typedLen: 5, baseline: {} };
+  const env = fakeChromeForRun({ kernel, fireNewTab: 'https://shop.test/results.html?kw=儿童自行车' });
+  const { nav, ctx } = setup();
+  const out = await withChrome(env, () => TYPE_TOOL.run({ ref: 3, text: '儿童滑板车', submit: true }, ctx));
+  assert.ok(out.startsWith('已在 #3 输入 5 个字符并按回车提交。'), '提交回执还在前面');
+  assert.ok(out.includes('已读取并关闭'), 'capture 护栏的读取说明进了结果');
+  assert.ok(out.includes('儿童自行车 A 款 · 销量第一'), '新标签页正文附进结果');
+  assert.ok(!out.includes('儿童滑板车'), '代输入原文仍零回显');
+  assert.deepEqual(env.removed, [99], '新标签页被自动关闭');
+  assert.equal(env.tabListeners.created.length, 0, '护栏摘干净监听（onCreated）');
+  assert.equal(env.tabListeners.updated.length, 0, '护栏摘干净监听（onUpdated）');
+  const pend = nav.pendingFor(7);
+  assert.ok(pend.length === 1 && pend[0].kind === 'submit', '提交待验证登记不受护栏影响');
+});
+
+test('r42 D 项：submit 无新标签开出——回执不变、护栏收尾零痕迹', async () => {
+  const kernel = { ok: true, typedLen: 5, baseline: {} };
+  const env = fakeChromeForRun({ kernel });
+  const { ctx } = setup();
+  const out = await withChrome(env, () => TYPE_TOOL.run({ ref: 3, text: '儿童滑板车', submit: true }, ctx));
+  assert.equal(out, '已在 #3 输入 5 个字符并按回车提交。提交是否生效需重新 snapshot_interactive 确认（回车本身不算证据）。');
+  assert.deepEqual(env.removed, [], '没开新标签就没关任何标签页');
+  assert.equal(env.tabListeners.created.length, 0, '护栏收尾摘干净监听');
+});
+
+test('r42 D 项：非提交代输入不装新标签护栏', async () => {
+  const kernel = { ok: true, typedLen: 4, baseline: {} };
+  const env = fakeChromeForRun({ kernel });
+  const { ctx } = setup();
+  const out = await withChrome(env, () => TYPE_TOOL.run({ ref: 3, text: '张三' }, ctx));
+  assert.equal(out, '已在 #3 输入 4 个字符。');
+  assert.equal(env.tabListeners.created.length, 0, '不装护栏就没有监听');
 });
 
 test('type_text 执行链：内核错误分类码换算——sensitive 不记重试账本（不算失败动作），其余三类记一次失败', async () => {

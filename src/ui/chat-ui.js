@@ -2040,8 +2040,27 @@ export async function createChatView() {
       bypass: turnBypass,
       abort,
       flushNow: flush,
-      persistStopped: async () => {
+      // note：pagehide（宿主页跳转把卡带崩）收场时附的一句中断说明，落进回答正文（拒绝保底：
+      // 干净收场并明确告知任务被打断，r42 裁决①）。手动停止（stopLlmTurn）不传，行为不变
+      persistStopped: async (note) => {
         abort.abort();
+        if (typeof note === 'string' && note) localContent += `${localContent ? '\n\n' : ''}> ${note}`;
+        // 销毁窗口只有一跳 IPC 来得及：pagehide 里走 updateConversation 的 get→改→set 两跳
+        // 链式写赶不上（e2e 探针实测：pagehide 里单发 set 能落、链式写落不下）。内存是权威
+        // 值（流式持久化模型），先把改好的整条记录一次 set 落下去——只覆写本会话的记录键，
+        // 不碰 conversations.index（不拿本视图的内存列表去覆写别的视图刚写的索引）。
+        // 活着的手动停止路径两条写内容一致、幂等；随后的链式写照常对齐存储层不变量
+        try {
+          const rec = conversations.find((c) => c.id === conv.id);
+          const it = rec?.items.find((i) => i.id === answer.id);
+          if (rec && it) {
+            it.content = localContent;
+            it.error = localError;
+            if (localSteps) it.meta = { ...(it.meta || {}), tools: { steps: localSteps, ...(localTrail ? { trail: localTrail } : {}) } };
+            it.stopped = true;
+            await chrome.storage.local.set({ [`conv:${conv.id}`]: rec });
+          }
+        } catch { /* 页面正在销毁：后面的链式写同样来不及，尽力就好 */ }
         await persistNow(true);
       },
     };
@@ -5380,8 +5399,11 @@ export async function createChatView() {
       try { agentClient.cancel(agentTurn.sessionId).catch(() => { /* 已断开 */ }); } catch { /* 上下文已失效 */ }
     }
     if (streaming?.kind === 'llm') {
-      try { streaming.abort?.abort(); } catch { /* 已中止 */ }
-      try { streaming.flushNow?.(); } catch { /* 页面正在销毁 */ }
+      // 拒绝保底（r42 裁决①）：宿主页跳转把聊天卡连着任务一起带走时，除了中止请求，
+      // 还要在会话里留一句「任务已中断」并按已停止落盘——用户翻回来能看到明确的收场，
+      // 不是一条没有下文的半截回答。persistStopped 里带 abort，fire-and-forget：
+      // 销毁路径里不能 await（与下面的落盘同一赌注：存储写 IPC 通常赶在销毁完成前发出）
+      try { streaming.persistStopped?.('宿主页面跳转，本轮任务已中断。'); } catch { /* 页面正在销毁 */ }
     }
     // 尽力清掉本视图持有的占用键（15 秒过期是兜底，主动清让别的界面立刻解除只读）。
     // fire-and-forget：销毁路径里不能 await

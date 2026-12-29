@@ -17,7 +17,7 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { isPrivateAddress } from '../src/perm/private-address.js';
 import { siteKey, decide } from '../src/perm/decide.js';
-import { sensitivePage, targetLooksRisky, detectRedLine } from '../src/perm/redline.js';
+import { sensitivePage, targetLooksRisky, targetLooksDismissible, detectRedLine } from '../src/perm/redline.js';
 import { isSensitiveInput } from '../src/perm/sensitive-input.js';
 import * as siteRules from '../src/perm/site-rules.js';
 import * as sitePanel from '../src/options/site-rules-panel.js';
@@ -1131,6 +1131,61 @@ t('detectRedLine：不认识的 kind、空值、不是对象的入参都不报',
   for (const op of [{ kind: 'type', url: 'http://192.168.1.1/', targetText: '支付' }, { kind: 'read', url: 'https://example.com/login' }, { url: 'http://192.168.1.1/' }, undefined, null, 'click', 42]) {
     assert.equal(detectRedLine(op), null, `入参 ${JSON.stringify(op) ?? 'undefined'}`);
   }
+});
+
+// ---------- redline.js：S2 关闭按钮豁免（r42 B 项） ----------
+
+const PWD_INPUTS = { password: true, oneCharInputs: 0, otpInputs: 0, cardNumber: false };
+const OTP_INPUTS = { password: false, oneCharInputs: 0, otpInputs: 1, cardNumber: false };
+
+t('targetLooksDismissible：「关浮层」形状的按钮——纯符号、中语义词、英语义词都算', () => {
+  for (const text of ['×', '✕', '✖', '✗', '☓', '╳', '× ✕', '× 关闭', '关闭', '关闭弹窗', '暂不', '暂不登录', '跳过', '跳过此广告', 'Close', 'close', 'SKIP', 'Not now', 'No, thanks', 'Maybe later', 'Dismiss']) {
+    assert.equal(targetLooksDismissible(text), true, text);
+  }
+});
+
+t('targetLooksDismissible：不是关浮层——别的动作、危险语义、长正文、空值都不算', () => {
+  for (const text of [undefined, null, 42, '', '   ', '登录', '提交', 'Continue', 'Sign in', '立即支付', '× 立即支付',
+    'x'.repeat(25), '这是一段很长的说明文字，讲的是关闭弹窗之后会发生什么，请继续阅读']) {
+    assert.equal(targetLooksDismissible(text), false, String(text));
+  }
+  // 边界如实钉住（形状判定不管危险语义——那是第 2 类的事）：
+  // 「关闭并清空所有数据」形状上算可关（含「关闭」），红线由 detectRedLine 落到第 2 类继续拦；
+  // 「跳过验证并登录」同理算可关，落第 2 类后无危险词，降为普通审批——豁免的边界就是裁决给的这四个词
+  assert.equal(targetLooksDismissible('关闭并清空所有数据'), true);
+  assert.equal(targetLooksDismissible('跳过验证并登录'), true);
+});
+
+t('detectRedLine：S2 豁免——密码框页面上点「关浮层」按钮不报第 1 类（降为普通审批），别的页面照旧一刀切', () => {
+  // 豁免：密码框页面 + 关浮层目标 → null，走普通审批（域名一律 *.test 占位——零站点定制守卫）
+  for (const text of ['×', '关闭弹窗', '暂不', '跳过', 'Skip', 'Not now']) {
+    assert.equal(click('https://www.shop.test/', text, PWD_INPUTS), null, text);
+  }
+  // 只豁免按密码框认出的页面：同款钮，页面只按网址认出（by=url，页面没有密码框信号）不豁免
+  assert.deepEqual(click('https://code.test/login', '×'), { kind: 1, reason: REASON.url('login', 'login') });
+  // 验证码 / 付款页面照旧一刀切
+  assert.deepEqual(click('https://social.test/checkpoint/', '×', OTP_INPUTS), { kind: 1, reason: REASON.otp });
+  assert.deepEqual(click('https://shop.test/pay/123456', '关闭', NO_INPUTS), { kind: 1, reason: REASON.url('pay', 'payment') });
+  // 密码框页面 + 非关浮层目标照旧第 1 类
+  assert.deepEqual(click('https://www.shop.test/', 'Sign in', PWD_INPUTS), { kind: 1, reason: REASON.password });
+  // 目标是输入类元素（targetTag=input/textarea）一律不豁免（裁决口径「目标非凭证元素」）：
+  // 哪怕线索长得像「关浮层」（占位符里带「关闭」），点输入框本身照旧第 1 类
+  const cred = (tag) => detectRedLine({ kind: 'click', url: 'https://www.shop.test/', signals: PWD_INPUTS, targetText: '× 关闭', targetTag: tag });
+  assert.deepEqual(cred('input'), { kind: 1, reason: REASON.password });
+  assert.deepEqual(cred('textarea'), { kind: 1, reason: REASON.password });
+  assert.deepEqual(cred('INPUT'), { kind: 1, reason: REASON.password }, '标签名大小写不敏感');
+  // 非输入类的标签照常豁免；没带 targetTag 的旧调用方按可豁免算（接线层会带真实标签名）
+  assert.equal(detectRedLine({ kind: 'click', url: 'https://www.shop.test/', signals: PWD_INPUTS, targetText: '×', targetTag: 'button' }), null);
+  assert.equal(detectRedLine({ kind: 'click', url: 'https://www.shop.test/', signals: PWD_INPUTS, targetText: '×', targetTag: 'a' }), null);
+  assert.equal(click('https://www.shop.test/', '×', PWD_INPUTS), null);
+});
+
+t('detectRedLine：S2 豁免后照常查第 2 类——带危险语义的「关闭」仍然是红线', () => {
+  assert.deepEqual(click('https://www.shop.test/', '关闭并清空所有数据', PWD_INPUTS), { kind: 2, reason: REASON.target('清空') });
+  // 符号开头 + 关闭语义词都掩护不了后半截标签里的危险词；不含关闭语义的「× 立即支付」
+  // 根本不豁免，第 1 类照旧
+  assert.deepEqual(click('https://www.shop.test/', '× 关闭并清空所有数据', PWD_INPUTS), { kind: 2, reason: REASON.target('清空') });
+  assert.deepEqual(click('https://www.shop.test/', '× 立即支付', PWD_INPUTS), { kind: 1, reason: REASON.password });
 });
 
 // ======================================================================

@@ -2,6 +2,8 @@
 //
 // 三类红线（decide 里排在「总是允许」前面，任何档位都绕不过）：
 //   1. 在敏感页面上点击：登录 / 验证 / 付款的页面，AI 替用户点「登录」「确认」就可能把账号、钱交出去
+//      （唯一豁免：按密码框认出的页面上点「关浮层」形状的目标——× / 关闭 / 暂不 / 跳过，
+//      降为普通审批，见 targetLooksDismissible；验证码 / 付款页与网址命中的照旧一刀切）
 //   2. 点击目标本身写着危险操作：付款、下单、删除、发送、授权 …
 //   3. 要打开的地址是本机 / 内网：可能是路由器管理页、云厂商的元数据接口
 //
@@ -180,6 +182,34 @@ const INNOCENT_CONTEXT = [
 
 // 只看开头这么多字符：按钮文字都很短，长文字是正文，按正文判没有意义
 const TARGET_HEAD_CHARS = 120;
+
+// ---------- 2b. 「关浮层」形状的点击目标（S2 豁免用，detectRedLine 里只对密码框页面生效） ----------
+
+// 密码框页面上一刀切的红线把「关浮层」的点击也拦了——×、关闭、暂不、跳过这类钮，
+// 是人最常让 AI 点的东西（登录页上的促销弹窗、引导浮层）。这类目标降为普通审批卡。
+// 只认按钮形状的短文字；字形集合把常见的关闭符号都收进来（×✕✖✗☓╳）。
+const DISMISS_MAX_CHARS = 24;
+const CLOSE_GLYPHS = /^[×✕✖✗☓╳]+$/u;
+const DISMISS_ZH_WORDS = ['关闭', '暂不', '跳过'];
+const DISMISS_EN_RE = /\b(?:close|skip|not\s+now|no[,\s]+thanks|dismiss|maybe[,\s]+later)\b/i;
+
+/**
+ * 点击目标看着像不像「关浮层」的按钮（×、关闭、暂不、跳过、Close、Skip、Not now …）。
+ * 只给红线判定降级用（S2 豁免），不给第 2 类危险词判定用。只认按钮形状的短文字
+ * （归一空白后 ≤24 字符），长正文一律不算；文字里带别的危险语义的照常算「可关」，
+ * 由 detectRedLine 落到第 2 类继续拦（「关闭并清空…」仍然是红线）。
+ * @param {string} text
+ * @returns {boolean}
+ */
+export function targetLooksDismissible(text) {
+  if (typeof text !== 'string') return false;
+  const head = text.replace(/\s+/g, ' ').trim();
+  if (!head || head.length > DISMISS_MAX_CHARS) return false;
+  // 纯字形钮：去掉空格后剩下的只有关闭符号（「× ✕」这类带间隔的也算；全空白在上面已拦）
+  if (CLOSE_GLYPHS.test(head.replaceAll(' ', ''))) return true;
+  if (DISMISS_ZH_WORDS.some((word) => head.includes(word))) return true;
+  return DISMISS_EN_RE.test(head);
+}
 
 // ---------- 红线卡片上的说明（第三批原样显示） ----------
 
@@ -397,21 +427,33 @@ function phraseAt(tokens, words, i) {
 // ---------- 3. 一次操作有没有踩红线 ----------
 
 /**
- * @param {{ kind?: 'click' | 'open', url?: string, signals?: object, targetText?: string }} op
+ * @param {{ kind?: 'click' | 'open', url?: string, signals?: object, targetText?: string, targetTag?: string }} op
  *   kind        click 是在页面上点击；open 是打开一个网址
  *   url         页面网址（click）/ 要打开的地址（open）
  *   signals     页面信号（sensitivePage 的 signals），click 用
  *   targetText  点击目标的文字，click 用
+ *   targetTag   点击目标的标签名（小写），click 用；input/textarea 一律不吃 S2 豁免
  * @returns {null | { kind: 1 | 2 | 3, reason: string }}
  *   null 表示没有红线。kind：1 在敏感页面上点击；2 点击目标是危险操作；3 地址是本机 / 内网。
  *   reason 是一句中文，红线卡片上原样显示。
  */
 export function detectRedLine(op) {
-  const { kind, url, signals, targetText } = isObject(op) ? op : {};
-  // 先判页面、再判点击目标：在登录页上点什么都算，说明里说清是哪一种
+  const { kind, url, signals, targetText, targetTag } = isObject(op) ? op : {};
+  // 先判页面、再判点击目标：在登录页上点什么都算，说明里说清是哪一种。
+  // S2 豁免：按密码框认出的页面（by='password'）上点「关浮层」形状的目标不报第 1 类，
+  // 降为普通审批——只豁免密码框这一种（验证码 / 付款页与网址命中的照旧一刀切），
+  // 豁免后落到下面照常查第 2 类（「关闭并清空…」这种带危险语义的仍然是红线）。
+  // 目标是输入类元素（targetTag 是 input/textarea）一律不豁免——裁决口径「目标非凭证元素」；
+  // 没带 targetTag 的调用方（旧调用 / 单测）按可豁免算，接线层（runtime.js）会带上真实标签名。
+  // 凭证输入框的硬拒绝与零回显在 sensitive-input.js 一层，不经过这里，不受影响。
   if (kind === 'click') {
     const page = sensitivePage({ url, signals });
-    if (page) return { kind: 1, reason: pageReason(page) };
+    if (page) {
+      const tag = typeof targetTag === 'string' ? targetTag.toLowerCase() : '';
+      if (!(page.by === 'password' && tag !== 'input' && tag !== 'textarea' && targetLooksDismissible(targetText))) {
+        return { kind: 1, reason: pageReason(page) };
+      }
+    }
     const word = riskyWord(targetText);
     if (word) {
       return { kind: 2, reason: `点击目标写着「${word}」，像是付款、下单、删除、发送或授权一类的操作，建议你确认后再执行。` };

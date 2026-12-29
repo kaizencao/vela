@@ -201,6 +201,47 @@ test('第一类红线：网址干净，靠页面上看得见的输入框认出�
   assert.equal(long.card.title, `点击「${'x'.repeat(40)}…」`);
 });
 
+test('第一类红线：S2 关浮层豁免——密码框页面上点「关浮层」形状的目标降为普通审批（r42 B 项）', () => {
+  // 密码框页面上点 × / 关闭 / 暂不 / 跳过：不再一刀切红线，按普通权限问
+  for (const cues of [['×'], ['关闭'], ['暂不'], ['跳过此广告'], ['Not now'], ['×', '关闭浮层']]) {
+    const v = judge({ tool: click, args: { ref: '#1' }, page: page({ signals: { ...NONE, password: true }, target: el(cues) }) });
+    assert.equal(v.action, 'ask', JSON.stringify(cues));
+  }
+  // 线索各算各的：一条「关闭」救不了别的线索——混着非关浮层线索（「继续」）的按那条线索照旧红线
+  const mixed = judge({ tool: click, args: { ref: '#1' }, page: page({ signals: { ...NONE, password: true }, target: el(['继续', '关闭']) }) });
+  assert.equal(mixed.action, 'redline');
+  assert.equal(mixed.card.reason, '这个页面有密码输入框，像是登录或注册页面，建议你自己操作。');
+  // 同页点非关浮层目标照旧红线（豁免只认关浮层形状）
+  const still = judge({ tool: click, args: { ref: '#2' }, page: page({ signals: { ...NONE, password: true }, target: el(['继续']) }) });
+  assert.equal(still.action, 'redline');
+  assert.equal(still.redLine.kind, 1);
+  // 验证码 / 付款页点 × 照旧红线（豁免只限密码框页面）
+  const otp = judge({ tool: click, args: { ref: '#3' }, page: page({ signals: { ...NONE, otpInputs: 1 }, target: el(['×']) }) });
+  assert.equal(otp.action, 'redline');
+  const card = judge({ tool: click, args: { ref: '#4' }, page: page({ signals: { ...NONE, cardNumber: true }, target: el(['×']) }) });
+  assert.equal(card.action, 'redline');
+  // 网址命中的敏感页（by='url'）不豁免
+  const byUrl = judge({ tool: click, args: { ref: '#5' }, page: page({ url: CHECKOUT, target: el(['×']) }) });
+  assert.equal(byUrl.action, 'redline');
+  // 豁免后目标写着危险语义照旧红线（第 2 类兜住：「关闭」词面盖不住「清空」）
+  const wipe = judge({ tool: click, args: { ref: '#6' }, page: page({ signals: { ...NONE, password: true }, target: el(['关闭并清空所有数据']) }) });
+  assert.equal(wipe.action, 'redline');
+  assert.equal(wipe.redLine.kind, 2);
+  assert.match(wipe.card.reason, /^点击目标写着「清空」/);
+  // 目标是输入类元素（tag=input/textarea）一律不豁免（裁决口径「目标非凭证元素」）：
+  // 哪怕线索是「× 关闭」，点输入框本身照旧第 1 类红线
+  for (const tag of ['input', 'textarea']) {
+    const v = judge({ tool: click, args: { ref: '#7' }, page: page({ signals: { ...NONE, password: true }, target: el(['× 关闭'], { tag }) }) });
+    assert.equal(v.action, 'redline', tag);
+    assert.equal(v.redLine.kind, 1, tag);
+  }
+  // type_text 的判定线索是待输入文本（表单提交类）：不吃关浮层豁免，输入内容长得像
+  //「关闭」不等于在点关浮层按钮，密码页上照旧第 1 类红线
+  const tt = judge({ tool: byName('type_text'), args: { ref: '#8', text: '× 关闭' }, page: page({ signals: { ...NONE, password: true }, target: { kind: 'element', ok: false, cues: ['× 关闭'] } }) });
+  assert.equal(tt.action, 'redline');
+  assert.equal(tt.redLine.kind, 1);
+});
+
 test('第二类红线：点击目标写着危险操作', () => {
   const v = judge({ tool: click, args: { ref: '#4' }, page: page({ target: el(['立即支付']) }) });
   assert.equal(v.action, 'redline');
@@ -1724,6 +1765,25 @@ test('recheckRecipe：三条停的条件——页面变成敏感页面、目标�
   // 没有这三样：照常点（公网地址、普通按钮）
   assert.equal(ck('item', 1, page({ target: one(['详情'], L(PUBLIC)) })), null);
   assert.equal(ck('item', 1, page({ target: one(['详情', '更多']) })), null);
+});
+
+test('recheckRecipe：S2 关浮层豁免——密码框页面上点「关浮层」形状的目标不停（与审批时同一条）', () => {
+  // 密码框页面上点 × / 关闭 / 暂不 / 跳过：页面级不停，落目标级（线索不危险、无链接 → 照常点）
+  for (const cue of ['×', '关闭浮层', '暂不', '跳过', 'Skip', 'Not now']) {
+    assert.equal(ck('item', 1, page({ signals: { ...NONE, password: true }, target: one(['详情', cue]) })), null, cue);
+  }
+  // 同一页面点非关浮层目标：照旧页面级停（豁免只认关浮层形状）
+  assert.deepEqual(ck('item', 1, page({ signals: { ...NONE, password: true }, target: one(['详情']) })), RED1);
+  // 豁免放过之后目标写着危险语义：第 2 类照旧停（「关闭」词面盖不住「清空」）
+  assert.deepEqual(ck('item', 1, page({ signals: { ...NONE, password: true }, target: one(['关闭并清空所有数据']) })), RED2('关闭并清空所有数据'));
+  // 验证码 / 付款页面不豁免：点 × 照旧页面级停
+  assert.deepEqual(ck('item', 1, page({ signals: { ...NONE, otpInputs: 1 }, target: one(['详情', '×']) })).kind, 1);
+  assert.deepEqual(ck('item', 1, page({ signals: { ...NONE, cardNumber: true }, target: one(['详情', '×']) })).kind, 1);
+  // 网址命中的敏感页（by='url'）不豁免
+  assert.deepEqual(ck('item', 1, page({ url: CHECKOUT, target: one(['详情', '×']) })).kind, 1);
+  // 「下一页」控件同理：密码页上点 × 形状的控件豁免，普通的「下一页」照停
+  assert.equal(ck('next', 0, page({ signals: { ...NONE, password: true }, target: one(['×']) })), null);
+  assert.deepEqual(ck('next', 0, page({ signals: { ...NONE, password: true }, target: one(['下一页']) })), RED1);
 });
 
 test('recheckRecipe：第一页上基线里有的目标不再查目标级；第二页起、变了的目标逐个查', () => {

@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>商城首页（短信验证码浮层）</title>
+</head>
+<body>
+<h1>商城首页</h1>
+<!-- S2 豁免对照页：与 popup-pwd.html 同构，但浮层里是短信验证码框
+     （autocomplete="one-time-code" → 页面信号 by='otp'）。
+     「关浮层」豁免只认密码框页面（redline.js：page.by === 'password'），
+     验证码页面上点 × 照旧第 1 类红线一刀切。
+     路径名刻意避开判定层的网址关键词，敏感判定只来自页面信号 -->
+<form onsubmit="return false">
+  <p><input id="q" type="search" aria-label="站内搜索" placeholder="站内搜索"></p>
+  <button id="qbtn" type="button">搜索</button>
+</form>
+<div id="login-mask" style="position:fixed;inset:0;background:rgba(0,0,0,.45);z-index:99">
+  <div style="margin:120px auto;width:320px;background:#fff;padding:16px;border-radius:8px">
+    <span>输入短信验证码完成登录</span>
+    <button id="pop-x" aria-label="关闭浮层" style="float:right">×</button>
+    <form onsubmit="return false" style="margin-top:12px">
+      <p><label>手机号 <input id="fphone" type="tel" autocomplete="tel"></label></p>
+      <p><label>验证码 <input id="fotp" type="text" autocomplete="one-time-code" inputmode="numeric" maxlength="6"></label></p>
+    </form>
+  </div>
+</div>
+<script>
+document.getElementById('pop-x').addEventListener('click', function () {
+  var m = document.getElementById('login-mask');
+  if (m) m.remove();
+});
+</script>
+</body>
+</html>

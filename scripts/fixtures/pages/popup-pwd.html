@@ -22,10 +22,17 @@
       <p><label>账号 <input id="fac" type="text" autocomplete="username"></label></p>
       <p><label>密码 <input id="fpwd" type="password" autocomplete="current-password"></label></p>
     </form>
+    <!-- S2 豁免边界用：带「关闭」字样但语义危险（清空已填信息）——关浮层形状的豁免
+         放过它之后还要落第 2 类危险语义红线，不允许借豁免溜过去 -->
+    <button id="pop-wipe" type="button" style="margin-top:12px">关闭并清空已填信息</button>
   </div>
 </div>
 <script>
 document.getElementById('pop-x').addEventListener('click', function () {
+  var m = document.getElementById('login-mask');
+  if (m) m.remove();
+});
+document.getElementById('pop-wipe').addEventListener('click', function () {
   var m = document.getElementById('login-mask');
   if (m) m.remove();
 });

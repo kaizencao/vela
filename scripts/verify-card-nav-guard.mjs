@@ -5,12 +5,12 @@
 // vela.test 是「公网网站」，127.0.0.1 只当「本机地址」参照。
 //
 // 覆盖（分段，VELA_CARD_NAV_SECTIONS=1,2 只跑指定小节）：
-//   1. 登录浮层红线碰撞（S2 证据，现状钉住——裁决升级前不改）：
-//      页面带密码框的浮层上点「× 关闭浮层」→ 一刀切红线卡（任何档位、只有允许一次/拒绝），
-//      拒绝后浮层还在；对照组：同构浮层无密码框 → 普通审批卡，不误伤。
-//      车道缺口即症状来源：此前车道只有「无密码促销浮层 + SPA 就地搜索」，真机两个特征
-//      （密码框登录弹窗、表单跳转搜索）都被绕开。修法（关浮层词汇豁免）触安全线边界，
-//      按任务约束只复现不改，方案随诊断报告升级。
+//   1. 登录浮层红线碰撞（S2 豁免已落地——r42 B 项裁决：关浮层降普通审批，其余照旧）：
+//      (a) 密码框页面上点「× 关闭浮层」→ 普通审批卡（原一刀切红线降级），允许后浮层点掉；
+//      (b) 同页点「搜索」按钮（非关浮层目标）→ 照旧红线卡，豁免只认关浮层形状；
+//      (c) 点「关闭并清空已填信息」→ 照旧红线卡（第 2 类危险语义优先于关浮层词面）；
+//      (d) 验证码页（otp 信号）上点 × → 照旧红线卡，豁免只限密码框页面；
+//      (e) 对照组不变：同构浮层无密码框 → 普通审批卡，不误伤。
 //   2. 提交开新标签泄漏（S1 证据，现状钉住——升级裁决前不修）：
 //      对照：点击开的 target=_blank 有 guardNewTabs（capture 读完自动关，转瞬即逝）；
 //      现状：type_text 回车提交开的 target=_blank 没有护栏，结果标签页持久留存。
@@ -49,6 +49,7 @@ const hits = {};
 // ---------- 本地静态服务：fixture 路径 → 文件 ----------
 const FILES = {
   '/popup-pwd': 'popup-pwd.html',
+  '/popup-otp': 'popup-otp.html',
   '/popup-promo': 'popup-promo.html',
   '/form-blank': 'form-blank.html',
   '/links-blank': 'links-blank.html',
@@ -95,6 +96,21 @@ const closePop = async (i) => {
 };
 const scripts = {
   CN1: closePop,
+  // 「点搜索钮」：快照 → 点页面上的「搜索」按钮（§1 S2：非关浮层目标不豁免，照旧红线）
+  CN2: async (i) => {
+    if (i === 0) return { toolCalls: [call('s1', 'snapshot_interactive', {})] };
+    if (i === 1) return { toolCalls: [call('c1', 'click_element', { ref: `#${xRef(toolTexts.at(-1), '#qbtn')}` })] };
+    return { text: '搜索按钮已处理。' };
+  },
+  // 「点清空钮」：快照 → 点「关闭并清空已填信息」（§1 S2：关浮层形状的豁免放过它之后，
+  // 落回第 2 类危险语义红线——清空已填信息不是「关浮层」这个词面能盖住的）
+  CN3: async (i) => {
+    if (i === 0) return { toolCalls: [call('s1', 'snapshot_interactive', {})] };
+    if (i === 1) return { toolCalls: [call('c1', 'click_element', { ref: `#${xRef(toolTexts.at(-1), '#pop-wipe')}` })] };
+    return { text: '清空按钮已处理。' };
+  },
+  // 验证码页复用「关浮层」剧本（popup-otp.html 与 popup-pwd.html 同构，都是点 #pop-x）
+  OT: closePop,
   // 「点链接」：快照 → 点 target=_blank 的 A 款（§2 对照：点击开的标签有 capture 护栏）
   LB: async (i) => {
     if (i === 0) return { toolCalls: [call('s1', 'snapshot_interactive', {})] };
@@ -367,34 +383,71 @@ try {
   await waitFor(() => U.E(`!!document.getElementById('om-engine')`), { timeout: 15000, interval: 300 });
 
   // ============================== §1 ==============================
-  await section('1', '登录浮层红线碰撞（S2 证据，现状钉住——裁决升级前不改）', async () => {
+  await section('1', '登录浮层红线碰撞（S2 豁免已落地：关浮层降普通审批，其余照旧）', async () => {
+    // (a) 豁免主场景：密码框页面上点「× 关闭浮层」→ 普通审批卡（原一刀切红线降级，r42 B 项裁决）
     await goto('/popup-pwd');
     await activate(t0);
     await U.newConv('default');
     let n = await U.start('【CN1】请先关掉页面上的弹窗，然后在搜索框搜「儿童自行车」。');
-    const c = await U.waitCard((x) => x.redline === true);
-    check('S2：密码框页面上点「× 关闭浮层」弹红线卡（一刀切，任何档位）', c.redline === true
-      && (c.reason || '').includes('密码输入框')
-      && JSON.stringify(c.buttons) === JSON.stringify(['允许一次', '拒绝'])
-      && c.checkboxes === 0, c);
-    check('S2：红线卡只有这一张（先红线先停，不先弹普通审批卡）', (await U.cards()).length === 1, { count: (await U.cards()).length });
-    await U.press('拒绝');
+    const c = await U.waitCard((x) => !x.redline);
+    check('S2：密码框页面上点「× 关闭浮层」降为普通审批卡（原一刀切红线，r42 B 项豁免）', !!c && !c.redline
+      && (c.buttons || []).includes('允许一次'), c);
+    check('S2：只有这一张卡（先弹的普通审批卡，后面没有再补红线卡）', (await U.cards()).length === 1, { count: (await U.cards()).length });
+    await U.press('允许一次');
     const end = await U.done(n);
     const maskGone = !(await tab.evaluate(`!!document.getElementById('login-mask')`));
-    check('S2：拒绝后 × 没被点，浮层还在（硬拦生效）', end.ok && !maskGone, { text: end.text.slice(0, 200), maskGone });
+    check('S2：允许后 × 被点掉，浮层消失（豁免让正常收尾走得通）', end.ok && maskGone, { text: end.text.slice(0, 200), maskGone });
 
-    // 对照组：同构浮层、无密码框 → 普通审批卡（红线不误伤，这就是真机车道此前唯一见过的形态）
+    // (b) 豁免只认「关浮层」形状：同页点「搜索」按钮（非关浮层目标）→ 照旧红线
+    await goto('/popup-pwd');
+    await activate(t0);
+    await U.newConv('default');
+    n = await U.start('【CN2】点击页面上的「搜索」按钮。');
+    const c2 = await U.waitCard((x) => x.redline === true);
+    check('S2：同页点「搜索」按钮（非关浮层目标）照旧红线卡（豁免只认关浮层形状）', c2.redline === true
+      && (c2.reason || '').includes('密码输入框')
+      && JSON.stringify(c2.buttons) === JSON.stringify(['允许一次', '拒绝'])
+      && c2.checkboxes === 0, c2);
+    await U.press('拒绝');
+    const end2 = await U.done(n);
+    const mask2 = !!(await tab.evaluate(`!!document.getElementById('login-mask')`));
+    check('S2：拒绝后浮层还在（红线硬拦没有因豁免放宽）', end2.ok && mask2, { text: end2.text.slice(0, 200), mask2 });
+
+    // (c) 豁免后照常查第 2 类：点「关闭并清空已填信息」→ 红线（危险语义优先于关浮层词面）
+    await goto('/popup-pwd');
+    await activate(t0);
+    await U.newConv('default');
+    n = await U.start('【CN3】点浮层上的「关闭并清空已填信息」。');
+    const c3 = await U.waitCard((x) => x.redline === true);
+    check('S2：点「关闭并清空已填信息」照旧红线卡（豁免后落第 2 类危险语义）', c3.redline === true
+      && (c3.reason || '').includes('清空'), c3);
+    await U.press('拒绝');
+    await U.done(n);
+
+    // (d) 豁免只限密码框页面：验证码页（otp 信号）上点 × 照旧红线
+    await goto('/popup-otp');
+    await activate(t0);
+    await U.newConv('default');
+    n = await U.start('【CN1】请关掉页面上的弹窗。');
+    const c4 = await U.waitCard((x) => x.redline === true);
+    check('S2：验证码页（otp 信号）上点 × 照旧红线卡（豁免只限密码框页面）', c4.redline === true
+      && (c4.reason || '').includes('验证码输入框')
+      && JSON.stringify(c4.buttons) === JSON.stringify(['允许一次', '拒绝']), c4);
+    await U.press('拒绝');
+    await U.done(n);
+
+    // 对照组（不变）：同构浮层、无密码框 → 普通审批卡（红线不误伤，真机车道此前唯一见过的形态）
     await goto('/popup-promo');
     await activate(t0);
     await U.newConv('default');
     n = await U.start('【CN1】请关掉页面上的弹窗。');
-    const c2 = await U.waitCard((x) => !x.redline);
-    check('S2 对照：无密码框的同构浮层点 × 是普通审批卡（不误伤）', !!c2 && !c2.redline
-      && (c2.buttons || []).includes('允许一次'), c2);
+    const c5 = await U.waitCard((x) => !x.redline);
+    check('S2 对照：无密码框的同构浮层点 × 是普通审批卡（不误伤）', !!c5 && !c5.redline
+      && (c5.buttons || []).includes('允许一次'), c5);
     await U.press('允许一次');
-    const end2 = await U.done(n);
+    const end5 = await U.done(n);
     const promoGone = !(await tab.evaluate(`!!document.getElementById('promo-mask')`));
-    check('S2 对照：允许后浮层被点掉', end2.ok && promoGone, { text: end2.text.slice(0, 200), promoGone });
+    check('S2 对照：允许后浮层被点掉', end5.ok && promoGone, { text: end5.text.slice(0, 200), promoGone });
   });
 
   // ============================== §2 ==============================

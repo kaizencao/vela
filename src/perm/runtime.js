@@ -29,7 +29,7 @@
 // 闸门没带到基线时开跑前现读的那一版只用来比页面级（pageOnlyBaseline）
 
 import { decide, siteKey } from './decide.js';
-import { detectRedLine, pageTypeName, riskyWord, sensitivePage } from './redline.js';
+import { detectRedLine, pageTypeName, riskyWord, sensitivePage, targetLooksDismissible } from './redline.js';
 import { isPrivateAddress } from './private-address.js';
 import { GATE_FAILED } from '../llm/tool-loop.js';
 import { NAV_REDLINE_MESSAGE, TYPE_TEXT_MESSAGES } from '../llm/nav-contracts.js';
@@ -264,7 +264,8 @@ export function judge(o) {
   let address = ''; // 第三类红线里那个本机 / 内网地址
   let hitPart = null; // 配方里命中红线的那个目标（首个 / 第几项 / 「下一页」）：红线卡「目标」一栏点出它
   if (policy.red === 'click') {
-    const hit = clickRedLine(url, signals, target ? [target] : []);
+    // type_text 的线索是待输入文本：不吃关浮层豁免（表单提交类，裁决红线）
+    const hit = clickRedLine(url, signals, target ? [target] : [], { noDismiss: name === 'type_text' });
     if (hit) ({ redLine, cue, word } = hit);
     // 点击目标带着的链接地址过第三类：同页的、开新标签页的、下载的、外层是链接的都算，不看 on_same_tab
     // 模式——拦下就地读取与真跳转都是去访问那个地址。和工具作用的这个网页同源的链接不算（linkRedLine）
@@ -439,18 +440,40 @@ function shotRedLine(url, signals) {
   return detectRedLine({ kind: 'click', url, signals, targetText: '' }) || detectRedLine({ kind: 'open', url });
 }
 
+// S2 关浮层豁免（r42 B 项）的共用判定：信号认出的密码框页面（by='password'）+ 目标线索里
+// 有「关浮层」形状的（× / 关闭 / 暂不 / 跳过，redline.js targetLooksDismissible）→ 不整页
+// 一刀切，降为逐条线索查——危险语义（第 2 类）与本机 / 内网地址（第 3 类）照旧拦。
+// 目标是输入类元素（tag 是 input/textarea）一律不豁免：裁决口径「目标非凭证元素」，
+// 点密码 / 验证码 / 卡号输入框这类目标不降级。
+// 只认信号认出的密码页面：验证码 / 付款页与网址命中的照旧一刀切；凭证输入框的硬拒绝
+// 零回显在 sensitive-input.js / injected.js 一层，不在这里
+function dismissExempt(sig, targets) {
+  if (!sig || sig.by !== 'password') return false;
+  return targets.some((t) => {
+    if (!t || typeof t !== 'object') return false;
+    const tag = typeof t.tag === 'string' ? t.tag.toLowerCase() : '';
+    if (tag === 'input' || tag === 'textarea') return false;
+    return cuesOf(t).some((c) => targetLooksDismissible(c));
+  });
+}
+
 // 点击红线：先判页面（敏感页面上点什么都算），再把每个目标的每条文字线索单独过一遍——
 // 线索不拼接：危险词只看开头 120 个字符，拼在一起会把后面的线索挤出去。
-// 返回 { redLine, cue, word, target }，没有红线返回 null；页面命中时 target 是 null
-function clickRedLine(url, signals, targets) {
+// 返回 { redLine, cue, word, target }，没有红线返回 null；页面命中时 target 是 null。
+// 密码框页面上点「关浮层」形状的目标不算页面命中（dismissExempt，S2 豁免）。
+// opts.noDismiss：整条通路不吃豁免——type_text 的判定线索是待输入文本（表单提交类），
+// 输入的内容长得像「关闭」不等于在点关浮层按钮，裁决口径「不得扩大到表单提交」
+function clickRedLine(url, signals, targets, opts = {}) {
   const page = detectRedLine({ kind: 'click', url, signals, targetText: '' });
-  if (page) {
+  if (page && !opts.noDismiss && !dismissExempt(sensitivePage({ url, signals }), targets)) {
     const first = targets.find((t) => cuesOf(t).length);
     return { redLine: page, cue: first ? cuesOf(first)[0] : '', word: '', target: null };
   }
   for (const t of targets) {
+    // noDismiss 时按凭证元素算（targetTag=input 永不豁免）；点击目标带真实标签名，输入类的照旧不豁免
+    const tag = opts.noDismiss ? 'input' : (t && t.tag);
     for (const text of cuesOf(t)) {
-      const hit = detectRedLine({ kind: 'click', url, signals, targetText: text });
+      const hit = detectRedLine({ kind: 'click', url, signals, targetText: text, targetTag: tag });
       if (hit) return { redLine: hit, cue: text, word: riskyWord(text) || '', target: t };
     }
   }
@@ -565,7 +588,8 @@ function sameTarget(known, t) {
 
 /**
  * 点配方里的某一个目标之前判一次要不要停（纯函数）。停的条件只有三条：
- *   页面级  现在是敏感页面（第 1 类）而基线里不是；
+ *   页面级  现在是敏感页面（第 1 类）而基线里不是（密码框页面上点「关浮层」形状的目标
+ *           不算——S2 豁免，与审批时同一条）；
  *   目标级  这一个目标的文字像危险操作（第 2 类）；
  *   目标级  这一个目标的链接地址是本机 / 内网（第 3 类）——和现在这个网页（now.url）同源的链接不算，
  *           与审批时同一条规则；now.url 读不到时照旧查。
@@ -585,10 +609,13 @@ function sameTarget(known, t) {
 export function recheckRecipe({ page, part, index, now, base } = {}) {
   const cur = now && typeof now === 'object' ? now : {};
   const b = base && typeof base === 'object' ? base : { sensitive: false, items: [], next: null };
-  // 1. 页面级
+  // 1. 页面级（密码框页面上点「关浮层」形状的目标不算命中，与审批时同一条 S2 豁免）
   const hasSignals = cur.ok === true && !!cur.signals && typeof cur.signals === 'object';
   const pageHit = detectRedLine({ kind: 'click', url: String(cur.url || ''), signals: hasSignals ? cur.signals : undefined, targetText: '' });
-  if (pageHit && !b.sensitive) return pageHit;
+  if (pageHit && !b.sensitive) {
+    const sig = hasSignals ? sensitivePage({ url: String(cur.url || ''), signals: cur.signals }) : null;
+    if (!dismissExempt(sig, [cur.target])) return pageHit;
+  }
   // 2. 目标级。目标读不到就没有可点的，不算（点击那一步自己会报找不到）
   const t = cur.target;
   if (!cur.ok || !t || t.kind !== 'element' || t.ok !== true) return null;

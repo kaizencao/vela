@@ -23,7 +23,7 @@ const GET_BATCH = 500;                   // load 分批取记录：chrome.storag
 // 上次存过 / 读过的内容（id → JSON 串），差量写的比较基准。load / save / update / delete 都维护它。
 const saved = new Map();
 
-const recordKey = (id) => {
+export const recordKey = (id) => {
   const s = String(id);
   // 会话 id 本身带 conv: 前缀，直接当记录键；异常形状的 id 补前缀，防撞 conversations.index 等别的键
   return s.startsWith('conv:') ? s : `conv:${s}`;

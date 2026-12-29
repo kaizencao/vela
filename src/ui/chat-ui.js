@@ -7,6 +7,7 @@ import { streamChat, loadSettings, saveSettings } from '../llm/store.js';
 import {
   loadConversations, saveConversations as storeSaveConversations, newConversation,
   newUserItem, newAssistantItem, updateConversation as storeUpdateConversation, deleteConversation, makeTitle,
+  recordKey as convRecordKey,
 } from '../storage/conversations.js';
 import {
   createUnsavedMarks, getStorageUsage, isCapacityWarn,
@@ -1971,6 +1972,11 @@ export async function createChatView() {
           it.content = localContent;
           it.error = localError;
           if (localSteps) it.meta = { ...(it.meta || {}), tools: { steps: localSteps, ...(localTrail ? { trail: localTrail } : {}) } };
+          // 排队的链式写可能晚于 pagehide 直写落定（updateConversation 是整记录 get→改→set，
+          // get 拿到的是停前副本、fn 不碰的字段按副本写回）：stopped 以执行时的内存真值回填，
+          // 陈旧快照洗不掉已停标记（§3b 车道实测「落了被盖」的第二种病）
+          const memNow = conversations.find((cc) => cc.id === conv.id)?.items.find((i) => i.id === answer.id);
+          if (memNow?.stopped) it.stopped = true;
         }),
       );
       return writeChain;
@@ -2058,7 +2064,10 @@ export async function createChatView() {
             it.error = localError;
             if (localSteps) it.meta = { ...(it.meta || {}), tools: { steps: localSteps, ...(localTrail ? { trail: localTrail } : {}) } };
             it.stopped = true;
-            await chrome.storage.local.set({ [`conv:${conv.id}`]: rec });
+            // 键必须过 recordKey 归一：conv.id 本身带 conv: 前缀，裸 `conv:${id}` 模板写出的
+            // 是 conv:conv:<id> 垃圾键——set 兑现、ack 照发，但任何读者都读不到（§3b 车道
+            // 实测的「中断说明偶发没落盘」根因：此前可见的通过全靠链式写在销毁竞态里碰赢）
+            await chrome.storage.local.set({ [convRecordKey(conv.id)]: rec });
             // 直写确认（诊断留痕）：走到这里说明 set 的 promise 兑现了——若存储里仍没有
             // stopped 标记，就是「落了又被迟到链式写盖掉」，与「IPC 没赶上」是两种病
             try { chrome.storage.session.set({ omStoppedWriteAck: `llm:${Date.now()}` }); } catch { /* 上下文已失效 */ }
@@ -2811,6 +2820,9 @@ export async function createChatView() {
           const meta = agentTurn ? turnStateToMeta(agentTurn.state, agentId) : it.meta?.agent;
           if (meta) it.meta = { ...(it.meta ?? {}), agent: meta };
           if (rbAnchor) it.meta = { ...(it.meta ?? {}), agentRollback: rbAnchor };
+          // stopped 真值回填同 LLM 侧（陈旧链式写不洗掉已停标记）
+          const memNow = conversations.find((cc) => cc.id === conv.id)?.items.find((i) => i.id === answer.id);
+          if (memNow?.stopped) it.stopped = true;
         }),
       );
       return writeChain;
@@ -2854,7 +2866,8 @@ export async function createChatView() {
             it.error = localError;
             if (rbAnchor) it.meta = { ...(it.meta ?? {}), agentRollback: rbAnchor };
             it.stopped = true;
-            await chrome.storage.local.set({ [`conv:${conv.id}`]: rec });
+            // 键归一同 LLM 侧（裸 `conv:${id}` 模板是 conv:conv:<id> 垃圾键）
+            await chrome.storage.local.set({ [convRecordKey(conv.id)]: rec });
             // 直写确认（诊断留痕）：同 LLM 侧——「落了被盖」与「IPC 没赶上」靠它区分
             try { chrome.storage.session.set({ omStoppedWriteAck: `agent:${Date.now()}` }); } catch { /* 上下文已失效 */ }
           }
@@ -2862,7 +2875,7 @@ export async function createChatView() {
           // 同 LLM 侧：销毁窗口里 storage.session 实测能落，留下同步抛的痕迹供诊断
           try { chrome.storage.session.set({ omStoppedWriteErr: `agent:${e && e.message || e}` }); } catch { /* 上下文已失效 */ }
         }
-        await persist(); // 链式写照常对齐存储层不变量；persist 不碰 stopped，已停标记不被洗掉
+        await persist(); // 链式写照常对齐存储层不变量；persist 回调带 stopped 真值回填，已停标记不被陈旧写洗掉
       },
     };
     notifyHostTask('running');

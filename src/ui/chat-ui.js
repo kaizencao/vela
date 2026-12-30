@@ -2104,7 +2104,9 @@ export async function createChatView() {
             const guard = bag && bag.navGuard;
             let target = null;
             try {
-              target = await resolveTarget(tool, args);
+              // 第三参把守卫交给 resolveTarget（r42 最小修复 P0-2）：隐式解析认任务目标页——
+              // 判定与执行共用同一个解析结果，同页不变量不变
+              target = await resolveTarget(tool, args, guard);
               if (bag) bag.target = target;
               if (!guard) throw new Error('导航守卫不在状态袋上');
               const gv = await guard.gateTool({ tool, args, target });

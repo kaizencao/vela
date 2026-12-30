@@ -115,17 +115,43 @@ export function currentNavHost() {
   }
 }
 
+// 任务目标页（r42 最小修复 P0-2）：任务会话里最近一次 open_tab 成功落在的标签页（记在导航
+// 守卫实例的 taskTargetTabId 上，每轮任务新建 / max_steps 续轮接回，天然会话级作用域）。
+// 感知 / 操作类工具没显式指页时优先解析到它——open_tab 新开的页面往往不再是浏览器的活动
+// 标签页（用户可能切走、弹窗抢焦点），隐式解析跟着活动标签页漂移是「引擎没看对页面」的
+// 直接根源之一。已关闭 / 落到不可读页（错误页等）→ null，回退现行为
+async function taskTargetTabOf(nav) {
+  const tid = nav && nav.taskTargetTabId;
+  if (tid == null) return null;
+  try {
+    const t = await chrome.tabs.get(tid);
+    return t && readable(t.url) ? t : null;
+  } catch { return null; }
+}
+
+// 隐式页解析（P0-2）：任务目标页优先，没有（没接守卫 / 还没 open_tab 过 / 目标页已关）才
+// 回退既有当前标签页口径。run 侧的 ctx 带 state 袋（生产接线），facts 侧的 ctx 带 nav
+// （perm 闸门组装），两处都认
+async function implicitTabOf(ctx) {
+  const tt = await taskTargetTabOf(ctx?.state?.navGuard ?? ctx?.nav);
+  if (tt) return tt;
+  return currentTab();
+}
+
 // 调用级 target 解析（r42 §3.8）：闸门链的第一步调一次，结果贯穿 guard → facts → judge →
 // decision → run（§3.8 计数表的「执行端不再重新 currentTab()」靠它）。绝不抛错：解析不了返回
 // { tabId: null }——capture_viewport 的「没有目标」在 judge 里有专门的友善结论，这里不抢。
-//   read_tab     显式 tab_id 优先（工具的语义就是「读那个标签页」）
+// 第三参 nav（r42 最小修复 P0-2，可选）：导航守卫，隐式解析认任务目标页；不传 = 旧调用，
+// 行为与此前完全一致。
+//   read_tab / snapshot_interactive  显式 tab_id 优先（「读 / 快照那个标签页」的语义）
 //   capture_viewport  禁回退（captureTargetTab 严格口径：没有可截目标就明说）
 //   open_tab 'new'    没有页面目标（新开标签页）
 //   fetch_url / download_file / list_tabs  没有「所在标签页」可比（URL 工具 / 不按网站算）
-//   其余页面工具  当前标签页口径（与工具执行时的 currentTab 同一算法）
-export async function resolveTarget(tool, args) {
+//   其余页面工具  任务目标页优先（没接守卫 / 没成功 open_tab 过 → 当前标签页口径，
+//                 与工具执行时的 implicitTabOf 同一算法）
+export async function resolveTarget(tool, args, nav) {
   const name = String(tool?.name || '');
-  if (name === 'read_tab' && Number.isInteger(args?.tab_id)) {
+  if ((name === 'read_tab' || name === 'snapshot_interactive') && Number.isInteger(args?.tab_id)) {
     try {
       const t = await chrome.tabs.get(args.tab_id);
       return { tabId: t.id, windowId: t.windowId, source: 'explicit' };
@@ -144,7 +170,7 @@ export async function resolveTarget(tool, args) {
   if (name === 'open_tab' && openTabTargetOf(args) === 'new') return { tabId: null, source: 'new' };
   if (name === 'fetch_url' || name === 'download_file' || name === 'list_tabs') return { tabId: null };
   try {
-    const t = await currentTab();
+    const t = (await taskTargetTabOf(nav)) || (await currentTab());
     return { tabId: t.id, windowId: t.windowId, source: 'implicit' };
   } catch {
     return { tabId: null, source: 'implicit' };
@@ -1026,7 +1052,7 @@ async function factsTabOf(ctx) {
   const tid = ctx?.target?.tabId;
   if (tid != null) return chrome.tabs.get(tid);
   if (hasGateTarget(ctx)) throw new Error('调用级目标不可用');
-  return currentTab();
+  return implicitTabOf(ctx); // 旧接线：任务目标页优先（P0-2），回退当前标签页
 }
 
 export const BROWSER_TOOLS = [
@@ -1042,7 +1068,7 @@ export const BROWSER_TOOLS = [
     facts: (a, ctx) => safeTabFacts(() => factsTabOf(ctx)),
     run: async (args, ctx = {}) => {
       const nav = ctx?.state?.navGuard;
-      const tab = await targetTabOf(ctx, currentTab);
+      const tab = await targetTabOf(ctx, () => implicitTabOf(ctx));
       // 失败账本（修复轮 2 B09）：读取动作也进账——失败按键记一笔、成功按键解除，
       // 键 = 工具名 + 规范化页面地址（与 open_tab 同款键法）；目标解析不了（闸门活跃期）
       // 按工具名裸键记一笔——这轮确实什么都没读到
@@ -1073,7 +1099,7 @@ export const BROWSER_TOOLS = [
     facts: (a, ctx) => safeTabFacts(() => factsTabOf(ctx)),
     run: async (args, ctx = {}) => {
       const nav = ctx?.state?.navGuard;
-      const tab = await targetTabOf(ctx, currentTab);
+      const tab = await targetTabOf(ctx, () => implicitTabOf(ctx));
       const key = nav && typeof nav.recordAttempt === 'function'
         ? (tab ? `get_selection ${normNavUrl(tab.url)}` : 'get_selection')
         : null;
@@ -1300,6 +1326,12 @@ export const BROWSER_TOOLS = [
       //    想去的地方；不并进 failed 位的话，这里的成功回写会洗掉回写刚记的未闭环失败，
       //    「有未闭环失败 → 收尾交还」的保守口径对重定向永不触发
       if (guard) guard.recordAttempt(`open_tab ${normNavUrl(requestedUrl)}`, r.navStatus !== 'completed' || postcondOk === false, r.tabId); // tabId 进归属账（修复轮 2 B14）
+      // 任务目标页（r42 最小修复 P0-2）：导航确认完成后把落点标签页记为「任务目标页」——
+      // 后续感知 / 操作类工具没显式指页时优先解析到它（open_tab 新开的页面不再是活动标签页
+      // 也不漂移）。timeout / failed 不记（导航没有确认完成）
+      if (guard && r.navStatus === 'completed' && r.tabId != null) {
+        try { guard.taskTargetTabId = r.tabId; } catch { /* 守卫冻结不影响契约回报 */ }
+      }
       // 10) 结构化契约回报（timeout / failed 同一契约面，nav_status 区分；reachedOutside 附注意）
       const contract = { requested_url: requestedUrl, landed_url: r.landedUrl, tab_id: r.tabId, nav_status: r.navStatus };
       if (reached) contract.注意 = NAV_MESSAGES.reachedOutside;
@@ -1339,15 +1371,26 @@ export const BROWSER_TOOLS = [
     description: '给当前网页的可交互元素（按钮 / 链接 / 列表项 / 输入框等）编号快照，返回序号、元素类型、可见文本和 CSS 路径。要点击页面元素（展开列表项、翻页、操作弹层）或分析页面结构时先调用它；点击用返回的 #序号。',
     parameters: {
       type: 'object',
-      properties: { max_items: { type: 'integer', description: '最多列出的元素个数，默认 80，上限 300' } },
+      properties: {
+        max_items: { type: 'integer', description: '最多列出的元素个数，默认 80，上限 300' },
+        tab_id: { type: 'integer', description: '可选：要快照的标签页（open_tab 返回的 tab_id / list_tabs 列出的 tab_id）。不传时快照任务目标页（本任务最近一次 open_tab 打开的标签页）或当前页' },
+      },
     },
     summarize: () => '可交互元素快照',
     approvalEffect: () => 'AI 会扫描这页可交互的元素并编号',
-    facts: (a, ctx) => safeTabFacts(() => factsTabOf(ctx)),
+    facts: (a, ctx) => safeTabFacts(() => (Number.isInteger(a?.tab_id) ? chrome.tabs.get(a.tab_id) : factsTabOf(ctx))),
     run: async (args, ctx = {}) => {
       const nav = ctx?.state?.navGuard;
-      const tab = await targetTabOf(ctx, currentTab);
-      if (!tab) return { text: NAV_MESSAGES.tabChanged, isError: true }; // 目标已关：拒绝不回退（B04）
+      let tab;
+      if (Number.isInteger(args.tab_id)) {
+        // 显式 tab_id（r42 最小修复 P0-2）：点名快照哪个标签页，语义与 read_tab 同款
+        try { tab = await chrome.tabs.get(args.tab_id); } catch {
+          throw new Error(`找不到 tab_id=${args.tab_id} 的标签页`);
+        }
+      } else {
+        tab = await targetTabOf(ctx, () => implicitTabOf(ctx));
+        if (!tab) return { text: NAV_MESSAGES.tabChanged, isError: true }; // 目标已关：拒绝不回退（B04）
+      }
       const max = Math.min(Math.max(Number(args.max_items) || 80, 10), 300);
       // F4 验证采集（B11①）：快照注入同时结算本 tab 未验证的 submit / overlay pending——
       // 守卫接口本就存在，此前生产路径从没把探针结果传进 noteSnapshot，验证通道是死的。
@@ -1420,7 +1463,7 @@ export const BROWSER_TOOLS = [
     run: async (args, ctx = {}) => {
       const { signal } = ctx;
       const nav = ctx?.state?.navGuard;
-      const tab = await targetTabOf(ctx, currentTab);
+      const tab = await targetTabOf(ctx, () => implicitTabOf(ctx));
       if (!tab) return { text: NAV_MESSAGES.tabChanged, isError: true }; // 目标已关：拒绝不回退（B04）
       const ref = omxRef(args.ref);
       if (!/^omx-\d+$/.test(ref)) throw new Error('ref 要用 snapshot_interactive 返回的序号，如 "#3"');
@@ -1703,7 +1746,7 @@ export const BROWSER_TOOLS = [
     run: async (args, ctx = {}) => {
       if (!args.text && !args.selector && args.timeout_ms == null) throw new Error('要给 text、selector 或 timeout_ms 之一');
       const nav = ctx?.state?.navGuard;
-      const tab = await targetTabOf(ctx, currentTab);
+      const tab = await targetTabOf(ctx, () => implicitTabOf(ctx));
       if (!tab) return { text: NAV_MESSAGES.tabChanged, isError: true }; // 目标已关：拒绝不回退（B04）
       // 重试账本（B10④）：超时 / 注入失败按失败记账（同键两次 → 守卫终态交还），成功按键解除；
       // 超时文案本身已是如实回报，这里补的是账本维度——超时后无成功结算的轮次不再按完成收尾。
@@ -1764,7 +1807,7 @@ export const BROWSER_TOOLS = [
       const bad = validateExtractRecipe(args.recipe);
       if (bad) throw new Error(`配方有误：${bad}`);
       const p = normRecipe(args.recipe);
-      const tab = await targetTabOf(ctx, currentTab);
+      const tab = await targetTabOf(ctx, () => implicitTabOf(ctx));
       if (!tab) return { text: NAV_MESSAGES.tabChanged, isError: true }; // 目标已关：拒绝不回退（B04）
       // 配方循环是「在本页采集」：点击开出新标签页一律拦截（护挂在循环外，全程生效）
       const guard = guardNewTabs(tab.id, 'block');

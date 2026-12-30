@@ -9,13 +9,15 @@
 // 假 chrome 驱动工具 run / facts，域名口径照旧 *.test 占位域名。
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { BROWSER_TOOLS } from '../src/llm/browser-tools.js';
+import { BROWSER_TOOLS, resolveTarget } from '../src/llm/browser-tools.js';
 import { createNavGuard } from '../src/llm/nav-guard.js';
 import * as injected from '../src/content/injected.js';
 
 const CLICK_TOOL = BROWSER_TOOLS.find((t) => t.name === 'click_element');
 const TYPE_TOOL = BROWSER_TOOLS.find((t) => t.name === 'type_text');
-assert.ok(CLICK_TOOL && TYPE_TOOL, '工具表里有 click_element / type_text');
+const SNAP_TOOL = BROWSER_TOOLS.find((t) => t.name === 'snapshot_interactive');
+const OPEN_TOOL = BROWSER_TOOLS.find((t) => t.name === 'open_tab');
+assert.ok(CLICK_TOOL && TYPE_TOOL && SNAP_TOOL && OPEN_TOOL, '工具表里有 click_element / type_text / snapshot_interactive / open_tab');
 
 // P0-1 规格钉死的跨页报错原文（验收标准 AC-1 的文案）
 const REF_FOREIGN_TAB = '该元素引用来自另一标签页的快照，请先对目标标签页 snapshot_interactive 后再操作';
@@ -150,4 +152,124 @@ test('P0-1 type_text：跨页 ref 执行被拒（probeError=refForeignTab → �
   // refStale 的既有说明行不受影响
   const d2 = await TYPE_TOOL.approvalDetail({ ref: 3, text: '机密内容' }, null, { probeError: 'refStale' });
   assert.ok(d2.detail.includes('ref 已过期：页面可能已重渲染或跳转'));
+});
+
+// ---------- 任务目标页锁定 + snapshot_interactive 可选 tab_id（P0-2 / AC-2 / AC-3） ----------
+
+// open_tab → 后续工具链的假 chrome：「当前活动标签页」恒为 tab 7（vela.test/start），
+// open_tab 'new' 创建的 tab 9（shop.test/item）不是活动页——活动页口径漂移正是 P0-2 要堵的根因。
+// 事件驱动：create 同步补 loading 事件（runNavigation 全量暂存后回放关联），complete 延后 ~300ms
+function fakeNavChrome({ removedAfterCreate = false } = {}) {
+  const listeners = { updated: [], removed: [] };
+  const fire = (kind, ...a) => listeners[kind].forEach((f) => f(...a));
+  const tabs = {
+    7: { id: 7, url: 'https://vela.test/start', active: true, lastAccessed: 1 },
+    9: { id: 9, url: 'https://shop.test/item', status: 'complete' },
+    11: { id: 11, url: 'https://docs.test/page', status: 'complete' },
+  };
+  const state = { dropTarget: false }; // 导航完成后再置 true = 目标页随后被用户关掉
+  const inj = [];
+  return {
+    inj,
+    fire,
+    tabs,
+    state,
+    chrome: {
+      tabs: {
+        create: async ({ url }) => {
+          setTimeout(() => fire('updated', 9, { status: 'loading', url }, {}));
+          setTimeout(() => fire('updated', 9, { status: 'complete', url: tabs[9].url }, {}), 300);
+          if (removedAfterCreate) setTimeout(() => fire('removed', 9), 20);
+          return { id: 9, url, active: true };
+        },
+        get: async (id) => {
+          if (state.dropTarget && id === 9) throw new Error('No tab with id: 9');
+          if (!tabs[id]) throw new Error(`No tab with id: ${id}`);
+          return { ...tabs[id] };
+        },
+        query: async () => [tabs[7]], // currentTab：活动标签页恒为 tab 7
+        update: async () => ({}),
+        onUpdated: { addListener: (f) => listeners.updated.push(f), removeListener: (f) => { listeners.updated = listeners.updated.filter((x) => x !== f); } },
+        onRemoved: { addListener: (f) => listeners.removed.push(f), removeListener: (f) => { listeners.removed = listeners.removed.filter((x) => x !== f); } },
+      },
+      scripting: {
+        executeScript: async (o) => {
+          inj.push(o);
+          if (o.func === injected.snapInteractive) {
+            return [{ result: { url: o.target.tabId === 9 ? 'https://shop.test/item' : 'https://vela.test/start', title: 'T', items: [], tokens: {}, total: 0 }, documentId: 'doc-' + o.target.tabId }];
+          }
+          throw new Error(`unexpected inject fn: ${o.func && o.func.name}`);
+        },
+      },
+    },
+  };
+}
+const snapTabOf = (env) => { const hit = env.inj.find((o) => o.func === injected.snapInteractive); return hit ? hit.target.tabId : null; };
+
+test('P0-2 open_tab 成功记录任务目标页：无参快照落新开标签页（不再跟活动标签页漂移）', async () => {
+  const nav = mkNav();
+  const env = fakeNavChrome({});
+  await withChrome(env, () => OPEN_TOOL.run({ url: 'https://shop.test/item', target: 'new' }, { state: { navGuard: nav } }));
+  assert.equal(nav.taskTargetTabId, 9, 'open_tab 成功把落点记为任务目标页');
+  // 闸门链首步：隐式解析优先任务目标页（tab 9），哪怕「活动标签页」是 tab 7
+  const t = await withChrome(env, () => resolveTarget({ name: 'snapshot_interactive' }, {}, nav));
+  assert.equal(t.tabId, 9);
+  assert.equal(t.source, 'implicit');
+  // 旧调用（不传 nav，第三参缺省）：行为与此前完全一致——落回当前标签页
+  const t0 = await withChrome(env, () => resolveTarget({ name: 'snapshot_interactive' }, {}));
+  assert.equal(t0.tabId, 7);
+  // 执行端（没接闸门的旧接线 ctx）：无参快照注入落在 tab 9，不是活动页 tab 7
+  await withChrome(env, () => SNAP_TOOL.run({}, { state: { navGuard: nav } }));
+  assert.equal(snapTabOf(env), 9);
+});
+
+test('P0-2 snapshot_interactive 显式 tab_id 生效，且优先于任务目标页；不存在的 tab_id 明确报错', async () => {
+  const nav = mkNav();
+  nav.taskTargetTabId = 9;
+  const env = fakeNavChrome({});
+  // 显式点名 tab 11：即使任务目标页是 9 也照点名的来
+  await withChrome(env, () => SNAP_TOOL.run({ tab_id: 11 }, { state: { navGuard: nav } }));
+  assert.equal(snapTabOf(env), 11);
+  // 闸门链首步：显式 tab_id 同样生效
+  const t = await withChrome(env, () => resolveTarget({ name: 'snapshot_interactive' }, { tab_id: 11 }, nav));
+  assert.equal(t.tabId, 11);
+  assert.equal(t.source, 'explicit');
+  // 不存在的 tab_id：明确报错（不是笼统的「已切换或关闭」）
+  await assert.rejects(
+    () => withChrome(env, () => SNAP_TOOL.run({ tab_id: 999 }, { state: { navGuard: nav } })),
+    /找不到 tab_id=999/,
+  );
+  const t2 = await withChrome(env, () => resolveTarget({ name: 'snapshot_interactive' }, { tab_id: 999 }, nav));
+  assert.deepEqual(t2, { tabId: null, source: 'explicit' });
+});
+
+test('P0-2 任务目标页已关闭回退现行为；没有任务目标页（fresh 守卫）兼容现状', async () => {
+  // open_tab 成功后目标页被关：隐式解析与无参快照都回退当前标签页（tab 7），不空转
+  const nav = mkNav();
+  const env = fakeNavChrome({});
+  await withChrome(env, () => OPEN_TOOL.run({ url: 'https://shop.test/item', target: 'new' }, { state: { navGuard: nav } }));
+  assert.equal(nav.taskTargetTabId, 9);
+  env.state.dropTarget = true; // 任务目标页随后被关掉
+  const t = await withChrome(env, () => resolveTarget({ name: 'get_current_page' }, {}, nav));
+  assert.equal(t.tabId, 7, '目标页已关回退当前标签页');
+  await withChrome(env, () => SNAP_TOOL.run({}, { state: { navGuard: nav } }));
+  assert.equal(snapTabOf(env), 7);
+
+  // fresh 守卫（还没 open_tab 过）：与此前完全一致——当前标签页
+  const nav2 = mkNav();
+  const env2 = fakeNavChrome({});
+  const t2 = await withChrome(env2, () => resolveTarget({ name: 'snapshot_interactive' }, {}, nav2));
+  assert.equal(t2.tabId, 7);
+  await withChrome(env2, () => SNAP_TOOL.run({}, { state: { navGuard: nav2 } }));
+  assert.equal(snapTabOf(env2), 7);
+  assert.equal(nav2.taskTargetTabId, undefined, '没 open_tab 过就没有任务目标页');
+});
+
+test('P0-2 open_tab 导航没确认完成（failed）不记任务目标页', async () => {
+  const nav = mkNav();
+  const env = fakeNavChrome({ removedAfterCreate: true }); // 新标签页立刻被关 → failed
+  const out = await withChrome(env, () => OPEN_TOOL.run({ url: 'https://shop.test/item', target: 'new' }, { state: { navGuard: nav } }));
+  const contract = JSON.parse(out.text || out);
+  assert.equal(contract.nav_status, 'failed');
+  assert.equal(nav.taskTargetTabId, undefined, '导航没有确认完成不锁定目标页');
 });

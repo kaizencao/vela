@@ -446,7 +446,9 @@ async function typeFacts(a, ctx = {}) {
   try { snap = typeof nav?.snapshotOf === 'function' ? nav.snapshotOf(tab.id) : null; } catch { snap = null; }
   const inMap = !!(snap && snap.refIdentity instanceof Map && snap.refIdentity.has(ref));
   if (!inMap) {
-    out.probeError = 'refStale';
+    // ref 在别的标签页的快照账里（P0-1）：跨页引用单独分类，执行端按跨页报错指路重快照；
+    // 其余（没快照过这个 tab / 没接守卫 / 真过期）维持 refStale
+    out.probeError = refOwnerTabId(nav, ref) != null ? 'refForeignTab' : 'refStale';
     return out;
   }
   // B01：探针按「本次写入后的最终值」判敏——writeText/clearFirst 传给页内探针，空验证码框
@@ -502,6 +504,18 @@ export async function recipeTargetFacts(tab, one) {
 
 // snapshot 序号归一化：'#3' / 'omx-3' / '3' 都收，统一成页内 data-om-ref 的值
 const omxRef = (raw) => `omx-${String(raw || '').replace(/^#?(omx-)?/, '').trim()}`;
+// ref 跨标签页（r42 最小修复 P0-1）：快照序号只在快照它的那个标签页上有意义，跨页执行一律拒绝并指路重快照
+const REF_FOREIGN_TAB = '该元素引用来自另一标签页的快照，请先对目标标签页 snapshot_interactive 后再操作';
+// ref 所属快照的标签页：遍历守卫快照账本，找 refIdentity 里登记了这个 ref 的 tabId。
+// 没接守卫 / 一个快照都没有 → null（无从比对，不拦——格式校验与页内身份复核照旧兜底）
+function refOwnerTabId(nav, ref) {
+  const book = nav && nav.snapshotState instanceof Map ? nav.snapshotState : null;
+  if (!book) return null;
+  for (const [tabId, st] of book) {
+    if (st && st.refIdentity instanceof Map && st.refIdentity.has(ref)) return tabId;
+  }
+  return null;
+}
 // click_element 审批卡 / 红线卡标题：approvalText 与 approvalDetail 共用，两处文案保证一致
 const clickTitle = (a) => `点击页面元素 ${a.ref}${a.wait_text ? `，等「${a.wait_text}」出现` : ''}`;
 
@@ -1410,6 +1424,10 @@ export const BROWSER_TOOLS = [
       if (!tab) return { text: NAV_MESSAGES.tabChanged, isError: true }; // 目标已关：拒绝不回退（B04）
       const ref = omxRef(args.ref);
       if (!/^omx-\d+$/.test(ref)) throw new Error('ref 要用 snapshot_interactive 返回的序号，如 "#3"');
+      // ref 标签页作用域（P0-1）：账本里查得到该 ref 的归属快照、又不是本次目标标签页时，
+      // 拒绝并指路重快照——跨页误点（别的标签页被带跳）从源头堵住；查不到归属不拦
+      const refOwner = refOwnerTabId(nav, ref);
+      if (refOwner != null && refOwner !== tab.id) return { text: REF_FOREIGN_TAB, isError: true };
       // F4 浮层基线（B11②）：点击注入前先探一次遮罩数量，>0 才登记浮层验证——点击后模型
       // 重新 snapshot_interactive 时由快照探针结算（遮罩归零=验证通过）。基线 0 的普通点击
       // 不登记、零开销；探针失败按没登记算，不拦点击
@@ -1540,6 +1558,8 @@ export const BROWSER_TOOLS = [
       const bind = known && typeof known === 'object' && known.tabId != null && known.desc ? known : null;
       if (bind) {
         lines.push(`目标元素：${bind.desc}`);
+      } else if (decision?.probeError === 'refForeignTab') {
+        lines.push('（ref 来自另一标签页的快照，执行会直接拒绝：请先对目标标签页 snapshot_interactive）');
       } else if (decision?.probeError === 'refStale') {
         lines.push('（ref 已过期：页面可能已重渲染或跳转，执行会直接失败，请先重新 snapshot_interactive）');
       } else if (decision?.probeError === 'probeFailed') {
@@ -1564,7 +1584,12 @@ export const BROWSER_TOOLS = [
       const bind = decision.target && typeof decision.target === 'object'
         && decision.target.tabId != null && decision.target.docId != null ? decision.target : null;
       if (!bind) {
-        return { text: decision.probeError === 'refStale' ? TYPE_TEXT_MESSAGES.refStale : TYPE_TEXT_MESSAGES.probeFailed, isError: true };
+        return {
+          text: decision.probeError === 'refForeignTab' ? REF_FOREIGN_TAB
+            : decision.probeError === 'refStale' ? TYPE_TEXT_MESSAGES.refStale
+              : TYPE_TEXT_MESSAGES.probeFailed,
+          isError: true,
+        };
       }
       // 复核 2：目标标签页还在不在（tabs.get 复核在扩展调用端执行，R3 #05-③）
       let tabNow = null;

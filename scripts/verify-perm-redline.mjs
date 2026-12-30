@@ -499,7 +499,9 @@ try {
     await waitFor(() => tab.evaluate(`location.href === ${JSON.stringify(PUB + path)} && document.readyState === 'complete' && !!document.getElementById('log')`), { timeout: 10000 });
     await sleep(600);
   };
-  const tag = (id, ref) => { omTags.set(id, ref); return tab.evaluate(`(() => { const el = document.getElementById(${JSON.stringify(id)}); if (!el) return false; el.setAttribute('data-om-ref', ${JSON.stringify(ref)}); return true; })()`); };
+  // 先 delete 再 set：Map.set 对已有键只更新值、不挪插入序，同一元素换过 ref（local-same omx-3→omx-4）
+  // 会留在旧位置，retag 时同号的新主（循环里后钉的 pub-new omx-4）反而后处理、把序号抢回去
+  const tag = (id, ref) => { omTags.delete(id); omTags.set(id, ref); return tab.evaluate(`(() => { const el = document.getElementById(${JSON.stringify(id)}); if (!el) return false; el.setAttribute('data-om-ref', ${JSON.stringify(ref)}); return true; })()`); };
   const pageState = async () => ({
     hits: Number(await tab.evaluate(`document.getElementById('log').dataset.hits`)),
     last: await tab.evaluate(`document.getElementById('log').dataset.last || ''`),

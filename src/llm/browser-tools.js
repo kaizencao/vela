@@ -1278,13 +1278,22 @@ export const BROWSER_TOOLS = [
     // 闸门事实（r42 §3.4 升级）：requestedUrl=经 httpUrl 校验规范化的目标地址（卡面与实际导航
     // 同一份）；'current' 带绑定快照 {tabId, windowId, hostType, sourceUrl}（出卡时记录，执行前
     // 照它复核）。'new' 维持无页事实（按 requestedUrl 判）
-    facts: async (a) => {
+    facts: async (a, ctx) => {
       const target = openTabTargetOf(a);
       let requestedUrl = '';
       try { requestedUrl = httpUrl(a.url).href; } catch { requestedUrl = String(a?.url || ''); }
       if (target === 'new') return { ok: true, url: requestedUrl, signals: null, target: undefined, requestedUrl };
+      // 'current' 消费调用级 target（Codex R1 B4）：闸门活跃期用 resolveTarget 已解析的那一版
+      // ——解析已失败（tabId null）按读不到收口，不重新 currentTab（审批等待期间活动页会随
+      // 用户切页漂移，闸门判的页与绑的页就不是同一页）；没接闸门维持既有自解析
       let tab = null;
-      try { tab = await currentTab(); } catch { tab = null; }
+      if (hasGateTarget(ctx)) {
+        const tid = ctx?.target?.tabId;
+        if (tid == null) return { ok: false, url: requestedUrl, signals: null, target: undefined, requestedUrl };
+        try { tab = await chrome.tabs.get(tid); } catch { tab = null; }
+      } else {
+        try { tab = await currentTab(); } catch { tab = null; }
+      }
       if (!tab) return { ok: false, url: requestedUrl, signals: null, target: undefined, requestedUrl };
       const sourceUrl = String(tab.url || '');
       return {
@@ -1326,7 +1335,10 @@ export const BROWSER_TOOLS = [
           if (!chk.ok) return { text: chk.reason, isError: true };
           tab = chk.tab;
         } else {
-          try { tab = await currentTab(); } catch { tab = null; }
+          // 无绑定（旧接线）也消费调用级 target（Codex R1 B4）：任务目标页已关 / 闸门期解析
+          // 失败 → null → 下一行按 tabChanged 拒绝，不再就地取活动标签页（会随用户切页漂移）。
+          // 有 decision.bind 时仍走上面的复核协议（§3.4 优先级更高），那一分支一字未动
+          tab = await targetTabOf(ctx, () => currentTab());
         }
         if (!tab || tab.id == null || !readable(tab.url)) return { text: NAV_MESSAGES.tabChanged, isError: true };
         bind = { tabId: tab.id, windowId: tab.windowId, hostType: currentNavHost(), sourceUrl: String(tab.url || '') };

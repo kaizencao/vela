@@ -348,11 +348,13 @@ function fakeNavChrome({ removedAfterCreate = false } = {}) {
   };
   const state = { dropTarget: false }; // 导航完成后再置 true = 目标页随后被用户关掉
   const inj = [];
+  const updates = []; // 'current' 导航的 update 调用记录：[tabId, props]
   return {
     inj,
     fire,
     tabs,
     state,
+    updates,
     chrome: {
       tabs: {
         create: async ({ url }) => {
@@ -367,7 +369,14 @@ function fakeNavChrome({ removedAfterCreate = false } = {}) {
           return { ...tabs[id] };
         },
         query: async () => [tabs[7]], // currentTab：活动标签页恒为 tab 7
-        update: async () => ({}),
+        // 'current' 导航：记录落到哪个标签页（R1-B4 判定用），真实地址改写 + 事件驱动完成
+        update: async (tabId, props) => {
+          updates.push([tabId, { ...props }]);
+          if (tabs[tabId]) tabs[tabId] = { ...tabs[tabId], url: props.url };
+          setTimeout(() => fire('updated', tabId, { status: 'loading', url: props.url }, {}), 0);
+          setTimeout(() => fire('updated', tabId, { status: 'complete', url: props.url }, {}), 300);
+          return { ...tabs[tabId] };
+        },
         onUpdated: { addListener: (f) => listeners.updated.push(f), removeListener: (f) => { listeners.updated = listeners.updated.filter((x) => x !== f); } },
         onRemoved: { addListener: (f) => listeners.removed.push(f), removeListener: (f) => { listeners.removed = listeners.removed.filter((x) => x !== f); } },
       },
@@ -451,6 +460,37 @@ test('P0-2 open_tab 导航没确认完成（failed）不记任务目标页', asy
   const contract = JSON.parse(out.text || out);
   assert.equal(contract.nav_status, 'failed');
   assert.equal(nav.taskTargetTabId, undefined, '导航没有确认完成不锁定目标页');
+});
+
+test('R1-B4 open_tab current 消费调用级 target：facts 与 run 都绑任务目标页，不再跟活动页漂移', async () => {
+  const nav = mkNav();
+  const env = fakeNavChrome({});
+  await withChrome(env, () => OPEN_TOOL.run({ url: 'https://shop.test/item', target: 'new' }, { state: { navGuard: nav } }));
+  assert.equal(nav.taskTargetTabId, 9, '前置：任务目标页是 tab 9（活动标签页恒为 tab 7）');
+  // 闸门链首步：'current' 隐式解析到任务目标页 tab 9
+  const t = await withChrome(env, () => resolveTarget({ name: 'open_tab' }, { url: 'https://docs.test/page', target: 'current' }, nav));
+  assert.equal(t.tabId, 9);
+  // facts（闸门活跃期）：消费调用级 target，页面事实取 tab 9 而不是活动页 tab 7
+  const f = await withChrome(env, () => OPEN_TOOL.facts({ url: 'https://docs.test/page', target: 'current' }, { target: { tabId: 9 } }));
+  assert.equal(f.ok, true, '绑定的页是任务目标页');
+  assert.equal(f.targetTabId, 9);
+  assert.equal(f.url, 'https://shop.test/item', 'sourceUrl 是 tab 9 的，不是活动页 tab 7 的');
+  // run（无 decision.bind，旧绑定时点）：同样消费调用级 target，导航落 tab 9
+  const out = await withChrome(env, () => OPEN_TOOL.run({ url: 'https://docs.test/page', target: 'current' }, { state: { navGuard: nav }, target: { tabId: 9 } }));
+  const contract = JSON.parse(out.text || out);
+  assert.equal(contract.tab_id, 9, '导航落在任务目标页 tab 9');
+  assert.equal(contract.nav_status, 'completed');
+  assert.equal(env.updates.length, 1);
+  assert.equal(env.updates[0][0], 9, 'update 调在 tab 9 上，不在活动页 tab 7 上');
+
+  // 闸门期解析已失败（tabId null）：facts 按读不到收口、run 按 tabChanged 拒绝——都不重新
+  // 自解析（就地取活动页会把导航带去用户正看的页面）
+  const env2 = fakeNavChrome({});
+  const f2 = await withChrome(env2, () => OPEN_TOOL.facts({ url: 'https://docs.test/page', target: 'current' }, { target: { tabId: null } }));
+  assert.equal(f2.ok, false, 'facts：解析失败按读不到收口');
+  const out2 = await withChrome(env2, () => OPEN_TOOL.run({ url: 'https://docs.test/page', target: 'current' }, { state: { navGuard: mkNav() }, target: { tabId: null } }));
+  assert.equal(out2.isError, true, 'run：拒绝不回退');
+  assert.equal(env2.updates.length, 0, '拒绝路径零导航');
 });
 
 // ---------- 感知-规划策略层五要素（P0-3 / AC-4） ----------

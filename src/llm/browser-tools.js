@@ -446,9 +446,19 @@ async function pageFactsOf(tab, spec) {
 const clickFacts = async (spec, ctx = {}) => {
   let tab;
   try { tab = await factsTabOf(ctx); } catch { return noFacts(); }
+  const url = String(tab.url || '');
+  // ref 最近快照归属预检（Codex R1 B3，与 typeFacts 同款语义）：ref 在最近账但最近快照在
+  // 别的标签页 → refForeignTab；不在最近账（重编号后旧 ref 失效）→ refStale——两种都早退，
+  // 不向页面注入任何东西（含探针）。没接守卫 / 没有最近快照（兼容路径）或配方式采集
+  //（spec.ref 空，extract_click_collect 不按 ref 点）照旧注入
+  const last = spec.ref ? lastSnapRef(ctx?.nav, spec.ref) : null;
+  if (last) {
+    if (!last.has) return { ...noFacts(), url, probeError: 'refStale' };
+    if (last.tabId !== tab.id) return { ...noFacts(), url, probeError: 'refForeignTab' };
+  }
   const facts = await pageFactsOf(tab, spec);
   // 页面读不了（注入超时、不可注入的页面）时地址也留着：网站规则和网址上的红线还判得了
-  return facts.ok ? facts : { ...noFacts(), url: String(tab.url || '') };
+  return facts.ok ? facts : { ...noFacts(), url };
 };
 
 // type_text 的闸门事实（r42 §3.6 写前探针）：一次注入同时拿页面信号与目标输入框探针
@@ -1463,13 +1473,18 @@ export const BROWSER_TOOLS = [
     // 权限闸门用：当前页的页面信号 + 点击目标的文字线索，一次注入同时拿（见 injected.pageFacts）
     facts: (a, ctx) => clickFacts({ signals: true, ref: omxRef(a.ref) }, ctx),
     // 卡上「目标」一栏：反查目标元素的实际文本——#3 是什么用户判断不了，翻成「<button>「删除全部」」才行。
-    // 优先用闸门刚读到的（known），不再多跑一趟注入；只读不点
-    approvalDetail: async (a, known) => {
+    // 优先用闸门刚读到的（known），不再多跑一趟注入；只读不点。预检已判跨页 / 过期
+    //（Codex R1 B3：decision.probeError 来自 clickFacts 早退）时说明原委，不再反查注入
+    approvalDetail: async (a, known, decision) => {
       const title = clickTitle(a);
       const ref = omxRef(a.ref);
       const lines = [];
       if (!/^omx-\d+$/.test(ref)) {
         lines.push('（ref 不是 snapshot_interactive 返回的序号，执行会直接失败）');
+      } else if (decision?.probeError === 'refForeignTab') {
+        lines.push('（ref 来自另一标签页的快照，执行会直接拒绝：请先对目标标签页 snapshot_interactive）');
+      } else if (decision?.probeError === 'refStale') {
+        lines.push('（ref 已过期：页面可能已重渲染或跳转，执行会直接失败，请先重新 snapshot_interactive）');
       } else {
         lines.push(...elementLines(a, await knownPage(currentTab, { ref }, known)));
       }

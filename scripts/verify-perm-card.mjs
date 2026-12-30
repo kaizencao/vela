@@ -99,8 +99,9 @@ const R2 = '点击目标写着「支付」，像是付款、下单、删除、�
 // ---------- mock LLM：按用户消息里的标签出工具调用 ----------
 const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 let lastToolOut = '';
+const omTags = new Map(); // 手钉的元素序号（id → ref）：快照会把全页 omx-* 抹掉重排，点之前 retag 把序号重钉回目标元素
 const mock = await startMockLlm({
-  respond: (req) => {
+  respond: async (req) => { // async：#点编号 / #点两次 要先 retag（mock-llm 对 respond 的返回值有 await）
     const lastUser = req.messages.map((m) => m.role).lastIndexOf('user');
     const mine = req.messages.slice(lastUser + 1).filter((m) => m.role === 'tool').flatMap((m) => m.toolResults);
     const turn = mine.length;
@@ -108,11 +109,16 @@ const mock = await startMockLlm({
     if (turn) lastToolOut = last;
     const user = req.messages[lastUser]?.text || '';
     const call = (id, name, args) => ({ toolCalls: [{ id: `${id}-${turn}`, name, arguments: args }] });
-    const byRef = /^#点编号\|(\d+)$/.exec(user); // 不快照，直接点指定序号（页面上的 data-om-ref 是脚本手工钉的）
-    if (byRef) return turn === 0 ? call('click', 'click_element', { ref: `#${byRef[1]}` }) : { text: `点击结果：${last}` };
-    const twice = /^#点两次$/.exec(user); // 同一轮里点两下：第二下用来验证网站规则已生效、不再弹卡
+    const byRef = /^#点编号\|(\d+)$/.exec(user); // 先快照（点击要求本轮快照过），再点指定序号；点之前把序号重钉回目标
+    if (byRef) {
+      if (turn === 0) return call('snap', 'snapshot_interactive', {});
+      if (turn === 1) { await retag(); return call('click', 'click_element', { ref: `#${byRef[1]}` }); }
+      return { text: `点击结果：${last}` };
+    }
+    const twice = /^#点两次$/.exec(user); // 先快照，同一轮里点两下：第二下用来验证网站规则已生效、不再弹卡
     if (twice) {
-      if (turn === 0 || turn === 1) return call('click', 'click_element', { ref: '#1' });
+      if (turn === 0) return call('snap', 'snapshot_interactive', {});
+      if (turn === 1 || turn === 2) { await retag(); return call('click', 'click_element', { ref: '#1' }); }
       return { text: `点击结果：${last}` };
     }
     const click = /^#点击\|(.+)$/.exec(user); // 先快照，再按文字找到序号点它
@@ -320,6 +326,12 @@ let chat; // 独立聊天页
 let U;
 let src; // 样例网页标签
 let srcId = '';
+// 快照会把全页 omx-* 抹掉按 DOM 序重排：点手钉序号之前，把那个序号从整页摘下来重钉到目标元素上
+//（同一序号被钉过多个元素时，最后钉的那个赢——goto 后 mock 都先 retag 再点）
+const retag = async () => {
+  if (!omTags.size) return;
+  await src.evaluate(`(() => { for (const [id, ref] of ${JSON.stringify([...omTags])}) { const el = document.getElementById(id); if (!el) continue; for (const old of document.querySelectorAll('[data-om-ref="' + ref + '"]')) old.removeAttribute('data-om-ref'); el.setAttribute('data-om-ref', ref); } return 1; })()`);
+};
 const extra = [];
 const bailAll = async () => { for (const u of extra) { try { await u.bail(); } catch { /* 已关 */ } } extra.length = 0; if (U) await U.bail(); };
 const shot = async (s, name) => {
@@ -345,6 +357,8 @@ const goto = async (url) => {
     if (pay) pay.setAttribute('data-om-ref', 'omx-2');
     return 1;
   })()`);
+  omTags.set('cart', 'omx-1'); // 记进 retag 台账：快照重排后由 retag 重钉（ref 必须 ∈ 快照认领过的号段）
+  omTags.set('pay', 'omx-2');
 };
 const pageHits = async () => Number(await src.evaluate(`Number(document.getElementById('log')?.dataset.hits) || 0`));
 // 存储里的网站规则（经聊天页读，规则缓存在聊天页进程里）

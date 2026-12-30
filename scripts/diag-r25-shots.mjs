@@ -27,16 +27,27 @@ mkdirSync(SHOTS, { recursive: true });
 console.log('截图目录：' + SHOTS);
 
 // ---------- mock LLM ----------
+const omTags = new Map(); // 手钉的元素序号（id → ref）：快照会把全页 omx-* 抹掉重排，点之前 retag 把序号重钉回目标元素
+let srcTab = null; // 样例网页标签（各节连上后赋进来，mock 的 retag 用）
+// 快照会把全页 omx-* 抹掉按 DOM 序重排：点手钉序号之前，把那个序号从整页摘下来重钉到目标元素上
+const retag = async () => {
+  if (!srcTab || !omTags.size) return;
+  await srcTab.evaluate(`(() => { for (const [id, ref] of ${JSON.stringify([...omTags])}) { const el = document.getElementById(id); if (!el) continue; for (const old of document.querySelectorAll('[data-om-ref="' + ref + '"]')) old.removeAttribute('data-om-ref'); el.setAttribute('data-om-ref', ref); } return 1; })()`);
+};
 const mock = await startMockLlm({
-  respond: (req) => {
+  respond: async (req) => { // async：#点编号 要先 retag（mock-llm 对 respond 的返回值有 await）
     const lastUser = req.messages.map((m) => m.role).lastIndexOf('user');
     const mine = req.messages.slice(lastUser + 1).filter((m) => m.role === 'tool').flatMap((m) => m.toolResults);
     const turn = mine.length;
     const last = turn ? String(mine.at(-1).content) : '';
     const user = req.messages[lastUser]?.text || '';
     const call = (id, name, args) => ({ toolCalls: [{ id: `${id}-${turn}`, name, arguments: args }] });
-    const byRef = /^#点编号\|(\d+)$/.exec(user);
-    if (byRef) return turn === 0 ? call('click', 'click_element', { ref: `#${byRef[1]}` }) : { text: `点击结果：${last}` };
+    const byRef = /^#点编号\|(\d+)$/.exec(user); // 先快照（点击要求本轮快照过），再点指定序号；点之前把序号重钉回目标
+    if (byRef) {
+      if (turn === 0) return call('snap', 'snapshot_interactive', {});
+      if (turn === 1) { await retag(); return call('click', 'click_element', { ref: `#${byRef[1]}` }); }
+      return { text: `点击结果：${last}` };
+    }
     if (user === '#慢答') return { delayMs: 4000, text: '慢慢说：这是一段放慢了的回答，用来拍任务在跑的悬浮球。' };
     return { text: 'mock 默认回答' };
   },
@@ -164,12 +175,15 @@ try {
   const t0 = (await browser.targets()).find((t) => t.type === 'page' && t.url === 'about:blank');
   const src = await connect(t0.webSocketDebuggerUrl);
   src.targetId = t0.id;
+  srcTab = src; // 供 mock 的 retag 用
   await src.send('Page.enable');
   await src.send('Page.navigate', { url: `${PUB}/goods/detail` });
   await waitFor(() => src.evaluate(`location.href === ${JSON.stringify(PUB + '/goods/detail')} && !!document.getElementById('pay')`), { timeout: 10000 });
   await sleep(600);
   // 手工钉 ref（点击工具按 ref 点；与 verify-perm-card 同款）
   await src.evaluate(`(() => { document.getElementById('cart').setAttribute('data-om-ref', 'omx-1'); document.getElementById('pay').setAttribute('data-om-ref', 'omx-2'); return 1; })()`);
+  omTags.set('cart', 'omx-1'); // 记进 retag 台账：快照重排后由 retag 重钉（ref 必须 ∈ 快照认领过的号段）
+  omTags.set('pay', 'omx-2');
 
   await U.start('#点编号|1');
   await waitFor(async () => /加入购物车/.test(String(await chat.evaluate(`document.querySelector('.om-perm.om-llm-perm .om-perm-detail')?.textContent || ''`))), { timeout: 20000, interval: 150 });

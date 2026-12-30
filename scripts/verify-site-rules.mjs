@@ -86,8 +86,9 @@ const TAIL_NOTE = '（另有 2 个标签页在禁止的网站上，没有列出�
 // ---------- mock LLM：按用户消息里的标签出工具调用 ----------
 const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 let lastToolOut = ''; // 模型这一轮看到的最后一个工具结果的原文（list_tabs 的筛选结果拿这个比）
+const omTags = new Map(); // 手钉的元素序号（id → ref）：快照会把全页 omx-* 抹掉重排，点之前 retag 把序号重钉回目标元素
 const mock = await startMockLlm({
-  respond: (req) => {
+  respond: async (req) => { // async：#点编号 要先 retag（mock-llm 对 respond 的返回值有 await）
     const lastUser = req.messages.map((m) => m.role).lastIndexOf('user');
     const mine = req.messages.slice(lastUser + 1).filter((m) => m.role === 'tool').flatMap((m) => m.toolResults);
     const turn = mine.length;
@@ -111,8 +112,12 @@ const mock = await startMockLlm({
       }
       return { text: `点击结果：${last}` };
     }
-    const byRef = /^#点编号\|(\d+)$/.exec(user);
-    if (byRef) return turn === 0 ? call('click', 'click_element', { ref: `#${byRef[1]}` }) : { text: `点击结果：${last}` };
+    const byRef = /^#点编号\|(\d+)$/.exec(user); // 先快照（点击要求本轮快照过），再点指定序号；点之前把序号重钉回目标
+    if (byRef) {
+      if (turn === 0) return call('snap', 'snapshot_interactive', {});
+      if (turn === 1) { await retag(); return call('click', 'click_element', { ref: `#${byRef[1]}` }); }
+      return { text: `点击结果：${last}` };
+    }
     if (user === '#当前页') return turn === 0 ? call('page', 'get_current_page', {}) : { text: `当前网页：${last.slice(0, 300)}` };
     if (user === '#列标签') return turn === 0 ? call('tabs', 'list_tabs', {}) : { text: `标签页：${last}` };
     const read = /^#读\|(\S+)$/.exec(user);
@@ -298,6 +303,12 @@ let chat; // 独立聊天页
 let U;
 let src; // 网页标签
 let srcId = '';
+// 快照会把全页 omx-* 抹掉按 DOM 序重排：点手钉序号之前，把那个序号从整页摘下来重钉到目标元素上
+//（同一序号被钉过多个元素时，最后钉的那个赢——各节打钉后 mock 都先 retag 再点）
+const retag = async () => {
+  if (!omTags.size) return;
+  await src.evaluate(`(() => { for (const [id, ref] of ${JSON.stringify([...omTags])}) { const el = document.getElementById(id); if (!el) continue; for (const old of document.querySelectorAll('[data-om-ref="' + ref + '"]')) old.removeAttribute('data-om-ref'); el.setAttribute('data-om-ref', ref); } return 1; })()`);
+};
 let CU = null; // 页内聊天卡（第 6 节）
 const extra = [];
 const bailAll = async () => { for (const u of extra) { try { await u.bail(); } catch { /* 已关 */ } } extra.length = 0; if (CU) { try { await CU.bail(); } catch { /* 已关 */ } } if (U) await U.bail(); };
@@ -596,6 +607,7 @@ try {
     };
     await goto(`${PUB}/goods/detail`);
     await src.evaluate(`(() => { const el = document.getElementById('cart'); if (el) el.setAttribute('data-om-ref', 'omx-1'); return true; })()`);
+    omTags.set('cart', 'omx-1'); // 记进 retag 台账：快照重排后由 retag 重钉（ref 必须 ∈ 快照认领过的号段）
     await setRule({ 'vela.test': { mode: 'block', updatedAt: Date.now() } });
     await U.newConv();
 
@@ -662,6 +674,7 @@ try {
   await section('5', '「总是允许」：非红线操作自动执行带「撤销」并记最近使用；红线照样弹卡；点「撤销」回到普通卡', async () => {
     await setRule({ 'vela.test': { mode: 'allow', updatedAt: Date.now() } });
     await src.evaluate(`(() => { const p = document.getElementById('pay'); if (p) p.setAttribute('data-om-ref', 'omx-2'); return true; })()`);
+    omTags.set('pay', 'omx-2'); // 记进 retag 台账：快照重排后由 retag 重钉（ref 必须 ∈ 快照认领过的号段）
     await browser.activate(srcId);
     await sleep(600);
     await U.newConv();

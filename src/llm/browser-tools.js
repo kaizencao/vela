@@ -1280,13 +1280,16 @@ export const BROWSER_TOOLS = [
       type: 'object',
       properties: {
         url: { type: 'string', description: '完整的 http/https 网址' },
-        target: { type: 'string', enum: ['new', 'current'], description: '目标标签页：current=会话所处标签页内导航（默认，当前页面会被替换）；new=前台新标签页' },
+        target: { type: 'string', enum: ['new', 'current'], description: '目标标签页：current=任务所处标签页内导航（默认，该页会被替换，需要确认）；new=前台新标签页' },
       },
       required: ['url'],
     },
     needsApproval: true,
-    approvalText: (a) => (openTabTargetOf(a) === 'new' ? `在新标签页打开 ${a.url}` : `在当前标签页打开 ${a.url}`),
-    approvalEffect: (a) => (openTabTargetOf(a) === 'new' ? 'AI 会新开一个前台标签页' : 'AI 会在当前标签页导航，当前页面会被替换'),
+    // 「任务所处标签页」的口径（R2-F2）：闸门模式下是任务目标标签页（可能是后台页，不是
+    // 前台页），旧接线（没接闸门）就是当前标签页——两种接线这个说法都成立，也不与导航确认卡
+    // 的「任务目标标签页 / 被替换页面」卡面矛盾
+    approvalText: (a) => (openTabTargetOf(a) === 'new' ? `在新标签页打开 ${a.url}` : `在任务所处标签页打开 ${a.url}`),
+    approvalEffect: (a) => (openTabTargetOf(a) === 'new' ? 'AI 会新开一个前台标签页' : 'AI 会在任务所处标签页导航，该页会被替换'),
     summarize: (a) => String(a.url || '').slice(0, 80),
     // 闸门事实（r42 §3.4 升级）：requestedUrl=经 httpUrl 校验规范化的目标地址（卡面与实际导航
     // 同一份）；'current' 带绑定快照 {tabId, windowId, hostType, sourceUrl}（出卡时记录，执行前
@@ -2112,7 +2115,7 @@ export const TOOLS_SYSTEM_PROMPT = [
   '动态规划：每步行动前先想清楚「现在看到什么 → 下一步做什么、为什么」再调用工具；页面结构和预期不一致就按新看到的信息调整计划，不要沿着过时的假设走完整个任务。',
   '要循环点击页面元素并收集数据（如逐项点开列表读详情）时，推荐流程：snapshot_interactive 看结构 → 需要时 click_element 点开一项确认展开后的 DOM → extract_click_collect 配方批量采集（一次批准全程机器速度执行）→ 汇总回答；字段选择器没把握先小批量（item_limit 1~3）验证。',
   '点击元素开出的新标签页默认读取正文后自动关闭（capture），不必自己再开标签页去读——这类读了就关的临时新标签页不计入任务的新开标签页额度；新标签页纯属干扰时用 on_new_tab: block 拦截关闭；「帮用户打开某网页」这类要留下页面的操作用 open_tab 或 on_new_tab: allow。不要主动用 allow，除非任务明确需要保留点开的新页面。',
-  'open_tab 的 target 省略时等于 current：任务会在当前标签页导航，当前页面会被替换，需要用户确认；target 只认 current / new，其他值会被直接拒绝。主动保留的新标签页只由 open_tab 承担，最多 1 个。',
+  'open_tab 的 target 省略时等于 current：任务会在本任务所处的标签页内导航，该页会被替换，需要用户确认；target 只认 current / new，其他值会被直接拒绝。主动保留的新标签页只由 open_tab 承担，最多 1 个。',
   '读某个链接的内容：页面上的链接直接 click_element 点进去读——同页导航链接默认拦截跳转，原页面保持不动、链接内容直接进结果，不用传参；fetch_url 只用来读已核实地址的静态只读内容（文档、公开数据），页面上的搜索、点击、表单这类交互操作必须走页面工具，不得用 fetch_url 绕过交互直达搜索 / 表单结果页。要让当前页真正跳转（翻页、多步流程）才传 on_same_tab: "navigate"，跳转后旧快照序号失效、结果会注明；页内聊天卡里的任务会随宿主页销毁中止，长任务优先放侧边栏 / 独立聊天页跑。',
   '在页面输入框里代输入用 type_text：先用 snapshot_interactive 拿到序号，ref 传序号数字；密码 / 验证码 / 银行卡号一类的敏感输入框不能代填；带 submit 提交后回车本身不算证据，要重新 snapshot_interactive 确认提交是否生效。',
   '遇到必须由人完成的步骤时调用 manual_step_required 停下交还：到达了请求之外的地址时停；页面要求额外人工步骤（登录墙 / 验证墙）时停。',

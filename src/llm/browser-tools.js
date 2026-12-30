@@ -480,10 +480,25 @@ async function typeFacts(a, ctx = {}) {
   const out = { ...noFacts(), url, ...(cueTarget ? { target: cueTarget } : {}) };
   let snap = null;
   try { snap = typeof nav?.snapshotOf === 'function' ? nav.snapshotOf(tab.id) : null; } catch { snap = null; }
+  // ref 最近快照归属（Codex R1 B1，与 click 同款语义）：序号每轮重编号，ref 有效性只以
+  // 最近一次快照所在标签页为准——同号 ref 不再按「先登记的页」错绑。有最近快照锚时：
+  // 不在最近账 = 重编号后失效（refStale）；在最近账但最近快照在别的标签页 = refForeignTab；
+  // 对上 = 走原探针流程（此时目标页就是最近快照页，snap 即最近账）。无锚（没接过快照 run /
+  // 单测直种账本）维持现状：目标页账里有才注入，归属在别的页判跨页，其余 refStale
+  const last = lastSnapRef(nav, ref);
   const inMap = !!(snap && snap.refIdentity instanceof Map && snap.refIdentity.has(ref));
-  if (!inMap) {
-    // ref 在别的标签页的快照账里（P0-1）：跨页引用单独分类，执行端按跨页报错指路重快照；
-    // 其余（没快照过这个 tab / 没接守卫 / 真过期）维持 refStale
+  if (last) {
+    if (!last.has) {
+      out.probeError = 'refStale';
+      return out;
+    }
+    if (last.tabId !== tab.id) {
+      out.probeError = 'refForeignTab';
+      return out;
+    }
+  } else if (!inMap) {
+    // ref 在别的标签页的快照账里（P0-1 兼容路径）：跨页引用单独分类，执行端按跨页报错指路
+    // 重快照；其余（没快照过这个 tab / 没接守卫 / 真过期）维持 refStale
     out.probeError = refOwnerTabId(nav, ref) != null ? 'refForeignTab' : 'refStale';
     return out;
   }

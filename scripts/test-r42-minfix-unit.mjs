@@ -301,6 +301,38 @@ test('R1-B3 clickFacts 跨页早退预检零注入（含探针）；审批卡预
   assert.ok(d3.detail.includes('删除全部'), '无 probeError 照旧展示目标元素');
 });
 
+test('R1-B1 typeFacts 最近账语义：跨页同号 ref 不再错绑（分类与 click 同款）', async () => {
+  // 最近快照在 tab 8，两页账里都有 omx-3；写目标页 tab 7 自己的账里也登记过 omx-3——
+  // 旧「首中即归属」会把 ref 错绑到先登记的页，新语义按最近账判跨页、不落到同号元素上
+  const nav = mkNav();
+  nav.noteSnapshot({ tabId: OTHER.id, docId: 'doc-B0', refIdentity: new Map([['omx-3', 'tok-old']]) });
+  nav.noteSnapshot({ tabId: TAB.id, docId: 'doc-A', refIdentity: new Map([['omx-3', 'tok-a']]) });
+  nav.__lastSnapTabId = OTHER.id; // 最近一次快照在 tab 8
+  const env = fakeFactsChrome({});
+  const facts = await withChrome(env, () => TYPE_TOOL.facts({ ref: 3, text: '张三' }, { target: { tabId: TAB.id }, nav }));
+  assert.equal(facts.probeError, 'refForeignTab', '最近账在别的页 → 跨页分类');
+  assert.equal(env.calls.length, 0, '早退零注入');
+
+  // ref 不在最近账（重编号后失效）：即便目标页自己的账里登记过同一 ref，也判 refStale
+  const nav2 = mkNav();
+  nav2.noteSnapshot({ tabId: TAB.id, docId: 'doc-A', refIdentity: new Map([['omx-3', 'tok-a']]) });
+  nav2.noteSnapshot({ tabId: OTHER.id, docId: 'doc-B', refIdentity: new Map([['omx-1', 'tok-b']]) });
+  nav2.__lastSnapTabId = OTHER.id;
+  const env2 = fakeFactsChrome({});
+  const f2 = await withChrome(env2, () => TYPE_TOOL.facts({ ref: 3, text: '张三' }, { target: { tabId: TAB.id }, nav: nav2 }));
+  assert.equal(f2.probeError, 'refStale', '不在最近账 = 已失效');
+  assert.equal(env2.calls.length, 0, '早退零注入');
+
+  // 最近账与目标页一致：照常走探针流程，绑定照常组装
+  const nav3 = mkNav();
+  nav3.noteSnapshot({ tabId: OTHER.id, docId: 'doc-B', refIdentity: new Map([['omx-3', 'tok-b']]) });
+  nav3.__lastSnapTabId = OTHER.id;
+  const env3 = fakeFactsChrome({ probe: { ok: true, elemToken: 'tok-b', desc: '输入框' } });
+  const f3 = await withChrome(env3, () => TYPE_TOOL.facts({ ref: 3, text: '张三' }, { target: { tabId: OTHER.id }, nav: nav3 }));
+  assert.ok(!f3.probeError, '最近账同页走原探针流程');
+  assert.ok(f3.bind && f3.bind.tabId === OTHER.id && f3.bind.elemToken === 'tok-b', '绑定照常组装');
+});
+
 // ---------- 任务目标页锁定 + snapshot_interactive 可选 tab_id（P0-2 / AC-2 / AC-3） ----------
 
 // open_tab → 后续工具链的假 chrome：「当前活动标签页」恒为 tab 7（vela.test/start），

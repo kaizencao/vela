@@ -392,6 +392,9 @@ export function judge(o) {
       target: hitPart && carried ? { ...carried, hit: { part: hitPart.part, index: hitPart.index, address } } : carried,
       // 探针绑定贯穿（r42 type_text）：红线结论同样带上（点击目标与探针绑定不会同现——type_text 没有点击目标）
       ...(probe && !passed ? { target: probe } : {}),
+      // 探针失败分类透传（R2-F1）：与 run / ask 同款——红线卡据它说明「目标页读不到」的原委，
+      // 不再回退反查活动标签页（跨页注入）；type_text 红线分支据此保住跨页 / 过期分类
+      ...(page.probeError ? { probeError: String(page.probeError) } : {}),
     });
   }
   // ask 结论带上 sitePrivate（只在这一种结论上带）：审批卡据此不画「在本网站总是允许」。

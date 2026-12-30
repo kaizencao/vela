@@ -1353,8 +1353,10 @@ export const BROWSER_TOOLS = [
         } else {
           // 无绑定（旧接线）也消费调用级 target（Codex R1 B4）：任务目标页已关 / 闸门期解析
           // 失败 → null → 下一行按 tabChanged 拒绝，不再就地取活动标签页（会随用户切页漂移）。
-          // 有 decision.bind 时仍走上面的复核协议（§3.4 优先级更高），那一分支一字未动
-          tab = await targetTabOf(ctx, () => currentTab());
+          // 有 decision.bind 时仍走上面的复核协议（§3.4 优先级更高），那一分支一字未动。
+          // 解析自身抛错（tabs API 故障等）同样收口成 null，交给下一行按「目标不可用」拒绝
+          //（R2-F3：这一行从 currentTab 换成 targetTabOf 后，抛错会打断整轮而不是收场成拒绝）
+          try { tab = await targetTabOf(ctx, () => currentTab()); } catch { tab = null; }
         }
         if (!tab || tab.id == null || !readable(tab.url)) return { text: NAV_MESSAGES.tabChanged, isError: true };
         bind = { tabId: tab.id, windowId: tab.windowId, hostType: currentNavHost(), sourceUrl: String(tab.url || '') };

@@ -9,7 +9,8 @@
 //   1. target 语义与导航确认卡：default / bypass / 网站总是允许 / 本对话已允许 四行下 target:'current'
 //      都弹导航确认卡（标题「导航确认」，只有「允许本次 / 拒绝」；force-nav 不吃权限档与网站规则）；
 //      拒绝不导航；非法 target 直接拒绝不弹卡；target:'new' 维持写档普通卡（额度 1 个，第二个在
-//      planNewTab 被拒——额度检查在 run 内、审批之后，所以第二张卡也会弹出、允许后才收到拒绝）
+//      planNewTab 被拒——额度检查在 run 内、审批之后，所以第二张卡也会弹出、允许后才收到拒绝）；
+//      前台页≠任务目标页时卡面按绑定说「任务目标标签页 / 被替换页面：<host>」，旧文案不再出现（R2-F2）
 //   2. 导航管线三反例：迟到 loading→complete（正常态收尾）；timeout 后仍 loading → 快照被拒「正在跳转」
 //      （注入前复核，零注入）；timeout 迟到跨域落地 → 快照被拒「到达了请求之外的地址」+ fetch 请求地址
 //      进永久禁试集被拒 + 实际页面注入次数为零
@@ -113,6 +114,7 @@ const routes = () => ({
   '/mall/f2': () => plain('页面F二', 'f2-锚点'),
   '/mall/g1': () => plain('新开页一', 'g1-锚点'),
   '/mall/g2': () => plain('新开页二', 'g2-锚点'),
+  '/mall/phome': () => plain('替换目标页', 'phome-锚点'),
   '/mall/ta1': () => plain('目标A一', 'ta1-锚点'),
   '/mall/ta2': () => plain('目标A二', 'ta2-锚点'),
   '/mall/tb1': () => plain('目标B一', 'tb1-锚点'),
@@ -195,6 +197,11 @@ SC('S1f', async (i) => (i === 0
 SC('S1g', async (i) => (i === 0
   ? { toolCalls: [ot('/mall/g1', { target: 'new' })] }
   : i === 1 ? { toolCalls: [ot('/mall/g2', { target: 'new' })] } : { text: '新标签页额度已用。' }));
+// S1h（R2-F2）：第 1 步 target:'new' 在 pay.test 上开替换目标页（任务目标锁到它），
+// 第 2 步省略 target（=current）——前台页在 vela.test 不动，导航确认卡按绑定说「任务目标标签页」
+SC('S1h', async (i) => (i === 0
+  ? { toolCalls: [openTab('oh1', { url: `http://pay.test:${PORT}/mall/phome`, target: 'new' })] }
+  : i === 1 ? { toolCalls: [ot('/mall/a2')] } : { text: '已在任务目标标签页打开。' }));
 SC('S2late', async (i) => (i === 0
   ? { toolCalls: [ot('/race/late')] }
   : i === 1 ? (await sleep(700), { toolCalls: [call('r1', 'get_current_page', {})] })
@@ -302,6 +309,7 @@ const SNAP = `function (c) {
     note: txt('.om-perm-note'),
     reason: txt('.om-perm-reason'),
     effect: txt('.om-perm-effect'),
+    effects: [...c.querySelectorAll('.om-perm-effect')].map((e) => e.textContent), // 导航确认卡卡面两行（R2-F2）
     always: (txt('.om-perm-always') || '').trim(),
     buttons: [...c.querySelectorAll('.om-perm-actions button')].map((b) => b.textContent),
     allButtons: [...c.querySelectorAll('button')].map((b) => b.textContent),
@@ -622,6 +630,38 @@ try {
         && tr.some((x) => x.includes('本任务已新开过标签页')), tr);
       check('1g 卡是普通写档卡（带勾选框与网站行）', (await U.cards()).every((c) => c.checkboxes === 1 && c.siteShown === true), await U.cards());
       await closeTab((await browser.targets()).find((t) => t.type === 'page' && (t.url || '').includes('/mall/g1')));
+      await sleep(400);
+    }
+    // (h) 前台页 ≠ 任务目标页（R2-F2）：第 1 步 target:'new' 在 pay.test 上开「替换目标页」
+    //     （任务目标锁到它）；第 2 步省略 target（=current，落在任务目标标签页）——前台页还在
+    //     vela.test 不动。导航确认卡必须按绑定说「任务目标标签页 / 被替换页面：pay.test…」，
+    //     不再出现「当前标签页 / 当前页面会被替换」的误导文案
+    {
+      const beforeSet = new Set((await browser.targets()).filter((t) => t.type === 'page').map((t) => t.targetId));
+      const n = await U.newConv('default');
+      await U.start('【S1h】新开打开替换目标页，再打开 a2');
+      await U.waitCard((c) => c.checkboxes === 1, 20000);
+      await U.press('允许一次');
+      await waitFor(async () => (await browser.targets()).filter((t) => t.type === 'page').length === beforeSet.size + 1, { timeout: 15000 });
+      await U.waitCard(expectNavConfirm, 20000);
+      const cards = await U.cards();
+      const card = cards.at(-1);
+      const fx = card.effects || [];
+      check('1h 卡面按绑定说：任务目标标签页 + 被替换页面 pay.test，旧文案不再出现', cards.length === 2 && expectNavConfirm(card)
+        && fx.length === 2
+        && fx[0] === `AI 将在任务目标标签页打开 ${PUB}/mall/a2`
+        && fx[1] === `被替换页面：pay.test:${PORT}`
+        && fx.every((t) => !t.includes('当前标签页') && !t.includes('当前页面会被替换')), card);
+      await U.press('允许本次');
+      const r = await U.done(n, 45000);
+      const contract = toolResultsFor('S1h').map((x) => { try { return JSON.parse(x); } catch { return null; } })
+        .find((c) => c && String(c.requested_url || '').endsWith('/mall/a2')) || {};
+      check('1h 契约：导航落在任务目标标签页（pay 标签），前台页没动', contract.nav_status === 'completed'
+        && contract.tab_id === await chromeTabId('/mall/a2')
+        && (await pageUrl()).endsWith('/mall/home')
+        && !r.text.includes('"tried_paths"'), { contract, pageUrl: await pageUrl() });
+      const newTab = (await browser.targets()).find((t) => t.type === 'page' && !beforeSet.has(t.targetId));
+      if (newTab) await closeTab(newTab);
       await sleep(400);
     }
   });

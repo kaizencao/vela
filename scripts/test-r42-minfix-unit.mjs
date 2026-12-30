@@ -20,7 +20,8 @@ const CLICK_TOOL = BROWSER_TOOLS.find((t) => t.name === 'click_element');
 const TYPE_TOOL = BROWSER_TOOLS.find((t) => t.name === 'type_text');
 const SNAP_TOOL = BROWSER_TOOLS.find((t) => t.name === 'snapshot_interactive');
 const OPEN_TOOL = BROWSER_TOOLS.find((t) => t.name === 'open_tab');
-assert.ok(CLICK_TOOL && TYPE_TOOL && SNAP_TOOL && OPEN_TOOL, '工具表里有 click_element / type_text / snapshot_interactive / open_tab');
+const READ_TOOL = BROWSER_TOOLS.find((t) => t.name === 'read_tab');
+assert.ok(CLICK_TOOL && TYPE_TOOL && SNAP_TOOL && OPEN_TOOL && READ_TOOL, '工具表里有 click_element / type_text / snapshot_interactive / open_tab / read_tab');
 
 // P0-1 规格钉死的跨页报错原文（验收标准 AC-1 的文案）
 const REF_FOREIGN_TAB = '该元素引用来自另一标签页的快照，请先对目标标签页 snapshot_interactive 后再操作';
@@ -349,12 +350,14 @@ function fakeNavChrome({ removedAfterCreate = false } = {}) {
   const state = { dropTarget: false }; // 导航完成后再置 true = 目标页随后被用户关掉
   const inj = [];
   const updates = []; // 'current' 导航的 update 调用记录：[tabId, props]
+  const gets = []; // tabs.get 调用记录（R1-B5 判「不重新自解析」用）
   return {
     inj,
     fire,
     tabs,
     state,
     updates,
+    gets,
     chrome: {
       tabs: {
         create: async ({ url }) => {
@@ -364,6 +367,7 @@ function fakeNavChrome({ removedAfterCreate = false } = {}) {
           return { id: 9, url, active: true };
         },
         get: async (id) => {
+          gets.push(id);
           if (state.dropTarget && id === 9) throw new Error('No tab with id: 9');
           if (!tabs[id]) throw new Error(`No tab with id: ${id}`);
           return { ...tabs[id] };
@@ -491,6 +495,37 @@ test('R1-B4 open_tab current 消费调用级 target：facts 与 run 都绑任务
   const out2 = await withChrome(env2, () => OPEN_TOOL.run({ url: 'https://docs.test/page', target: 'current' }, { state: { navGuard: mkNav() }, target: { tabId: null } }));
   assert.equal(out2.isError, true, 'run：拒绝不回退');
   assert.equal(env2.updates.length, 0, '拒绝路径零导航');
+});
+
+test('R1-B5 显式 tab_id 的调用级合同：闸门期解析失败不重试自解析（snapshot / read_tab）', async () => {
+  // 假 chrome 里 tab 11「存在」（tabs.get 能成功）——闸门已显式判失败时，run / facts 不得再碰它：
+  // 审批等待期间标签页 id 可能被复用，重解析会落到闸门没判过的页上
+  const nav = mkNav();
+  const env = fakeNavChrome({});
+  const gate = { state: { navGuard: nav }, target: { tabId: null, source: 'explicit' } };
+  await assert.rejects(
+    () => withChrome(env, () => SNAP_TOOL.run({ tab_id: 11 }, gate)),
+    /找不到 tab_id=11/,
+    'snapshot run：按既有文案拒绝',
+  );
+  const f = await withChrome(env, () => SNAP_TOOL.facts({ tab_id: 11 }, gate));
+  assert.equal(f.ok, false, 'snapshot facts：safeTabFacts 收口读不到');
+  await assert.rejects(
+    () => withChrome(env, () => READ_TOOL.run({ tab_id: 11 }, gate)),
+    /找不到 tab_id=11/,
+    'read_tab run：按既有文案拒绝',
+  );
+  const f2 = await withChrome(env, () => READ_TOOL.facts({ tab_id: 11 }, gate));
+  assert.equal(f2.ok, false, 'read_tab facts：收口读不到');
+  assert.equal(env.gets.filter((id) => id === 11).length, 0, '闸门显式解析失败后零重新自解析');
+  // 无闸门（旧接线）：既有自解析照旧成功
+  const env2 = fakeNavChrome({});
+  await withChrome(env2, () => SNAP_TOOL.run({ tab_id: 11 }, { state: { navGuard: mkNav() } }));
+  assert.equal(snapTabOf(env2), 11, '旧接线照旧自解析');
+  // 闸门显式解析成功（tabId 有值）：消费同一 tab，照常快照
+  const env3 = fakeNavChrome({});
+  await withChrome(env3, () => SNAP_TOOL.run({ tab_id: 11 }, { state: { navGuard: mkNav() }, target: { tabId: 11, source: 'explicit' } }));
+  assert.equal(snapTabOf(env3), 11, '闸门解析成功照常执行');
 });
 
 // ---------- 感知-规划策略层五要素（P0-3 / AC-4） ----------

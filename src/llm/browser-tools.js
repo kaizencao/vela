@@ -1096,6 +1096,19 @@ async function factsTabOf(ctx) {
   return implicitTabOf(ctx); // 旧接线：任务目标页优先（P0-2），回退当前标签页
 }
 
+// 显式 tab_id 的调用级合同（Codex R1 B5，read_tab / snapshot_interactive 共用）：闸门活跃期
+// 消费 resolveTarget 已解析的那一版——解析已失败（tabId null）按「找不到标签页」拒绝，
+// 不重新 chrome.tabs.get(args.tab_id)（闸门显式解析失败后重试自解析，可能落到审批等待期间
+// 被复用的新标签页上，闸门判的页与实际执行的页就不再是同一页）；没接闸门 = 旧接线，既有自解析
+async function explicitTabTargetOf(args, ctx) {
+  if (hasGateTarget(ctx)) {
+    const tid = ctx?.target?.tabId;
+    if (tid == null) throw new Error(`找不到 tab_id=${args.tab_id} 的标签页`);
+    return chrome.tabs.get(tid);
+  }
+  return chrome.tabs.get(args.tab_id);
+}
+
 export const BROWSER_TOOLS = [
   {
     name: 'get_current_page',
@@ -1208,13 +1221,13 @@ export const BROWSER_TOOLS = [
     },
     summarize: (a) => `标签页 ${a.tab_id}`,
     approvalEffect: () => 'AI 会读取那个标签页的标题和正文',
-    facts: (a) => safeTabFacts(() => chrome.tabs.get(a.tab_id)),
+    facts: (a, ctx) => safeTabFacts(() => explicitTabTargetOf(a, ctx)),
     run: async (args, ctx = {}) => {
       const nav = ctx?.state?.navGuard;
       // 失败账本（修复轮 2 B09）：标签页读不到按显式 id 记键（没有地址可比），读到了按
       // 规范化页面地址记键——注入失败 / 正文读取失败也进账，不再只有 click/wait 记
       let tab;
-      try { tab = await chrome.tabs.get(args.tab_id); } catch {
+      try { tab = await explicitTabTargetOf(args, ctx); } catch {
         if (nav && typeof nav.recordAttempt === 'function') nav.recordAttempt(`read_tab id:${args.tab_id}`, true, null);
         throw new Error(`找不到 tab_id=${args.tab_id} 的标签页`);
       }
@@ -1431,13 +1444,14 @@ export const BROWSER_TOOLS = [
     },
     summarize: () => '可交互元素快照',
     approvalEffect: () => 'AI 会扫描这页可交互的元素并编号',
-    facts: (a, ctx) => safeTabFacts(() => (Number.isInteger(a?.tab_id) ? chrome.tabs.get(a.tab_id) : factsTabOf(ctx))),
+    facts: (a, ctx) => safeTabFacts(() => (Number.isInteger(a?.tab_id) ? explicitTabTargetOf(a, ctx) : factsTabOf(ctx))),
     run: async (args, ctx = {}) => {
       const nav = ctx?.state?.navGuard;
       let tab;
       if (Number.isInteger(args.tab_id)) {
-        // 显式 tab_id（r42 最小修复 P0-2）：点名快照哪个标签页，语义与 read_tab 同款
-        try { tab = await chrome.tabs.get(args.tab_id); } catch {
+        // 显式 tab_id（r42 最小修复 P0-2；Codex R1 B5）：点名快照哪个标签页，语义与 read_tab
+        // 同款；闸门活跃期消费调用级 target，解析已失败按「找不到」拒绝，不重新自解析
+        try { tab = await explicitTabTargetOf(args, ctx); } catch {
           throw new Error(`找不到 tab_id=${args.tab_id} 的标签页`);
         }
       } else {

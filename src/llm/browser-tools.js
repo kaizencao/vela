@@ -532,11 +532,27 @@ export async function recipeTargetFacts(tab, one) {
 const omxRef = (raw) => `omx-${String(raw || '').replace(/^#?(omx-)?/, '').trim()}`;
 // ref 跨标签页（r42 最小修复 P0-1）：快照序号只在快照它的那个标签页上有意义，跨页执行一律拒绝并指路重快照
 const REF_FOREIGN_TAB = '该元素引用来自另一标签页的快照，请先对目标标签页 snapshot_interactive 后再操作';
-// ref 所属快照的标签页：遍历守卫快照账本，找 refIdentity 里登记了这个 ref 的 tabId。
-// 没接守卫 / 一个快照都没有 → null（无从比对，不拦——格式校验与页内身份复核照旧兜底）
+// 任务里还没快照过就要点击（Codex R1 B2）：拒绝并指路先快照——盲点不再放行
+const CLICK_NEED_SNAPSHOT = '任务里还没有快照过任何页面：请先 snapshot_interactive 看清页面元素再操作';
+// 最近快照账查询（Codex R1 B1）：快照序号每轮从 omx-1 重新编号，两个标签页的账里会有同号
+// ref——ref 有效性只以「最近一次快照」所在标签页为准（nav.__lastSnapTabId，快照 run 成功
+// 回写账本后设置，唯一写点）。返回 { tabId, has }：tabId=最近快照所在标签页、has=该 ref
+// 是否登记在最近账。锚不在（没接过快照 run 的旧状态 / 单测直种账本）返回 null，调用方走
+// 各自的兼容路径
+function lastSnapRef(nav, ref) {
+  const last = nav && nav.__lastSnapTabId;
+  const book = nav && nav.snapshotState instanceof Map ? nav.snapshotState : null;
+  if (last == null || !book) return null;
+  const st = book.get(last);
+  return { tabId: last, has: !!(st && st.refIdentity instanceof Map && st.refIdentity.has(ref)) };
+}
+// ref 所属快照的标签页（兼容路径）：只在「没有最近快照锚」时回退全账遍历——「首个命中即
+// 归属」是旧语义，有锚时不走到这。没接守卫 / 一个快照都没有 → null（无从比对）
 function refOwnerTabId(nav, ref) {
   const book = nav && nav.snapshotState instanceof Map ? nav.snapshotState : null;
   if (!book) return null;
+  const last = lastSnapRef(nav, ref);
+  if (last) return last.has ? last.tabId : null;
   for (const [tabId, st] of book) {
     if (st && st.refIdentity instanceof Map && st.refIdentity.has(ref)) return tabId;
   }
@@ -1413,6 +1429,9 @@ export const BROWSER_TOOLS = [
           refIdentity: new Map(Object.entries(r.tokens || {})),
           verify: Array.isArray(r.verifies) ? r.verifies : [],
         });
+        // 最近快照锚（Codex R1 B1，唯一写点）：ref 有效性只以最近一次快照所在标签页为准——
+        // 序号每轮重编号，两页账里会有同号 ref，没有这个锚就分不清该查哪一账
+        nav.__lastSnapTabId = tab.id;
       } catch { /* 账本故障不影响快照输出 */ }
       // 敏感输入框（密码 / 验证码 / 卡号这一类）：值是「（已隐藏）」，行内标注「这是敏感输入框」（PS-3）
       const lines = (r.items || []).map((it) => `#${it.n} <${it.tag}${it.role ? ` role=${it.role}` : ''}> ${it.text || it.aria || it.value || '（无文本）'}${it.note ? `（${it.note}）` : ''} | ${it.path}`);
@@ -1467,10 +1486,17 @@ export const BROWSER_TOOLS = [
       if (!tab) return { text: NAV_MESSAGES.tabChanged, isError: true }; // 目标已关：拒绝不回退（B04）
       const ref = omxRef(args.ref);
       if (!/^omx-\d+$/.test(ref)) throw new Error('ref 要用 snapshot_interactive 返回的序号，如 "#3"');
-      // ref 标签页作用域（P0-1）：账本里查得到该 ref 的归属快照、又不是本次目标标签页时，
-      // 拒绝并指路重快照——跨页误点（别的标签页被带跳）从源头堵住；查不到归属不拦
-      const refOwner = refOwnerTabId(nav, ref);
-      if (refOwner != null && refOwner !== tab.id) return { text: REF_FOREIGN_TAB, isError: true };
+      // ref 最近快照归属（Codex R1 B1/B2）：快照序号每轮重新编号，ref 有效性只以最近一次
+      // 快照所在标签页为准。守卫在场时硬检查：从未快照过 → 指路先快照；ref 不在最近账 →
+      // 已过期（重编号后旧 ref 一律失效）；在最近账但最近快照在别的标签页 → 跨页拒绝。
+      // 三种拒绝都发生在任何注入（含浮层探针）之前，页面零接触；守卫不在场 = 旧接线照旧放行
+      //（格式校验与页内身份复核照旧兜底）
+      if (nav) {
+        const last = lastSnapRef(nav, ref);
+        if (!last) return { text: CLICK_NEED_SNAPSHOT, isError: true };
+        if (!last.has) return { text: TYPE_TEXT_MESSAGES.refStale, isError: true };
+        if (last.tabId !== tab.id) return { text: REF_FOREIGN_TAB, isError: true };
+      }
       // F4 浮层基线（B11②）：点击注入前先探一次遮罩数量，>0 才登记浮层验证——点击后模型
       // 重新 snapshot_interactive 时由快照探针结算（遮罩归零=验证通过）。基线 0 的普通点击
       // 不登记、零开销；探针失败按没登记算，不拦点击

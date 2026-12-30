@@ -1,7 +1,9 @@
-// r42 最小修复单元（node:test，不开浏览器）——修正根因后的三件 P0 的回归钉。
+// r42 最小修复单元（node:test，不开浏览器）——修正根因后的三件 P0 与 Codex R1 五阻塞修复的回归钉。
 // 分段：
-//   ref 标签页作用域   跨页 ref 执行被拒并指路重快照（click_element / type_text）、同页不受影响、
-//                      无归属不拦（P0-1，AC-1）
+//   ref 标签页作用域   跨页 ref 执行被拒并指路重快照（click_element / type_text）、同页不受影响
+//                     （P0-1，AC-1；Codex R1 后升级为「最近快照锚」语义）
+//   最近快照锚         ref 有效性只以最近一次快照所在标签页为准：同号 ref 交换矩阵 / 重编号后
+//                     旧 ref 失效 / 从未快照就点击被拒 / clickFacts 早退预检（Codex R1 B1-B4）
 //   任务目标页锁定     open_tab 成功记录 / 显式 tab_id 优先 / 目标页已关回退 / 无目标页兼容现状
 //                     （P0-2，AC-2 / AC-3）——随 P0-2 提交补齐
 //   策略五要素         任务模式系统提示带观察优先 / 浮层处置 / 拟人路径 / 动态规划 / 风险分级
@@ -10,7 +12,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { BROWSER_TOOLS, resolveTarget, TOOLS_SYSTEM_PROMPT } from '../src/llm/browser-tools.js';
-import { RETURN_SCHEMA_KEYS } from '../src/llm/nav-contracts.js';
+import { RETURN_SCHEMA_KEYS, TYPE_TEXT_MESSAGES } from '../src/llm/nav-contracts.js';
 import { createNavGuard } from '../src/llm/nav-guard.js';
 import * as injected from '../src/content/injected.js';
 
@@ -62,6 +64,52 @@ function fakeClickChrome({ clickResult = { ok: true, clicked: 'omx-3', url: TAB.
 }
 const injectCalls = (calls) => calls.filter((c) => c[0] !== 'probe');
 
+// 最近快照锚矩阵的假 chrome：snapshot_interactive / click_element / clickFacts 全链路，
+// executeScript 按 injected 函数分发。快照序号按标签页可配（两页各自从 omx-1 重新编号，
+// 同号 ref 正是 R1-B1 的判定难点）；tokens 是活对象，测试中途改它即可模拟页面重渲染
+function fakeSnapClickChrome({ tokens: seed = {} } = {}) {
+  const calls = [];
+  const tokens = seed;
+  const row = (tabId) => ({ documentId: `doc-${tabId}`, result: { top: true, url: 'https://vela.test/list', signals: { password: false, otpInputs: 0, oneCharInputs: 0, cardNumber: false } } });
+  return {
+    calls,
+    tokens,
+    chrome: {
+      tabs: {
+        get: async (id) => {
+          if (id !== TAB.id && id !== OTHER.id) throw new Error(`No tab with id: ${id}`);
+          return id === TAB.id ? { ...TAB } : { ...OTHER };
+        },
+        remove: async () => {},
+        onCreated: { addListener() {}, removeListener() {} },
+        onUpdated: { addListener() {}, removeListener() {} },
+      },
+      scripting: {
+        executeScript: async (o) => {
+          const kind = o.func === injected.snapInteractive ? 'snap'
+            : o.func === injected.clickByRef ? 'click'
+              : o.func === injected.overlayProbe ? 'probe'
+                : o.func === injected.pageFacts ? 'facts' : 'unexpected';
+          calls.push([kind, o]);
+          if (kind === 'snap') {
+            return [{
+              result: {
+                url: o.target.tabId === TAB.id ? TAB.url : OTHER.url,
+                title: 'T', items: [], tokens: tokens[o.target.tabId] || {}, total: 0,
+              },
+              documentId: `doc-${o.target.tabId}`,
+            }];
+          }
+          if (kind === 'click') return [{ result: { ok: true, clicked: 'omx-1', url: o.target.tabId === TAB.id ? TAB.url : OTHER.url } }];
+          if (kind === 'probe') return [{ result: { maskCount: 0 } }];
+          if (kind === 'facts') return [row(o.target.tabId)];
+          throw new Error(`unexpected inject fn: ${o.func && o.func.name}`);
+        },
+      },
+    },
+  };
+}
+
 // typeFacts 的假 chrome：ctx.target 带显式 tabId 时走 tabs.get，不带时 currentTab 走 tabs.query
 function fakeFactsChrome({ probe = null } = {}) {
   const calls = [];
@@ -86,29 +134,32 @@ function fakeFactsChrome({ probe = null } = {}) {
 
 // ---------- ref 标签页作用域（P0-1 / AC-1） ----------
 
-test('P0-1 click_element：A 标签页快照的 ref 在 B 标签页执行被拒，文案指路重快照，零注入', async () => {
+test('P0-1 click_element：A 标签页快照的 ref 在 B 标签页执行被拒，文案指路重快照，零注入（含探针）', async () => {
   const nav = mkNav();
   nav.noteSnapshot({ tabId: TAB.id, docId: 'doc-A', refIdentity: new Map([['omx-3', 'tok-1']]) });
+  nav.__lastSnapTabId = TAB.id; // 生产路径由快照 run 成功回写后写入；直种账本的测试按同状态补锚
   const env = fakeClickChrome({});
   const r = await withChrome(env, () => CLICK_TOOL.run({ ref: '#3' }, { state: { navGuard: nav }, target: { tabId: OTHER.id }, decision: { action: 'run' } }));
   assert.deepEqual(r, { text: REF_FOREIGN_TAB, isError: true }, '跨页 ref 拒绝并指路');
-  assert.equal(injectCalls(env.calls).length, 0, '拒绝在注入前，页面零接触');
+  assert.equal(env.calls.length, 0, '拒绝在注入前（含浮层探针），页面零接触');
 });
 
-test('P0-1 click_element：同页 ref 照常执行（不受作用域校验影响）；账本里查不到归属（没快照过）也不拦', async () => {
+test('P0-1 click_element：同页 ref 照常执行（不受作用域校验影响）；从未快照改为拒绝指路；旧接线不拦', async () => {
   // 同页：快照与执行都在 tab 7，点击注入照常发生
   const nav = mkNav();
   nav.noteSnapshot({ tabId: TAB.id, docId: 'doc-A', refIdentity: new Map([['omx-3', 'tok-1']]) });
+  nav.__lastSnapTabId = TAB.id; // 生产路径由快照 run 写入，测试按同状态补锚
   let env = fakeClickChrome({});
   let out = await withChrome(env, () => CLICK_TOOL.run({ ref: 3 }, { state: { navGuard: nav }, target: { tabId: TAB.id }, decision: { action: 'run' } }));
   assert.ok(out.includes('已点击 omx-3'), '同页 ref 正常执行');
   assert.equal(injectCalls(env.calls).length, 1, '点击注入发生了一次');
 
-  // 没快照过任何标签页：无从比对归属，不拦（格式校验与页内身份复核照旧兜底）
+  // 没快照过任何标签页（Codex R1 B2 修订）：不再放行盲点，拒绝并指路先快照
   const nav2 = mkNav();
   env = fakeClickChrome({});
   out = await withChrome(env, () => CLICK_TOOL.run({ ref: 3 }, { state: { navGuard: nav2 }, target: { tabId: OTHER.id }, decision: { action: 'run' } }));
-  assert.ok(out.includes('已点击 omx-3'), '无归属不拦');
+  assert.deepEqual(out, { text: '任务里还没有快照过任何页面：请先 snapshot_interactive 看清页面元素再操作', isError: true }, '从未快照先指路快照');
+  assert.equal(env.calls.length, 0, '拒绝在注入前（含探针）');
 
   // 没接守卫（旧接线）：照旧执行
   env = fakeClickChrome({});
@@ -153,6 +204,62 @@ test('P0-1 type_text：跨页 ref 执行被拒（probeError=refForeignTab → �
   // refStale 的既有说明行不受影响
   const d2 = await TYPE_TOOL.approvalDetail({ ref: 3, text: '机密内容' }, null, { probeError: 'refStale' });
   assert.ok(d2.detail.includes('ref 已过期：页面可能已重渲染或跳转'));
+});
+
+// ---------- 最近快照锚（Codex R1 B1/B2）：ref 有效性只以最近一次快照所在标签页为准 ----------
+
+test('R1-B1 最近快照锚：两页同号 ref 按最近快照归属判定（登记顺序交换矩阵，run 与 facts 同方向）', async () => {
+  const tokens = { [TAB.id]: { 'omx-1': 'tok-a' }, [OTHER.id]: { 'omx-1': 'tok-b' } };
+  // 序 A：先快照 tab 7 再快照 tab 8 → 最近账在 tab 8，同号 #1 属 tab 8 的账
+  const nav = mkNav();
+  const env = fakeSnapClickChrome({ tokens });
+  const snap = (tabId) => () => SNAP_TOOL.run({ tab_id: tabId }, { state: { navGuard: nav } });
+  const click = (tabId) => () => CLICK_TOOL.run({ ref: 1 }, { state: { navGuard: nav }, target: { tabId }, decision: { action: 'run' } });
+  await withChrome(env, snap(TAB.id));
+  await withChrome(env, snap(OTHER.id));
+  assert.equal(nav.__lastSnapTabId, OTHER.id, '快照 run 成功后最近快照锚指向最近一快');
+  let out = await withChrome(env, click(OTHER.id));
+  assert.ok(out.includes('已点击'), 'ref #1 属最近账（tab 8），同页执行放行');
+  let r = await withChrome(env, click(TAB.id));
+  assert.deepEqual(r, { text: REF_FOREIGN_TAB, isError: true }, '同一 #1 对先快照的 tab 7 是跨页引用');
+  assert.equal(env.calls.filter((c) => c[0] === 'probe' || c[0] === 'click').length, 2, '放行 1 次（探针+点击）、拒绝 1 次零注入');
+
+  // 序 B：交换登记顺序（先 8 后 7）→ 判定跟着最近快照走，不按「先登记的页」错归属
+  const nav2 = mkNav();
+  const env2 = fakeSnapClickChrome({ tokens });
+  const snap2 = (tabId) => () => SNAP_TOOL.run({ tab_id: tabId }, { state: { navGuard: nav2 } });
+  await withChrome(env2, snap2(OTHER.id));
+  await withChrome(env2, snap2(TAB.id));
+  assert.equal(nav2.__lastSnapTabId, TAB.id, '交换顺序后锚指向 tab 7');
+  out = await withChrome(env2, () => CLICK_TOOL.run({ ref: 1 }, { state: { navGuard: nav2 }, target: { tabId: TAB.id }, decision: { action: 'run' } }));
+  assert.ok(out.includes('已点击'), '同一 #1 现在属 tab 7 的最近账，放行');
+  r = await withChrome(env2, () => CLICK_TOOL.run({ ref: 1 }, { state: { navGuard: nav2 }, target: { tabId: OTHER.id }, decision: { action: 'run' } }));
+  assert.deepEqual(r, { text: REF_FOREIGN_TAB, isError: true }, '同一 #1 对 tab 8 反向拒绝');
+});
+
+test('R1-B1 最近快照锚：重快照重编号后旧 ref 执行端失效，指路重新快照', async () => {
+  const nav = mkNav();
+  const tokens = { [TAB.id]: { 'omx-1': 't1', 'omx-2': 't2', 'omx-3': 't3' } };
+  const env = fakeSnapClickChrome({ tokens });
+  const snap = () => SNAP_TOOL.run({ tab_id: TAB.id }, { state: { navGuard: nav } });
+  await withChrome(env, snap);
+  // 页面重渲染：元素变少，重快照后 omx-3 不再存在（序号每轮重编号）
+  tokens[TAB.id] = { 'omx-1': 't1', 'omx-2': 't2' };
+  await withChrome(env, snap);
+  const r = await withChrome(env, () => CLICK_TOOL.run({ ref: 3 }, { state: { navGuard: nav }, target: { tabId: TAB.id }, decision: { action: 'run' } }));
+  assert.deepEqual(r, { text: TYPE_TEXT_MESSAGES.refStale, isError: true }, '旧 ref 重编号后一律失效');
+  assert.equal(env.calls.filter((c) => c[0] === 'probe' || c[0] === 'click').length, 0, '拒绝零注入');
+  // 仍在最近账里的 ref 照常可用
+  const out = await withChrome(env, () => CLICK_TOOL.run({ ref: 2 }, { state: { navGuard: nav }, target: { tabId: TAB.id }, decision: { action: 'run' } }));
+  assert.ok(out.includes('已点击'), '重快照后仍存在的 ref 照常执行');
+});
+
+test('R1-B2 click_element：任务里从未 snapshot_interactive 就点击 → 拒绝指路先快照（零注入含探针）', async () => {
+  const nav = mkNav();
+  const env = fakeSnapClickChrome({});
+  const r = await withChrome(env, () => CLICK_TOOL.run({ ref: 3 }, { state: { navGuard: nav }, target: { tabId: TAB.id }, decision: { action: 'run' } }));
+  assert.deepEqual(r, { text: '任务里还没有快照过任何页面：请先 snapshot_interactive 看清页面元素再操作', isError: true }, '盲点拒绝并指路');
+  assert.equal(env.calls.length, 0, '拒绝在浮层探针注入前，页面零接触');
 });
 
 // ---------- 任务目标页锁定 + snapshot_interactive 可选 tab_id（P0-2 / AC-2 / AC-3） ----------

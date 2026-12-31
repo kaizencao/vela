@@ -1267,7 +1267,7 @@ export const BROWSER_TOOLS = [
   },
   {
     name: 'open_tab',
-    description: '打开一个网址。默认在会话所处的当前标签页内导航（target 省略或 "current"）：当前页面会被替换，每次都要用户确认，导航后旧快照序号失效；传 target: "new" 在前台新开一个标签页（本任务最多新开一个，页面自行打开的不算）。返回结构化契约 {requested_url, landed_url, tab_id, nav_status}——nav_status 为 timeout 时导航没有确认，后续读取会先复核落地地址。',
+    description: '打开一个网址。默认在任务所处的标签页内导航（target 省略或 "current"）：该页会被替换，每次都要用户确认，导航后旧快照序号失效；传 target: "new" 在前台新开一个标签页（本任务最多新开一个，页面自行打开的不算）。返回结构化契约 {requested_url, landed_url, tab_id, nav_status}——nav_status 为 timeout 时导航没有确认，后续读取会先复核落地地址。',
     parameters: {
       type: 'object',
       properties: {

@@ -153,20 +153,20 @@ test('P0-1 click_element：同页 ref 照常执行（不受作用域校验影响
   nav.noteSnapshot({ tabId: TAB.id, docId: 'doc-A', refIdentity: new Map([['omx-3', 'tok-1']]) });
   nav.__lastSnapTabId = TAB.id; // 生产路径由快照 run 写入，测试按同状态补锚
   let env = fakeClickChrome({});
-  let out = await withChrome(env, () => CLICK_TOOL.run({ ref: 3 }, { state: { navGuard: nav }, target: { tabId: TAB.id }, decision: { action: 'run' } }));
+  let out = await withChrome(env, () => CLICK_TOOL.run({ ref: '#3' }, { state: { navGuard: nav }, target: { tabId: TAB.id }, decision: { action: 'run' } }));
   assert.ok(out.includes('已点击 omx-3'), '同页 ref 正常执行');
   assert.equal(injectCalls(env.calls).length, 1, '点击注入发生了一次');
 
   // 没快照过任何标签页（Codex R1 B2 修订）：不再放行盲点，拒绝并指路先快照
   const nav2 = mkNav();
   env = fakeClickChrome({});
-  out = await withChrome(env, () => CLICK_TOOL.run({ ref: 3 }, { state: { navGuard: nav2 }, target: { tabId: OTHER.id }, decision: { action: 'run' } }));
+  out = await withChrome(env, () => CLICK_TOOL.run({ ref: '#3' }, { state: { navGuard: nav2 }, target: { tabId: OTHER.id }, decision: { action: 'run' } }));
   assert.deepEqual(out, { text: '任务里还没有快照过任何页面：请先 snapshot_interactive 看清页面元素再操作', isError: true }, '从未快照先指路快照');
   assert.equal(env.calls.length, 0, '拒绝在注入前（含探针）');
 
   // 没接守卫（旧接线）：照旧执行
   env = fakeClickChrome({});
-  out = await withChrome(env, () => CLICK_TOOL.run({ ref: 3 }, { target: { tabId: OTHER.id }, decision: { action: 'run' } }));
+  out = await withChrome(env, () => CLICK_TOOL.run({ ref: '#3' }, { target: { tabId: OTHER.id }, decision: { action: 'run' } }));
   assert.ok(out.includes('已点击 omx-3'), '旧接线不受影响');
 });
 
@@ -265,11 +265,11 @@ test('R1-B1 最近快照锚：重快照重编号后旧 ref 两端（facts + run�
   // 页面重渲染：元素变少，重快照后 omx-3 不再存在（序号每轮重编号）
   tokens[TAB.id] = { 'omx-1': 't1', 'omx-2': 't2' };
   await withChrome(env, snap);
-  const r = await withChrome(env, () => CLICK_TOOL.run({ ref: 3 }, { state: { navGuard: nav }, target: { tabId: TAB.id }, decision: { action: 'run' } }));
+  const r = await withChrome(env, () => CLICK_TOOL.run({ ref: '#3' }, { state: { navGuard: nav }, target: { tabId: TAB.id }, decision: { action: 'run' } }));
   assert.deepEqual(r, { text: TYPE_TEXT_MESSAGES.refStale, isError: true }, '旧 ref 重编号后一律失效');
   assert.equal(env.calls.filter((c) => c[0] === 'probe' || c[0] === 'click').length, 0, '拒绝零注入');
   // facts 端同语义早退（Codex R1 B3 预检）
-  const f = await withChrome(env, () => CLICK_TOOL.facts({ ref: 3 }, { target: { tabId: TAB.id }, nav }));
+  const f = await withChrome(env, () => CLICK_TOOL.facts({ ref: '#3' }, { target: { tabId: TAB.id }, nav }));
   assert.equal(f.probeError, 'refStale', 'facts 端判 refStale');
   assert.equal(env.calls.filter((c) => c[0] === 'facts').length, 0, 'facts 早退零注入');
   // 仍在最近账里的 ref 照常可用
@@ -280,7 +280,7 @@ test('R1-B1 最近快照锚：重快照重编号后旧 ref 两端（facts + run�
 test('R1-B2 click_element：任务里从未 snapshot_interactive 就点击 → 拒绝指路先快照（零注入含探针）', async () => {
   const nav = mkNav();
   const env = fakeSnapClickChrome({});
-  const r = await withChrome(env, () => CLICK_TOOL.run({ ref: 3 }, { state: { navGuard: nav }, target: { tabId: TAB.id }, decision: { action: 'run' } }));
+  const r = await withChrome(env, () => CLICK_TOOL.run({ ref: '#3' }, { state: { navGuard: nav }, target: { tabId: TAB.id }, decision: { action: 'run' } }));
   assert.deepEqual(r, { text: '任务里还没有快照过任何页面：请先 snapshot_interactive 看清页面元素再操作', isError: true }, '盲点拒绝并指路');
   assert.equal(env.calls.length, 0, '拒绝在浮层探针注入前，页面零接触');
 });
@@ -291,25 +291,25 @@ test('R1-B3 clickFacts 跨页早退预检零注入（含探针）；审批卡预
   nav.noteSnapshot({ tabId: TAB.id, docId: 'doc-A', refIdentity: new Map([['omx-3', 'tok-1']]) });
   nav.__lastSnapTabId = TAB.id;
   const env = fakeSnapClickChrome({});
-  const f = await withChrome(env, () => CLICK_TOOL.facts({ ref: 3 }, { target: { tabId: OTHER.id }, nav }));
+  const f = await withChrome(env, () => CLICK_TOOL.facts({ ref: '#3' }, { target: { tabId: OTHER.id }, nav }));
   assert.equal(f.ok, false, '预检早退没有页面事实');
   assert.equal(f.probeError, 'refForeignTab', '跨页引用单独分类');
   assert.equal(env.calls.length, 0, '零注入（含探针与 pageFacts）');
   // 没接守卫（兼容路径，R2-F4④：真不传 nav——此前误传 mkNav()，那是有守卫无锚，没测到这一支）照旧注入：既有行为不回归
   const env2 = fakeSnapClickChrome({});
-  const f2 = await withChrome(env2, () => CLICK_TOOL.facts({ ref: 3 }, { target: { tabId: OTHER.id } }));
+  const f2 = await withChrome(env2, () => CLICK_TOOL.facts({ ref: '#3' }, { target: { tabId: OTHER.id } }));
   assert.ok(!f2.probeError, '无锚兼容路径不设 probeError');
   assert.equal(env2.calls.filter((c) => c[0] === 'facts').length, 1, '兼容路径照常注入事实');
 
   // 审批卡明细（Codex R1 B3）：预检 probeError 直接说明原委，跳过反查注入（纯文本组装，不碰 chrome）
-  const d1 = await CLICK_TOOL.approvalDetail({ ref: 3 }, null, { probeError: 'refForeignTab' });
+  const d1 = await CLICK_TOOL.approvalDetail({ ref: '#3' }, null, { probeError: 'refForeignTab' });
   assert.ok(d1.detail.includes('ref 来自另一标签页的快照'), '跨页说明行');
   assert.ok(!d1.detail.includes('目标元素'), '跳过反查，没有目标元素行');
-  const d2 = await CLICK_TOOL.approvalDetail({ ref: 3 }, null, { probeError: 'refStale' });
+  const d2 = await CLICK_TOOL.approvalDetail({ ref: '#3' }, null, { probeError: 'refStale' });
   assert.ok(d2.detail.includes('ref 已过期'), '过期说明行');
   assert.ok(!d2.detail.includes('目标元素'), '跳过反查，没有目标元素行');
   // 无预检结论照旧反查（known 直接给目标，同样零注入）
-  const d3 = await CLICK_TOOL.approvalDetail({ ref: 3 }, { kind: 'element', ok: true, tag: 'button', text: '删除全部' }, {});
+  const d3 = await CLICK_TOOL.approvalDetail({ ref: '#3' }, { kind: 'element', ok: true, tag: 'button', text: '删除全部' }, {});
   assert.ok(d3.detail.includes('删除全部'), '无 probeError 照旧展示目标元素');
 });
 
@@ -601,7 +601,7 @@ test('R2-F1 闸门→judge→审批明细链路：probeError 贯穿 ask 结论�
   nav.noteSnapshot({ tabId: TAB.id, docId: 'doc-A', refIdentity: new Map([['omx-3', 'tok-1']]) });
   nav.__lastSnapTabId = TAB.id;
   const env = fakeFactsChrome({});
-  const d = await withChrome(env, () => gate({ tool: CLICK_TOOL, args: { ref: 3 }, target: { tabId: OTHER.id }, nav }));
+  const d = await withChrome(env, () => gate({ tool: CLICK_TOOL, args: { ref: '#3' }, target: { tabId: OTHER.id }, nav }));
   assert.equal(d.action, 'ask', '普通网址不触红线，按档位问');
   assert.equal(d.probeError, 'refForeignTab', '跨页分类贯穿 ask 结论');
 
@@ -609,14 +609,14 @@ test('R2-F1 闸门→judge→审批明细链路：probeError 贯穿 ask 结论�
   const nav2 = mkNav();
   nav2.noteSnapshot({ tabId: TAB.id, docId: 'doc-A', refIdentity: new Map([['omx-1', 'tok-0']]) });
   nav2.__lastSnapTabId = TAB.id;
-  const d2 = await withChrome(env, () => gate({ tool: CLICK_TOOL, args: { ref: 3 }, target: { tabId: TAB.id }, nav: nav2 }));
+  const d2 = await withChrome(env, () => gate({ tool: CLICK_TOOL, args: { ref: '#3' }, target: { tabId: TAB.id }, nav: nav2 }));
   assert.equal(d2.action, 'ask');
   assert.equal(d2.probeError, 'refStale', '过期分类贯穿 ask 结论');
 
   // 审批明细消费链（chat-ui 回退路径传的第二 / 三参）：probeError 就地说明，不反查活动标签页
-  const det = await CLICK_TOOL.approvalDetail({ ref: 3 }, d.target, d);
+  const det = await CLICK_TOOL.approvalDetail({ ref: '#3' }, d.target, d);
   assert.ok(det.detail.includes('ref 来自另一标签页的快照'), '跨页说明行');
-  const det2 = await CLICK_TOOL.approvalDetail({ ref: 3 }, d2.target, d2);
+  const det2 = await CLICK_TOOL.approvalDetail({ ref: '#3' }, d2.target, d2);
   assert.ok(det2.detail.includes('ref 已过期'), '过期说明行');
   assert.equal(env.calls.length, 0, '明细组装零注入');
 
@@ -636,23 +636,23 @@ test('R2-F1 红线网址：probeError 贯穿红线结论（跨页 / 过期两组
   nav.__lastSnapTabId = TAB.id;
   // 目标页网址自身命中第 1 类付款红线（pay.test/checkout），最近账在 tab 7 → 跨页 + 红线
   const env = fakeFactsChrome({ tabUrl: 'https://pay.test/checkout' });
-  const d = await withChrome(env, () => gate({ tool: CLICK_TOOL, args: { ref: 3 }, target: { tabId: OTHER.id }, nav }));
+  const d = await withChrome(env, () => gate({ tool: CLICK_TOOL, args: { ref: '#3' }, target: { tabId: OTHER.id }, nav }));
   assert.equal(d.action, 'redline', '网址命中红线出红线卡');
   assert.equal(d.redLine.kind, 1, '第 1 类：敏感页面');
   assert.equal(d.probeError, 'refForeignTab', '修复点：红线结论带跨页分类');
   assert.equal(d.card.url, '', 'click 红线卡不带 url——chat-ui 必走 approvalDetail 回退（此前正是这条回退反查活动页）');
   assert.equal(env.calls.length, 0, '全程零注入');
-  const det = await CLICK_TOOL.approvalDetail({ ref: 3 }, d.target, d);
+  const det = await CLICK_TOOL.approvalDetail({ ref: '#3' }, d.target, d);
   assert.ok(det.detail.includes('ref 来自另一标签页的快照'), '红线卡详情带跨页说明');
 
   // 过期组合：最近账在目标页（付款页）自己身上，但账里没有该 ref（重编号后失效）
   const nav2 = mkNav();
   nav2.noteSnapshot({ tabId: OTHER.id, docId: 'doc-B', refIdentity: new Map([['omx-1', 'tok-0']]) });
   nav2.__lastSnapTabId = OTHER.id;
-  const d2 = await withChrome(env, () => gate({ tool: CLICK_TOOL, args: { ref: 3 }, target: { tabId: OTHER.id }, nav: nav2 }));
+  const d2 = await withChrome(env, () => gate({ tool: CLICK_TOOL, args: { ref: '#3' }, target: { tabId: OTHER.id }, nav: nav2 }));
   assert.equal(d2.action, 'redline');
   assert.equal(d2.probeError, 'refStale', '修复点：红线结论带过期分类');
-  const det2 = await CLICK_TOOL.approvalDetail({ ref: 3 }, d2.target, d2);
+  const det2 = await CLICK_TOOL.approvalDetail({ ref: '#3' }, d2.target, d2);
   assert.ok(det2.detail.includes('ref 已过期'), '红线卡详情带过期说明');
   assert.equal(env.calls.length, 0, '全程零注入');
 });
@@ -709,6 +709,11 @@ test('R2-F2 open_tab 文案口径：两种接线都不说「当前标签页 / �
   assert.equal(OPEN_TOOL.approvalText({ url: 'https://x.test/a' }), '在任务所处标签页打开 https://x.test/a');
   assert.equal(OPEN_TOOL.approvalEffect({ url: 'https://x.test/a' }), 'AI 会在任务所处标签页导航，该页会被替换');
   assert.equal(OPEN_TOOL.approvalEffect({ url: 'https://x.test/a', target: 'new' }), 'AI 会新开一个前台标签页');
+  // R3-S1 补钉：主 description 同口径（此前只钉了 target 参数描述，主描述仍写「会话所处的当前标签页」）
+  const mainDesc = OPEN_TOOL.description;
+  assert.ok(mainDesc.includes('任务所处的标签页'), '主描述改「任务所处标签页」口径');
+  assert.ok(mainDesc.includes('该页会被替换'), '主描述与 approvalEffect 同措辞');
+  assert.ok(!mainDesc.includes('当前标签页') && !mainDesc.includes('当前页面会被替换') && !mainDesc.includes('会话所处'), '主描述去掉旧口径');
 });
 
 test('R2-F4② 快照失败不移动最近快照锚：锚维持上一成功快照的标签页，原账 ref 判定不受影响', async () => {
@@ -739,11 +744,11 @@ test('R2-F4③ 最近锚指向的账本条目缺失：ref 按 refStale 收口（
   nav.noteSnapshot({ tabId: TAB.id, docId: 'doc-A', refIdentity: new Map([['omx-3', 'tok-1']]) });
   nav.__lastSnapTabId = OTHER.id; // 锚指向的 tab 8 从没登记过账本：判定不炸、按过期收口
   const env = fakeSnapClickChrome({});
-  const f = await withChrome(env, () => CLICK_TOOL.facts({ ref: 3 }, { target: { tabId: TAB.id }, nav }));
+  const f = await withChrome(env, () => CLICK_TOOL.facts({ ref: '#3' }, { target: { tabId: TAB.id }, nav }));
   assert.equal(f.ok, false);
   assert.equal(f.probeError, 'refStale', '锚的账没了按过期收口');
   assert.equal(env.calls.length, 0, 'facts 早退零注入');
-  const r = await withChrome(env, () => CLICK_TOOL.run({ ref: 3 }, { state: { navGuard: nav }, target: { tabId: TAB.id }, decision: { action: 'run' } }));
+  const r = await withChrome(env, () => CLICK_TOOL.run({ ref: '#3' }, { state: { navGuard: nav }, target: { tabId: TAB.id }, decision: { action: 'run' } }));
   assert.deepEqual(r, { text: TYPE_TEXT_MESSAGES.refStale, isError: true }, 'run 端同判 refStale');
   assert.equal(env.calls.filter((c) => c[0] === 'probe' || c[0] === 'click').length, 0, '拒绝零注入');
 });

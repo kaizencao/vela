@@ -21,6 +21,7 @@ import { claudeAdapter } from './agents/claude.js';
 
 const events = [];
 const requestExtCalls = [];
+const approvalAsked = []; // B2（Codex R1）：审批请求台账——探针默认拒绝，成功路径应零审批（见下方断言）
 const ac = new AbortController();
 const timeout = setTimeout(() => ac.abort(new Error('探针总超时 180 秒')), 180_000);
 
@@ -37,7 +38,15 @@ await claudeAdapter.startTurn(
       else console.log(`\n[事件] ${JSON.stringify(e).slice(0, 400)}`);
     },
     signal: ac.signal,
-    onPermission: async (req) => { console.log(`[确认卡] ${req.title} — ${String(req.detail || '').slice(0, 80)}`); return 'allow'; },
+    // B2（Codex R1）最小权限：不再无条件放行——任何审批请求记录在案并按探针场景拒绝
+    //（探针只验证 page_snapshot_interactive 的 schema 链路，不授权文件修改 / 命令执行等
+    // 任何副作用操作）。本场景无 pageActV1，page 工具在 handler 里短路自报升级提示，
+    // 成功路径不应出现任何审批卡——出现即被拒绝并让下方「零审批」断言变红。
+    onPermission: async (req) => {
+      approvalAsked.push({ title: String(req?.title || ''), detail: String(req?.detail || '').slice(0, 80), reason: '探针场景默认拒绝：本探针只验证 schema 链路，不授权任何其他操作' });
+      console.log(`[审批请求-按探针场景拒绝] ${req?.title} — ${String(req?.detail || '').slice(0, 80)}`);
+      return 'deny';
+    },
     requestExt: async (op, params) => { requestExtCalls.push({ op, params }); throw new Error(`探针不该发反向请求：${op}`); },
     caps: parseCaps({ pageReadV1: true }), // 有 pageReadV1（server 挂载），无 pageActV1（handler 自报升级提示）
   },
@@ -45,8 +54,9 @@ await claudeAdapter.startTurn(
 clearTimeout(timeout);
 
 const results = events.filter((e) => e.kind === 'tool_call_update' && typeof e.result === 'string');
+// S5（Codex R1）：snapCall / snapResult 按工具调用 id 关联，不再各自全局查找
 const snapCall = events.find((e) => e.kind === 'tool_call' && String(e.title || '').includes('page_snapshot_interactive'));
-const snapResult = results.find((e) => e.result.includes('不支持页面快照与点击'));
+const snapResult = results.find((e) => e.id === snapCall?.id && e.result.includes('不支持页面快照与点击'));
 const turnEnd = events.find((e) => e.kind === 'turn_end');
 const crashHit = results.find((e) => e.result.includes('safeParseAsync') || e.result.includes('is not a function'));
 
@@ -57,9 +67,13 @@ const check = (name, cond, detail = '') => {
 };
 
 check('模型调用了 page_snapshot_interactive', !!snapCall, snapCall ? String(snapCall.title) : '没有 tool_call 事件');
-check('工具结果 = 干净中文升级提示（逐字）', !!snapResult, snapResult ? '' : `实际结果：${results.map((e) => e.result.slice(0, 60)).join(' | ') || '（无）'}`);
-if (snapResult) check('升级提示逐字等于 PAGE_ACT_UNSUPPORTED_TEXT', snapResult.result === PAGE_ACT_UNSUPPORTED_TEXT);
+check('该调用的工具结果（按 id 关联）= 干净中文升级提示', !!snapResult, snapResult ? '' : `实际结果：${results.map((e) => e.result.slice(0, 60)).join(' | ') || '（无）'}`);
+if (snapResult) {
+  check('升级提示逐字等于 PAGE_ACT_UNSUPPORTED_TEXT', snapResult.result === PAGE_ACT_UNSUPPORTED_TEXT);
+  check('该结果 status=failed（isError 升级提示）', snapResult.status === 'failed', `status=${snapResult.status}`);
+}
 check('全部工具结果零 r42 崩溃文案', !crashHit, crashHit ? crashHit.result.slice(0, 120) : '');
+check('全程零审批请求（B2 最小权限：探针默认拒绝，成功路径无任何审批卡）', approvalAsked.length === 0, approvalAsked.length ? JSON.stringify(approvalAsked) : `审批请求 ${approvalAsked.length} 次`);
 check('requestExt 零调用（升级提示短路）', requestExtCalls.length === 0, JSON.stringify(requestExtCalls));
 check('turn 正常收尾', turnEnd?.stopReason === 'end', `stopReason=${turnEnd?.stopReason} error=${turnEnd?.error || '（无）'}`);
 

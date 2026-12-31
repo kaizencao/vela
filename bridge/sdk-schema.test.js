@@ -63,6 +63,11 @@ const registered = (name) => inst._registeredTools[name];
 
 // ---- 2. validateToolInput 正例：不抛异常，入参原样透传 ----
 {
+  // S1（Codex R1）：透传断言从「非空对象」收紧——只判非空对象时丢成 {} 也能过。
+  // 改为逐字段深比较；鸭子 schema 的 settle 原样透传（data === input），三个鸭子工具
+  // 额外钉引用相等（不改写、不丢键），read_current_page 走真 Zod 解析只比深比较
+  const deepEq = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+  const DUCK = new Set([PAGE_SNAPSHOT_TOOL_NAME, PAGE_CLICK_TOOL_NAME, PAGE_TYPE_TOOL_NAME]);
   const cases = [
     [PAGE_SNAPSHOT_TOOL_NAME, {}],
     [PAGE_SNAPSHOT_TOOL_NAME, { max_items: 5 }],
@@ -73,9 +78,9 @@ const registered = (name) => inst._registeredTools[name];
   for (const [name, args] of cases) {
     let r = null, thrown = null;
     try { r = await inst.validateToolInput(registered(name), args, name); } catch (e) { thrown = e; }
-    assert(`validateToolInput 正例不抛：${name} ${JSON.stringify(args)}`,
-      !thrown && r !== null && typeof r === 'object',
-      thrown ? `${thrown.constructor.name}: ${thrown.message}` : JSON.stringify(r));
+    assert(`validateToolInput 正例透传原样：${name} ${JSON.stringify(args)}`,
+      !thrown && deepEq(r, args) && (DUCK.has(name) ? r === args : true),
+      thrown ? `${thrown.constructor.name}: ${thrown.message}` : `返回 ${JSON.stringify(r)}${r === args ? '（引用相等）' : ''}`);
   }
 }
 

@@ -32,6 +32,7 @@ export const SUITES = [
   ['bridge 读页工具单元：截断（代理对安全）/ caps 三态 / 格式化 / handler 全路径 / MCP 形状', ['page-tool.test.js'], { cwd: BRIDGE, offline: true }],
   ['bridge 读页 turn 集成（假 query）：恰一次确认 / 反向通道 / 旧扩展不挂载 / bypass 单问', ['readpage-turn.test.js'], { cwd: BRIDGE, offline: true }],
   ['bridge 截图兜底单元 + turn 集成：阈值判定 / caps 三态 / 图片块组装 / 旧扩展降级 / 未知 caps 容忍', ['pageshot.test.js'], { cwd: BRIDGE, offline: true }],
+  ['bridge SDK 鸭子 schema 回归（真 SDK 不 stub）：三方法齐备 / validateToolInput 正负例 / tools/call 全链路 / 泵存活钉（sdk-schema）', ['sdk-schema.test.js'], { cwd: BRIDGE, offline: true }],
   ['语法检查（全部 ES module）', ['--experimental-vm-modules', 'scripts/check-syntax.mjs'], { offline: true }],
   ['LLM 适配器 / 路由 / 工具循环 单元', ['scripts/test-llm-unit.mjs'], { offline: true }],
   ['本机知识库 / 文件工具 单元', ['scripts/test-kb-unit.mjs'], { offline: true }],

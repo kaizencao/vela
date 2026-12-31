@@ -430,11 +430,11 @@ test('B3/B4：do 回执 note 判敏合并 + 敏感时三个地址出口只留 or
   assert.ok(plainNav.includes(`https://vela.test/search?q=${CODE}`), '非敏感地址出口保持原样');
 });
 
-test('版本钉：manifest 1.22.0 / bridge 0.13.0', () => {
+test('版本钉：manifest 1.22.0 / bridge 0.14.0', () => {
   const manifest = JSON.parse(read('manifest.json'));
   assert.equal(manifest.version, '1.22.0');
   const pkg = JSON.parse(read('bridge/package.json'));
-  assert.equal(pkg.version, '0.13.0');
+  assert.equal(pkg.version, '0.14.0');
 });
 
 test('工具组装：createPageTypeTools 返回 1 个工具（page_type），MCP server 四工具齐', async () => {

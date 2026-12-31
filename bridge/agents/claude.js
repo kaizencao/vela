@@ -275,6 +275,7 @@ export const claudeAdapter = {
     signal.addEventListener('abort', onAbort, { once: true });
 
     let streamed = 0;
+    let sawResult = false; // SDK 的 result 消息是否到达过：没到就结束 = CLI 异常死亡（r42 兜底依据）
     const toolSeen = new Set();
     const toolT0 = new Map(); // tool_use id -> 开始时间戳，tool_result 到达时算耗时
     const toolNameById = new Map(); // tool_use id -> 工具名：tool_result 到达时反查（流式丢块兜底用）
@@ -336,6 +337,16 @@ export const claudeAdapter = {
       planEmitted.add(id);
       toolInputBuf.delete(id);
       emit(ev);
+    };
+
+    // r42 兜底：CLI 消亡（迭代器结束但没有 result 消息）或迭代器抛错时，turn_end error 本身
+    // 前端渲染不出来——扩展侧 agent 轮的 live 渲染只画 message_chunk 正文，state.error 无人
+    // 消费（r42 真机「卡片全程零反馈、进程消亡无痕迹」的桥侧成因）。先发一条可见错误进正文
+    // 再收场。协议零新事件种类：message_chunk / turn_end 都是既有 kind，error 是 turn_end
+    // 既有字段；旧前端把文案当正文画，新前端同款。
+    const endTurnError = (message) => {
+      emit({ kind: 'message_chunk', text: (streamed > 0 ? '\n\n' : '') + message });
+      endTurn({ kind: 'turn_end', stopReason: 'error', error: message });
     };
 
     const hung = new Promise((resolve) => { hungResolve = resolve; });
@@ -423,6 +434,7 @@ export const claudeAdapter = {
             break;
           }
           case 'result': {
+            sawResult = true;
             // 无增量（如纯工具轮次后直接出结果）时兜底整段输出
             if (streamed === 0 && message.subtype === 'success' && message.result) {
               emit({ kind: 'message_chunk', text: message.result });
@@ -441,12 +453,18 @@ export const claudeAdapter = {
             break; // 未知消息类型丢弃
         }
       }
-      endTurn({ kind: 'turn_end', stopReason: signal.aborted ? 'cancelled' : 'end' });
+      if (!signal.aborted && !sawResult) {
+        // 迭代器干净结束但没有 result 消息：CLI 子进程异常死亡（正常收尾必有 result）。
+        // 兜底发可见错误结束轮次，不再静默收成 stopReason:'end'
+        endTurnError('本轮没有正常结束：Claude Code 进程在给出结果前退出。上面的进度仅供参考，可重发消息重试。');
+      } else {
+        endTurn({ kind: 'turn_end', stopReason: signal.aborted ? 'cancelled' : 'end' });
+      }
     } catch (err) {
       if (signal.aborted) {
         endTurn({ kind: 'turn_end', stopReason: 'cancelled' });
       } else {
-        endTurn({ kind: 'turn_end', stopReason: 'error', error: err?.message || String(err) });
+        endTurnError(`本轮没有正常结束：${err?.message || String(err)}`);
       }
     } finally {
       clearTimeout(graceTimer);

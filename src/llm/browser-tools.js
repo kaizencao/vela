@@ -177,16 +177,14 @@ export async function resolveTarget(tool, args, nav) {
   }
 }
 
-// 独立聊天页的识别（本扩展 ID 下的 chatpage 路径）：open_tab 绑定复核的回退收紧只认它
-const isOwnChatPageTab = (tab) => {
-  const s = String(tab?.url || '');
-  return s.startsWith(`chrome-extension://${chrome.runtime.id}/`) && s.includes('/src/chatpage/');
-};
+// 地址的 host（含端口）；解析不了返回 ''——调用方把 '' 当拒绝依据（保守侧）
+const navUrlHost = (u) => { try { return new URL(String(u || '')).host; } catch { return ''; } };
 
-// open_tab 'current' 的绑定复核（r42 §3.4 复核协议）：
-//   ①重新解析的 tab：id===bind.tabId 且 windowId===bind.windowId 才算通过；
-//   ②回退收紧：仅当活动标签可明确识别为本扩展独立聊天页时，允许回退最近访问的普通网页；
-//     其他不可读活动页（chrome:// 内置页、应用商店等）不继承回退例外——直接拒绝（保守侧）；
+// open_tab 'current' 的绑定复核（r42 §3.4 复核协议；R3-B2 收紧：不换页、不换网站）：
+//   ①重新解析的 tab：tabs.get 失败（已关）或 windowId 与绑定不一致（换了窗口）→ 直接拒绝，
+//     不再回退换最近访问的网页——批的是「替换 A 页」，任何「批 A 换 B」的路径都必须堵死；
+//   ②同 tab 来源校验：当前 tab.url 的 host 与 bind.sourceUrl 的 host 不一致 → 拒绝
+//     （同 host 内的路径跳转 / SPA pushState 放行）；任一地址解析失败按拒绝处理（保守侧）；
 //   ③焦点失效标记：审批期间任一焦点变化事件把 bind.focusedAway 置真（chat-ui 挂监听、审批结算
 //     时清理），复核对已失效绑定直接拒绝——「切走再切回通过」的轨迹在这里闭合。
 // bind 缺省不算通过（调用方对旧接线先就地解析一版再传）
@@ -195,18 +193,12 @@ async function reviewNavBind(bind) {
   if (bind.focusedAway === true) return { ok: false, reason: NAV_MESSAGES.tabChanged };
   let tab = null;
   try { tab = await chrome.tabs.get(bind.tabId); } catch { tab = null; }
-  if (tab && tab.windowId === bind.windowId) return { ok: true, tab };
-  // tab 没了 / 窗口变了：回退收紧（只认独立聊天页）
-  let active = null;
-  try { [active] = await chrome.tabs.query({ active: true, lastFocusedWindow: true }); } catch { active = null; }
-  if (active && isOwnChatPageTab(active)) {
-    try {
-      const all = (await chrome.tabs.query({ url: ['http://*/*', 'https://*/*'] })).filter((x) => readable(x.url));
-      all.sort((a, b) => (b.lastAccessed || 0) - (a.lastAccessed || 0));
-      if (all[0]) return { ok: true, tab: all[0] };
-    } catch { /* 查不到就按拒绝 */ }
-  }
-  return { ok: false, reason: NAV_MESSAGES.tabChanged };
+  if (!tab || tab.windowId !== bind.windowId) return { ok: false, reason: NAV_MESSAGES.tabChanged };
+  // 同 tab 还得是同一个网站：出卡时看到的页面和现在这页 host 不同 = 页面已被换走
+  const bindHost = navUrlHost(bind.sourceUrl);
+  const nowHost = navUrlHost(tab.url);
+  if (!bindHost || !nowHost || bindHost !== nowHost) return { ok: false, reason: NAV_MESSAGES.tabChanged };
+  return { ok: true, tab };
 }
 
 // 导航管线（r42 §3.5 步骤 4-9）：预挂监听 → 触发导航 → 等开始证据 → complete + 600ms 静默窗
@@ -1351,6 +1343,11 @@ export const BROWSER_TOOLS = [
           if (!chk.ok) return { text: chk.reason, isError: true };
           tab = chk.tab;
         } else {
+          // R3-B1：闸门出过导航确认卡（decision.navConfirm）但绑定缺省（facts 阶段页面没读到
+          // / 解析失败）——卡面已向用户承诺「信息缺失，允许后多半会被拒绝」，执行端必须兑现：
+          // 直接按「目标不可用」拒绝，不再就地现解析（等待审批期间活动页随用户切页漂移，
+          // 批的 A 页可能真换成 B 页）。旧接线（没有 ctx.decision，r42 之前的调用路径）不变。
+          if (ctx.decision && ctx.decision.navConfirm === true) return { text: NAV_MESSAGES.tabChanged, isError: true };
           // 无绑定（旧接线）也消费调用级 target（Codex R1 B4）：任务目标页已关 / 闸门期解析
           // 失败 → null → 下一行按 tabChanged 拒绝，不再就地取活动标签页（会随用户切页漂移）。
           // 有 decision.bind 时仍走上面的复核协议（§3.4 优先级更高），那一分支一字未动。

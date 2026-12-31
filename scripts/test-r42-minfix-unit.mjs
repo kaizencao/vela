@@ -772,3 +772,119 @@ test('R2-F3 open_tab 无绑定回退（旧接线）：tabs API 沿 currentTab �
   assert.equal(calls.update, 0, '拒绝路径零导航');
   assert.equal(calls.create, 0, '拒绝路径零新开');
 });
+
+// ---------- R3 回归钉：导航确认卡的承诺兑现（R3-B1 / R3-B2，批 A 换 B 的路径全堵死） ----------
+// 决策形状照真实管线：tool-loop 审批落定后把闸门 verdict 原样交给 run（action 仍是 'ask'，
+// forceNav / navConfirm / requestedUrl / bind? 原样携带）。
+
+test('R3-B1 导航确认卡但绑定缺省（facts 阶段页面没读到）：执行端直接拒绝，兑现卡面「允许后多半会被拒绝」', async () => {
+  const nav = mkNav();
+  const env = fakeNavChrome({});
+  env.tabs[9] = { ...env.tabs[9], windowId: 1 };
+  // 前置：open_tab 'new' 开出任务目标页 tab 9（出卡时页面还在）
+  await withChrome(env, () => OPEN_TOOL.run({ url: 'https://shop.test/item', target: 'new' }, { state: { navGuard: nav } }));
+  assert.equal(nav.taskTargetTabId, 9, '前置：任务目标页锁定 tab 9');
+  // 闸门期 tabs.get 抛错 → facts 读不到页面 → 决策不带 bind；执行期恢复（run 端拿到的是
+  // 「闸门没给绑定」的决策，哪怕此时能重新解析也不许就地现解析）
+  let gateGetFail = false;
+  const realGet = env.chrome.tabs.get;
+  env.chrome.tabs.get = async (id) => { if (gateGetFail && id === 9) throw new Error('No tab with id: 9'); return realGet(id); };
+  let creates = 0;
+  const realCreate = env.chrome.tabs.create;
+  env.chrome.tabs.create = async (...a) => { creates += 1; return realCreate(...a); };
+  const args = { url: 'https://docs.test/page', target: 'current' };
+
+  // 第一步解析正常：任务目标页 tab 9 有效
+  const t = await withChrome(env, () => resolveTarget({ name: 'open_tab' }, args, nav));
+  assert.equal(t.tabId, 9, '出卡时解析正常：tab 9 还在');
+
+  // facts 阶段 tabs.get 抛错：按读不到收口，决策不带绑定快照（闸门出导航确认卡，卡面写「信息缺失」）
+  gateGetFail = true;
+  const f = await withChrome(env, () => OPEN_TOOL.facts(args, { target: { tabId: 9 } }));
+  assert.equal(f.ok, false, 'facts：页面读不到按读不到收口');
+  assert.equal(f.bind, undefined, '决策不带绑定快照');
+
+  // 用户批准 → run：navConfirm 卡 + 无绑定 → 必须兑现承诺直接拒绝，不得就地现解析
+  gateGetFail = false;
+  const getsBefore = env.gets.length;
+  const out = await withChrome(env, () => OPEN_TOOL.run(args, {
+    state: { navGuard: nav },
+    target: { tabId: 9 },
+    decision: { action: 'ask', forceNav: true, navConfirm: true, requestedUrl: args.url },
+  }));
+  assert.deepEqual(out, { text: NAV_MESSAGES.tabChanged, isError: true }, '卡面承诺兑现：信息缺失 → 允许 → 拒绝');
+  assert.equal(env.updates.length, 0, '拒绝路径零导航');
+  assert.equal(creates, 0, '拒绝路径零新开');
+  assert.equal(env.gets.length - getsBefore, 0, '拒绝路径不重新解析（哪怕 tab 9 已恢复可读）');
+});
+
+test('R3-B2 绑定页已关 / 焦点失效：直接拒绝，不再回退换页（前台是独立聊天页也不豁免）', async () => {
+  const nav = mkNav();
+  const env = fakeNavChrome({});
+  env.tabs[9] = { ...env.tabs[9], windowId: 1 };
+  env.chrome.runtime = { id: 'abcdefghijklmnop' }; // 旧回退的独立聊天页识别条件（现已删除，保留场景完整性）
+  const bind = { tabId: 9, windowId: 1, hostType: 'sidepanel', sourceUrl: 'https://shop.test/item' };
+  const runArgs = { url: 'https://docs.test/form', target: 'current' };
+  const runCtx = (b) => ({
+    state: { navGuard: nav },
+    target: { tabId: 9 },
+    decision: { action: 'ask', forceNav: true, navConfirm: true, requestedUrl: runArgs.url, bind: b },
+  });
+
+  // 微钉①：focusedAway 焦点失效在碰 tabs.get 之前就拒绝（分支次序不变）
+  const getsBefore = env.gets.length;
+  const outFa = await withChrome(env, () => OPEN_TOOL.run(runArgs, runCtx({ ...bind, focusedAway: true })));
+  assert.deepEqual(outFa, { text: NAV_MESSAGES.tabChanged, isError: true }, '焦点失效绑定拒绝');
+  assert.equal(env.gets.length - getsBefore, 0, 'focusedAway 在 tabs.get 之前拒绝');
+
+  // 主场景：绑定页 tab 9 审批期间被用户关掉（tabs.get 抛错）；前台特设为本扩展独立聊天页、
+  // 且还有可读网页 tab 11——旧回退会在此 query 并捡最近网页换页导航，新语义零查询直接拒绝
+  env.state.dropTarget = true;
+  const queries = [];
+  const ownPage = `chrome-extension://${env.chrome.runtime.id}/src/chatpage/chatpage.html`;
+  env.chrome.tabs.query = async (q) => {
+    queries.push({ ...q });
+    return q && q.url ? [env.tabs[11]] : [{ ...env.tabs[7], url: ownPage, active: true }];
+  };
+  const out = await withChrome(env, () => OPEN_TOOL.run(runArgs, runCtx(bind)));
+  assert.deepEqual(out, { text: NAV_MESSAGES.tabChanged, isError: true }, '绑定页已关直接拒绝');
+  assert.equal(env.updates.length, 0, '拒绝路径零导航');
+  assert.equal(queries.length, 0, '不再回退查询（旧回退会 query 捡最近网页换页）');
+});
+
+test('R3-B2 绑定页被换走（host 漂移 / 来源地址解析失败）：拒绝——同 tab 但已不是出卡时那个网站', async () => {
+  const nav = mkNav();
+  const env = fakeNavChrome({});
+  // tab 9 还在同一窗口，但页面内容已被换成 vela.test（出卡时是 shop.test）
+  env.tabs[9] = { id: 9, url: 'http://vela.test/b', status: 'complete', windowId: 1 };
+  const runArgs = { url: 'https://docs.test/page', target: 'current' };
+  const runCtx = (b) => ({
+    state: { navGuard: nav },
+    target: { tabId: 9 },
+    decision: { action: 'ask', forceNav: true, navConfirm: true, requestedUrl: runArgs.url, bind: b },
+  });
+  const out = await withChrome(env, () => OPEN_TOOL.run(runArgs, runCtx({ tabId: 9, windowId: 1, hostType: 'sidepanel', sourceUrl: 'http://shop.test/a' })));
+  assert.deepEqual(out, { text: NAV_MESSAGES.tabChanged, isError: true }, 'host 漂移拒绝');
+  assert.equal(env.updates.length, 0, '拒绝路径零导航');
+
+  // 来源地址解析不了（缺 / 非法）按拒绝处理（保守侧）
+  const outBad = await withChrome(env, () => OPEN_TOOL.run(runArgs, runCtx({ tabId: 9, windowId: 1, hostType: 'sidepanel', sourceUrl: '不是网址' })));
+  assert.deepEqual(outBad, { text: NAV_MESSAGES.tabChanged, isError: true }, '来源地址解析失败按拒绝');
+  assert.equal(env.updates.length, 0, '拒绝路径零导航');
+});
+
+test('R3-B2 同 tab 同 host 路径漂移照常放行（收紧不误伤同站内跳转）', async () => {
+  const nav = mkNav();
+  const env = fakeNavChrome({});
+  env.tabs[9] = { ...env.tabs[9], windowId: 1, url: 'https://shop.test/other' }; // 同站不同路径
+  const out = await withChrome(env, () => OPEN_TOOL.run({ url: 'https://shop.test/checkout', target: 'current' }, {
+    state: { navGuard: nav },
+    target: { tabId: 9 },
+    decision: { action: 'ask', forceNav: true, navConfirm: true, requestedUrl: 'https://shop.test/checkout', bind: { tabId: 9, windowId: 1, hostType: 'sidepanel', sourceUrl: 'https://shop.test/item' } },
+  }));
+  const contract = JSON.parse(out.text || out);
+  assert.equal(contract.tab_id, 9, '复核通过照常导航');
+  assert.equal(contract.nav_status, 'completed');
+  assert.equal(env.updates.length, 1);
+  assert.equal(env.updates[0][0], 9, 'update 落在绑定的 tab 9');
+});

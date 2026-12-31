@@ -12,7 +12,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { BROWSER_TOOLS, resolveTarget, TOOLS_SYSTEM_PROMPT } from '../src/llm/browser-tools.js';
-import { RETURN_SCHEMA_KEYS, TYPE_TEXT_MESSAGES } from '../src/llm/nav-contracts.js';
+import { NAV_MESSAGES, RETURN_SCHEMA_KEYS, TYPE_TEXT_MESSAGES } from '../src/llm/nav-contracts.js';
 import { createNavGuard } from '../src/llm/nav-guard.js';
 import { createPermGate } from '../src/perm/runtime.js';
 import * as injected from '../src/content/injected.js';
@@ -746,4 +746,29 @@ test('R2-F4③ 最近锚指向的账本条目缺失：ref 按 refStale 收口（
   const r = await withChrome(env, () => CLICK_TOOL.run({ ref: 3 }, { state: { navGuard: nav }, target: { tabId: TAB.id }, decision: { action: 'run' } }));
   assert.deepEqual(r, { text: TYPE_TEXT_MESSAGES.refStale, isError: true }, 'run 端同判 refStale');
   assert.equal(env.calls.filter((c) => c[0] === 'probe' || c[0] === 'click').length, 0, '拒绝零注入');
+});
+
+// ---------- R2-F3 回归钉：open_tab 无绑定回退解析抛错按「目标不可用」收口（4f6b0a8） ----------
+
+test('R2-F3 open_tab 无绑定回退（旧接线）：tabs API 沿 currentTab 路径抛错时收口成 tabChanged 拒绝，不打断整轮', async () => {
+  // 假 chrome：tabs.query 一律 reject（模拟 tabs API 故障）。ctx 不带 target 键
+  // （hasGateTarget=false），targetTabOf 不会走 tabId 短路、会真的调 fallback() 触到 query
+  // ——抛错必须被 open_tab run 无绑定分支的 try/catch 吃掉（tab=null → tabChanged 拒绝），
+  // 而不是向外 reject 打断整轮。
+  // （对照说明：ctx 带 target 键且 target.tabId=null 时走 hasGateTarget 短路返回 null，
+  // 不触碰 query——那条路径已由上方 R1-B4 的 out2 用例钉住，本例只钉「解析自身抛错」这一支。）
+  const calls = { update: 0, create: 0 };
+  const env = {
+    chrome: {
+      tabs: {
+        query: async () => { throw new Error('tabs API down'); },
+        update: async () => { calls.update += 1; },
+        create: async () => { calls.create += 1; },
+      },
+    },
+  };
+  const out = await withChrome(env, () => OPEN_TOOL.run({ url: 'https://vela.test/list', target: 'current' }, {}));
+  assert.deepEqual(out, { text: NAV_MESSAGES.tabChanged, isError: true }, '解析抛错收口成目标不可用拒绝');
+  assert.equal(calls.update, 0, '拒绝路径零导航');
+  assert.equal(calls.create, 0, '拒绝路径零新开');
 });

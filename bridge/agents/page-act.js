@@ -201,12 +201,26 @@ export const PAGE_CLICK_TOOL_DESCRIPTION =
 // safeParse；tools/list 转 JSON Schema 失败时回落 {type:'object',properties:{}}，参数说明
 // 放在工具描述文本里）。字段级校验不在这里重复——ref 形状 / 等待参数的钳制都由 handler 做
 //（唯一一份），这层只拦「根本不是对象」的输入。
+//
+// r42 真机故障修复：SDK 0.3.300 的 McpServer.validateToolInput 对无 _zod 标记的 schema 走
+// await schema.safeParseAsync(args)——注册判定只查 typeof safeParse，运行时调的却是
+// safeParseAsync。只有 parse + safeParse 的鸭子 schema 注册能过、调用必抛
+// TypeError（"safeParseAsync is not a function"，1.21.0 / 1.22.0 两次真机任务失败同因）。
+// 所以鸭子 schema 必须三个方法齐备：parse / safeParse / safeParseAsync，异步方法委托同一份
+// validate（规则只写一份），返回形状与 safeParse 逐字段相同。回归测试 sdk-schema.test.js
+// 打真 SDK 钉住这条链路。
 function actToolSchema() {
   const validate = (input) => {
     if (input === null || typeof input !== 'object' || Array.isArray(input)) {
       return { ok: false, message: 'page_snapshot_interactive / page_click 的参数必须是一个对象' };
     }
     return { ok: true, value: input };
+  };
+  const settle = (input) => {
+    const r = validate(input);
+    return r.ok
+      ? { success: true, data: r.value }
+      : { success: false, error: { issues: [{ message: r.message }] } };
   };
   return {
     parse(input) {
@@ -215,10 +229,10 @@ function actToolSchema() {
       return r.value;
     },
     safeParse(input) {
-      const r = validate(input);
-      return r.ok
-        ? { success: true, data: r.value }
-        : { success: false, error: { issues: [{ message: r.message }] } };
+      return settle(input);
+    },
+    async safeParseAsync(input) {
+      return settle(input);
     },
   };
 }

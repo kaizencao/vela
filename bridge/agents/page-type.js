@@ -185,13 +185,21 @@ export const PAGE_TYPE_TOOL_DESCRIPTION =
 
 // SDK 的 tool() 只认 Zod schema 或 Zod raw shape——沿 page-act.js 的鸭子判定同款（有 parse +
 // safeParse 就当 Zod schema）。字段级校验不在这里重复——ref 形状 / text 非空 / 等待参数的
-// 钳制都由 handler 做唯一一份，这层只拦「根本不是对象」的输入
+// 钳制都由 handler 做唯一一份，这层只拦「根本不是对象」的输入。
+// r42 同款修复（见 page-act.js 的块注释）：SDK 0.3.300 运行时走 safeParseAsync，鸭子 schema
+// 三个方法必须齐备，异步方法委托同一份 validate，返回形状与 safeParse 逐字段相同
 function typeToolSchema() {
   const validate = (input) => {
     if (input === null || typeof input !== 'object' || Array.isArray(input)) {
       return { ok: false, message: 'page_type 的参数必须是一个对象' };
     }
     return { ok: true, value: input };
+  };
+  const settle = (input) => {
+    const r = validate(input);
+    return r.ok
+      ? { success: true, data: r.value }
+      : { success: false, error: { issues: [{ message: r.message }] } };
   };
   return {
     parse(input) {
@@ -200,10 +208,10 @@ function typeToolSchema() {
       return r.value;
     },
     safeParse(input) {
-      const r = validate(input);
-      return r.ok
-        ? { success: true, data: r.value }
-        : { success: false, error: { issues: [{ message: r.message }] } };
+      return settle(input);
+    },
+    async safeParseAsync(input) {
+      return settle(input);
     },
   };
 }

@@ -50,6 +50,7 @@ export const SUITES = [
   ['r42 拟人导航单元：nav-guard 转移表与阻断事件分组 / nav-guard 终局与五字段', ['scripts/test-nav-guard-unit.mjs'], { offline: true }],
   ['r42 拟人输入单元：type_text 身份与复核 / type_text 脱敏矩阵', ['scripts/test-type-text-unit.mjs'], { offline: true }],
   ['r42 修复轮 4 单元：click 子步骤失败账本键（wait_for / fetch_url 身份共键、证据闭合、主键只记点击）', ['scripts/test-click-ledger-unit.mjs'], { offline: true }],
+  ['r42 最小修复单元：ref 标签页作用域 / 任务目标页锁定 / 策略五要素', ['scripts/test-r42-minfix-unit.mjs'], { offline: true }],
   ['审批卡按网站放开：网站行 / 做了会怎样 / 总是允许落定 单元', ['scripts/test-perm-card-unit.mjs'], { offline: true }],
   ['自动放行：生效档位 / session 键名 / 确认框与提示文案 / 设置归一 单元', ['scripts/test-perm-mode-unit.mjs'], { offline: true }],
   ['敏感输入框脱敏：识别规则 / 遮罩视图 / 五个取值出口嵌入一致性 单元', ['scripts/test-sensitive-input.mjs'], { offline: true }],

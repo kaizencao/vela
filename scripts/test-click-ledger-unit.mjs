@@ -20,6 +20,15 @@ let tick = 0;
 const mkNav = () => createNavGuard({ now: () => 1000 + tick++ });
 const TAB = { id: 7, url: 'https://vela.test/list' };
 
+// R1-F2（Codex R1）之后守卫在场时的点击前置：任务里 snapshot_interactive 成功过、ref 在
+// 最近一次快照的账里。账本测试不关心这套前置，直种一份覆盖用到的 ref 的快照并设最近快照锚
+//（生产路径由快照 run 回写账本时写入）——账本行为断言零改动
+const seedSnap = (nav, refs = ['omx-3', 'omx-5']) => {
+  nav.noteSnapshot({ tabId: TAB.id, docId: 'doc-A', refIdentity: new Map(refs.map((r) => [r, `t-${r}`])) });
+  nav.__lastSnapTabId = TAB.id;
+  return nav;
+};
+
 async function withChrome(env, fn) {
   const saved = globalThis.chrome;
   const savedFetch = globalThis.fetch;
@@ -62,7 +71,7 @@ const mkCtx = (nav) => ({ state: { navGuard: nav }, target: { tabId: TAB.id }, d
 // ---------- click 子步骤失败账本键（修复轮 4 ④ B09③） ----------
 
 test('click 账本（修复轮 4 ④）：等待子步骤超时记 wait_for 身份独立键——无等待的重试成功不冲账，真实观测到才闭合', async () => {
-  const nav = mkNav();
+  const nav = seedSnap(mkNav());
   // 第 1 次点击成功但等待信号超时：主键记成功（点击本身没失败），等待失败记 wait_for 身份键
   let env = fakeClickChrome({
     clickResults: [{ ok: true, clicked: 'omx-5', url: TAB.url }],
@@ -85,7 +94,7 @@ test('click 账本（修复轮 4 ④）：等待子步骤超时记 wait_for 身�
 
   // 真实观测到信号（wait_for 成功）→ 同键闭合。settle('end') 终态一次性（returned 即钉死），
   // 闭合后的完成收尾在新守卫上重演同一序列验证
-  const nav2 = mkNav();
+  const nav2 = seedSnap(mkNav());
   env = fakeClickChrome({
     clickResults: [{ ok: true, clicked: 'omx-5', url: TAB.url }],
     waitResults: [{ ok: false, ms: 8000 }],
@@ -100,7 +109,7 @@ test('click 账本（修复轮 4 ④）：等待子步骤超时记 wait_for 身�
 });
 
 test('click 账本（修复轮 4 ④）：带同样等待的点击成功闭合等待键——观测点就地收口，不留到收尾', async () => {
-  const nav = mkNav();
+  const nav = seedSnap(mkNav());
   const waitKey = 'wait_for wait text 加载完成';
   // 第 1 次：等待超时进账
   let env = fakeClickChrome({
@@ -121,7 +130,7 @@ test('click 账本（修复轮 4 ④）：带同样等待的点击成功闭合�
 });
 
 test('click 账本（修复轮 4 ④）：同页链接就地读取失败记 fetch_url 身份键——主键只记点击成败', async () => {
-  const nav = mkNav();
+  const nav = seedSnap(mkNav());
   const env = fakeClickChrome({ clickResults: [{ ok: true, clicked: 'omx-3', heldNav: 'https://vela.test/detail', url: TAB.url }] });
   const out = await withChrome({
     ...env,
@@ -137,7 +146,7 @@ test('click 账本（修复轮 4 ④）：同页链接就地读取失败记 fetc
 });
 
 test('click 账本（修复轮 4 ④）：点击本身失败只记主键——成功路径无子步骤键残留', async () => {
-  const nav = mkNav();
+  const nav = seedSnap(mkNav());
   const env = fakeClickChrome({ clickResults: [{ ok: false, error: 'no-such-ref' }] });
   // 点击失败照工具语义抛错（调用方转 isError），账本在 finally 里照记
   await withChrome(env, () => assert.rejects(() => CLICK_TOOL.run({ ref: 3 }, mkCtx(nav)), /no-such-ref/));

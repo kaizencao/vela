@@ -207,8 +207,9 @@ const RECIPES = {
 // ---------- mock LLM：按用户消息里的标签出工具调用 ----------
 const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 let lastToolOut = ''; // 模型这一轮看到的最后一个工具结果的原文（回答正文是渲染过的，工具输出拿这个比）
+const omTags = new Map(); // 手钉的元素序号（id → ref）：快照会把全页 omx-* 抹掉重排，点之前 retag 把序号重钉回目标元素
 const mock = await startMockLlm({
-  respond: (req) => {
+  respond: async (req) => { // async：#点编号 / #点跳转 要先 retag（mock-llm 对 respond 的返回值有 await）
     const lastUser = req.messages.map((m) => m.role).lastIndexOf('user');
     const mine = req.messages.slice(lastUser + 1).filter((m) => m.role === 'tool').flatMap((m) => m.toolResults);
     const turn = mine.length;
@@ -226,10 +227,18 @@ const mock = await startMockLlm({
       }
       return { text: `点击结果：${last}` };
     }
-    const byRef = /^#点编号\|(\d+)$/.exec(user); // 不快照，直接点指定序号
-    if (byRef) return turn === 0 ? call('click', 'click_element', { ref: `#${byRef[1]}` }) : { text: `点击结果：${last}` };
-    const nav = /^#点跳转\|(\d+)$/.exec(user); // 显式让当前页跟着链接跳走
-    if (nav) return turn === 0 ? call('nav', 'click_element', { ref: `#${nav[1]}`, on_same_tab: 'navigate' }) : { text: `点击结果：${last}` };
+    const byRef = /^#点编号\|(\d+)$/.exec(user); // 先快照（点击要求本轮快照过），再点指定序号；点之前把序号重钉回目标
+    if (byRef) {
+      if (turn === 0) return call('snap', 'snapshot_interactive', {});
+      if (turn === 1) { await retag(); return call('click', 'click_element', { ref: `#${byRef[1]}` }); }
+      return { text: `点击结果：${last}` };
+    }
+    const nav = /^#点跳转\|(\d+)$/.exec(user); // 显式让当前页跟着链接跳走（同样先快照再点）
+    if (nav) {
+      if (turn === 0) return call('nav', 'snapshot_interactive', {});
+      if (turn === 1) { await retag(); return call('nav', 'click_element', { ref: `#${nav[1]}`, on_same_tab: 'navigate' }); }
+      return { text: `点击结果：${last}` };
+    }
     if (user === '#当前页') return turn === 0 ? call('page', 'get_current_page', {}) : { text: `当前网页：${last.slice(0, 300)}` };
     const pick = /^#采集\|(\w+)$/.exec(user);
     if (pick) return turn === 0 ? call('recipe', 'extract_click_collect', { recipe: RECIPES[pick[1]] }) : { text: `采集结果：${last.slice(0, 300)}` };
@@ -460,6 +469,12 @@ const section = async (num, name, fn) => {
 };
 
 let tab; // 网页标签
+// 快照会把全页 omx-* 抹掉按 DOM 序重排：点手钉序号之前，把那个序号从整页摘下来重钉到目标元素上
+//（同一序号被钉过多个元素时，最后钉的那个赢——每段都是先 tag 再 U.start，当前目标必是最后一个）
+const retag = async () => {
+  if (!omTags.size) return;
+  await tab.evaluate(`(() => { for (const [id, ref] of ${JSON.stringify([...omTags])}) { const el = document.getElementById(id); if (!el) continue; for (const old of document.querySelectorAll('[data-om-ref="' + ref + '"]')) old.removeAttribute('data-om-ref'); el.setAttribute('data-om-ref', ref); } return 1; })()`);
+};
 let chat; // 独立聊天页
 let U;
 try {
@@ -484,7 +499,9 @@ try {
     await waitFor(() => tab.evaluate(`location.href === ${JSON.stringify(PUB + path)} && document.readyState === 'complete' && !!document.getElementById('log')`), { timeout: 10000 });
     await sleep(600);
   };
-  const tag = (id, ref) => tab.evaluate(`(() => { const el = document.getElementById(${JSON.stringify(id)}); if (!el) return false; el.setAttribute('data-om-ref', ${JSON.stringify(ref)}); return true; })()`);
+  // 先 delete 再 set：Map.set 对已有键只更新值、不挪插入序，同一元素换过 ref（local-same omx-3→omx-4）
+  // 会留在旧位置，retag 时同号的新主（循环里后钉的 pub-new omx-4）反而后处理、把序号抢回去
+  const tag = (id, ref) => { omTags.delete(id); omTags.set(id, ref); return tab.evaluate(`(() => { const el = document.getElementById(${JSON.stringify(id)}); if (!el) return false; el.setAttribute('data-om-ref', ${JSON.stringify(ref)}); return true; })()`); };
   const pageState = async () => ({
     hits: Number(await tab.evaluate(`document.getElementById('log').dataset.hits`)),
     last: await tab.evaluate(`document.getElementById('log').dataset.last || ''`),
@@ -826,7 +843,8 @@ try {
     steps = await U.steps();
     const after = await pageState();
     check('网站被禁止 + 自动放行：点击同样跳过（不弹卡、不执行），步骤行带「解除禁止」',
-      end.ok && (await U.cards()).length === 0 && end.text.includes(BLOCK_MSG) && after.hits === before.hits && blockRow(steps) === 1 && CLICK_ROW.test(steps[0]?.title || ''), { steps, text: end.text.slice(0, 160), hits: [before.hits, after.hits] });
+      // mock 现在先快照再点（快照同样被网站规则跳过）：跳过的步骤行有两行，第 1 行是快照、第 2 行是点击
+      end.ok && (await U.cards()).length === 0 && end.text.includes(BLOCK_MSG) && after.hits === before.hits && blockRow(steps) === 2 && CLICK_ROW.test(steps[1]?.title || ''), { steps, text: end.text.slice(0, 160), hits: [before.hits, after.hits] });
 
     await setRule('allow');
     await U.newConv('default');
@@ -1679,10 +1697,11 @@ try {
       check('拒绝后：本机服务没收到请求', end.ok && end.text.includes(DENY) && after.admin === before.admin, { text: end.text.slice(0, 160), admin: [before.admin, after.admin] });
 
       // 同一个页面上的链接指向 localhost：主机名不同就是不同源，虽然都是本机
-      await tag('localhost-new', 'omx-13');
+      // 序号用 12：快照会把全页重排（纯 a/button 至少 12 个，序号必须落在快照认领过的号段里）
+      await tag('localhost-new', 'omx-12');
       await toWeb();
       before = await pageState();
-      n = await U.start('#点编号|13');
+      n = await U.start('#点编号|12');
       c = await U.waitCard((x) => x.targetShown && x.siteShown);
       check('链接指向 localhost（与 127.0.0.1 上的页面不同源）：自动放行下照样红线卡，「网站」一行是 localhost，「目标」一栏带着地址',
         expectRedline(c, { title: '点击「换主机名打开后台」', site: SITE_HOST, reason: R3, target: ['目标：<a>「换主机名打开后台」', `链接会在新标签页打开：${OTHER}`] }) && (await U.cards()).length === 1, c);
@@ -1693,7 +1712,7 @@ try {
         end.ok && end.text.includes(DENY) && after.hits === before.hits && after.admin === before.admin && (await tabCount()) === tabs0 && (await here()) === LINKS,
         { text: end.text.slice(0, 160), hits: [before.hits, after.hits], admin: [before.admin, after.admin], tabs: [tabs0, await tabCount()] });
       // 「允许一次」：新标签页落在的正是用户在卡上看到并允许的那个地址——护栏照常读正文、关标签页
-      n = await U.start('#点编号|13');
+      n = await U.start('#点编号|12');
       await U.waitCard((x) => x.targetShown && x.siteShown);
       await U.press('允许一次');
       end = await U.done(n, WAIT);

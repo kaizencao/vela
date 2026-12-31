@@ -2104,7 +2104,9 @@ export async function createChatView() {
             const guard = bag && bag.navGuard;
             let target = null;
             try {
-              target = await resolveTarget(tool, args);
+              // 第三参把守卫交给 resolveTarget（r42 最小修复 P0-2）：隐式解析认任务目标页——
+              // 判定与执行共用同一个解析结果，同页不变量不变
+              target = await resolveTarget(tool, args, guard);
               if (bag) bag.target = target;
               if (!guard) throw new Error('导航守卫不在状态袋上');
               const gv = await guard.gateTool({ tool, args, target });
@@ -2389,10 +2391,11 @@ export async function createChatView() {
     // 截图外发（r37）：强制确认卡——标题钉死「截图外发确认」，不画网站行和「在本网站总是允许」
     //（站点规则不放行截图），不记「本对话不再询问」（每张都要问），按钮是「允许本次」
     const forceConfirm = decision?.forceConfirm === true;
-    // r42 导航确认卡（TRD §3.4，不复用 forceConfirm 变量）：标题钉死「导航确认」，正文一行
-    // 「AI 将在当前标签页打开 {host}，当前页面会被替换」（host=verdict.requestedUrl），按钮
-    // 「允许本次 / 拒绝」；不画网站行、「总是允许」、「本对话不再询问」，不记 toolAllow，
-    // 不重复显示 approvalEffect（正文已把后果说清）
+    // r42 导航确认卡（TRD §3.4，不复用 forceConfirm 变量）：标题钉死「导航确认」，正文按绑定
+    // 说两行——「AI 将在任务目标标签页打开 {requestedUrl}」+「被替换页面：{bind.sourceUrl 的
+    // host}」（R2-F2：导航落在的是任务目标标签页，不是「当前标签页」——前台页与目标页不是
+    // 同一页时，旧文案指错被替换的页面），按钮「允许本次 / 拒绝」；不画网站行、「总是允许」、
+    // 「本对话不再询问」，不记 toolAllow，不重复显示 approvalEffect（正文已把后果说清）
     const navConfirm = decision?.navConfirm === true;
     // 绑定复核（§3.4 复核协议③）：审批期间挂焦点监听，任一焦点变化事件→绑定立即失效标记，
     // run 前复核对已失效绑定直接拒绝（「切走再切回通过」的轨迹闭合）；监听在审批结算时清理
@@ -2448,7 +2451,19 @@ export async function createChatView() {
           mk('图片将包含页面上可见的第三方内容'),
         );
       } else if (navConfirm) {
-        extraLines.push(mk(`AI 将在当前标签页打开 ${decision.requestedUrl || ''}，当前页面会被替换`));
+        // 卡面用 bind 说清两件事（R2-F2）：导航落在任务目标标签页；被替换的是那一页（只展示
+        // host，不展示完整地址）。绑定缺失（闸门期目标页解析已失败，runtime 不带 bind）时
+        // 明确说目标信息拿不到：允许后执行端绑定复核多半会拒绝
+        if (navBind && typeof navBind.sourceUrl === 'string' && navBind.sourceUrl) {
+          let host = '';
+          try { host = new URL(navBind.sourceUrl).host; } catch { host = ''; }
+          extraLines.push(
+            mk(`AI 将在任务目标标签页打开 ${decision.requestedUrl || ''}`),
+            mk(`被替换页面：${host || '（未知）'}`),
+          );
+        } else {
+          extraLines.push(mk('任务目标标签页信息缺失，允许后多半会被拒绝'));
+        }
       }
       const note = document.createElement('div');
       note.className = 'om-perm-note';
@@ -2467,7 +2482,7 @@ export async function createChatView() {
           ? String(tool.approvalEffect(args) || '')
           : String(tool.approvalEffect || '');
       } catch { effectText = ''; }
-      // 导航确认卡不重复显示 approvalEffect（「当前页面会被替换」正文已说清，互斥延伸断言）
+      // 导航确认卡不重复显示 approvalEffect（卡面正文两行已把后果说清，互斥延伸断言）
       if (navConfirm) effectText = '';
       if (effectText) effect.textContent = effectText;
       // 参数详情默认折叠（二十五轮）：details + summary 一行摘要（工具名 + 关键参数截断），

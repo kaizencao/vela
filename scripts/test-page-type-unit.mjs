@@ -223,7 +223,11 @@ test('输入 handler：clear_first=false 追加 / submit=true 提交的透传与
 test('输入 handler：拒绝返回明确中文错误且不 do，仍然恰一次确认', async () => {
   const { deps, calls } = makeDeps({ outcome: 'deny' });
   const r = await pageTypeHandler(deps, { ref: '#1', text: 'hello' });
-  assert.ok(r.isError && resultText(r) === PAGE_TYPE_DENIED_TEXT);
+  // r43 B11：拒绝文案 = 原文案 + K6 块（manual-confirm / deterministic / not-dispatched）
+  const denyText = resultText(r);
+  assert.ok(r.isError && denyText.startsWith(PAGE_TYPE_DENIED_TEXT), '原拒绝文案原样保留在前');
+  assert.ok(denyText.includes('VELA_NAV_ERROR code= reason=manual-confirm'), denyText);
+  assert.ok(denyText.includes('deterministic=true dispatchState=not-dispatched'), denyText);
   assert.equal(calls[PAGE_TYPE_OP].length, 1, '只有 meta 无 do');
   assert.equal(calls.asked, 1);
 });

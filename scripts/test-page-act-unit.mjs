@@ -175,7 +175,12 @@ test('快照 handler：无 act caps 自报升级提示，不问不读', async ()
 test('快照 handler：拒绝返回明确中文错误且不读 full', async () => {
   const { deps, calls } = makeDeps({ outcome: 'deny' });
   const r = await pageSnapshotHandler(deps, {});
-  assert.ok(r.isError && resultText(r) === PAGE_SNAPSHOT_DENIED_TEXT);
+  // r43 B11（行 17-19）：拒绝文案 = 原中文文案 + 换行 + K6 五字段块（用户拒绝 → manual-confirm，
+  // code 空缺不进四码体系、deterministic、not-dispatched）
+  const denyText = resultText(r);
+  assert.ok(r.isError && denyText.startsWith(PAGE_SNAPSHOT_DENIED_TEXT), '原拒绝文案原样保留在前');
+  assert.ok(denyText.includes('VELA_NAV_ERROR code= reason=manual-confirm'), denyText);
+  assert.ok(denyText.includes('deterministic=true dispatchState=not-dispatched'), denyText);
   assert.equal(calls[PAGE_SNAPSHOT_OP].length, 1, '只有 meta 无 full');
   assert.equal(calls.asked, 1, '仍然恰一次确认');
 });
@@ -254,7 +259,11 @@ test('点击 handler：无 act caps 自报升级提示；拒绝路径不 do', as
   assert.ok(a.isError && resultText(a) === PAGE_ACT_UNSUPPORTED_TEXT);
   const { deps, calls } = makeDeps({ outcome: 'deny' });
   const r = await pageClickHandler(deps, { ref: '#1' });
-  assert.ok(r.isError && resultText(r) === PAGE_CLICK_DENIED_TEXT);
+  // r43 B11：拒绝文案 = 原文案 + K6 块（manual-confirm / deterministic / not-dispatched）
+  const denyText = resultText(r);
+  assert.ok(r.isError && denyText.startsWith(PAGE_CLICK_DENIED_TEXT), '原拒绝文案原样保留在前');
+  assert.ok(denyText.includes('VELA_NAV_ERROR code= reason=manual-confirm'), denyText);
+  assert.ok(denyText.includes('deterministic=true dispatchState=not-dispatched'), denyText);
   assert.equal(calls[PAGE_CLICK_OP].length, 1, '只有 meta 无 do');
 });
 

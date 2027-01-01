@@ -189,13 +189,22 @@ test('type_text 执行链：内核错误分类码换算——sensitive 不记重
     if (counted) assert.equal(nav.attempts.get(key).count, 1, `${code} 记一次失败`);
     else assert.equal(nav.attempts.get(key), undefined, 'sensitive 不进重试账本');
   }
-  // 注入本身抛错（文档销毁窗口等）：identityChanged + 记一次失败
+  // r43 B12 反例（PRD P0-4）：注入本身抛错（注入超时 / 撞文档销毁窗口）= 结果未知——写入
+  // 可能已生效。不得声明「本次输入未执行」（修复前在这里返回 identityChanged）、不计普通
+  // 失败次数（修复前 count=1）；实例进独立未知态 dispatched-unknown（修复前 pending_settle），
+  // 回执带 K6 五字段块（deterministic:false / dispatchState:dispatch-unknown）
   const env = fakeChromeForRun({ kernel: 'throw' });
   const { nav, ctx } = setup();
   const r = await withChrome(env, () => TYPE_TOOL.run({ ref: 3, text: '张三' }, ctx));
-  assert.deepEqual(r, { text: TYPE_TEXT_MESSAGES.identityChanged, isError: true });
+  assert.equal(r.isError, true);
+  assert.ok(!r.text.includes('本次输入未执行'), `未知结果不得声明未执行；实际：${r.text}`);
+  assert.ok(r.text.includes('VELA_NAV_ERROR'), '回执带 K6 五字段块');
+  assert.ok(r.text.includes('deterministic=false') && r.text.includes('dispatchState=dispatch-unknown'), '未知结果五字段：deterministic:false / dispatch-unknown');
   const key = nav.typeTextKey({ desc: '<input「收件人」>', text: '张三' });
-  assert.equal(nav.attempts.get(key).count, 1);
+  assert.equal(nav.attempts.get(key), undefined, '未知结果不计普通失败次数（修复前 count=1）');
+  const inst = [...nav.actions.values()].find((e) => e.kind === 'type');
+  assert.ok(inst, 'type 实例已入账');
+  assert.equal(inst.status, 'dispatched-unknown', '实例进独立未知态（修复前 pending_settle）');
 });
 
 test('type_text 执行链：同动作原样重试 ≤1——两次失败后第三次在重试预检就被拦，返回五字段 JSON', async () => {
@@ -218,17 +227,20 @@ test('type_text 执行链：同动作原样重试 ≤1——两次失败后第�
   assert.equal(injectCalls(env3.calls).length, 0, '重试预检在注入前拦下');
 });
 
-test('type_text 执行链（修复轮 4 ② B10）：submit=true 的失败记录点统一 `submit ${key}`——无 plain 残留，提交结算后收尾不交还', async () => {
-  // 写入注入抛错：失败记在 submit 身份下，plain 键零残留（旧实现记 plain 键 → 收尾被残留带进误交还）
+test('type_text 执行链（修复轮 4 ② B10 + r43 B12）：submit=true 的确定失败记录点统一 `submit ${key}`——无 plain 残留；注入异常 = 结果未知按 K6 未知块收口，两种身份都不记失败', async () => {
+  // 写入注入抛错（B12）：结果未知——不声明「本次输入未执行」、plain / submit 两种身份都不计
+  // 失败次数（修复前 submit 身份记 count=1），实例进 dispatched-unknown；hold 记录保持
   let env = fakeChromeForRun({ kernel: 'throw' });
   const s1 = setup();
   const args = { ref: 3, text: '张三', submit: true };
   const r1 = await withChrome(env, () => TYPE_TOOL.run({ ...args }, s1.ctx));
-  assert.deepEqual(r1, { text: TYPE_TEXT_MESSAGES.identityChanged, isError: true });
+  assert.equal(r1.isError, true);
+  assert.ok(!r1.text.includes('本次输入未执行') && r1.text.includes('dispatchState=dispatch-unknown'), '未知结果按 K6 未知块回执（修复前 identityChanged 在这里）');
   const plain1 = s1.nav.typeTextKey({ desc: '<input「收件人」>', text: '张三' });
-  assert.equal(s1.nav.attempts.get(plain1), undefined, 'plain 键无残留（旧实现在这里记了失败）');
-  assert.deepEqual(s1.nav.attempts.get(`submit ${plain1}`), { count: 1, lastFailed: true }, '失败记在 submit 身份下');
-  assert.ok(s1.nav.openFailures.has(`submit ${plain1}`), '未闭环失败与结算键同身份');
+  assert.equal(s1.nav.attempts.get(plain1), undefined, 'plain 键无残留');
+  assert.equal(s1.nav.attempts.get(`submit ${plain1}`), undefined, '未知结果不计普通失败次数（修复前 submit 身份 count=1）');
+  const inst1 = [...s1.nav.actions.values()].find((e) => e.kind === 'type');
+  assert.equal(inst1 && inst1.status, 'dispatched-unknown', '实例进独立未知态（修复前 pending_settle）');
 
   // 内核 ok:false（write-failed）：同样记 submit 身份
   env = fakeChromeForRun({ kernel: { ok: false, error: 'write-failed' } });

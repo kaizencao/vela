@@ -41,6 +41,9 @@ export const TYPE_TEXT_MESSAGES = Object.freeze({
   identityChanged: '目标标签页或页面内容已变化，本次输入未执行',
   probeFailed: '无法读取目标输入框信息，已拒绝',
   writeFailed: '写入失败：页面可能已重渲染，请重新 snapshot_interactive',
+  // r43 B12（PRD P0-4）：注入超时 / 撞文档销毁窗口 = 结果未知——写入可能已生效，不声明
+  //「本次输入未执行」；按 K6 未知块收口（deterministic:false / dispatchState:dispatch-unknown）
+  uncertain: '写入已尝试，但没有拿到页面回执：不能确认输入是否已经发生——不要假定输入或提交已发生，请重新 snapshot_interactive 确认页面状态后再决定下一步',
 });
 
 // ==========================================================================

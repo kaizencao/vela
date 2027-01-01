@@ -52,13 +52,16 @@ test('nav-contracts：常量单一源，钉值与冻结面（测试按导出名�
   for (const k of ['reachedOutside', 'blockedScope', 'tabChanged', 'navigating', 'retryExhausted', 'resnapshotFirst', 'panelBound', 'signalBAck', 'signalBAcked', 'returned', 'newTabOnce', 'guardError']) {
     assert.ok(typeof NAV_MESSAGES[k] === 'string' && NAV_MESSAGES[k].length > 0, `NAV_MESSAGES.${k} 在场`);
   }
-  for (const k of ['sensitive', 'refStale', 'identityChanged', 'probeFailed', 'writeFailed']) {
+  for (const k of ['sensitive', 'refStale', 'identityChanged', 'probeFailed', 'writeFailed', 'uncertain']) {
     assert.ok(typeof TYPE_TEXT_MESSAGES[k] === 'string' && TYPE_TEXT_MESSAGES[k].length > 0, `TYPE_TEXT_MESSAGES.${k} 在场`);
   }
   assert.equal(TYPE_TEXT_MESSAGES.sensitive, '这是敏感输入框，不能代填');
   assert.equal(TYPE_TEXT_MESSAGES.identityChanged, '目标标签页或页面内容已变化，本次输入未执行');
   assert.equal(TYPE_TEXT_MESSAGES.probeFailed, '无法读取目标输入框信息，已拒绝');
   assert.equal(TYPE_TEXT_MESSAGES.writeFailed, '写入失败：页面可能已重渲染，请重新 snapshot_interactive');
+  // r43 B12（PRD P0-4）：结果未知文案——不声明「本次输入未执行」（写入可能已生效）
+  assert.ok(!TYPE_TEXT_MESSAGES.uncertain.includes('未执行'), 'uncertain 文案不得声明未执行');
+  assert.ok(TYPE_TEXT_MESSAGES.uncertain.includes('不能确认输入是否已经发生'), 'uncertain 文案按「结果未知」收口');
 });
 
 test('nav-contracts：refStale 沿 typeByRef 既有文案（injected.js 内嵌原文在场）；runtime 判定层不另写红线文案字面量', () => {

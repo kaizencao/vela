@@ -1109,6 +1109,10 @@ const QUOTA_ERROR_TEXT = formatNavErrorText({
   message: '任务内未结算动作已达上限，请等待已有操作收敛或结束本轮',
   deterministic: true, dispatchState: 'not-dispatched',
 });
+// r43 B12（PRD P0-4）：点击结果未知的 message 文案——不声明「已点击」也不声明失败（点没点上
+// 不知道），叮嘱不要假定成功、先重新快照；K6 五字段块由调用点组装（code/reason 空缺按出口映射
+// err-uncertain 两行原样空缺）
+const CLICK_UNCERTAIN_TEXT = '点击已尝试，但没有拿到页面回执：不能确认点击是否已经发生——不要假定点击成功，请重新 snapshot_interactive 确认页面状态后再决定下一步';
 const armLedger = (nav, { key, kind, tabId, gen, baseline } = {}) => {
   if (!nav || typeof nav.armAction !== 'function' || !key) return null;
   const armed = nav.armAction({ retryKey: key, kind, tabId, gen, baseline });
@@ -1907,6 +1911,7 @@ export const BROWSER_TOOLS = [
       const guard = guardNewTabs(tab.id, args.on_new_tab || 'capture', allowedLocalAddress(ctx.decision), String(tab.url || ''));
       let note = '';
       let clickErr = null; // 重试账本用：finally 里统一按键记账，成功清键、失败记键（B10④）
+      let unknownOut = false; // r43 B12：结果未知（uncertain 回执 / 非确定性异常）——finally 按未知收口
       // 子步骤失败各自的信号键（修复轮 4 ④ B09③）：等待 / 就地读取没完成按信号身份独立进账
       //（与 wait_for / fetch_url 共键），不再折进 `click_element ${ref}` 主键——主键只记点击本身
       let waitFailKey = null;
@@ -1934,12 +1939,22 @@ export const BROWSER_TOOLS = [
         if (!c) throw new Error('页面没有返回内容');
         if (!c.ok) {
           holdKnown = true; // 页内结构化回执（ref-stale / identity-changed / sensitive…）：未分发证明
-          throw new Error(c.error || '点击失败');
+          const ex = new Error(c.error || '点击失败');
+          ex.deterministic = true; // 页面给了结构化明确回执 = 结果已确定（B12：与非确定性注入异常分流）
+          throw ex;
         }
         // r43 E：SW uncertain 回执显式带 dispatchState='dispatch-unknown'（注入预算超时 /
-        // 撞文档销毁窗口）——点没点上不知道，hold 记录保持；正常成功回执 = 结果已确定
-        if (c.dispatchState === 'dispatch-unknown') holdUnknown = true;
-        else holdKnown = true;
+        // 撞文档销毁窗口）——点没点上不知道（B12）：不声明「已点击」，点击后的子步骤
+        //（就地读取 / 等待 / 跳转检测只对已确定的点击有意义）经短路信号跳过，catch 按未知
+        // 结果收口（实例 dispatched-unknown、不计普通失败次数），hold 记录保持；正常成功
+        // 回执 = 结果已确定
+        if (c.dispatchState === 'dispatch-unknown') {
+          holdUnknown = true;
+          const u = new Error(CLICK_UNCERTAIN_TEXT);
+          u.uncertainReceipt = true; // 非异常：uncertain 回执的短路信号（catch 按未知结果收口，不上抛）
+          throw u;
+        }
+        holdKnown = true;
         note = `已点击 ${naOk ? `#${citedRef}` : (c.clicked || ref)}`; // na 模式回显模型引用的编号（K3：页内 token 不出页），不回显 c.clicked 里的页内 token
         if (c.note) note += `（${c.note}）`; // 点的是敏感输入框：返回文本没有原值，行内标注（PS-3）
         if (c.heldNav) {
@@ -1987,8 +2002,17 @@ export const BROWSER_TOOLS = [
           note += `\n注意：本次点击把当前页导航到了 ${now.split('#')[0]}。若是整页跳转，旧快照序号已失效，要操作新页面先重新 snapshot_interactive`;
         }
       } catch (e) {
-        clickErr = e;
-        throw e;
+        // r43 B12：未知结果收口——uncertain 回执短路信号 / 非确定性异常（注入超时 / 撞文档
+        // 销毁窗口）都不上抛、不计普通失败次数：实例进独立未知态 dispatched-unknown，hold
+        // 保持（executionHold 拦同目标重复分发），返回文本带 K6 五字段块。结构化明确失败
+        //（deterministic，分发前拒绝）维持原样上抛：K6 块由循环层文本化、按普通失败记账
+        if (e && e.uncertainReceipt === true) {
+          unknownOut = true;
+        } else {
+          clickErr = e;
+          if (!e || e.deterministic !== true) unknownOut = true;
+          else throw e;
+        }
       } finally {
         // r43 E（D7）：按回执证据结算 hold——结构化明确回执（页内 ok:false 身份拒绝 / 正常
         // 成功 / deterministic 抛错）解除本条；dispatch-unknown / 非确定性异常不结算，记录保持
@@ -1998,15 +2022,27 @@ export const BROWSER_TOOLS = [
         // 点击本身成败，等待 / 就地读取的失败按信号身份（wait_for / fetch_url 同键）独立进账、
         // 由「信号真实观测到」闭合——对应工具成功，或带同样等待 / 读取的重试点击成功。
         // 点击本身失败时不补记子步骤键（因果已断，多记只会污染重试上限的口径）。
-        // 观察回写给守卫（信号 B 定位与 current_url 用），有界等待不悬空
-        if (nav && typeof nav.recordAttempt === 'function') {
+        // r43 B12：结果未知不计普通失败次数——实例进 dispatched-unknown，键级账本不动
+        //（重试上限不由未知结果推进）；观察回写给守卫（信号 B 定位与 current_url 用），有界等待不悬空
+        if (unknownOut) {
+          if (clickArmed && nav && typeof nav.settleAction === 'function') nav.settleAction(clickArmed.actionId, 'dispatched-unknown');
+        } else if (nav && typeof nav.recordAttempt === 'function') {
           nav.recordAttempt(`click_element ${ref}`, !!clickErr, tab.id, clickArmed && clickArmed.actionId);
           if (!clickErr && waitFailKey) nav.recordAttempt(waitFailKey, true, tab.id, waitArmed && waitArmed.actionId);
           if (!clickErr && readFailKey) nav.recordAttempt(readFailKey, true, tab.id, readArmed && readArmed.actionId);
         }
-        if (!clickErr) await noteObsBounded(nav, { tabId: tab.id, url: now || String(tab.url || '') });
+        if (!clickErr && !unknownOut) await noteObsBounded(nav, { tabId: tab.id, url: now || String(tab.url || '') });
         const g = await guard?.finish();
         if (g) note += `\n${g}`;
+      }
+      if (unknownOut) {
+        // r43 B12：结果未知回执——不声明成功也不声明失败，K6 五字段块明示（deterministic:false /
+        // dispatchState:dispatch-unknown）；isError 让模型把这步当没有正常收口，不要接着假设点击已生效
+        const head = note ? `${note}\n` : '';
+        return {
+          text: `${head}${formatNavErrorText({ code: '', reason: '', message: CLICK_UNCERTAIN_TEXT, deterministic: false, dispatchState: 'dispatch-unknown' })}`,
+          isError: true,
+        };
       }
       return note;
     },
@@ -2126,10 +2162,22 @@ export const BROWSER_TOOLS = [
           ? (await runInDoc(bind.tabId, injected.typeByRef, writeArgs, 8000, [bind.docId])).result
           : await runIn(bind.tabId, injected.typeByRef, writeArgs);
       } catch (e) {
-        if (e && e.deterministic === true) holdClear(nav, holdRec); // 结构化明确失败：未分发证明
-        // 注入超时 / 文档销毁窗口（非确定性）：不结算——hold 保持，写没写上未知
-        if (ledgerKey) nav.recordAttempt(ledgerKey, true, bind.tabId, typeArmed && typeArmed.actionId);
-        return { text: TYPE_TEXT_MESSAGES.identityChanged, isError: true };
+        if (e && e.deterministic === true) {
+          // 结构化明确失败（真输入前的身份 / 协议拒绝）：未分发证明——hold 解除、按普通失败记账
+          holdClear(nav, holdRec);
+          if (ledgerKey) nav.recordAttempt(ledgerKey, true, bind.tabId, typeArmed && typeArmed.actionId);
+          return { text: TYPE_TEXT_MESSAGES.identityChanged, isError: true };
+        }
+        // r43 B12（PRD P0-4）：注入超时 / 撞文档销毁窗口（非确定性）= 结果未知——注入可能已把
+        // 字符写上。不声明「本次输入未执行」（identityChanged 只留给分发前的确定拒绝）、不计普通
+        // 失败次数（重试上限不由未知结果推进，同目标重复分发由 executionHold 拦）；实例进独立
+        // 未知态 dispatched-unknown（轮收尾终判 dispatched-unknown-final），hold 保持不结算，
+        // 回执带 K6 五字段块（deterministic:false / dispatchState:dispatch-unknown）
+        if (typeArmed && nav && typeof nav.settleAction === 'function') nav.settleAction(typeArmed.actionId, 'dispatched-unknown');
+        return {
+          text: formatNavErrorText({ code: '', reason: '', message: TYPE_TEXT_MESSAGES.uncertain, deterministic: false, dispatchState: 'dispatch-unknown' }),
+          isError: true,
+        };
       }
       if (!r || r.ok !== true) {
         // r43 E：页内结构化回执（ref-stale / identity-changed / sensitive / write-failed）=

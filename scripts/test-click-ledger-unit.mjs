@@ -42,7 +42,7 @@ async function withChrome(env, fn) {
 
 // click 执行链的假 chrome：executeScript 按 injected 函数分发（clickByRef / waitSignal /
 // overlayProbe 各自的结果队列，超出队列长度复用最后一个）；tabs.get 恒回同一标签页。
-function fakeClickChrome({ clickResults = [], waitResults = [], probe = { maskCount: 0 } } = {}) {
+function fakeClickChrome({ clickResults = [], clickThrow = null, waitResults = [], probe = { maskCount: 0 } } = {}) {
   const calls = [];
   const pop = (arr) => (arr.length > 1 ? arr.shift() : arr[0]);
   return {
@@ -57,7 +57,10 @@ function fakeClickChrome({ clickResults = [], waitResults = [], probe = { maskCo
       scripting: {
         executeScript: async (o) => {
           calls.push([o.func === injected.clickByRef ? 'click' : o.func === injected.waitSignal ? 'wait' : 'probe', o]);
-          if (o.func === injected.clickByRef) return [{ result: pop(clickResults) }];
+          if (o.func === injected.clickByRef) {
+            if (clickThrow) throw new Error(clickThrow); // r43 B12：注入异常（文档销毁窗口等）= 结果未知
+            return [{ result: pop(clickResults) }];
+          }
           if (o.func === injected.waitSignal) return [{ result: pop(waitResults) }];
           if (o.func === injected.overlayProbe) return [{ result: probe }];
           throw new Error(`unexpected inject fn: ${o.func && o.func.name}`);
@@ -192,4 +195,40 @@ test('click 账本（修复轮 4 ④）：点击本身失败只记主键——�
   // r43 A 实例层：点击失败实例 settled-failed；无子步骤（无等待 / 无就地读取）→ 单实例入账
   const insts = [...nav.actions.values()];
   assert.deepEqual(insts.map((e) => [e.kind, e.status]), [['click', 'pending_settle']], '只有点击主实例一个失败实例');
+});
+
+// ---------- r43 B12（PRD P0-4）：未知结果独立收口 ----------
+
+test('click 账本（r43 B12）：注入异常 = 结果未知——回执 K6 未知块、实例进 dispatched-unknown、不计普通失败次数、hold 保持', async () => {
+  const nav = seedSnap(mkNav());
+  const env = fakeClickChrome({ clickThrow: 'Frame with ID 0 is removed.' });
+  // 修复前：工具把注入异常原样上抛（循环层按「执行失败：」普通失败记账，实例进 pending_settle）
+  const out = await withChrome(env, () => CLICK_TOOL.run({ ref: 3 }, mkCtx(nav)));
+  assert.equal(out && out.isError, true, '未知结果按 isError 回执（修复前工具直接抛普通错误）');
+  assert.ok(!String(out.text).includes('已点击'), `未知结果不声明已点击；实际：${String(out.text).slice(0, 120)}`);
+  assert.ok(String(out.text).includes('VELA_NAV_ERROR'), '回执带 K6 五字段块');
+  assert.ok(String(out.text).includes('deterministic=false') && String(out.text).includes('dispatchState=dispatch-unknown'), '未知结果五字段：deterministic:false / dispatch-unknown');
+  assert.equal(nav.attempts.get('click_element omx-3'), undefined, '不计普通失败次数（修复前 count=1）');
+  const inst = [...nav.actions.values()].find((e) => e.kind === 'click');
+  assert.ok(inst, 'click 实例已入账');
+  assert.equal(inst.status, 'dispatched-unknown', '实例进独立未知态（修复前 pending_settle）');
+  assert.equal(nav.holds.holdsForTask(nav.taskId).length, 1, '在途未知 hold 记录保持（executionHold 拦同目标重发）');
+  // 轮收尾终判：dispatched-unknown → dispatched-unknown-final（K1 转移表既有行，B12 接通生产路径）
+  await nav.settleAsync('end');
+  assert.equal(inst.status, 'dispatched-unknown-final', '轮收尾把未知实例终判为 dispatched-unknown-final');
+});
+
+test('click 账本（r43 B12）：SW uncertain 回执（ok + dispatchState=dispatch-unknown）——不声明已点击、实例进未知态、hold 保持', async () => {
+  const nav = seedSnap(mkNav());
+  const env = fakeClickChrome({ clickResults: [{ ok: true, dispatchState: 'dispatch-unknown' }] });
+  // 修复前：ok=true 也好、回执带 dispatch-unknown 也好，回执一律写「已点击 omx-3」（声明成功），
+  // 实例照常 settled-success（holdUnknown 赋值后无人消费）
+  const out = await withChrome(env, () => CLICK_TOOL.run({ ref: 3 }, mkCtx(nav)));
+  assert.equal(out && out.isError, true, 'uncertain 回执按 isError 收口（修复前按成功回执「已点击」）');
+  assert.ok(!String(out.text).includes('已点击'), `不声明已点击（修复前「已点击 omx-3」）；实际：${String(out.text).slice(0, 120)}`);
+  assert.ok(String(out.text).includes('deterministic=false') && String(out.text).includes('dispatchState=dispatch-unknown'), '带 K6 未知块');
+  assert.equal(nav.attempts.get('click_element omx-3'), undefined, '不计普通失败次数');
+  const inst = [...nav.actions.values()].find((e) => e.kind === 'click');
+  assert.equal(inst && inst.status, 'dispatched-unknown', '实例进独立未知态（修复前 settled-success）');
+  assert.equal(nav.holds.holdsForTask(nav.taskId).length, 1, 'hold 记录保持');
 });

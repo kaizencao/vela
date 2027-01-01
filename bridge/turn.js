@@ -287,10 +287,17 @@ export function createHub() {
       if (typeof entry.timer.unref === 'function') entry.timer.unref();
       if (entry.abortSignal) {
         if (entry.abortSignal.aborted) {
-          settleEntry(entry, 'aborted', null);
+          settleEntry(entry, 'aborted', null); // 自己还没挂表，先收自己
+          if (entry.sessionCtx) abortAllPermissions(entry.sessionCtx); // B10：hook 已中止同样进整轮撤销
           return;
         }
-        entry.onAbort = () => settleEntry(entry, 'aborted', settledEventFor(entry, 'aborted'));
+        // B10（TRD §3.3 D5③）：hook 独立中止进整轮撤销路径——撤该轮全部挂起审批 + 作废
+        // 票据 + 封闭队列，不再只收自己（评审复现：hook abort 后同轮 grant 照旧核销成功）。
+        // 本 entry 由 abortAllPermissions 遍历 pending / 队列时一并按中止收场（同款 settled 事件）
+        entry.onAbort = () => {
+          if (entry.sessionCtx) abortAllPermissions(entry.sessionCtx);
+          else settleEntry(entry, 'aborted', settledEventFor(entry, 'aborted')); // 无 ctx 旧行为兼容面：单收
+        };
         entry.abortSignal.addEventListener('abort', entry.onAbort, { once: true });
       }
       if (sessionCtx) {
@@ -323,7 +330,14 @@ export function createHub() {
     const session = sessionCtx ? sessions.get(sessionCtx.sessionId) : null;
     const g = session ? session.grants.get(String(grantTicket || '')) : null;
     if (!g || g.consumed) return false;
-    if (Date.now() >= g.expiresTs) { session.grants.delete(g.grantId); return false; }
+    // B10：过期删除释放了队列位（票据占位），必须立即推进队列——否则第二张卡卡在
+    // 队列里（pending 0、永不出队，评审复现）。身份不符 / ctx 已死的路径不删票据
+    //（队列位有意保留），不走这里
+    if (Date.now() >= g.expiresTs) {
+      session.grants.delete(g.grantId);
+      drainQueue(session, sessionCtx.turnId);
+      return false;
+    }
     if (!ctxLive(sessionCtx) || g.turnId !== sessionCtx.turnId) return false;
     if (expected.actionRef !== undefined && g.actionRef !== expected.actionRef) return false;
     if (expected.tabId !== undefined && (g.tabId ?? null) !== (expected.tabId ?? null)) return false;

@@ -425,6 +425,59 @@ section('B09④ perm.recovery 覆盖当前有效审批：open 不受 sinceSeq �
   await p2.catch(() => {});
 }
 
+section('B10① hook 独立中止进整轮撤销：排队卡收场 + 票据作废 + 后续审批照常激活');
+{
+  const hub = createHub();
+  const { s, ctx } = makeTurn(hub);
+  // 第一张：grant 路径获批 → 票据在手（未消费，占着队列位）
+  const pGrant = hub.requestPermissionWithGrant(ctx, { title: '页面执行' }, { actionRef: 'a1', tabId: 1 });
+  hub.respondPermission(s, [...s.pending.keys()][0], 'allow');
+  const rGrant = await pGrant;
+  ok(rGrant.ok === true, '第一张 allow 建票据');
+  // 第二张：红线 hook 审批带自己的 hookSignal，排队中（票据占位）
+  const hookAc = new AbortController();
+  const pHook = hub.requestPermission(s, { title: '红线', redLine: true }, { sessionCtx: ctx, abortSignal: hookAc.signal });
+  let hookResolved = false;
+  pHook.then(() => { hookResolved = true; }).catch(() => {});
+  await sleep(10);
+  ok(!hookResolved, '第二张排队中未激活（票据占位）');
+  ok(s.pending.size === 0, '活审批在位判定：pending 空、票据未消费');
+  hookAc.abort(); // hook 独立中止（D5③）
+  eq(await pHook, 'aborted', 'hook 中止 → 排队红线卡按中止收场');
+  // 整轮撤销边界：该轮票据一并作废（评审复现：hook abort 后原 grant 仍核销成功）
+  ok(hub.consumeGrant(ctx, rGrant.grantTicket, { actionRef: 'a1', tabId: 1 }) === false,
+    'B10：hook 中止作废该轮票据——原 grant 不能再核销');
+  eq(s.grants.size, 0, 'B10：票据从表中移除');
+  // 中止只撤当时挂起的：轮还活着，之后的新审批照常激活（不卡在已撤销的旧状态上）
+  const pLate = hub.requestPermission(s, { title: '后来的审批' }, { sessionCtx: ctx });
+  eq(s.pending.size, 1, 'B10：中止后的新审批照常激活（队列已清，不被旧票据卡住）');
+  hub.respondPermission(s, [...s.pending.keys()][0], 'deny');
+  eq(await pLate, 'deny', '清场');
+}
+
+section('B10② 过期票据核销失败立即推进队列');
+{
+  const hub = createHub();
+  const { s, ctx } = makeTurn(hub);
+  const p1 = hub.requestPermissionWithGrant(ctx, { title: '第一张' }, { actionRef: 'a1', tabId: 1 });
+  hub.respondPermission(s, [...s.pending.keys()][0], 'allow');
+  const r1 = await p1;
+  ok(r1.ok === true, '第一张 allow 建票据');
+  const p2 = hub.requestPermissionWithGrant(ctx, { title: '第二张' }, { actionRef: 'a2', tabId: 1 });
+  ok(s.pending.size === 0, '票据未消费：第二张在队列（pending 0）');
+  // 时钟推进 6 秒（评审复现）：票据过期（GRANT_TTL_MS=5000），核销被拒
+  const origNow = Date.now;
+  Date.now = () => origNow.call(Date) + 6000;
+  let expiredRejected = false;
+  try {
+    expiredRejected = hub.consumeGrant(ctx, r1.grantTicket, { actionRef: 'a1', tabId: 1 }) === false;
+  } finally { Date.now = origNow; }
+  ok(expiredRejected, '过期票据核销拒绝');
+  ok(s.pending.size === 1, 'B10：过期核销释放队列位——第二张立即出队激活（不卡队列）');
+  hub.respondPermission(s, [...s.pending.keys()][0], 'deny');
+  eq(await p2, { ok: false, outcome: 'deny' }, 'B10：出队后的卡正常收场');
+}
+
 // ---------- §3 桥侧 hub：迟到响应矩阵（验收 7g）+ 授权矩阵 ----------
 
 // 起一个带不可变 turn 上下文的会话（模拟 server.runTurn 的捕获）
@@ -576,7 +629,25 @@ section('hub：到期前批准、到期后消费——同步 Date.now 拒绝');
   hub.abortAllPermissions(ctx);
 }
 
-section('hub：排队条目 hook 独立中止——静默落地、原子封闭收掉其余排队');
+section('hub：排队条目 hook 独立中止——票据占位时静默落地（零事件）');
+{
+  const hub = createHub();
+  const { s, ctx } = makeTurn(hub);
+  const pGrant = hub.requestPermissionWithGrant(ctx, { title: '建票' }, { actionRef: 'a', tabId: 1 });
+  hub.respondPermission(s, [...s.pending.keys()][0], 'allow');
+  const r = await pGrant;
+  ok(r.ok === true, '票据在手（占队列位）');
+  const hook2 = new AbortController();
+  const seq0 = s.seq;
+  const p2 = hub.requestPermissionWithGrant(ctx, { title: '第二张' }, { actionRef: 'a', tabId: 1, abortSignal: hook2.signal });
+  ok(s.pending.size === 0, '票据占位：第二张排队中');
+  hook2.abort(); // 排队条目的 hook 超时
+  eq(await p2, { ok: false, outcome: 'aborted' }, '排队条目按中止落地（静默，没发过卡）');
+  ok(s.seq === seq0, '排队条目没发过卡：零事件（票据作废也不发事件）');
+  eq(s.grants.size, 0, 'B10：占位的票据一并作废');
+}
+
+section('hub：hook 独立中止进整轮撤销（B10，TRD §3.3 D5③）——活审批一并收场');
 {
   const hub = createHub();
   const { s, ctx } = makeTurn(hub);
@@ -587,16 +658,12 @@ section('hub：排队条目 hook 独立中止——静默落地、原子封闭�
   const p3 = hub.requestPermissionWithGrant(ctx, { title: '第三张' }, { actionRef: 'a', tabId: 1 });
   ok(s.pending.size === 1, '第二、三张排队中');
   const seq0 = s.seq;
-  hook2.abort(); // 排队条目的 hook 超时：静默收场（没发过卡，无 settled 事件）
-  eq(await p2, { ok: false, outcome: 'aborted' }, '排队条目按中止落地');
-  ok(s.seq === seq0, '排队条目没发过卡：零事件');
-  ok(s.pending.size === 1, '活审批不受排队条目中止影响');
-  hub.abortQueued(ctx); // 原子封闭（先标 closed 再逐条收场）：仍在排队的第三张一并落地
-  eq(await p3, { ok: false, outcome: 'aborted' }, '封闭收掉其余排队条目');
-  ok(s.seq === seq0, '第三张也是排队中收场：零事件');
-  ok(s.pending.size === 1, '活审批不受封闭影响');
-  hub.abortAllPermissions(ctx);
-  eq(await p1, { ok: false, outcome: 'aborted' }, '收尾撤销第一张');
+  hook2.abort(); // 排队条目的 hook 超时 → 整轮撤销（撤挂起审批 + 作废票据 + 封闭队列）
+  eq(await p2, { ok: false, outcome: 'aborted' }, '排队条目按中止落地（静默，没发过卡）');
+  eq(await p3, { ok: false, outcome: 'aborted' }, '同队其余条目一并按中止落地（原子封闭）');
+  eq(await p1, { ok: false, outcome: 'aborted' }, 'B10：活审批也进整轮撤销——不再「不受影响」');
+  ok(s.seq === seq0 + 1, 'B10：唯一事件是活审批的 settled 失效依据（排队条目仍零事件）');
+  eq(s.pending.size, 0, 'B10：该轮审批全清');
 }
 
 section('hub：perm.recovery 状态源——只给发过的审批、形状逐字钉契约');

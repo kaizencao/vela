@@ -357,6 +357,9 @@ export async function pageClickHandler(deps = {}, input = {}) {
     text: holdEl ? String(holdEl.text || holdEl.aria || holdEl.value || '') : '',
   }) : '';
   const holdHits = holdTask ? holdTask.store.match(holdTask.taskId, holdKey) : [];
+  // 审批绑定具体 holdId（B13）：卡面那行明示对应的是这一条记录；一次允许只解除一条，
+  // 其余记录（同目标多次 unknown / 整任务限制）继续限制
+  const holdBound = holdHits[0] || null;
   const grant = await onPermissionWithGrant({
     title: PAGE_CLICK_TOOL_NAME,
     detail: clickDetail({ ref, element: meta?.element ?? null, waitText, waitSelector, onSameTab })
@@ -364,8 +367,8 @@ export async function pageClickHandler(deps = {}, input = {}) {
   }, { actionRef, tabId });
   if (!grant?.ok) return textResult(PAGE_CLICK_DENIED_TEXT);
   if (!consumeGrant?.(grant.grantTicket, { actionRef, tabId })) return textResult(PAGE_ACT_GRANT_STALE_TEXT);
-  // 用户明示重新执行：逐条 release 本次匹配到的 holdId（其他记录不动——负例⑤的口径）
-  if (holdTask) for (const h of holdHits) holdTask.store.release(holdTask.taskId, h.holdId);
+  // 用户明示重新执行：只解除绑定到这次审批的那一条（其他记录不动）
+  if (holdTask && holdBound) holdTask.store.release(holdTask.taskId, holdBound.holdId);
   // armed 即登记在途未知记录；回执确定才解除（超时 / uncertain 保持限制）
   const holdRec = holdTask ? holdTask.store.arm({ taskId: holdTask.taskId, semanticKey: holdKey, expectedTarget: ref, source: 'bridge' }) : null;
   let r;

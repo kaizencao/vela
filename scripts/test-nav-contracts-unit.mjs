@@ -959,6 +959,15 @@ test('r43 E hold store 六负例（纯函数版）：多条 unknown 不互覆盖
     assert.equal(s.match('t', '').length, 1);
     assert.deepEqual(s.match('other-task', ''), [], '整任务=限本任务，不跨任务');
   }
+  // B13 匹配证据不足保守拒绝：查询键空（本次目标无法稳定识别——闸门没带 target / 反查失败）
+  // = 证明不了「这次点的不是已登记的那条」，任务下所有记录都保守命中，不放行
+  {
+    const s = createHoldStore();
+    s.arm({ taskId: 't', semanticKey: 'page_click|https://a.test/n', expectedTarget: '', source: 'llm' });
+    s.arm({ taskId: 't', semanticKey: 'page_type|input||' + 'a'.repeat(8), expectedTarget: '', source: 'bridge' });
+    assert.equal(s.match('t', '').length, 2, '空查询键（证据不足）：任务下所有记录命中（保守拒绝）');
+    assert.deepEqual(s.match('other-task', ''), [], '保守限制仍只限本任务，不跨任务');
+  }
   // ⑥ 双链各自拦截：LLM 链与桥链各持独立 store，arm 互不可见
   {
     const llm = createHoldStore();

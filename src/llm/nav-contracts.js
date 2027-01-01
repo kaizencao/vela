@@ -400,11 +400,13 @@ export function createHoldStore() {
       return { settled: false, record: rec }; // 说不清的结算不改状态
     },
     // 匹配：任务下「同稳定键」+「空键（整任务限制）」两类记录全部命中。
+    // 查询键为空（本次目标无法稳定识别——闸门没带 target / 反查失败）也算证据不足：
+    // 证明不了「这次点的不是已登记的那条」，任务下所有记录都保守命中（B13），不放行
     match(taskId, semanticKey) {
       const s = taskSet(taskId, false);
       if (!s) return [];
       const key = semanticNormText(semanticKey);
-      return [...s].filter((r) => r.semanticKey === '' || (key !== '' && r.semanticKey === key));
+      return [...s].filter((r) => key === '' || r.semanticKey === '' || r.semanticKey === key);
     },
     // 用户明示重新执行（解除路径②）：绑定具体 holdId；只解除这一条，其他记录不动。
     release(taskId, holdId) {

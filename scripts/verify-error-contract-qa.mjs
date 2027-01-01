@@ -953,6 +953,87 @@ test('r43 E·六负例⑥：LLM 链与桥链各自持有 store——各自拦截
 });
 
 // ==========================================================================
+// §8.5 B13 修复反例（Codex R1）：自动放行绕过 hold + 一次允许解除多条
+// ==========================================================================
+
+test('r43 E·B13②（桥链反例）：同一目标两条 unknown 记录——审批绑定具体 holdId，一次允许只解除一条', async () => {
+  const store = createHoldStore();
+  const holds = { store, taskId: 'sess-hold-b13', source: 'bridge' };
+  const el = { ok: true, tag: 'button', text: '删除' };
+  // 预置：同一目标两条 unknown 记录（互不覆盖，直 arm 隔离被测行为）
+  const sameKey = semanticKeyOf({ kind: 'page_click', tag: 'button', text: '删除' });
+  store.arm({ taskId: 'sess-hold-b13', semanticKey: sameKey, expectedTarget: '#1', source: 'bridge' });
+  store.arm({ taskId: 'sess-hold-b13', semanticKey: sameKey, expectedTarget: '#2', source: 'bridge' });
+  assert.equal(store.holdsForTask('sess-hold-b13').length, 2, '同一目标两条 unknown 并存（互不覆盖）');
+  // 用户只允许一次：只解除绑定到这次审批的那一条，另一条继续限制
+  const t3 = mkClickDeps({ holds, meta: { url: 'https://vela.test/list', title: '列表页', tabId: 5, element: el } });
+  const r3 = await pageClickHandler(t3.deps, { ref: '#1' });
+  assert.ok(resultText(r3).includes('已点击'), '允许后照常执行');
+  assert.equal(store.holdsForTask('sess-hold-b13').length, 1, '一次允许只解除一条（反例：修复前剩 0）');
+  // 剩下的记录继续限制：同目标再点，卡面照带明示行
+  const t4 = mkClickDeps({ holds, meta: { url: 'https://vela.test/list', title: '列表页', tabId: 5, element: el } });
+  await pageClickHandler(t4.deps, { ref: '#1' });
+  assert.ok(t4.calls.grantReq.detail.includes(HOLD_CARD_LINE), '未被解除的记录继续限制（卡面明示）');
+});
+
+test('r43 E·B13①（LLM 链真 judge 反例）：自动放行 run 结论带点击目标——同目标 unknown 记录在 bypass 下照样拦下（修复前 run 不带 target → 空键查询漏匹配 → 真执行）', async () => {
+  const nav = createNavGuard();
+  swTab({ id: TAB_ID });
+  SWENV.snapItems = [{ n: 1, tag: 'button', text: '保存', aria: '', path: 'body > button' }];
+  naMirrorOn();
+  // 闸门 = 生产组合的 judge 一步：工具自己的 facts（真 pageFacts 反查点击目标）+ 真 judge
+  const gateOf = (mode) => async ({ tool, args }) => judge({
+    tool, args, ...(mode ? { mode } : {}),
+    page: tool.facts ? await tool.facts(args, { nav, target: { tabId: TAB_ID } }) : { ok: true, url: 'https://vela.test/list', signals: { ...NONE_SIGNALS } },
+  });
+  const loopOf = (gate, steps) => {
+    let i = 0;
+    return runToolLoop({
+      messages: [], tools: [SNAP_TOOL, CLICK_TOOL],
+      callModel: async () => {
+        if (i >= steps.length) return { toolCalls: [] };
+        const s = steps[i];
+        i += 1;
+        return { toolCalls: [{ id: `c${i}`, name: s.name, arguments: s.args }] };
+      },
+      gate,
+      approve: async () => true,
+      maxSteps: 8,
+      state: { navGuard: nav },
+    });
+  };
+  const clickInjectionsSince = (from) => SWENV.execLog.slice(from)
+    .filter((c) => c.fn === 'clickByRef' || c.fn === 'overlayProbe').length;
+  try {
+    // 阶段 A（普通档）：ask 结论带 target（既有契约）→ 允许 → 点击注入永不回话 → 未知记录
+    // 以真目标稳定键登记
+    SWENV.hang = 'clickByRef';
+    const pA = loopOf(gateOf(null), [{ name: 'snapshot_interactive', args: {} }, { name: 'click_element', args: { ref: '#1' } }]);
+    const rA = await pumpUntil(pA);
+    const rowA = rA.messages.find((m) => m.role === 'tool' && m.name === 'click_element');
+    assert.equal(rowA.isError, true, '阶段 A：注入预算兜底收口（非确定性）');
+    const recs = nav.holds.holdsForTask(nav.taskId);
+    assert.equal(recs.length, 1, '阶段 A：未知记录已登记');
+    assert.notEqual(recs[0].semanticKey, '', `阶段 A：记录键来自 ask 结论的真目标（非空稳定键）：${recs[0].semanticKey}`);
+    // 阶段 B（自动放行）：同目标重试——run 结论必须带同一稳定键才匹配得上；命中即分发前拒绝、零注入
+    //（编号账没动，'#1' 仍是阶段 A 快照登记的那个外部整数）
+    SWENV.hang = null;
+    const beforeInj = SWENV.execLog.length;
+    const pB = loopOf(gateOf('bypassPermissions'), [{ name: 'click_element', args: { ref: '#1' } }]);
+    const rB = await pumpUntil(pB);
+    const rowB = rB.messages.find((m) => m.role === 'tool' && m.name === 'click_element');
+    assert.equal(rowB.isError, true, '阶段 B：自动放行被 hold 拦下');
+    assert.equal(rowB.content, HOLD_REFUSE_TEXT, `拒绝文案固定；实际：${String(rowB.content).slice(0, 60)}`);
+    assert.equal(clickInjectionsSince(beforeInj), 0, '分发前拒绝：零注入（修复前这里真执行）');
+    assert.equal(nav.holds.holdsForTask(nav.taskId).length, 1, '拒绝不解除记录');
+  } finally {
+    SWENV.hang = null;
+    naMirrorOff();
+    await drain();
+  }
+});
+
+// ==========================================================================
 // §9 敏感哨兵矩阵（D8，核验锚点「verify-error-contract 哨兵」）：哨兵值真实在场
 // （写入参数 / 探针 / 注入参数里带着它走完全链），六类输出面零回显——
 // 错误码 / 错误原因 / 审批卡 / 工具结果 / 交还 JSON / 诊断记录

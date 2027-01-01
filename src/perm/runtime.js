@@ -370,7 +370,9 @@ export function judge(o) {
       note: NOTE_TEXT[verdict.reason] || '',
       ...(site ? { site } : {}),
       // 探针绑定贯穿；type_text 的结论 target 统一换绑（page.target 槽位装的是待输入文本线索）
-      ...((probe && !passed) || (name === 'type_text' && probe) ? { target: probe } : {}),
+      ...((probe && !passed) || (name === 'type_text' && probe) ? { target: probe } : carried ? { target: carried } : {}),
+      // 点击目标贯穿所有放行路径（B13）：未知结果存证（executionHold）按结论里的目标算稳定键，
+      // run 结论不带 target 会拿空键查询——已登记的非空键记录匹配不上，自动放行绕过 hold
       // 探针失败分类透传（r42 type_text）：refStale / probeFailed——执行端据此给对应固定文案
       ...(page.probeError ? { probeError: String(page.probeError) } : {}),
     });

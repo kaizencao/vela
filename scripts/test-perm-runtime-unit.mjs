@@ -486,7 +486,8 @@ test('本机 / 内网的页面上点同源链接（绝对地址、相对地址�
     assert.equal(d.title, '点击页面元素 #2', how);
     assert.deepEqual(d.detail.split('\n').slice(0, 1 + wantLines.length), ['目标元素：<a>「查看后台」', ...wantLines], how);
     for (const [extra, reason, note] of auto) {
-      assert.deepEqual(judge({ tool: click, args, page: page({ url: LOCAL_DOC, target }), ...extra }), { action: 'run', reason, note, site: 'localhost' }, `${how} ${JSON.stringify(extra)}`);
+      // B13：run 结论与 ask 同形携带点击目标（放行路径带稳定身份）
+      assert.deepEqual(judge({ tool: click, args, page: page({ url: LOCAL_DOC, target }), ...extra }), { action: 'run', reason, note, site: 'localhost', target }, `${how} ${JSON.stringify(extra)}`);
     }
   }
   // 同一个目标放在别的网站上（链接对这个网站来说是本机地址）：照旧弹——豁免跟着页面地址走
@@ -531,16 +532,17 @@ test('PS-4：本机 / 内网的网站存了「总是允许」也照问（判定�
   const red = judge({ tool: click, args, siteState: 'allow', page: page({ url: 'http://127.0.0.1:8080/admin', target: cross }) });
   assert.deepEqual([red.action, red.redLine.kind, red.site], ['redline', 3, '127.0.0.1'], '总是允许绕不过类 3 红线');
   // 档位开关和「本对话不再询问」不是网站规则，不在本轮范围：本机网站上照旧放行
+  //（B13：run 结论与 ask 同形携带点击目标）
   assert.deepEqual(
     judge({ tool: click, args, siteState: 'allow', mode: 'bypassPermissions', page: page({ url: 'http://127.0.0.1:8080/admin', target }) }),
-    { action: 'run', reason: 'bypass-mode', note: '自动放行已开启', site: '127.0.0.1' }, '自动放行档位不受影响');
+    { action: 'run', reason: 'bypass-mode', note: '自动放行已开启', site: '127.0.0.1', target }, '自动放行档位不受影响');
   assert.deepEqual(
     judge({ tool: click, args, siteState: 'allow', conversationAllowed: true, page: page({ url: 'http://127.0.0.1:8080/admin', target }) }),
-    { action: 'run', reason: 'conversation-allowed', note: '本对话已允许', site: '127.0.0.1' }, '本对话不再询问不受影响');
+    { action: 'run', reason: 'conversation-allowed', note: '本对话已允许', site: '127.0.0.1', target }, '本对话不再询问不受影响');
   // 对照：外部网站存了总是允许照旧直接放行——ask 结论之外不带 sitePrivate，外网站点的 ask 也没有这个字段
   assert.deepEqual(
     judge({ tool: click, args, siteState: 'allow', page: page({ url: SHOP, target }) }),
-    { action: 'run', reason: 'site-allowed', note: '已按网站规则自动允许', site: 'shop.example.com' }, '外部网站照旧自动放行');
+    { action: 'run', reason: 'site-allowed', note: '已按网站规则自动允许', site: 'shop.example.com', target }, '外部网站照旧自动放行');
   assert.equal('sitePrivate' in judge({ tool: click, args, page: page({ url: SHOP, target }) }), false, '外部网站的 ask 结论不带 sitePrivate');
   // 没有网站可比的工具（写文件）也不受影响：本对话勾过的照旧放行，问的照旧问
   assert.deepEqual(
@@ -667,7 +669,7 @@ test('批量点击采集在本机 / 内网的页面上：目标链接都和页�
   const pg = page({ url: ORDERS, target: recipeTarget(all) });
   // 都和页面同源：默认档是普通卡，自动放行下直接执行
   assert.deepEqual(run(all), { action: 'ask', target: recipeTarget(all), baseline: recipeBaseline(pg), site: 'localhost', sitePrivate: true });
-  assert.deepEqual(run(all, { mode: 'bypassPermissions' }), { action: 'run', reason: 'bypass-mode', note: '自动放行已开启', baseline: recipeBaseline(pg), site: 'localhost' });
+  assert.deepEqual(run(all, { mode: 'bypassPermissions' }), { action: 'run', reason: 'bypass-mode', note: '自动放行已开启', baseline: recipeBaseline(pg), site: 'localhost', target: recipeTarget(all) });
   assert.doesNotMatch((await collect.approvalDetail({ recipe: RECIPE }, recipeTarget(all))).detail, /链接指向|的点击目标：<a>/);
   // [配方目标, 标题, 卡上「网站」一行, 命中, 审批详情里命中的两行]
   const CROSS = 'http://127.0.0.1:3000/admin';
@@ -765,7 +767,8 @@ test('没有红线：该问的问一次，自动执行的结论写明是哪条�
   ];
   for (const [mode, conversationAllowed, siteState, reason] of auto) {
     const v = judge({ tool: click, args: { ref: '#9' }, mode, conversationAllowed, siteState, page: page({ target }) });
-    assert.deepEqual(v, { action: 'run', reason, note: NOTE_TEXT[reason], site: 'shop.example.com' }, `${mode} ${conversationAllowed} ${siteState}`);
+    // B13：run 结论与 ask 同形携带点击目标
+    assert.deepEqual(v, { action: 'run', reason, note: NOTE_TEXT[reason], site: 'shop.example.com', target }, `${mode} ${conversationAllowed} ${siteState}`);
   }
   assert.deepEqual(NOTE_TEXT, {
     'bypass-mode': '自动放行已开启',
@@ -835,9 +838,9 @@ test('网站被禁止：什么档位都不执行；不按网站算的工具不�
 });
 
 test('四种结论都带 site（这次操作落在的网站）：界面据此画「撤销 / 解除禁止」；不按网站算的工具没有这个字段', () => {
-  // run（自动放行）
+  // run（自动放行）——B13：run 结论与 ask 同形携带点击目标
   assert.deepEqual(judge({ tool: click, args: { ref: '#1' }, mode: 'bypassPermissions', page: page({ target: el(['下一页']) }) }), {
-    action: 'run', reason: 'bypass-mode', note: '自动放行已开启', site: 'shop.example.com',
+    action: 'run', reason: 'bypass-mode', note: '自动放行已开启', site: 'shop.example.com', target: el(['下一页']),
   });
   // block
   assert.deepEqual(judge({ tool: click, args: { ref: '#1' }, siteState: 'block', page: page() }), {
@@ -936,10 +939,10 @@ test('createPermGate：事实从哪几处读、读的次序、结论怎么出', 
   const v = await createPermGate(hooks())({ tool, args });
   assert.deepEqual(v, { action: 'ask', target, site: 'shop.example.com' });
   assert.deepEqual(calls, ['facts:#2', `site:${SHOP}`, 'allowed:click_element', 'mode']);
-  // 档位、本对话不再询问、网站规则各自起作用
-  assert.deepEqual(await createPermGate(hooks({ getMode: () => 'bypassPermissions' }))({ tool, args }), { action: 'run', reason: 'bypass-mode', note: '自动放行已开启', site: 'shop.example.com' });
-  assert.deepEqual(await createPermGate(hooks({ isAllowed: () => true }))({ tool, args }), { action: 'run', reason: 'conversation-allowed', note: '本对话已允许', site: 'shop.example.com' });
-  assert.deepEqual(await createPermGate(hooks({ getSiteState: async () => 'allow' }))({ tool, args }), { action: 'run', reason: 'site-allowed', note: '已按网站规则自动允许', site: 'shop.example.com' });
+  // 档位、本对话不再询问、网站规则各自起作用（B13：run 结论与 ask 同形携带点击目标）
+  assert.deepEqual(await createPermGate(hooks({ getMode: () => 'bypassPermissions' }))({ tool, args }), { action: 'run', reason: 'bypass-mode', note: '自动放行已开启', site: 'shop.example.com', target });
+  assert.deepEqual(await createPermGate(hooks({ isAllowed: () => true }))({ tool, args }), { action: 'run', reason: 'conversation-allowed', note: '本对话已允许', site: 'shop.example.com', target });
+  assert.deepEqual(await createPermGate(hooks({ getSiteState: async () => 'allow' }))({ tool, args }), { action: 'run', reason: 'site-allowed', note: '已按网站规则自动允许', site: 'shop.example.com', target });
   // 红线压过上面三样
   const risky = { ...tool, facts: async () => page({ target: el(['立即支付']) }) };
   const red = await createPermGate(hooks({ getMode: () => 'bypassPermissions', isAllowed: () => true, getSiteState: async () => 'allow' }))({ tool: risky, args });
@@ -1051,9 +1054,9 @@ test('createPermGate 的 userSite：用户亲手发起的这一轮，只读工�
     getSiteState: async () => 'block',
     ...(userSite ? { userSite } : {}),
   });
-  // 被禁止的网站上：只读工具读这个网页本身 → 直接执行（只读不带备注）
+  // 被禁止的网站上：只读工具读这个网页本身 → 直接执行（只读不带备注；B13：结论带点击目标）
   const v = await createPermGate(hooks('shop.example.com'))({ tool: readTool, args: {} });
-  assert.deepEqual(v, { action: 'run', reason: 'read-only', note: '', site: 'shop.example.com' });
+  assert.deepEqual(v, { action: 'run', reason: 'read-only', note: '', site: 'shop.example.com', target: el(['下一页']) });
   // 同一轮里，有副作用的操作照常拦（豁免只给「读」）
   const w = await createPermGate(hooks('shop.example.com'))({ tool: clickTool2, args: { ref: '#1' } });
   assert.deepEqual(w, {
@@ -1071,7 +1074,7 @@ test('createPermGate 的 userSite：用户亲手发起的这一轮，只读工�
   assert.equal(x.action, 'block');
   // 豁免只对「禁止」这条规则：网站是「总是允许」时照常按网站规则放行（备注不变）
   const y = await createPermGate({ getMode: () => 'default', isAllowed: () => false, getSiteState: async () => 'allow', userSite: 'shop.example.com' })({ tool: clickTool2, args: { ref: '#1' } });
-  assert.deepEqual(y, { action: 'run', reason: 'site-allowed', note: '已按网站规则自动允许', site: 'shop.example.com' });
+  assert.deepEqual(y, { action: 'run', reason: 'site-allowed', note: '已按网站规则自动允许', site: 'shop.example.com', target: el(['下一页']) });
   // 传进来的是完整网址也行（接线层归一一次，防手滑）
   const u = await createPermGate({ getMode: () => 'default', isAllowed: () => false, getSiteState: async () => 'block', userSite: 'https://shop.example.com/goods' })({ tool: readTool, args: {} });
   assert.equal(u.action, 'run');
@@ -2195,4 +2198,27 @@ test('extract_click_collect：在本机 / 内网的页面上，目标和「下�
     assert.equal(await collect.run({ recipe: SITE_RECIPE }, { decision: GATE_FAILED }), `${STOP_TEXT(1, 1, 2, LOCAL_REASON)}\n${rowsText(['订单 1'])}`);
     assert.deepEqual(early.clicks, [[1, 0]]);
   });
+});
+
+test('B13①：所有放行路径携带点击目标——run 结论与 ask 结论同形带 target（未知结果存证按目标稳定键匹配，run 不带 target 会拿空键查漏）', () => {
+  const target = el(['保存']);
+  // 对照（既有行为）：ask 结论带 target
+  assert.equal(judge({ tool: click, args: { ref: '#1' }, page: page({ target }) }).target, target, 'ask 结论带点击目标（对照）');
+  // 三个自动放行路径（bypass / 本对话已允许 / 网站规则总是允许）的 run 结论同样带 target：
+  // holdClickKeyOf 从它算稳定键——缺了就给空键，已登记的未知记录匹配不上，自动放行绕过 hold
+  for (const [extra, label] of [
+    [{ mode: 'bypassPermissions' }, '自动放行'],
+    [{ conversationAllowed: true }, '本对话已允许'],
+    [{ siteState: 'allow' }, '网站规则总是允许'],
+  ]) {
+    const v = judge({ tool: click, args: { ref: '#1' }, page: page({ target }), ...extra });
+    assert.equal(v.action, 'run', `${label}：run 结论`);
+    assert.equal(v.target, target, `${label}：run 结论带点击目标（与 ask 同形）`);
+  }
+  // type_text 的 run 结论 target 仍是探针绑定（既有契约不变；page.target 槽位装的是待输入文本）
+  const type = byName('type_text');
+  const probe = { tabId: 1, docId: 'd1', elemToken: 'tok', gen: 1, desc: '搜索框' };
+  const vt = judge({ tool: type, args: { ref: 2, text: 'x' }, mode: 'bypassPermissions', page: page({ target: '要写入的文字', bind: probe }) });
+  assert.equal(vt.action, 'run');
+  assert.equal(vt.target, probe, 'type_text run 结论 target=探针绑定（契约不变）');
 });

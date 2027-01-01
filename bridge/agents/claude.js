@@ -269,7 +269,7 @@ export const claudeAdapter = {
   // 结束保证发 turn_end（含 abort 宽限超时的强制收场）；signal 已中止时 stopReason='cancelled'。
   // r43 B 包：onPermissionWithGrant / consumeGrant / isCtxLive / sessionCtx 由 server.runTurn
   // 按「本轮不可变上下文」注入（页面执行 handler 走 grant 通道，其余消费者字符串路径不变）。
-  async startTurn(session, text, { emit, signal, onPermission, onPermissionWithGrant, consumeGrant, isCtxLive, sessionCtx, requestExt, caps }) {
+  async startTurn(session, text, { emit, signal, onPermission, onPermissionWithGrant, consumeGrant, isCtxLive, sessionCtx, requestExt, caps, holds }) {
     const abort = new AbortController();
     let ended = false;
     const endTurn = (ev) => { if (ended) return; ended = true; emit(ev); };
@@ -306,6 +306,9 @@ export const claudeAdapter = {
         record(id, rec) { if (id && rec && rec.taskId != null) naStaging.set(String(id), rec); },
         take(id) { const k = String(id ?? ''); const rec = naStaging.get(k) || null; naStaging.delete(k); return rec; },
       },
+      // r43 E（D7）：executionHold（server.runTurn 注入 {store, taskId: session.id, source:'bridge'}）
+      // —— page-act / page-type handler 消费：审批卡明示 / 用户允许解除 / do 前登记 / 回执结算
+      ...(holds && holds.store ? { holds } : {}),
     };
 
     const options = {

@@ -84,7 +84,9 @@ function fakeChrome({ router, dead = false } = {}) {
       sendMessage: async (msg) => {
         msgs.push(msg);
         if (dead) return null; // SW 亡：后台不应答
-        return router({ type: msg?.type, params: msg });
+        // 发送侧（browser-tools naMessage / tool-loop naCommitMirror）已按 K4 信封发 {type, params}，
+        // 原样转发——在假边界再包装会盖住信封形状的接线 bug（E 包 QA 教训）
+        return router(msg);
       },
     },
     tabs: {
@@ -241,7 +243,7 @@ test('SW 事件重启：旧代次消息全 op stale-generation；新权威集空
   // 自愈过程真的经历过一次 stale-generation（stage 消息至少 2 发：旧代次拒 + 新代次成）
   const stageMsgs = env.msgs.filter((m) => m.type === NA_DELIVERY_MESSAGES.stage);
   assert.ok(stageMsgs.length >= 2, 'stale-generation 重试真实发生');
-  assert.ok(stageMsgs[0].swGen === GEN_A && stageMsgs[stageMsgs.length - 1].swGen === GEN_B, '重试换用了新代次');
+  assert.ok(stageMsgs[0].params.swGen === GEN_A && stageMsgs[stageMsgs.length - 1].params.swGen === GEN_B, '重试换用了新代次');
 });
 
 // ---------- 六类状态表第 3 行：SW 亡+页面活跃（verify 无应答 → 拒绝零注入） ----------
@@ -490,9 +492,9 @@ test('两注入入口：LLM 直注入口 verify 消息带 {taskId, externalRef, 
   const v = env.msgs.find((m) => m.type === NA_DELIVERY_MESSAGES.verify);
   assert.ok(v, '① 执行前发了 verify 消息');
   assert.deepEqual(
-    { type: v.type, taskId: v.taskId, externalRef: v.externalRef, expectedIdentity: v.expectedIdentity, swGen: v.swGen },
+    { type: v.type, taskId: v.params.taskId, externalRef: v.params.externalRef, expectedIdentity: v.params.expectedIdentity, swGen: v.params.swGen },
     { type: 'na.delivery.verify', taskId: nav.taskId, externalRef: 1, expectedIdentity: { tabId: TAB.id }, swGen: GEN_A },
-    '① verify 消息字段按 K4 冻结请求形状',
+    '① verify 消息字段按 K4 冻结请求形状（信封 {type, params}）',
   );
 
   // 入口② 桥接链（SW do 前权威判定 hub.verifyForBridge(params.na)）：同一编号换出同一页内 token

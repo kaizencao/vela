@@ -14,7 +14,7 @@ import { isPrivateAddress } from '../perm/private-address.js';
 import { siteKey } from '../perm/decide.js';
 import { loadSiteRules } from '../perm/site-rules.js';
 import { allowedLocalAddress, openTabTargetOf, pageOnlyBaseline, recheckStep, sameOrigin } from '../perm/runtime.js';
-import { NAV_MESSAGES, NAV_TIMEOUT_MS, NAV_QUIET_MS, RETURN_SCHEMA_KEYS, TYPE_TEXT_MESSAGES, formatNavErrorText, NA_DELIVERY_MESSAGES } from './nav-contracts.js';
+import { NAV_MESSAGES, NAV_TIMEOUT_MS, NAV_QUIET_MS, RETURN_SCHEMA_KEYS, TYPE_TEXT_MESSAGES, formatNavErrorText, NA_DELIVERY_MESSAGES, semanticKeyOf, HOLD_REFUSE_TEXT } from './nav-contracts.js';
 import { crossMainDomain, normNavUrl } from './nav-guard.js';
 import { RESULT_LIMIT } from './tool-loop.js';
 import {
@@ -34,6 +34,51 @@ const FETCH_MAX_BYTES = 3 * 1024 * 1024;
 
 const clampChars = (n) => Math.min(MAX_CHARS, Math.max(500, Number.isInteger(n) ? n : DEFAULT_CHARS));
 const cut = (s, n) => (s.length > n ? `${s.slice(0, n)}\n…（正文已截断，共 ${s.length} 字符；可调大 max_chars 再读）` : s);
+
+// ---------- executionHold（r43 E 包，TRD §3.4 D7：未知结果的执行限制） ----------
+// LLM 链持有方 = 任务守卫（state.navGuard.holds，nav-guard.js 创建；桥链持有方在 server.js）。
+// 接线三步：check 在分发前（命中 → 固定文案拒绝，页面零接触）；arm 在真分发前（armed 即登记，
+// 空稳定键 = 无法稳定识别 → 整任务保守限制）；settle 只认回执证据——结构化明确回执
+//（deterministic===true 的抛错 / 页内结构化 ok:false 回执 / 明确成功）→ cleared（解除路径①）；
+// 注入超时 / dispatch-unknown / 非确定性异常 → 不结算，记录保持（下次同目标先被 check 拦下）。
+// 键不含 token / 外部编号 / snapshotId / 写入文本原文（semanticKeyOf 契约）。
+function holdCtxOf(nav) {
+  return nav && nav.holds && nav.taskId ? { holds: nav.holds, taskId: nav.taskId } : null;
+}
+// 分发前查限：命中返回拒绝文本（isError 用），未命中返回 null
+function holdRefusal(nav, key) {
+  const hc = holdCtxOf(nav);
+  if (!hc) return null;
+  return hc.holds.match(hc.taskId, key).length ? HOLD_REFUSE_TEXT : null;
+}
+// 分发前登记（armed 即登记）；没接守卫返回 null
+function holdArm(nav, key, expectedTarget) {
+  const hc = holdCtxOf(nav);
+  if (!hc) return null;
+  return hc.holds.arm({ taskId: hc.taskId, semanticKey: key, expectedTarget: String(expectedTarget || ''), source: 'llm' });
+}
+// 按证据结算：只有「结果已确定」才解除（unknown 路径调用方直接不结算）
+function holdClear(nav, rec) {
+  if (!rec) return;
+  const hc = holdCtxOf(nav);
+  if (hc) hc.holds.settle(hc.taskId, rec.holdId, 'cleared');
+}
+// 点击目标（gate verdict 带回的 target）里的链接地址：runtime 传原 target（link 是 {href,…}
+// 对象），展示层 keep() 后是 href 字符串——两种形状都认
+function holdLinkHrefOf(t) {
+  if (!t || typeof t !== 'object') return '';
+  if (typeof t.link === 'string') return t.link;
+  return t.link && typeof t.link.href === 'string' ? String(t.link.href) : '';
+}
+// 点击目标（gate verdict 带回的 target）→ 稳定键：kind+链接地址 / kind+tag+role+文字线索哈希
+//（TRD 键公式；无 URL 无线索 → '' 整任务限制）。target 的 tag/role 是 pageFacts 原样带回的
+// 稳定特征；cues 数组 / 字符串都认
+function holdClickKeyOf(target) {
+  const t = target && typeof target === 'object' ? target : null;
+  const cues = Array.isArray(t && t.cues) ? t.cues.join(' ')
+    : typeof (t && t.cues) === 'string' ? t.cues : '';
+  return semanticKeyOf({ kind: 'click_element', url: holdLinkHrefOf(t), tag: t && t.tag, role: t && t.role, text: cues });
+}
 
 // r42 展示面脱敏单点（TRD §3.9）：stepTitle / 步骤明细 / 审批卡 / summarizeArgs 统一消费
 // 这里返回的类型安全展示副本——type_text 的写入内容只出字符数（textLen 由扩展计算，
@@ -544,7 +589,11 @@ async function typeFacts(a, ctx = {}) {
   if (!first.failed && !errored(first.rows)) {
     rows = first.rows;
   } else if (first.timedOut) {
-    return out; // probeError 不设：注入超时按「读不到」收口，闸门照常按网址判
+    // r43 E（D8，TRD §3.5）：uncertain / 注入超时按敏感处理——读不到 ≠ 没有密码框，
+    // 敏感并集补「结果不确定」一支：sensitiveHit 置真走既有硬拒绝交还用户，不再按
+    // 「读不到」放行到审批卡
+    out.sensitiveHit = true;
+    return out;
   } else {
     // 有框架注入不了：退一步只读顶层框架（快照序号与输入都只在顶层文档里执行）
     const top = await injectFacts(tab, spec, false);
@@ -661,11 +710,14 @@ function naRefuseText(r) {
   return `编号无效：${(r && r.message) || '编号不在当前页面或未交付'}。${NA_RE_SNAP}`;
 }
 
-// SW 消息通道（函数体内取 chrome，Node 无 chrome 跳过）：返回响应对象或 null（失败不抛）
+// SW 消息通道（函数体内取 chrome，Node 无 chrome 跳过）：返回响应对象或 null（失败不抛）。
+// 信封 { type, params }——K4 冻结的 na.* 请求字段装在 params 里（hub.handle 按 msg.params 读；
+// 与 om:capture-visible-tab / agent client 的 SW 消息形状同款）。平铺 { type, ...payload } 是
+// E 包 QA 抓出的 C 包接线 bug：SW 端每个 stage/verify/commit 都会因读不到 params 而失败
 async function naMessage(op, payload) {
   if (typeof chrome === 'undefined' || !chrome.runtime || typeof chrome.runtime.sendMessage !== 'function') return null;
   try {
-    const resp = await chrome.runtime.sendMessage({ type: op, ...payload });
+    const resp = await chrome.runtime.sendMessage({ type: op, params: payload });
     return resp && typeof resp === 'object' ? resp : null;
   } catch { return null; }
 }
@@ -1524,9 +1576,16 @@ export const BROWSER_TOOLS = [
         if (rej) return { text: rej.message || NAV_MESSAGES.blockedScope, isError: true };
       }
       if (signal?.aborted) return { text: '用户已停止本轮，导航未发起。', isError: true };
+      // r43 E（D7）：分发前查 executionHold——同目标（去查询串的页身份）上次操作结果未知 →
+      // 拒绝重复执行，页面零接触；解除等结构化明确回执或用户明示
+      const holdKey = semanticKeyOf({ kind: 'open_tab', url: requestedUrl });
+      const holdRej = holdRefusal(guard, holdKey);
+      if (holdRej) return { text: holdRej, isError: true };
       // r43 A：动作实例（kind nav）——分发即导航请求发起；quota 拒绝按 K6 文本回
       const armed = armLedger(guard, { key: `open_tab ${normNavUrl(requestedUrl)}`, kind: 'nav', tabId: bind ? bind.tabId : null });
       if (armed && armed.error === 'quota') return { text: QUOTA_ERROR_TEXT, isError: true };
+      // r43 E：armed 即登记在途未知记录；回执确定才解除（timeout / aborted 保持限制）
+      const holdRec = holdArm(guard, holdKey, requestedUrl);
       // 4-9) 导航管线（监听预挂 / 开始证据 / 静默窗 / timeout 待确认 / 计数提交 / 信号 A / 回写 / 重试账本）
       const r = await runNavigation({
         tabId: bind ? bind.tabId : null,
@@ -1536,6 +1595,9 @@ export const BROWSER_TOOLS = [
         create: target === 'new',
         guard,
       });
+      // r43 E：结果确定（completed / failed）→ 解除本条；timeout / aborted = 无法证明分发结果 →
+      // 记录保持（下一次同目标操作被 hold 拦下）
+      if (holdRec && r.navStatus !== 'timeout' && r.navStatus !== 'aborted') holdClear(guard, holdRec);
       if (r.navStatus === 'aborted') return { text: '用户已停止本轮，导航已中断。', isError: true };
       // timeout：一律保留待确认记录（v4：不再仅 landed===preNav 才记）——后续工具的 facts 注入前
       // guard.gateTool 先复核落地（loading 拒绝；可确认 → 主域比较结算，跨域补触发信号 A）
@@ -1809,6 +1871,12 @@ export const BROWSER_TOOLS = [
         const v = await naVerifyDelivered(nav, nav.taskId, naRes.externalRef, { tabId: tab.id });
         if (!v.ok) return { text: naRefuseText(v), isError: true };
       }
+      // r43 E（D7）：分发前查 executionHold——同稳定目标（链接地址页身份 / 文字线索指纹）
+      // 上次操作结果未知 → 拒绝重复执行。放在一切注入（含浮层基线探针）之前：页面零接触。
+      // 键换算失败（无 decision target）给空键 = 整任务保守限制照样拦
+      const holdKey = holdClickKeyOf(ctx.decision && typeof ctx.decision === 'object' ? ctx.decision.target : null);
+      const holdRej = holdRefusal(nav, holdKey);
+      if (holdRej) return { text: holdRej, isError: true };
       // F4 浮层基线（B11②）：点击注入前先探一次遮罩数量，>0 才登记浮层验证——点击后模型
       // 重新 snapshot_interactive 时由快照探针结算（遮罩归零=验证通过）。基线 0 的普通点击
       // 不登记、零开销；探针失败按没登记算，不拦点击
@@ -1852,6 +1920,11 @@ export const BROWSER_TOOLS = [
         if (g) note += `\n${g}`;
         return { text: QUOTA_ERROR_TEXT, isError: true };
       }
+      // r43 E：armed 即登记在途未知记录；结算在 finally 按回执证据（结构化明确回执 / 成功 →
+      // 解除；注入超时 / dispatch-unknown / 非确定性异常 → 保持）
+      const holdRec = holdArm(nav, holdKey, ref);
+      let holdUnknown = false; // 回执带 dispatch-unknown（点没点上不知道）→ 不解除
+      let holdKnown = false; // 页面给了结构化明确回执（ok:false 身份拒绝也算——未分发证明）
       let now = ''; // 点击后现读的地址（B13③：观察回写用它，tab.url 是点击前的陈旧值）
       try {
         // 同页链接默认拦截跳转（fetch）：原页面保持不动、链接内容就地读取——聊天卡里的
@@ -1859,7 +1932,14 @@ export const BROWSER_TOOLS = [
         // navigate 是显式逃生口（翻页、多步流程），真跳
         const c = await runIn(tab.id, injected.clickByRef, [ref, args.on_same_tab !== 'navigate']);
         if (!c) throw new Error('页面没有返回内容');
-        if (!c.ok) throw new Error(c.error || '点击失败');
+        if (!c.ok) {
+          holdKnown = true; // 页内结构化回执（ref-stale / identity-changed / sensitive…）：未分发证明
+          throw new Error(c.error || '点击失败');
+        }
+        // r43 E：SW uncertain 回执显式带 dispatchState='dispatch-unknown'（注入预算超时 /
+        // 撞文档销毁窗口）——点没点上不知道，hold 记录保持；正常成功回执 = 结果已确定
+        if (c.dispatchState === 'dispatch-unknown') holdUnknown = true;
+        else holdKnown = true;
         note = `已点击 ${naOk ? `#${citedRef}` : (c.clicked || ref)}`; // na 模式回显模型引用的编号（K3：页内 token 不出页），不回显 c.clicked 里的页内 token
         if (c.note) note += `（${c.note}）`; // 点的是敏感输入框：返回文本没有原值，行内标注（PS-3）
         if (c.heldNav) {
@@ -1910,6 +1990,9 @@ export const BROWSER_TOOLS = [
         clickErr = e;
         throw e;
       } finally {
+        // r43 E（D7）：按回执证据结算 hold——结构化明确回执（页内 ok:false 身份拒绝 / 正常
+        // 成功 / deterministic 抛错）解除本条；dispatch-unknown / 非确定性异常不结算，记录保持
+        if (holdRec && (holdKnown || (clickErr && clickErr.deterministic === true))) holdClear(nav, holdRec);
         // 重试账本（B10④/B09）：点击失败按键记一笔、成功按键解除（键含 ref，重编号后自然换键）；
         // 账本带 tabId（修复轮 2 B14）。子步骤失败不再折进主键（修复轮 4 ④ B09③）：主键只记
         // 点击本身成败，等待 / 就地读取的失败按信号身份（wait_for / fetch_url 同键）独立进账、
@@ -2010,6 +2093,11 @@ export const BROWSER_TOOLS = [
         const v = await naVerifyDelivered(nav, nav.taskId, naRes.externalRef, { tabId: bind.tabId });
         if (!v.ok) return { text: naRefuseText(v), isError: true };
       }
+      // r43 E（D7）：分发前查 executionHold——同稳定目标（元素描述指纹，键不含写入文本）
+      // 上次操作结果未知 → 拒绝重复执行；desc 读不到给空键 = 整任务保守限制照样拦
+      const holdKey = semanticKeyOf({ kind: 'type_text', text: String(bind.desc || '') });
+      const holdRej = holdRefusal(nav, holdKey);
+      if (holdRej) return { text: holdRej, isError: true };
       // 重试账本预检（同键失败 ≥2 → guard 已入终态，返回五字段 JSON）
       const key = typeof nav?.typeTextKey === 'function' ? nav.typeTextKey({ desc: bind.desc, text }) : null;
       // 账本身份（修复轮 4 ② B10）：submit=true 时本函数所有失败记录点都记 `submit ${key}`——
@@ -2030,16 +2118,23 @@ export const BROWSER_TOOLS = [
       // 文档身份仍由 expect 在页面里复核（不一致按 identity-changed 拒）。注入失败 = 拒绝
       const expect = { token: bind.elemToken, ref };
       const writeArgs = [ref, text, args.clear_first !== false, args.submit === true, expect];
+      // r43 E：armed 即登记在途未知记录（写入是否生效由回执证据定）；结算按回执分类
+      const holdRec = holdArm(nav, holdKey, `#${typeof args.ref === 'number' ? args.ref : '?'}`);
       let r = null;
       try {
         r = bind.docId
           ? (await runInDoc(bind.tabId, injected.typeByRef, writeArgs, 8000, [bind.docId])).result
           : await runIn(bind.tabId, injected.typeByRef, writeArgs);
-      } catch {
+      } catch (e) {
+        if (e && e.deterministic === true) holdClear(nav, holdRec); // 结构化明确失败：未分发证明
+        // 注入超时 / 文档销毁窗口（非确定性）：不结算——hold 保持，写没写上未知
         if (ledgerKey) nav.recordAttempt(ledgerKey, true, bind.tabId, typeArmed && typeArmed.actionId);
         return { text: TYPE_TEXT_MESSAGES.identityChanged, isError: true };
       }
       if (!r || r.ok !== true) {
+        // r43 E：页内结构化回执（ref-stale / identity-changed / sensitive / write-failed）=
+        // 结果已确定（未写入或写入明确失败）→ 解除；无回执形状（!r）保持
+        if (r && typeof r.error === 'string') holdClear(nav, holdRec);
         const code = r && typeof r.error === 'string' ? r.error : 'write-failed';
         if (code !== 'sensitive' && ledgerKey) nav.recordAttempt(ledgerKey, true, bind.tabId, typeArmed && typeArmed.actionId);
         const msg = code === 'ref-stale' ? TYPE_TEXT_MESSAGES.refStale
@@ -2052,6 +2147,7 @@ export const BROWSER_TOOLS = [
       // Enter 回执不作证据，此刻就记成功会把该键的历史失败洗掉，提交没生效时重试上限永不触发。
       // 最近观察回写；回执只回字符数（URL 不回执，§3.6 零回显）
       if (ledgerKey && args.submit !== true) nav.recordAttempt(ledgerKey, false, bind.tabId, typeArmed && typeArmed.actionId);
+      holdClear(nav, holdRec); // r43 E：写入回执明确（成功）——解除（submit 的提交验证走既有 pending 账，与本条无关）
       await noteObsBounded(nav, { tabId: bind.tabId, url: String(tabNow.url || '') });
       // submit=true：登记待验证 expect（提交前基线由内核回执带回，r43 D2②：基线补提交词文本
       // 字段 submitWord 供候选内容证据比对）；Enter 回执不作证据（§3.8）。

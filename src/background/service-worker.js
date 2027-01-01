@@ -789,6 +789,9 @@ async function pageClickForAgent(params = {}) {
     heldNav,
     wait,
     uncertain: uncertain || undefined,
+    // r43 E（D8 架构图项）：不确定回执显式带 dispatchState——「已发未观察」明示给双链，
+    // executionHold 据此保持限制、桥链据此不解除记录
+    ...(uncertain ? { dispatchState: 'dispatch-unknown' } : {}),
     navChanged,
     ...(navChanged ? { navTo } : {}),
     ...(naMode && naExternal != null ? { naExternal } : {}),
@@ -1042,6 +1045,9 @@ async function pageTypeForAgent(params = {}) {
     submit: submit || undefined,
     wait,
     uncertain: uncertain || undefined,
+    // r43 E（D8 架构图项）：不确定回执显式带 dispatchState——「已发未观察」明示给双链，
+    // executionHold 据此保持限制、桥链据此不解除记录
+    ...(uncertain ? { dispatchState: 'dispatch-unknown' } : {}),
     navChanged,
     ...(navChanged ? { navTo } : {}),
     ...(naMode && naExternal != null ? { naExternal } : {}),

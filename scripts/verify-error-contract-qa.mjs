@@ -35,7 +35,9 @@ import {
   NAV_ERROR_FIELDS, NAV_ERROR_CODE_VALUES, NAV_ERROR_TEXT_PREFIX,
   formatNavErrorText, navError, navErrorBlock, navErrorPayload,
   NA_DELIVERY_MESSAGES, TYPE_TEXT_MESSAGES,
+  HOLD_RECORD_FIELDS, HOLD_REFUSE_TEXT, HOLD_CARD_LINE, createHoldStore, semanticKeyOf,
 } from '../src/llm/nav-contracts.js';
+import { createNavGuard } from '../src/llm/nav-guard.js';
 import {
   PAGE_CLICK_OP, PAGE_CLICK_UNCERTAIN_TEXT, pageClickHandler,
 } from '../bridge/agents/page-act.js';
@@ -49,6 +51,7 @@ const read = (p) => readFileSync(fileURLToPath(new URL(p, import.meta.url)), 'ut
 const resultText = (r) => (r?.content?.[0]?.text ?? '');
 const CLICK_TOOL = BROWSER_TOOLS.find((t) => t.name === 'click_element');
 const TYPE_TOOL = BROWSER_TOOLS.find((t) => t.name === 'type_text');
+const SNAP_TOOL = BROWSER_TOOLS.find((t) => t.name === 'snapshot_interactive');
 assert.ok(CLICK_TOOL && TYPE_TOOL, '工具表里有 click_element / type_text');
 
 // ---------- 基建：定时器轮（SW 预算 / 600ms 宽限可控推进；无真句柄，进程自然退出） ----------
@@ -149,6 +152,7 @@ globalThis.chrome = {
       }
       if (func === injected.clickByRef) return [{ result: { ...SWENV.clickResult, url: SWENV.clickResult.url || 'https://vela.test/list' } }];
       if (func === injected.typeByRef) return [{ result: { ...SWENV.typeResult, url: 'https://vela.test/list' } }];
+      if (func === injected.overlayProbe) return [{ result: { maskCount: 0 } }];
       if (func === injected.pageFacts) return [{ result: { top: true, url: 'https://vela.test/list', signals: { password: false, otpInputs: 0, oneCharInputs: 0, cardNumber: false }, target: { kind: 'element', ok: true, tag: 'button', text: '保存' } } }];
       if (func === injected.waitSignal) return [{ result: { ok: true, ms: 5 } }];
       throw new Error(`unexpected inject fn: ${func?.name}`);
@@ -169,6 +173,35 @@ const swMsg = (type, params = {}) => new Promise((resolve) => {
   if (keepOpen !== true && !settled) resolve(undefined);
 });
 const drain = drainTimers;
+// 并发泵：与被驱动的 promise 同时跑——每拍先让链路走一拍真实事件轮（有些 await 的落定
+// 分散在多个真实宏任务里），再把当前 Wheel 到期计时器全点火。固定 tick+flush 模式在链路
+// 需要多拍才挂上计时器时会空转返回（flush 一拍看空即返回），被驱动方就永远等不到预算点火。
+const pumpUntil = async (prom, maxTurns = 300) => {
+  let done = false;
+  prom.then(() => { done = true; }, () => { done = true; });
+  for (let i = 0; i < maxTurns && !done; i++) {
+    await tick();
+    await flushTimers(Infinity);
+  }
+  return prom;
+};
+// na.delivery.* 是平铺消息（payload 在顶层，不经 params 包装）——原样进 SW 监听器
+const swMsgRaw = (msg) => new Promise((resolve) => {
+  let settled = false;
+  const sendResponse = (resp) => { settled = true; resolve(resp); };
+  const keepOpen = swListeners[0](msg, {}, sendResponse);
+  if (keepOpen !== true && !settled) resolve(undefined);
+});
+// na 镜像通道（生产链路：browser-tools naStageMirror / naVerifyDelivered / tool-loop
+// naCommitMirror → chrome.runtime.sendMessage → SW naHub 权威登记）。LLM 链行为面测试
+// （六负例②③ / ⑥、哨兵矩阵⑤）开灯：快照编号走任务内外部整数域（永不复用），引用解析 /
+// 执行前复核全走真 SW。用完关灯，不串扰其余只认 om:* 的测试段
+const naMirrorOn = () => {
+  SWENV.sendMessage = (msg) => (String(msg?.type || '').startsWith('na.delivery.')
+    ? swMsgRaw(msg)
+    : undefined);
+};
+const naMirrorOff = () => { SWENV.sendMessage = null; };
 
 // ---------- 基建：SW 回执 → Error 重建（server.js / client.js 同款映射，非替身构造） ----------
 
@@ -186,11 +219,12 @@ const errFromPayload = (payload) => {
 
 // ---------- 基建：桥侧 handler 假 deps（同 test-page-act makeDeps 形状） ----------
 
-const mkClickDeps = ({ meta = { url: 'https://vela.test/list', title: '列表页', tabId: 5, element: { ok: true, tag: 'button', text: '保存' } }, doErr = null, click = { ok: true, clicked: 'omx-1', url: 'https://vela.test/list', before: 'https://vela.test/list', clicked_omx: '' }, refContract = false, naTaskId = undefined, outcome = 'allow' } = {}) => {
-  const calls = { [PAGE_CLICK_OP]: [], asked: 0, consumed: 0 };
+const mkClickDeps = ({ meta = { url: 'https://vela.test/list', title: '列表页', tabId: 5, element: { ok: true, tag: 'button', text: '保存' } }, doErr = null, click = { ok: true, clicked: 'omx-1', url: 'https://vela.test/list', before: 'https://vela.test/list', clicked_omx: '' }, refContract = false, naTaskId = undefined, outcome = 'allow', holds = null } = {}) => {
+  const calls = { [PAGE_CLICK_OP]: [], asked: 0, consumed: 0, grantReq: null };
   const deps = {
     caps: { act: true, refContract },
     ...(naTaskId != null ? { naTaskId, deliveryCtx: () => 'tu-qa-1' } : {}),
+    ...(holds ? { holds } : {}),
     deliveryRecord: { record: () => {}, take: () => null },
     requestExt: async (op, params) => {
       calls[op]?.push({ params });
@@ -198,24 +232,25 @@ const mkClickDeps = ({ meta = { url: 'https://vela.test/list', title: '列表页
       if (doErr) throw doErr;
       return { ...click, ...(refContract ? { naExternal: 5 } : {}) };
     },
-    onPermissionWithGrant: async () => { calls.asked += 1; return outcome === 'allow' ? { ok: true, grantTicket: 'g-qa' } : { ok: false, outcome: 'denied' }; },
+    onPermissionWithGrant: async (req) => { calls.asked += 1; calls.grantReq = req; return outcome === 'allow' ? { ok: true, grantTicket: 'g-qa' } : { ok: false, outcome: 'denied' }; },
     consumeGrant: () => { calls.consumed += 1; return true; },
   };
   return { deps, calls };
 };
-const mkTypeDeps = ({ meta = { url: 'https://vela.test/list', title: '列表页', tabId: 5, element: { ok: true, tag: 'input', note: '' } }, doErr = null, refContract = false, naTaskId = undefined, outcome = 'allow' } = {}) => {
-  const calls = { [PAGE_TYPE_OP]: [], asked: 0 };
+const mkTypeDeps = ({ meta = { url: 'https://vela.test/list', title: '列表页', tabId: 5, element: { ok: true, tag: 'input', note: '' } }, doErr = null, refContract = false, naTaskId = undefined, outcome = 'allow', holds = null, typed = { ok: true, url: 'https://vela.test/list', typedLen: 2 } } = {}) => {
+  const calls = { [PAGE_TYPE_OP]: [], asked: 0, grantReq: null };
   const deps = {
     caps: { type: true, refContract },
     ...(naTaskId != null ? { naTaskId, deliveryCtx: () => 'tu-qa-1' } : {}),
+    ...(holds ? { holds } : {}),
     deliveryRecord: { record: () => {}, take: () => null },
     requestExt: async (op, params) => {
       calls[op]?.push({ params });
       if (params?.mode === 'meta') return meta;
       if (doErr) throw doErr;
-      return { ok: true, url: 'https://vela.test/list', typedLen: 2 };
+      return { ...typed, ...(refContract ? { naExternal: 5 } : {}) };
     },
-    onPermissionWithGrant: async () => { calls.asked += 1; return outcome === 'allow' ? { ok: true, grantTicket: 'g-qa' } : { ok: false, outcome: 'denied' }; },
+    onPermissionWithGrant: async (req) => { calls.asked += 1; calls.grantReq = req; return outcome === 'allow' ? { ok: true, grantTicket: 'g-qa' } : { ok: false, outcome: 'denied' }; },
     consumeGrant: () => true,
   };
   return { deps, calls };
@@ -224,7 +259,7 @@ const mkTypeDeps = ({ meta = { url: 'https://vela.test/list', title: '列表页'
 // ---------- 基建：LLM 链夹具（两次模型调用：①发工具调用 ②收尾） ----------
 
 const NONE_SIGNALS = { password: false, otpInputs: 0, oneCharInputs: 0, cardNumber: false };
-const mkRun = ({ gate, tool = CLICK_TOOL, args = { ref: '#1' } } = {}) => {
+const mkRun = ({ gate, tool = CLICK_TOOL, args = { ref: '#1' }, state = {} } = {}) => {
   let modelCalls = 0;
   const events = [];
   const run = () => runToolLoop({
@@ -239,7 +274,7 @@ const mkRun = ({ gate, tool = CLICK_TOOL, args = { ref: '#1' } } = {}) => {
     approve: async () => 'allow',
     onEvent: (e) => events.push(e),
     maxSteps: 4,
-    state: {},
+    state,
   });
   return { run, count: () => modelCalls, events };
 };
@@ -724,6 +759,341 @@ test('验收 11·哨兵不进 K6 错误面：type-sensitive verdict 的 K6 五�
   assert.ok(!JSON.stringify(run.events).includes(sentinel), '展示事件流零回显（步骤行 detail 走字符数掩码）');
   await drain();
 });
+
+// ==========================================================================
+// §8 executionHold 六负例（TRD §3.4 D7，E 包核验锚点「verify-error-contract 六负例」）：
+//   ①多条 unknown 不互覆盖 ②换编号换 token 命中原限制 ③旧回执迟到不改限制
+//   ④桥超时但 SW 未登记仍限制 ⑤用户只批准其中一条 ⑥LLM 与桥双链各自拦截
+// 双链行为面各走真实代码：LLM 链 = 真工具循环 + 真守卫（holds 出厂自带）；桥链 = 真
+// pageClickHandler / pageTypeHandler + deps.holds（生产由 server.js runTurn 注入）
+// ==========================================================================
+
+test('r43 E·六负例①⑤（桥链）：两条目标各自 unknown 记录互不覆盖；审批卡明示「结果未知」，允许后只解除批准的那一条', async () => {
+  const store = createHoldStore();
+  const holds = { store, taskId: 'sess-hold-15', source: 'bridge' };
+  const elA = { ok: true, tag: 'button', text: '保存' };
+  const elB = { ok: true, tag: 'button', text: '删除' };
+  // 目标 A：桥超时（非 deterministic）→ unknown → 记录保持
+  const tA = mkClickDeps({ holds, meta: { url: 'https://vela.test/list', title: '列表页', tabId: 5, element: elA }, doErr: new Error('等待扩展应答超时') });
+  const rA = await pageClickHandler(tA.deps, { ref: '#1' });
+  assert.ok(resultText(rA).includes('超时'), `桥超时按不确定措辞原样；实际：${resultText(rA).slice(0, 60)}`);
+  assert.ok(!tA.calls.grantReq.detail.includes(HOLD_CARD_LINE), '首点无未知记录，卡面不带明示行');
+  assert.equal(store.holdsForTask('sess-hold-15').length, 1, 'armed 即登记');
+  // 目标 B：同样超时 → 第二条记录，与 A 并存
+  const tB = mkClickDeps({ holds, meta: { url: 'https://vela.test/list', title: '列表页', tabId: 5, element: elB }, doErr: new Error('等待扩展应答超时') });
+  await pageClickHandler(tB.deps, { ref: '#2' });
+  const recs = store.holdsForTask('sess-hold-15');
+  assert.equal(recs.length, 2, '①两条 unknown 记录并存，互不覆盖');
+  assert.notEqual(recs[0].holdId, recs[1].holdId);
+  assert.notEqual(recs[0].semanticKey, recs[1].semanticKey, '两个目标的稳定键各归各');
+  assert.deepEqual(Object.keys(recs[0]), [...HOLD_RECORD_FIELDS], '记录恒五字段');
+  // unknown 结算：只升级被结算那条的 source，另一条不动
+  const recA = recs.find((r) => r.semanticKey === semanticKeyOf({ kind: 'page_click', tag: 'button', text: '保存' }));
+  assert.ok(recA, 'A 记录按桥链键公式可寻址');
+  const s1 = store.settle('sess-hold-15', recA.holdId, 'unknown', { source: 'llm' });
+  assert.equal(s1.settled, true, 'unknown 结算 = 保持 + source 升级');
+  const after1 = store.holdsForTask('sess-hold-15');
+  assert.equal(after1.length, 2, 'unknown 结算不移除记录');
+  assert.equal(after1.find((r) => r.holdId === recA.holdId).source, 'llm', '被结算那条 source 升级');
+  assert.equal(after1.find((r) => r.holdId !== recA.holdId).source, 'bridge', '另一条 source 不被连带');
+  // ⑤ 第三次点击目标 A：卡面带明示行（本链命中的记录在卡上），允许后只解除 A
+  const tA2 = mkClickDeps({ holds, meta: { url: 'https://vela.test/list', title: '列表页', tabId: 5, element: elA } });
+  const rA2 = await pageClickHandler(tA2.deps, { ref: '#1' });
+  assert.ok(resultText(rA2).includes('已点击'), '用户明示允许后照常执行');
+  assert.ok(tA2.calls.grantReq.detail.includes(HOLD_CARD_LINE), '卡面明示「上一次结果未知」——允许即明示重新执行');
+  const after2 = store.holdsForTask('sess-hold-15');
+  assert.equal(after2.length, 1, '只解除批准的那一条');
+  assert.equal(after2[0].semanticKey, semanticKeyOf({ kind: 'page_click', tag: 'button', text: '删除' }), 'B 的记录原样保留');
+  // B 仍限制：再来目标 B 点击，卡面照带明示行
+  const tB2 = mkClickDeps({ holds, meta: { url: 'https://vela.test/list', title: '列表页', tabId: 5, element: elB } });
+  await pageClickHandler(tB2.deps, { ref: '#2' });
+  assert.ok(tB2.calls.grantReq.detail.includes(HOLD_CARD_LINE), '未被解除的记录继续限制');
+});
+
+test('r43 E·六负例②③（LLM 链）：换编号换 token 命中原限制（分发前拒绝零注入）；旧回执迟到一次性；明确回执解除后照常执行', async () => {
+  const nav = createNavGuard();
+  swTab({ id: TAB_ID });
+  // gate verdict 带点击目标（生产由 judge 从 pageFacts target 透传；这里按同形状直给）
+  const gate = async () => ({ action: 'run', target: { kind: 'element', ok: true, tag: 'button', role: '', cues: ['保存'] } });
+  const wantKey = semanticKeyOf({ kind: 'click_element', tag: 'button', role: '', text: '保存' });
+  naMirrorOn(); // na 镜像进真 SW：快照编号 = 任务内外部整数（永不复用），引用解析 / 执行前复核全走真链路
+  // 多步驱动器（快照必须先于点击：守卫的前置检查没有编号账直接拒绝，hold 检查在它后面）
+  const loopOf = (stepList) => {
+    let i = 0;
+    return runToolLoop({
+      messages: [], tools: [SNAP_TOOL, CLICK_TOOL],
+      callModel: async () => {
+        if (i >= stepList.length) return { toolCalls: [] };
+        const s = stepList[i++];
+        return { toolCalls: [{ id: `c${i}`, name: s.name, arguments: s.args }] };
+      },
+      gate,
+      approve: async () => true,
+      maxSteps: 8,
+      state: { navGuard: nav },
+    });
+  };
+  // 点击阶段真实页面注入计数（快照的 snapInteractive 注入不算——「零注入」指被拒的这次操作）
+  const clickInjectionsSince = (from) => SWENV.execLog.slice(from)
+    .filter((c) => c.fn === 'clickByRef' || c.fn === 'overlayProbe').length;
+  try {
+    // 第一次点击：先快照建立编号账，再点击——注入永不回话（runIn 8s 预算兜底）→ 非确定性错误 → hold 保持
+    SWENV.snapItems = [{ n: 1, tag: 'button', text: '保存', aria: '', path: 'body > button' }];
+    SWENV.hang = 'clickByRef';
+    const p1 = loopOf([{ name: 'snapshot_interactive', args: {} }, { name: 'click_element', args: { ref: '#1' } }]);
+    const r1 = await pumpUntil(p1); // 并发泵：链路挂上 8s 注入预算后泵点火 → 非确定性兜底收口
+    const row1 = r1.messages.find((m) => m.role === 'tool' && m.name === 'click_element');
+    assert.equal(row1.isError, true, '注入预算兜底：非确定性失败照常报错');
+    const recs = nav.holds.holdsForTask(nav.taskId);
+    assert.equal(recs.length, 1, '非确定性失败：hold 记录保持');
+    assert.deepEqual(Object.keys(recs[0]), [...HOLD_RECORD_FIELDS], '记录恒五字段');
+    assert.equal(recs[0].semanticKey, wantKey, `键 = kind|tag|role|文本哈希（不含 ref/token）：${recs[0].semanticKey}`);
+    assert.ok(!recs[0].semanticKey.includes('保存'), '键面只有哈希，原文零回显');
+    assert.equal(recs[0].source, 'llm');
+    // ② 换编号换 token：页面重排后重新快照（同一目标拿到新外部编号，旧编号已随失效批次作废）
+    // → 用新编号引用同一目标：解析 / 执行前复核都过，卡在 hold（键不含 ref / token / 快照身份），
+    // 分发前拒绝、零注入
+    SWENV.hang = null;
+    SWENV.snapItems = [
+      { n: 1, tag: 'button', text: '取消', aria: '', path: 'body > button[1]' },
+      { n: 2, tag: 'button', text: '保存', aria: '', path: 'body > button[2]' },
+    ];
+    const beforeInj = SWENV.execLog.length;
+    const p2 = loopOf([{ name: 'snapshot_interactive', args: {} }, { name: 'click_element', args: { ref: '#3' } }]);
+    const r2 = await pumpUntil(p2);
+    const row2 = r2.messages.find((m) => m.role === 'tool' && m.name === 'click_element');
+    assert.equal(row2.isError, true);
+    assert.equal(row2.content, HOLD_REFUSE_TEXT, '换编号同目标命中限制（键不含 ref / token / 快照身份）');
+    assert.equal(clickInjectionsSince(beforeInj), 0, '分发前拒绝：零注入（页面零接触）');
+    await drain();
+    // ③ 旧回执迟到：结构化明确回执解除一次；同 holdId 迟到重复回执无效、不误删他记录
+    const cleared = nav.holds.settle(nav.taskId, recs[0].holdId, 'cleared');
+    assert.equal(cleared.settled, true, '未分发证明（结构化明确回执）解除路径①');
+    const late = nav.holds.settle(nav.taskId, recs[0].holdId, 'cleared');
+    assert.equal(late.settled, false, '一次性：移除后同 holdId 再结算无效（旧回执不复活）');
+    // 解除后同目标（同一新编号）照常执行；成功回执不留残留
+    const p3 = loopOf([{ name: 'click_element', args: { ref: '#3' } }]);
+    const r3 = await pumpUntil(p3);
+    const row3 = r3.messages.find((m) => m.role === 'tool');
+    assert.ok(row3.content.startsWith('已点击 #3'), `解除后照常执行；实际：${row3.content.slice(0, 80)}`);
+    assert.equal(nav.holds.holdsForTask(nav.taskId).length, 0, '明确成功回执解除本条，无残留');
+  } finally {
+    SWENV.hang = null;
+    naMirrorOff();
+    await drain();
+  }
+});
+
+test('r43 E·六负例④（桥链）：桥超时 / 扩展 uncertain 回执——SW 侧什么都没登记也照常限制', async () => {
+  const store = createHoldStore();
+  const holds = { store, taskId: 'sess-hold-4', source: 'bridge' };
+  // refContract 不开（na 编号域全关，SW 未登记任何交付条目）：桥超时仍留限制
+  const t1 = mkClickDeps({ holds, doErr: errFromPayload({ code: 'exec-timeout', message: PAGE_CLICK_UNCERTAIN_TEXT }) });
+  const r1 = await pageClickHandler(t1.deps, { ref: '#1' });
+  assert.equal(resultText(r1), PAGE_CLICK_UNCERTAIN_TEXT);
+  assert.equal(store.holdsForTask('sess-hold-4').length, 1, '桥超时（无 deterministic）记录保持——不依赖 SW 登记');
+  // 扩展 uncertain 回执（显式 dispatchState，SW do 注入预算兜底加法）同样保持
+  const t2 = mkClickDeps({ holds, click: { ok: true, clicked: 'omx-1', url: 'https://vela.test/list', uncertain: true, dispatchState: 'dispatch-unknown' } });
+  const r2 = await pageClickHandler(t2.deps, { ref: '#1' });
+  assert.ok(resultText(r2).includes('点击已发出'), 'uncertain 回执按不确定措辞转述（不误报失败、不假定成功）');
+  assert.ok(t2.calls.grantReq.detail.includes(HOLD_CARD_LINE), '第二次同目标：卡面明示仍限制');
+  assert.equal(store.holdsForTask('sess-hold-4').length, 1, 'dispatch-unknown 回执不解除记录');
+  // 对照：正常回执（无 uncertain / 无 dispatch-unknown）→ 解除
+  const t3 = mkClickDeps({ holds, click: { ok: true, clicked: 'omx-1', url: 'https://vela.test/list' } });
+  await pageClickHandler(t3.deps, { ref: '#1' });
+  assert.equal(store.holdsForTask('sess-hold-4').length, 0, '正常回执（结果已确定）解除');
+});
+
+test('r43 E·六负例⑥：LLM 链与桥链各自持有 store——各自拦截，互不串扰（文案面各归各：拒绝文本 ∨ 卡面行）', async () => {
+  const llmKey = semanticKeyOf({ kind: 'click_element', tag: 'a', role: '', text: 'LLM链目标' });
+  const bridgeKey = semanticKeyOf({ kind: 'page_click', tag: 'button', text: '桥链目标' });
+  const nav = createNavGuard();
+  nav.holds.arm({ taskId: nav.taskId, semanticKey: llmKey, expectedTarget: 'ref:1', source: 'llm' });
+  const store = createHoldStore();
+  const holds = { store, taskId: 'sess-hold-6', source: 'bridge' };
+  store.arm({ taskId: 'sess-hold-6', semanticKey: bridgeKey, expectedTarget: 'ref:2', source: 'bridge' });
+  // 互不串扰（store 面）
+  assert.deepEqual(nav.holds.match(nav.taskId, bridgeKey), [], 'LLM 链看不见桥链的记录');
+  assert.deepEqual(store.match('sess-hold-6', llmKey), [], '桥链看不见 LLM 链的记录');
+  // 行为面：LLM 链同键目标 → 分发前 HOLD_REFUSE_TEXT（工具结果面）。点击前先快照建立编号账
+  //（守卫前置检查次序：无账直拒，hold 检查在账检查后面——要打到 hold 就必须先有账）
+  const gate = async () => ({ action: 'run', target: { kind: 'element', ok: true, tag: 'a', role: '', cues: ['LLM链目标'] } });
+  swTab({ id: TAB_ID });
+  naMirrorOn();
+  SWENV.snapItems = [{ n: 1, tag: 'a', text: 'LLM链目标', aria: '', path: 'body > a' }];
+  let stepI = 0;
+  const steps6 = [{ name: 'snapshot_interactive', args: {} }, { name: 'click_element', args: { ref: '#1' } }];
+  const p6 = runToolLoop({
+    messages: [], tools: [SNAP_TOOL, CLICK_TOOL],
+    callModel: async () => {
+      if (stepI >= steps6.length) return { toolCalls: [] };
+      const s = steps6[stepI++];
+      return { toolCalls: [{ id: `c6-${stepI}`, name: s.name, arguments: s.args }] };
+    },
+    gate,
+    approve: async () => true,
+    maxSteps: 8,
+    state: { navGuard: nav },
+  });
+  try {
+    await drain();
+    const r = await p6;
+    const row = r.messages.find((m) => m.role === 'tool' && m.name === 'click_element');
+    assert.equal(row.content, HOLD_REFUSE_TEXT, 'LLM 链拒绝走工具结果文案');
+  } finally {
+    naMirrorOff();
+  }
+  await drain();
+  // 行为面：桥链同键目标 → 审批卡 HOLD_CARD_LINE（卡面），允许后解除的是桥链那条
+  const t = mkClickDeps({ holds, meta: { url: 'https://vela.test/list', title: '列表页', tabId: 5, element: { ok: true, tag: 'button', text: '桥链目标' } } });
+  await pageClickHandler(t.deps, { ref: '#3' });
+  assert.ok(t.calls.grantReq.detail.includes(HOLD_CARD_LINE), '桥链拒绝走卡面明示行');
+  assert.equal(store.holdsForTask('sess-hold-6').length, 0, '允许后解除桥链那条');
+  assert.equal(nav.holds.holdsForTask(nav.taskId).length, 1, 'LLM 链的记录不受桥链执行影响');
+});
+
+// ==========================================================================
+// §9 敏感哨兵矩阵（D8，核验锚点「verify-error-contract 哨兵」）：哨兵值真实在场
+// （写入参数 / 探针 / 注入参数里带着它走完全链），六类输出面零回显——
+// 错误码 / 错误原因 / 审批卡 / 工具结果 / 交还 JSON / 诊断记录
+// ==========================================================================
+
+const SENTINEL = 'Psw0rd!敏感哨兵值';
+
+test('r43 E·哨兵矩阵①（桥链审批卡 + 工具结果）：敏感输入框写入——卡面只给字符数掩码，回执只给字符数，全文零回显', async () => {
+  const store = createHoldStore();
+  const holds = { store, taskId: 'sess-sentinel-1', source: 'bridge' };
+  const t = mkTypeDeps({
+    holds,
+    refContract: true, // 身份严格场景的对照面：敏感框 + refContractV1 生效 → 照常审批（缺能力会在弹卡前被 cap-missing 拒绝）
+    naTaskId: 'na-sentinel-1',
+    meta: { url: 'https://vela.test/list', title: '列表页', tabId: 5, element: { ok: true, tag: 'input', sensitive: true, note: '' } },
+    typed: { ok: true, url: 'https://vela.test/list', typedLen: SENTINEL.length },
+  });
+  const r = await pageTypeHandler(t.deps, { ref: '#2', text: SENTINEL });
+  const detail = t.calls.grantReq.detail || '';
+  assert.ok(detail.includes(`将写入 ${SENTINEL.length} 个字符（内容不展示）`), '审批卡只给字符数掩码');
+  assert.ok(detail.includes('这是敏感输入框'), '目标行带行内标注');
+  assert.ok(!detail.includes(SENTINEL), '审批卡零回显');
+  const out = resultText(r);
+  assert.ok(out.includes(`已写入 ${SENTINEL.length} 个字符`), `工具结果只给字符数；实际：${out.slice(0, 80)}`);
+  assert.ok(!out.includes(SENTINEL), '工具结果零回显');
+  assert.ok(JSON.stringify(t.calls).indexOf(SENTINEL) >= 0, '哨兵确实在链路里走过（do 参数）——不是空跑');
+});
+
+test('r43 E·哨兵矩阵②（错误码 / 错误原因 + LLM 工具结果）：sensitiveHit 前置硬拒绝——拒绝文案与 K6 块逐字固定，零回显', async () => {
+  // 真 judge：facts 带 sensitiveHit（typeFacts 敏感并集或页内探针判敏都落到这一个布尔）
+  const verdict = judge({
+    tool: TYPE_TOOL, args: { ref: 2, text: SENTINEL },
+    page: { ok: true, url: 'https://vela.test/list', signals: { ...NONE_SIGNALS }, target: { kind: 'element', ok: true, tag: 'input', cues: [SENTINEL] }, sensitiveHit: true },
+  });
+  assert.equal(verdict.action, 'block', '前置硬拒绝：审批卡都不出');
+  assert.equal(verdict.message, TYPE_TEXT_MESSAGES.sensitive);
+  assert.equal(verdict.navError.code, 'blocked_by_policy');
+  assert.equal(verdict.navError.reason, 'sensitive-input');
+  const blockText = formatNavErrorText(verdict.navError);
+  assert.ok(blockText.includes('reason=sensitive-input'), '错误码 / 错误原因逐字固定');
+  for (const face of [verdict.message, blockText, JSON.stringify(verdict)]) {
+    assert.ok(!face.includes(SENTINEL), '错误码 / 错误原因 / 结论 JSON 零回显');
+  }
+  // 进真循环：拒绝文案本体 + K6 块行作为工具结果回灌模型
+  const run = mkRun({ gate: async () => verdict, tool: TYPE_TOOL, args: { ref: 2, text: SENTINEL } });
+  const r = await run.run();
+  const row = r.messages.find((m) => m.role === 'tool');
+  assert.equal(row.content, `${TYPE_TEXT_MESSAGES.sensitive}\n${blockText}`, 'LLM 链工具结果 = 固定拒绝文案 + K6 块');
+  // 工具结果 / 展示事件面零回显（助手请求里的参数是模型自己发出的原文，不属六个输出面）
+  assert.ok(!row.content.includes(SENTINEL), '工具结果零回显');
+  assert.ok(!JSON.stringify(run.events).includes(SENTINEL), '展示事件流零回显');
+  await drain();
+});
+
+test('r43 E·哨兵矩阵③（诊断记录）：type_text 步骤 / 审批展示统一走 buildDisplayArgs——只出字符数，畸形类型也安全', async () => {
+  const { buildDisplayArgs } = await import('../src/llm/browser-tools.js');
+  const display = buildDisplayArgs(TYPE_TOOL, { ref: 2, text: SENTINEL });
+  assert.equal(display.textLen, SENTINEL.length, '诊断 / 步骤展示只出字符数');
+  assert.ok(!JSON.stringify(display).includes(SENTINEL), '诊断记录零回显');
+  // 畸形类型替换为安全占位，不拼原文
+  const bad = buildDisplayArgs(TYPE_TOOL, { ref: 2, text: 42 });
+  assert.ok(!JSON.stringify(bad).includes('42') || bad.textLen === 0, '畸形写入内容不出现在展示面');
+});
+
+test('r43 E·哨兵矩阵④（交还 JSON）：SW type do 收到哨兵写入参数——结构化身份拒绝的交还载荷零回显', async () => {
+  swTab({ id: TAB_ID });
+  const oldType = SWENV.typeResult;
+  SWENV.typeResult = { ok: false, error: 'identity-changed' }; // 页内身份复核拒绝（结构化明确回执）
+  const before = SWENV.execLog.length;
+  // SW do 路径挂注入预算 / 600ms 宽限定时器——必须并发驱动，裸 await 永不落定
+  const pending = swMsg('om:page-type', { mode: 'do', ref: 'omx-2', tabId: TAB_ID, text: SENTINEL, clearFirst: true, submit: false });
+  try {
+    await tick();
+    await flushTimers(20000);
+    const resp = await pending;
+    assert.ok(resp && resp.ok === false, '身份拒绝按结构化失败收口');
+    assert.ok(!JSON.stringify(resp).includes(SENTINEL), '交还 JSON 零回显（SW 全错误出口）');
+    const injectedArgs = SWENV.execLog.slice(before).map((c) => JSON.stringify(c.args || [])).join('\n');
+    assert.ok(injectedArgs.includes(SENTINEL), `哨兵确实进了注入参数（写入真实在途）：${injectedArgs.slice(0, 60)}`);
+  } finally {
+    SWENV.typeResult = oldType;
+    await drain();
+  }
+});
+
+test('r43 E·哨兵矩阵⑤（uncertain → 统一保守脱敏，D8 端到端）：探针注入超时 → sensitiveHit → 前置硬拒绝——不降格不进卡', async () => {
+  const nav = createNavGuard();
+  swTab({ id: TAB_ID });
+  SWENV.snapItems = [
+    { n: 1, tag: 'button', text: '保存', aria: '', path: 'body > button' },
+    { n: 2, tag: 'input', aria: '邮箱', path: 'body > input' },
+  ];
+  naMirrorOn(); // 快照编号走任务内外部整数域（fresh 守卫首个任务：innerN 1→ext1、innerN 2→ext2）
+  SWENV.hang = 'pageFacts'; // 探针注入永不落定 → injectFacts 预算兜底（FACTS_BUDGET_MS）→ timedOut → sensitiveHit
+  const execBefore = SWENV.execLog.length; // 注入计数基线：execLog 跨用例共享，只数本用例增量
+  // 真链路两步：先快照建立 ref 身份账，再带哨兵写入——探针注入挂死走预算兜底
+  let modelCalls = 0;
+  const steps = [
+    { name: 'snapshot_interactive', args: {} },
+    { name: 'type_text', args: { ref: 2, text: SENTINEL } },
+  ];
+  const p = runToolLoop({
+    messages: [{ role: 'user', content: 'r43 哨兵矩阵⑤' }],
+    tools: [SNAP_TOOL, TYPE_TOOL],
+    callModel: async () => {
+      modelCalls += 1;
+      if (modelCalls <= steps.length) { const s = steps[modelCalls - 1]; return { toolCalls: [{ id: `c${modelCalls}`, name: s.name, arguments: s.args }] }; }
+      return { toolCalls: [] };
+    },
+    // 生产组合闸门的 judge 一步（createPermGate 内核）：facts 真组装 → judge 真判
+    gate: async ({ tool, args }) => judge({
+      tool, args,
+      page: tool.facts ? await tool.facts(args, { nav, target: { tabId: TAB_ID } }) : { ok: true, url: 'https://vela.test/list', signals: { ...NONE_SIGNALS } },
+    }),
+    approve: async () => true,
+    maxSteps: 6,
+    state: { navGuard: nav },
+  });
+  try {
+    const r = await pumpUntil(p); // 探针预算（5s）要在轮内推进，写入注入从未发生
+    const rows = r.messages.filter((m) => m.role === 'tool');
+    assert.equal(rows.length, 2, '两步都落了工具行');
+    const typeRow = rows[1];
+    assert.equal(typeRow.isError, true, 'uncertain 按敏感前置硬拒绝：不执行');
+    assert.ok(typeRow.content.includes(TYPE_TEXT_MESSAGES.sensitive), `拒绝文案固定；实际：${typeRow.content.slice(0, 90)}`);
+    assert.ok(typeRow.content.includes('reason=sensitive-input'), 'K6 块行带敏感 reason');
+    assert.ok(!typeRow.content.includes(SENTINEL), '工具结果零回显');
+    const typeInj = SWENV.execLog.slice(execBefore).filter((c) => c.fn === 'typeByRef');
+    assert.equal(typeInj.length, 0, '写入注入从未发生（探针超时即拦，哨兵没有落页机会）');
+    // 输出面 = 工具行内容 + 事件流（r.messages 里助手自己发出的 toolCalls arguments 是模型
+    // 的出站原文——它带着哨兵是当然的，不属于六个输出面；§9② 同款口径）
+    const outFaces = r.messages.filter((m) => m.role === 'tool').map((m) => String(m.content)).join('\n')
+      + '\n' + JSON.stringify(r.events ?? []);
+    assert.ok(!outFaces.includes(SENTINEL), '全输出面零回显（工具行 + 事件流）');
+  } finally {
+    SWENV.hang = null;
+    naMirrorOff();
+    await drain();
+  }
+});
+
 
 // 兜底：清干净未决定时器，不给同进程后续测试组留悬挂回调
 await drain();

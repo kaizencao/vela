@@ -26,7 +26,8 @@ import {
   PERM_RECOVERY_REQUEST_ITEM_FIELDS, PERM_RECOVERY_UNSUPPORTED,
   NAV_ERROR_CODES, NAV_ERROR_REASONS, DISPATCH_STATES, NAV_ERROR_EXIT_MAP,
   NAV_ERROR_FIELDS, NAV_ERROR_JSON_FIELDS, NAV_ERROR_TEXT_FIELDS, NAV_ERROR_TEXT_PREFIX, formatNavErrorText,
-  HOLD_RECORD_FIELDS, HOLD_SOURCES,
+  HOLD_RECORD_FIELDS, HOLD_SOURCES, HOLD_REFUSE_TEXT, HOLD_CARD_LINE,
+  semanticKeyOf, createHoldStore,
 } from '../src/llm/nav-contracts.js';
 import * as extContracts from '../src/llm/nav-contracts.js';
 import { createDeliveryLedger } from '../src/llm/nav-guard.js';
@@ -383,7 +384,7 @@ test('r43 镜像一致性：bridge/agents/contracts.js 与扩展权威源逐导�
     'NAV_ERROR_CODES', 'NAV_ERROR_REASONS', 'DISPATCH_STATES', 'NAV_ERROR_EXIT_MAP',
     'NAV_ERROR_FIELDS', 'NAV_ERROR_JSON_FIELDS', 'NAV_ERROR_TEXT_FIELDS', 'NAV_ERROR_TEXT_PREFIX',
     'NAV_ERROR_CODE_VALUES',
-    'HOLD_RECORD_FIELDS', 'HOLD_SOURCES',
+    'HOLD_RECORD_FIELDS', 'HOLD_SOURCES', 'HOLD_REFUSE_TEXT', 'HOLD_CARD_LINE',
   ];
   for (const name of MIRROR_EXPORTS) {
     assert.ok(name in bridgeContracts, `桥镜像缺导出 ${name}`);
@@ -396,6 +397,19 @@ test('r43 镜像一致性：bridge/agents/contracts.js 与扩展权威源逐导�
     formatNavErrorText: [undefined, {}, { code: 'stale_ref', reason: 'ref-unknown', message: 'm', deterministic: true, dispatchState: 'not-dispatched' }],
     navErrorBlock: [undefined, {}, Object.assign(new Error('桥已断开'), { code: 'exec-timeout' }), Object.assign(new Error('拒绝'), { deterministic: true, navCode: 'stale_ref', reason: 'ref-unknown', dispatchState: 'not-dispatched' })],
     navErrorPayload: [undefined, Object.assign(new Error('超时'), { code: 'exec-timeout' }), Object.assign(new Error('拒绝'), { code: 'click-failed', deterministic: true, navCode: 'stale_ref', reason: 'ref-unknown', dispatchState: 'not-dispatched' })],
+    // E 包：稳定身份键与文本哈希（同输入同输出；键面不含原文——哈希后不可逆）
+    semanticNormText: [undefined, '', '  a \n\t b  ', '敏感值　全角空白', 'x'.repeat(300)],
+    semanticTextHash: [undefined, '', 'hello', '点击「下一页」', ' 点击 「下一页」 \n', '8f14e45f'],
+    semanticNormUrl: [undefined, '', 'https://sample.test/a/b?x=1#frag', 'https://sample.test/a/b', 'not-a-url', 'ftp://sample.test/p'],
+    semanticKeyOf: [
+      undefined, {},
+      { kind: 'page_click', url: 'https://sample.test/list?page=2', tag: 'A', role: 'link', text: '下一页' },
+      { kind: 'page_click', url: 'https://sample.test/list' },
+      { kind: 'page_type', tag: 'INPUT', role: 'textbox', text: ' 收件人\n 地址 ' },
+      { kind: 'page_type', tag: '', role: '', text: '' },
+      { kind: '', url: 'https://sample.test/' },
+      { tag: 'A', text: 't' },
+    ],
   };
   for (const [name, inputs] of Object.entries(FUNCS)) {
     assert.ok(name in bridgeContracts && name in extContracts, `镜像缺纯函数 ${name}`);
@@ -408,6 +422,21 @@ test('r43 镜像一致性：bridge/agents/contracts.js 与扩展权威源逐导�
   // 桥是独立 npm 项目：镜像文件不得 import 扩展源码（跨项目打包会断；注释提及权威源不算）
   const bridgeSrc = read('../bridge/agents/contracts.js');
   assert.ok(!/from\s+['"][^'"]*src\//.test(bridgeSrc) && !/import\(\s*['"][^'"]*src\//.test(bridgeSrc), '桥镜像不 import 扩展源码');
+  // createHoldStore 行为面：两个实例跑同一操作序列，逐步比结果（sinceTs 是墙钟，剔除后比五字段）
+  const proj = (r) => r && { holdId: r.holdId, semanticKey: r.semanticKey, expectedTarget: r.expectedTarget, source: r.source };
+  const script = (C) => {
+    const s = C();
+    const r1 = s.arm({ taskId: 't1', semanticKey: 'k|u', expectedTarget: 'ref:1', source: 'llm' });
+    const r2 = s.arm({ taskId: 't1', semanticKey: '', expectedTarget: 'ref:2', source: 'bridge' });
+    const m1 = s.match('t1', 'k|u').map(proj);
+    const m2 = s.match('t1', 'another').map(proj);
+    const c1 = s.settle('t1', r1.holdId, 'cleared');
+    const u1 = s.settle('t1', r2.holdId, 'unknown', { source: 'llm' });
+    const late = s.settle('t1', r1.holdId, 'cleared');
+    const rel = s.release('t1', r2.holdId);
+    return [proj(r1), proj(r2), m1, m2, c1.settled, proj(c1.record), u1.settled, proj(u1.record), u1.record.sinceTs > 0, late.settled, rel, s.holdsForTask('t1').length, s.holdsForTask('nope').length];
+  };
+  assert.deepEqual(script(extContracts.createHoldStore), script(bridgeContracts.createHoldStore), 'createHoldStore 行为面漂移');
   // 纯函数同输入同输出
   for (const err of [
     { code: 'stale_ref', reason: 'ref-unknown', message: 'm', deterministic: true, dispatchState: 'not-dispatched' },
@@ -844,4 +873,112 @@ test('r43 K4 镜像消费点：SW 权威账本同一工厂 + na 处理核纯模�
   assert.ok(sw.includes('naVerifyForBridge'), 'SW do 链权威判定入口在场');
   const calls = sw.split('\n').filter((l) => l.includes('await naVerifyForBridge(')).length;
   assert.equal(calls, 4, `do 链 verify 调用点恰 4 处（page_click/page_type 各 facts+run；实际 ${calls}）`);
+});
+
+// ==========================================================================
+// r43 E 包（未知结果限制）：executionHold 纯函数行为面 + semanticKey 稳定身份规则。
+// TRD §3.4 D7 六负例的纯函数版（QA 行为面在 verify-error-contract-qa §8）：
+//   ①多条 unknown 不互覆盖 ②换编号换 token 命中原限制 ③旧回执迟到不改限制
+//   ④说不清的 outcome 不动记录 ⑤用户只解除批准的那一条 ⑥双链各自拦截互不串扰
+// ==========================================================================
+
+test('r43 E semanticKeyOf：稳定身份规则——URL 键去查询串/hash 主机小写；指纹键含文本哈希不含原文；token/编号/snapshotId 不改变键；kind 缺失或全无特征→空键（整任务保守限制）', () => {
+  // URL 键：去查询串与 hash、主机小写、origin+pathname（翻页 / 带参数重试同键）
+  assert.equal(semanticKeyOf({ kind: 'page_click', url: 'https://sample.test/list?page=2#top' }), 'page_click|https://sample.test/list');
+  assert.equal(semanticKeyOf({ kind: 'page_click', url: 'https://sample.test/list' }), 'page_click|https://sample.test/list');
+  assert.equal(semanticKeyOf({ kind: 'open_tab', url: 'http://SAMPLE.test/A/B/' }), 'open_tab|http://sample.test/A/B/', '路径大小写保留（URL 页身份只归一主机）');
+  // 指纹键：tag/role 小写 + 文本 8 位哈希——原文任何形状都不出现在键面
+  const fp = semanticKeyOf({ kind: 'page_type', tag: 'INPUT', role: 'TextBox', text: '  收件人\n地址　' });
+  assert.match(fp, /^page_type\|input\|textbox\|[0-9a-f]{8}$/, `指纹键形状：${fp}`);
+  assert.ok(!fp.includes('收件人') && !fp.includes('地址'), '写入目标文本原文不进键面（零回显）');
+  assert.equal(fp, semanticKeyOf({ kind: 'page_type', tag: 'input', role: 'textbox', text: '收件人 地址' }), '空白形状不同同键（规范化哈希）');
+  // 换编号换 token：expectedTarget / snapshotId 不是键输入——同目标不同 ref 同键（负例②的前提）
+  assert.equal(
+    semanticKeyOf({ kind: 'page_click', url: 'https://sample.test/n' }),
+    semanticKeyOf({ kind: 'page_click', url: 'https://sample.test/n' }),
+    '键只由稳定特征决定，与本次 ref/快照无关',
+  );
+  // URL 解析失败回退指纹；kind 缺失或无 URL 且无特征 → ''（空键=整任务保守限制）
+  assert.equal(semanticKeyOf({ kind: 'page_click', url: 'not-a-url', tag: 'a', role: '', text: 'x' }), 'page_click|a||' + semanticKeyOf({ kind: 'page_click', text: 'x', tag: 'a' }).split('|')[3], 'URL 解析失败回退元素指纹');
+  assert.equal(semanticKeyOf({ url: 'https://sample.test/' }), '', 'kind 缺失→空键');
+  assert.equal(semanticKeyOf({ kind: 'page_click' }), '', '无 URL 且无特征→空键');
+  assert.equal(semanticKeyOf(), '', '无参→空键');
+});
+
+test('r43 E hold store 六负例（纯函数版）：多条 unknown 不互覆盖 / 旧回执迟到一次性 / 说不清的 outcome 不动 / release 单条 / 空键整任务限制 / 双链隔离', () => {
+  // ①⑤ 多条 unknown 记录互不覆盖；release 只解除用户明示的那一条
+  {
+    const s = createHoldStore();
+    const r1 = s.arm({ taskId: 't', semanticKey: 'k|a', expectedTarget: 'ref:1', source: 'llm' });
+    const r2 = s.arm({ taskId: 't', semanticKey: 'k|a', expectedTarget: 'ref:2', source: 'llm' });
+    assert.notEqual(r1.holdId, r2.holdId, '同键多次 arm 各得独立记录（集合不互覆盖）');
+    assert.equal(s.settle('t', r1.holdId, 'unknown', { source: 'bridge' }).settled, true, 'unknown 结算=保持+source 升级');
+    const after = s.holdsForTask('t');
+    assert.equal(after.length, 2, 'unknown 结算不移除记录');
+    assert.equal(after.find((r) => r.holdId === r1.holdId).source, 'bridge', '结算的那条 source 按新证据升级');
+    assert.equal(after.find((r) => r.holdId === r2.holdId).source, 'llm', '另一条 source 不被连带升级（互不覆盖）');
+    assert.deepEqual(after.map((r) => Object.keys(r)), [HOLD_RECORD_FIELDS, HOLD_RECORD_FIELDS], 'unknown 结算不增不减字段（五字段冻结）');
+    // ⑤ 用户明示：审批卡只批准一条 → release 单条，另一条继续限制
+    assert.equal(s.release('t', r1.holdId), true);
+    assert.deepEqual(s.match('t', 'k|a').map((r) => r.holdId), [r2.holdId], '只解除批准的那一条，同键其余记录继续限制');
+    assert.equal(s.release('t', r1.holdId), false, '重复 release 无效');
+  }
+  // ② 换编号换 token 命中原限制：expectedTarget 只作展示，match 只看 semanticKey
+  {
+    const s = createHoldStore();
+    s.arm({ taskId: 't', semanticKey: 'page_click|https://a.test/n', expectedTarget: 'ref:7', source: 'llm' });
+    assert.equal(s.match('t', 'page_click|https://a.test/n').length, 1, '新快照新 ref 查同键照常命中');
+    assert.deepEqual(s.match('t', 'page_click|https://a.test/other'), [], '不同目标不误伤');
+  }
+  // ③ setttle 一次性：cleared 后同 holdId 迟到回执不复活、不误删他记录
+  {
+    const s = createHoldStore();
+    const r1 = s.arm({ taskId: 't', semanticKey: 'k', expectedTarget: '', source: 'llm' });
+    const r2 = s.arm({ taskId: 't', semanticKey: 'k2', expectedTarget: '', source: 'llm' });
+    assert.equal(s.settle('t', r1.holdId, 'cleared').settled, true);
+    assert.equal(s.settle('t', r1.holdId, 'cleared').settled, false, '移除后同 holdId 再结算无效（旧回执不复活）');
+    assert.equal(s.settle('t', r1.holdId, 'unknown', { source: 'bridge' }).settled, false, '移除后迟到 unknown 不误升级');
+    assert.deepEqual(s.holdsForTask('t').map((r) => r.holdId), [r2.holdId], '只动结算的那条');
+  }
+  // ④ 说不清的 outcome 不动记录（保守：结构化回执才证明未分发）
+  {
+    const s = createHoldStore();
+    const r = s.arm({ taskId: 't', semanticKey: 'k', expectedTarget: '', source: 'llm' });
+    for (const bad of ['failed', 'success', '', undefined, null]) {
+      const res = s.settle('t', r.holdId, bad);
+      assert.equal(res.settled, false, `outcome=${JSON.stringify(bad)} 不构成结算`);
+      assert.equal(s.holdsForTask('t').length, 1, '记录原样保持');
+    }
+    assert.equal(s.settle('no-such-task', r.holdId, 'cleared').settled, false, '异任务结算无效');
+  }
+  // 空键=整任务保守限制：任何查询都命中
+  {
+    const s = createHoldStore();
+    s.arm({ taskId: 't', semanticKey: '', expectedTarget: 'ref:9', source: 'bridge' });
+    assert.equal(s.match('t', 'page_click|https://any.test/').length, 1, '空键记录对所有查询命中');
+    assert.equal(s.match('t', '').length, 1);
+    assert.deepEqual(s.match('other-task', ''), [], '整任务=限本任务，不跨任务');
+  }
+  // ⑥ 双链各自拦截：LLM 链与桥链各持独立 store，arm 互不可见
+  {
+    const llm = createHoldStore();
+    const bridge = createHoldStore();
+    llm.arm({ taskId: 'conv-1', semanticKey: 'k|x', expectedTarget: '', source: 'llm' });
+    assert.equal(llm.match('conv-1', 'k|x').length, 1);
+    assert.deepEqual(bridge.match('conv-1', 'k|x'), [], '桥链 store 看不见 LLM 链的记录（各自拦截互不串扰）');
+    assert.deepEqual(bridge.holdsForTask('conv-1'), []);
+  }
+});
+
+test('r43 E hold 文案：HOLD_REFUSE_TEXT / HOLD_CARD_LINE 逐字钉定且零回显（固定静态串，不含占位符与目标原文）', () => {
+  assert.equal(HOLD_REFUSE_TEXT, '上一次对相似目标的操作结果未知（可能已经生效过），为避免重复执行已阻止本次操作。请先用 snapshot_interactive 读取页面现状，或向用户说明并等用户确认后再试。');
+  assert.equal(HOLD_CARD_LINE, '注意：上一次对相似目标的操作结果未知，可能已经生效过。允许本次执行即明示重新执行，将解除该条未知记录（仅这一条）。');
+  for (const t of [HOLD_REFUSE_TEXT, HOLD_CARD_LINE]) {
+    assert.ok(!/\$\{/.test(t), '固定文案不含模板占位符（零回显——运行期不拼用户数据）');
+    assert.ok(!t.includes('收件人') && !t.includes('ref:'), '文案不含写入目标示例原文与编号形状');
+  }
+  // 键面零回显端到端：哨兵文本过 semanticKeyOf 后原文不可复原出现
+  const SENTINEL = 'Psw0rd!敏感哨兵值';
+  const key = semanticKeyOf({ kind: 'page_type', tag: 'input', text: SENTINEL });
+  assert.ok(!key.includes(SENTINEL) && !key.includes('敏感哨兵'), '哨兵原文不进键面');
 });

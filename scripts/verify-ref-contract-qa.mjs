@@ -39,8 +39,8 @@ const mkHub = () => {
 };
 
 // fake chrome：scripting.executeScript 按 injected 函数分发（各自结果队列，超出复用最后一个；
-// 队列空了还注入 = 意外注入，直接抛错让测试红）；runtime.sendMessage 包装成 hub.handle 的
-// {type, params} 形状并记录 verify 请求（K4 执行前权威复核的可观测面）
+// 队列空了还注入 = 意外注入，直接抛错让测试红）；runtime.sendMessage 原样转发给 hub.handle
+// （K4 信封 {type, params} 由发送侧保证）并记录 verify 请求（K4 执行前权威复核的可观测面）
 function fakeChrome(sw, { snapResults = [], clickResults = [], facts = null } = {}) {
   const calls = { snap: [], click: [], probe: [], facts: [], verifyMsgs: [], mirror: [] };
   const pop = (arr) => (arr.length > 1 ? arr.shift() : arr[0]);
@@ -49,7 +49,9 @@ function fakeChrome(sw, { snapResults = [], clickResults = [], facts = null } = 
       sendMessage: async (msg) => {
         if (msg?.type === NA_DELIVERY_MESSAGES.verify) calls.verifyMsgs.push(msg);
         if (msg?.type === NA_DELIVERY_MESSAGES.stage) calls.mirror.push(msg);
-        return sw.hub.handle({ type: msg?.type, params: msg });
+        // 发送侧（browser-tools naMessage / tool-loop naCommitMirror）已按 K4 信封发 { type, params }，
+        // 这里原样转发给 hub.handle——不再在假边界包装（包装会盖住信封形状的接线 bug）
+        return sw.hub.handle(msg);
       },
     },
     tabs: {
@@ -165,9 +167,9 @@ test('主链正例（真实 runToolLoop）：快照文本 #外部号、SW 权威
   assert.equal(sw.ledger.stagingCount(nav.taskId), 0, 'SW 侧 staging 消费完毕');
   assert.equal(nav.delivery.deliveredCount(nav.taskId), 2, 'guard 侧同批提交');
 
-  // 执行前权威复核：verify 消息带任务 id / 外部整数 / tabId 身份 / swGen
+  // 执行前权威复核：verify 消息（K4 信封 {type, params}）带任务 id / 外部整数 / tabId 身份 / swGen
   assert.ok(env.calls.verifyMsgs.length >= 1, '点击执行前发了 na.delivery.verify');
-  const v = env.calls.verifyMsgs.at(-1);
+  const v = env.calls.verifyMsgs.at(-1).params;
   assert.equal(v.taskId, nav.taskId);
   assert.equal(v.externalRef, 1);
   assert.deepEqual(v.expectedIdentity, { tabId: TAB.id });
@@ -253,7 +255,9 @@ test('正文整数负例：na 激活时非正整数 / 未交付整数引用全�
 test('新快照旧编号拒绝：同 tab 重新快照先失效旧交付（双侧）→ 外部号续排不复用；审批等待期间导航同路拒绝', async () => {
   const sw = mkHub();
   const nav = mkNav();
-  const env1 = fakeChrome(sw, { snapResults: [snapResult(mkItems(2), 'doc-A')] });
+  // r43 E：首轮点击给结构化明确回执（executionHold 按回执解除）——本 QA 测 ref 契约，
+  // 不给回执会留 unknown hold 记录，第三轮同目标（同指纹按钮）点击会被 hold 拒绝
+  const env1 = fakeChrome(sw, { snapResults: [snapResult(mkItems(2), 'doc-A')], clickResults: [{ ok: true, clicked: 'omx-1', url: TAB.url }] });
   await withChrome(env1, () => drive(nav, [
     { name: 'snapshot_interactive' },
     { name: 'click_element', args: { ref: '#1' } },

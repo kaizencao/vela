@@ -39,7 +39,7 @@ import { tool } from '@anthropic-ai/claude-agent-sdk';
 // omxRefOf 沿 page-act.js 复用（同文件单向 import 不成环）；server 名留同值副本 + 单测钉相等。
 // r43 B 包：执行授权票据失效文案同源复用（page_type 与 click 同一授权通道）
 import { omxRefOf, PAGE_ACT_SERVER_NAME, PAGE_ACT_GRANT_STALE_TEXT } from './page-act.js';
-import { formatNavErrorText, navErrorBlock } from './contracts.js';
+import { formatNavErrorText, navErrorBlock, semanticKeyOf, HOLD_CARD_LINE } from './contracts.js';
 
 // 与 page-tool.js 的 PAGE_SERVER_NAME 同值（import page-tool 会成环，留同值副本 + 单测钉相等）
 export const PAGE_TYPE_SERVER_NAME = 'vela-page';
@@ -236,7 +236,7 @@ const PAGE_TYPE_INPUT_SCHEMA = typeToolSchema();
 // allow 后 consumeGrant(grantTicket, expected) 同步核销——票据失效 / 身份不符 / 任务已取消
 // → 这次输入不发生。每次调用恰好一次确认（红线）
 export async function pageTypeHandler(deps = {}, input = {}) {
-  const { caps, requestExt, onPermissionWithGrant, consumeGrant, naTaskId, deliveryCtx } = deps;
+  const { caps, requestExt, onPermissionWithGrant, consumeGrant, naTaskId, deliveryCtx, holds } = deps;
   if (!caps?.type) return textResult(PAGE_TYPE_UNSUPPORTED_TEXT);
   if (typeof onPermissionWithGrant !== 'function') return textResult(PAGE_TYPE_DENIED_TEXT);
   const ref = omxRefOf(input?.ref);
@@ -277,12 +277,28 @@ export async function pageTypeHandler(deps = {}, input = {}) {
   // tabId=meta 带回的那页：票据核销时逐字比对，审批与写入之间目标被换掉就不写
   const actionRef = ref;
   const tabId = meta?.tabId ?? null;
+  // r43 E（D7）：executionHold 查限——同稳定目标（元素指纹，键不含写入文本原文）上次操作
+  // 结果未知 → 审批卡明示。卡上「允许」= 用户明示重新执行（解除路径②，只解除本次匹配到的
+  // 具体记录）；拒绝不解除。键面即使拿到元素 value（敏感框是掩码占位）也只进哈希不进卡面
+  const holdTask = holds && holds.store ? holds : null;
+  const holdEl = meta?.element && typeof meta.element === 'object' ? meta.element : null;
+  const holdKey = holdTask ? semanticKeyOf({
+    kind: 'page_type',
+    tag: holdEl?.tag, role: holdEl?.role,
+    text: holdEl ? String(holdEl.text || holdEl.aria || holdEl.value || '') : '',
+  }) : '';
+  const holdHits = holdTask ? holdTask.store.match(holdTask.taskId, holdKey) : [];
   const grant = await onPermissionWithGrant({
     title: PAGE_TYPE_TOOL_NAME,
-    detail: typeDetail({ ref, element: meta?.element ?? null, text, clearFirst, submit }),
+    detail: typeDetail({ ref, element: meta?.element ?? null, text, clearFirst, submit })
+      + (holdHits.length ? `\n${HOLD_CARD_LINE}` : ''),
   }, { actionRef, tabId });
   if (!grant?.ok) return textResult(PAGE_TYPE_DENIED_TEXT);
   if (!consumeGrant?.(grant.grantTicket, { actionRef, tabId })) return textResult(PAGE_ACT_GRANT_STALE_TEXT);
+  // 用户明示重新执行：逐条 release 本次匹配到的 holdId（其他记录不动）
+  if (holdTask) for (const h of holdHits) holdTask.store.release(holdTask.taskId, h.holdId);
+  // armed 即登记在途未知记录；回执确定才解除（超时 / uncertain 保持限制）
+  const holdRec = holdTask ? holdTask.store.arm({ taskId: holdTask.taskId, semanticKey: holdKey, expectedTarget: ref, source: 'bridge' }) : null;
   let r;
   try {
     // tabId：确认时看到的那页（meta 带回），扩展侧 do 还会核对它仍是活动标签，防确认间隙切走写错页。
@@ -297,9 +313,16 @@ export async function pageTypeHandler(deps = {}, input = {}) {
     //（桥侧超时 / 断开 / 注入超时等已发未观察）保持不确定措辞原样——不再按 e?.code 存在
     // 与否分流，注入超时携带的旧码不再误判成明确失败，也不得降格成 stale_ref
     if (e?.deterministic === true) {
+      if (holdTask && holdRec) holdTask.store.settle(holdTask.taskId, holdRec.holdId, 'cleared'); // 未分发证明
       return textResult(`输入执行失败：${e?.message || e}\n${formatNavErrorText(navErrorBlock(e))}`);
     }
-    return textResult(String(e?.message || e)); // 桥侧超时 / 断开：不确定措辞已含叮嘱
+    // 桥侧超时 / 断开：不确定措辞已含叮嘱；hold 记录保持（下次同目标先吃明示卡）
+    return textResult(String(e?.message || e));
+  }
+  // r43 E：回执证据结算——正常回执 = 结果已确定 → 解除本条；uncertain 回执
+  //（扩展显式 dispatchState='dispatch-unknown'）= 写没写上不知道 → 记录保持
+  if (holdTask && holdRec && !(r.uncertain === true || r.dispatchState === 'dispatch-unknown')) {
+    holdTask.store.settle(holdTask.taskId, holdRec.holdId, 'cleared');
   }
   return { content: [{ type: 'text', text: formatPageTypeResult({ ...r, ref, element: meta?.element ?? null }) }] };
 }

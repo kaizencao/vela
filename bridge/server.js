@@ -12,7 +12,7 @@ import { getAdapter, listAgents } from './agents/registry.js';
 import { expandTilde, resolveWorkspaceRoot, removeWorkspaceRoot, sanitizeRelPath, createUploadManager, snapshotWorkspaceRoot, restoreWorkspaceFromSnapshot } from './workspace.js';
 import { knownExtensionIds } from './known-extensions.js';
 import { parseCaps, PAGE_READ_TIMEOUT_MS } from './agents/page-tool.js';
-import { REF_CONTRACT_CAP, navErrorPayload } from './agents/contracts.js';
+import { REF_CONTRACT_CAP, navErrorPayload, createHoldStore } from './agents/contracts.js';
 
 // 协议版本：握手时扩展带 v（缺失按 1 = 老扩展），显式 <1 或 >2 拒。
 // 2 = PS-6 收紧后的协议（来源白名单 / token 纪律 / 事件按会话投递 / fs root 约束）；
@@ -60,6 +60,10 @@ export function startServer({ port, token, hub, bridgeVersion, onShutdown }) {
   // 上传管道与 session 解耦（知识库上传可发生在建会话之前）；闲置上传定期清理
   const uploads = createUploadManager();
   setInterval(() => uploads.sweep(), 60_000).unref();
+
+  // r43 E（D7）：executionHold 存储——桥进程内存单例，跨扩展 SW 生命周期（SW 换代 /
+  // 重连不清记录；「新 actionId / 新快照 / 重连 / 换代不自动解除」）。任务域 = 会话 id
+  const holdStore = createHoldStore();
 
   wss.on('connection', (ws, req) => {
     // 来源白名单：origin 必须是 chrome-extension://<已知 ID>（manifest 固定 key 决定的
@@ -537,6 +541,10 @@ export function startServer({ port, token, hub, bridgeVersion, onShutdown }) {
         // r40 起转发加法可选参数（timeoutMs / failText，page.click 的不确定措辞用）
         requestExt: (op, params, timeoutMs, failText) => requestExt(ws, op, params, timeoutMs, failText),
         caps: parseCaps(ws.extCaps),
+        // r43 E（D7）：executionHold 持有方——桥进程内存实例（跨 SW 生命周期；扩展 SW 换代
+        // 不清记录），任务域 = 会话 id（跨轮稳定）。page-act / page-type handler 消费：
+        // 审批前查（命中卡面明示）、用户允许后 release（解除路径②）、do 前 arm、按回执 settle
+        holds: { store: holdStore, taskId: session.id, source: 'bridge' },
       })
       .finally(() => {
         session.busy = false;

@@ -20,7 +20,7 @@ import {
   NAV_DETOUR_LIMIT, RETRY_LIMIT, NAV_MESSAGES, RETURN_SCHEMA_KEYS,
   LEDGER_TERMINAL_STATES, LEDGER_TRANSITIONS, RETRY_OPEN_FAILURE_STATES, LEDGER_ACTION_KINDS,
   ASSOCIATE_WINDOW_MS, MAX_UNSETTLED_ACTIONS, MAX_CANDIDATES_PER_ACTION, deriveAttempts,
-  CANDIDATE_FIELDS, TARGET_FIELDS, TARGET_INVALID,
+  CANDIDATE_FIELDS, TARGET_FIELDS, TARGET_INVALID, createHoldStore,
 } from './nav-contracts.js';
 
 // URL 规范化（去 hash）：重试键与禁试集都用它比对
@@ -108,6 +108,11 @@ export function createNavGuard(deps = {}) {
     taskId: `task-${now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
     delivery: createDeliveryLedger({ now }), // guard 侧交付协调器（SW 权威登记经 na.* 镜像，verify 以 SW 为权威）
     swGen: '', // r43 C：SW 生成代次缓存（na.delivery.hello 惰性捕获；'' = 未捕获。stale-generation 清空重 hello，仅 stage 重试一次）
+    // ---------- r43 E 包：executionHold（K6/D7 未知结果的执行限制） ----------
+    // 任务下多记录集合（createHoldStore，nav-contracts.js 纯操作）。持有方 = LLM 链任务守卫；
+    // 桥链在 server.js 持独立实例（跨 SW 生命周期）。分发前 arm、按回执 settle（unknown 保持），
+    // 命中即拒绝重复执行；解除仅两条路径（结构化明确回执证明未分发 ∨ 用户明示重新执行）
+    holds: createHoldStore(),
   };
 
   // ---------- 内部小工具 ----------

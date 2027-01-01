@@ -37,10 +37,12 @@ async function naCommitMirror(navGuard, m) {
   try {
     await chrome.runtime.sendMessage({
       type: NA_DELIVERY_MESSAGES.commit,
-      taskId: navGuard.taskId,
-      batchId: m.batchId,
-      deliveredEntryIds: m.entryIds,
-      swGen,
+      params: { // K4 信封：请求字段装 params（hub.handle 按 msg.params 读；与 browser-tools naMessage 同款）
+        taskId: navGuard.taskId,
+        batchId: m.batchId,
+        deliveredEntryIds: m.entryIds,
+        swGen,
+      },
     });
   } catch { /* 传输失败同上：verify 兜底 */ }
 }

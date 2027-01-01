@@ -35,7 +35,7 @@
 // 本文件刻意不 createSdkMcpServer：server 仍由 page-tool.js 组装（三个工具同属一个
 // server），这里只借 SDK 的 tool() 定义工具
 import { tool } from '@anthropic-ai/claude-agent-sdk';
-import { formatNavErrorText, navErrorBlock } from './contracts.js';
+import { formatNavErrorText, navErrorBlock, semanticKeyOf, HOLD_CARD_LINE } from './contracts.js';
 
 // 与 page-tool.js 的 PAGE_SERVER_NAME 同值（import 会成环，留同值副本 + 单测钉相等）
 export const PAGE_ACT_SERVER_NAME = 'vela-page';
@@ -315,7 +315,7 @@ export async function pageSnapshotHandler(deps = {}, input = {}) {
 }
 
 export async function pageClickHandler(deps = {}, input = {}) {
-  const { caps, requestExt, onPermissionWithGrant, consumeGrant, naTaskId, deliveryCtx } = deps;
+  const { caps, requestExt, onPermissionWithGrant, consumeGrant, naTaskId, deliveryCtx, holds } = deps;
   if (!caps?.act) return textResult(PAGE_ACT_UNSUPPORTED_TEXT);
   if (typeof onPermissionWithGrant !== 'function') return textResult(PAGE_CLICK_DENIED_TEXT);
   const ref = omxRefOf(input?.ref);
@@ -344,12 +344,30 @@ export async function pageClickHandler(deps = {}, input = {}) {
   // tabId=meta 带回的那页：票据核销时逐字比对，审批与执行之间目标被换掉就不执行
   const actionRef = ref;
   const tabId = meta?.tabId ?? null;
+  // r43 E（D7）：executionHold 查限——同稳定目标（链接地址页身份 / 元素指纹；键不含页内
+  // token / 外部编号）上次操作结果未知 → 审批卡明示。卡上「允许」= 用户明示重新执行
+  //（解除路径②，只解除本次匹配到的具体记录）；拒绝不解除。桥链审批必弹，不存在
+  // 静默自动放行路径——「普通自动允许不得解除」由「只在处理器 release」保证
+  const holdTask = holds && holds.store ? holds : null;
+  const holdEl = meta?.element && typeof meta.element === 'object' ? meta.element : null;
+  const holdKey = holdTask ? semanticKeyOf({
+    kind: 'page_click',
+    url: holdEl?.link && typeof holdEl.link.href === 'string' ? holdEl.link.href : '',
+    tag: holdEl?.tag, role: holdEl?.role,
+    text: holdEl ? String(holdEl.text || holdEl.aria || holdEl.value || '') : '',
+  }) : '';
+  const holdHits = holdTask ? holdTask.store.match(holdTask.taskId, holdKey) : [];
   const grant = await onPermissionWithGrant({
     title: PAGE_CLICK_TOOL_NAME,
-    detail: clickDetail({ ref, element: meta?.element ?? null, waitText, waitSelector, onSameTab }),
+    detail: clickDetail({ ref, element: meta?.element ?? null, waitText, waitSelector, onSameTab })
+      + (holdHits.length ? `\n${HOLD_CARD_LINE}` : ''),
   }, { actionRef, tabId });
   if (!grant?.ok) return textResult(PAGE_CLICK_DENIED_TEXT);
   if (!consumeGrant?.(grant.grantTicket, { actionRef, tabId })) return textResult(PAGE_ACT_GRANT_STALE_TEXT);
+  // 用户明示重新执行：逐条 release 本次匹配到的 holdId（其他记录不动——负例⑤的口径）
+  if (holdTask) for (const h of holdHits) holdTask.store.release(holdTask.taskId, h.holdId);
+  // armed 即登记在途未知记录；回执确定才解除（超时 / uncertain 保持限制）
+  const holdRec = holdTask ? holdTask.store.arm({ taskId: holdTask.taskId, semanticKey: holdKey, expectedTarget: ref, source: 'bridge' }) : null;
   let r;
   try {
     // tabId：确认时看到的那页（meta 带回），扩展侧 do 还会核对它仍是活动标签，防确认间隙切走点错页。
@@ -364,9 +382,16 @@ export async function pageClickHandler(deps = {}, input = {}) {
     // 注入超时等已发未观察）保持不确定措辞原样——不再按 e?.code 存在与否分流，注入超时
     // 携带的旧码不再误判成明确失败，也不得降格成 stale_ref
     if (e?.deterministic === true) {
+      if (holdTask && holdRec) holdTask.store.settle(holdTask.taskId, holdRec.holdId, 'cleared'); // 未分发证明
       return textResult(`点击执行失败：${e?.message || e}\n${formatNavErrorText(navErrorBlock(e))}`);
     }
-    return textResult(String(e?.message || e)); // 桥侧超时 / 断开：不确定措辞已含叮嘱
+    // 桥侧超时 / 断开：不确定措辞已含叮嘱；hold 记录保持（下次同目标先吃明示卡）
+    return textResult(String(e?.message || e));
+  }
+  // r43 E：回执证据结算——正常回执 = 结果已确定 → 解除本条；uncertain 回执
+  //（扩展显式 dispatchState='dispatch-unknown'）= 点没点上不知道 → 记录保持
+  if (holdTask && holdRec && !(r.uncertain === true || r.dispatchState === 'dispatch-unknown')) {
+    holdTask.store.settle(holdTask.taskId, holdRec.holdId, 'cleared');
   }
   return { content: [{ type: 'text', text: formatPageClickResult({ ...r, ref }) }] };
 }

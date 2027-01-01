@@ -308,3 +308,123 @@ export const HOLD_SOURCES = Object.freeze(['llm', 'bridge']);
 // 禁止 token / 外部编号 / snapshotId 作唯一匹配依据。
 // 解除路径仅两条：①扩展结构化明确回执证明未分发（或幂等/可逆动作探针+基线双证据确认未生效——
 // 不可逆动作的「页面没变化」不构成未生效证明）②用户明示重新执行（绑定具体 holdId，走既有审批交互）。
+
+// 可见文本规范化（stable fingerprint 输入）：压平全部空白串为单空格并去首尾——同语义文本
+// 不同换行 / 缩进同键。只进哈希不出键面（键里永远没有原文，哨兵文本零回显）。
+export function semanticNormText(s) {
+  return String(s == null ? '' : s).replace(/\s+/g, ' ').trim();
+}
+
+// FNV-1a 32 位（零依赖，ES5 运算）：文本 → 8 位十六进制。碰撞概率对指纹匹配场景足够低
+//（键还带着 kind+tag+role 三段实义前缀）。
+export function semanticTextHash(s) {
+  const t = semanticNormText(s);
+  let h = 0x811c9dc5;
+  for (let i = 0; i < t.length; i++) {
+    h ^= t.charCodeAt(i);
+    h = (h + ((h << 1) + (h << 4) + (h << 7) + (h << 8) + (h << 24))) >>> 0;
+  }
+  return h.toString(16).padStart(8, '0');
+}
+
+// 目标 URL 的页身份归一（与 pageKey 同口径：去查询串与 hash，主机小写）——翻页 / 带参数
+// 重试 / 锚点跳转都算同一目标。解析失败返回 ''（调用方回退元素指纹）。
+export function semanticNormUrl(url) {
+  const raw = String(url == null ? '' : url).trim();
+  if (!raw) return '';
+  try {
+    const u = new URL(raw);
+    return u.origin + u.pathname;
+  } catch { return ''; }
+}
+
+// semanticKeyOf({kind, url?, tag?, role?, text?}) → 稳定身份键：
+//   有 URL → `<kind>|<origin+pathname>`；
+//   无 URL → `<kind>|<tag>|<role>|<8位文本哈希>`（tag/role 缺省用 '' 段）；
+//   kind 缺失或无 URL 且无任何特征 → ''（空键 = 无法稳定识别 → 整任务保守限制）。
+// 键面只含 kind / URL 页身份 / tag / role / 文本哈希——token、外部编号、snapshotId、
+// 写入文本原文永远不进键。
+export function semanticKeyOf({ kind, url, tag, role, text } = {}) {
+  const k = semanticNormText(kind);
+  if (!k) return '';
+  const u = semanticNormUrl(url);
+  if (u) return `${k}|${u}`;
+  if (!semanticNormText(tag) && !semanticNormText(role) && !semanticNormText(text)) return '';
+  return [k, semanticNormText(tag).toLowerCase(), semanticNormText(role).toLowerCase(),
+    semanticTextHash(text)].join('|');
+}
+
+// executionHold 存储纯操作（任务下多记录集合；双侧镜像的权威源，桥侧 contracts.js 逐行相同）。
+// HoldRecord 字段恒为 HOLD_RECORD_FIELDS 五字段（unknown 结算只升级 source，不增不减字段；
+// 多条 unknown 记录互不覆盖）。settle 一次性：按 holdId 精确结算，移除后同 holdId 再结算无效
+//（旧回执 / 迟到回执不复活、不误删他记录）。settle outcome：
+//   'cleared'          —— 结构化明确回执证明未分发（或幂等/可逆探针+基线双证据）：移除（解除路径①）
+//   'unknown'          —— 结果未知：保持记录，source 可按新证据升级（可选参数 source）
+// 其余 outcome 值一律不动记录（保守：说不清的结算不算结算）。
+export function createHoldStore() {
+  let seq = 0;
+  const byTask = new Map(); // taskId → Set<HoldRecord>
+  const taskSet = (taskId, create) => {
+    let s = byTask.get(taskId);
+    if (!s && create) { s = new Set(); byTask.set(taskId, s); }
+    return s;
+  };
+  const mkRec = ({ semanticKey, expectedTarget, source }) => ({
+    holdId: `hold-${++seq}`,
+    semanticKey: semanticNormText(semanticKey),
+    expectedTarget: String(expectedTarget == null ? '' : expectedTarget),
+    sinceTs: Date.now(),
+    source: HOLD_SOURCES.includes(source) ? source : 'llm',
+  });
+  return {
+    // 分发前登记在途记录（armed 即登记）。空 semanticKey = 无法稳定识别 → 整任务保守限制记录。
+    arm({ taskId, semanticKey, expectedTarget, source }) {
+      const rec = mkRec({ semanticKey, expectedTarget, source });
+      taskSet(taskId, true).add(rec);
+      return rec;
+    },
+    // 结算：仅按 holdId 精确匹配；返回 {settled, record}（settled=false = 无此记录或 outcome 未证明）。
+    settle(taskId, holdId, outcome, opts = {}) {
+      const s = taskSet(taskId, false);
+      if (!s) return { settled: false, record: null };
+      let rec = null;
+      for (const r of s) { if (r.holdId === holdId) { rec = r; break; } }
+      if (!rec) return { settled: false, record: null }; // 旧回执 / 重复回执：一次性之后一律无效
+      if (outcome === 'cleared') { s.delete(rec); return { settled: true, record: rec }; }
+      if (outcome === 'unknown') {
+        if (opts.source && HOLD_SOURCES.includes(opts.source) && opts.source !== rec.source) {
+          rec.source = opts.source; // 同一条记录按新证据升级 source；记录本身不覆盖
+        }
+        return { settled: true, record: rec }; // 保持限制
+      }
+      return { settled: false, record: rec }; // 说不清的结算不改状态
+    },
+    // 匹配：任务下「同稳定键」+「空键（整任务限制）」两类记录全部命中。
+    match(taskId, semanticKey) {
+      const s = taskSet(taskId, false);
+      if (!s) return [];
+      const key = semanticNormText(semanticKey);
+      return [...s].filter((r) => r.semanticKey === '' || (key !== '' && r.semanticKey === key));
+    },
+    // 用户明示重新执行（解除路径②）：绑定具体 holdId；只解除这一条，其他记录不动。
+    release(taskId, holdId) {
+      const s = taskSet(taskId, false);
+      if (!s) return false;
+      for (const r of s) {
+        if (r.holdId === holdId) { s.delete(r); return true; }
+      }
+      return false;
+    },
+    holdsForTask(taskId) {
+      const s = taskSet(taskId, false);
+      return s ? [...s] : [];
+    },
+  };
+}
+
+// executionHold 固定文案（单源，桥侧 contracts.js 镜像；零回显——不含任何写入文本 / 目标原文）
+// HOLD_REFUSE_TEXT：LLM 链 hold 命中时工具 run 的拒绝文本（分发前，页面零接触）
+export const HOLD_REFUSE_TEXT = '上一次对相似目标的操作结果未知（可能已经生效过），为避免重复执行已阻止本次操作。请先用 snapshot_interactive 读取页面现状，或向用户说明并等用户确认后再试。';
+// HOLD_CARD_LINE：桥链审批卡 detail 加行——卡上「允许」即用户明示重新执行（解除路径②），
+// 只解除本次动作匹配到的具体记录；普通自动允许路径不经过卡面，不解除
+export const HOLD_CARD_LINE = '注意：上一次对相似目标的操作结果未知，可能已经生效过。允许本次执行即明示重新执行，将解除该条未知记录（仅这一条）。';

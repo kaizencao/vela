@@ -193,13 +193,16 @@ test('click 账本（修复轮 4 ④）：同页链接就地读取失败记 fetc
 
 test('click 账本（修复轮 4 ④）：点击本身失败只记主键——成功路径无子步骤键残留', async () => {
   const nav = seedSnap(mkNav());
-  const env = fakeClickChrome({ clickResults: [{ ok: false, error: 'no-such-ref' }] });
+  // r43 R2-11：未知错误分类不再判确定性失败（走未知回执，见 B12 组与 error-contract QA）——
+  // 本测试钉的是已知结构化拒绝（identity-changed，injected.js 真实出口码）的确定性失败路径
+  const env = fakeClickChrome({ clickResults: [{ ok: false, error: 'identity-changed' }] });
   // 点击失败照工具语义抛错（调用方转 isError），账本在 finally 里照记
-  await withChrome(env, () => assert.rejects(() => CLICK_TOOL.run({ ref: 3 }, mkCtx(nav)), /no-such-ref/));
+  await withChrome(env, () => assert.rejects(() => CLICK_TOOL.run({ ref: 3 }, mkCtx(nav)), /identity-changed/));
   assert.deepEqual(nav.attempts.get('click_element omx-3'), { count: 1, lastFailed: true }, '点击失败记主键');
   assert.equal(nav.openFailures.size, 1, '只有主键一个未闭环失败');
   assert.equal(nav.settle('end').terminal, 'returned', '收尾按交还');
-  // r43 A 实例层：点击失败实例 settled-failed；无子步骤（无等待 / 无就地读取）→ 单实例入账
+  // r43 A 实例层 + R2-S01：确定性失败以 settleAction 转移为前置入账（关联窗口开着落
+  // pending_settle 可恢复态，D1①）；无子步骤（无等待 / 无就地读取）→ 单实例
   const insts = [...nav.actions.values()];
   assert.deepEqual(insts.map((e) => [e.kind, e.status]), [['click', 'pending_settle']], '只有点击主实例一个失败实例');
 });

@@ -12,6 +12,7 @@ import { getAdapter, listAgents } from './agents/registry.js';
 import { expandTilde, resolveWorkspaceRoot, removeWorkspaceRoot, sanitizeRelPath, createUploadManager, snapshotWorkspaceRoot, restoreWorkspaceFromSnapshot } from './workspace.js';
 import { knownExtensionIds } from './known-extensions.js';
 import { parseCaps, PAGE_READ_TIMEOUT_MS } from './agents/page-tool.js';
+import { REF_CONTRACT_CAP } from './agents/contracts.js';
 
 // 协议版本：握手时扩展带 v（缺失按 1 = 老扩展），显式 <1 或 >2 拒。
 // 2 = PS-6 收紧后的协议（来源白名单 / token 纪律 / 事件按会话投递 / fs root 约束）；
@@ -121,7 +122,10 @@ export function startServer({ port, token, hub, bridgeVersion, onShutdown }) {
         // caps 加法协商（r33）：hello 参数里的扩展能力标记，旧扩展不带 → 全按不支持算。
         // 只存不解（解析语义在 parseCaps 单测里钉），工具层据此决定挂不挂读页能力。
         ws.extCaps = msg.params?.caps;
-        send(ws, { id: msg.id, ok: true, result: { v: PROTOCOL_VERSION, bridgeVersion, ...(matched ? {} : { token }) } });
+        // r43 K4：桥自己的能力也随 hello 响应下发（caps 加法协商另一方向）——旧扩展不认识
+        // 这个字段整个忽略（不崩）；新扩展据此判定桥链 refContractV1 是否生效（四象限，
+        // TRD §3.2 四态交叉表）
+        send(ws, { id: msg.id, ok: true, result: { v: PROTOCOL_VERSION, bridgeVersion, caps: { [REF_CONTRACT_CAP]: true }, ...(matched ? {} : { token }) } });
         return;
       }
       // 桥→扩展反向请求的应答帧（无 op、id 是 extPending 里的 q<n>）：落在配对表就结算，

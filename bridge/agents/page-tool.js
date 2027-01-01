@@ -38,6 +38,9 @@ import { createPageActTools, PAGE_ACT_CAP, PAGE_ACT_SERVER_VERSION } from './pag
 // r41 页面输入原语（page_type）：同挂 vela-page server，工具定义与 handler 在 ./page-type.js
 //（依赖注入形态对齐；单向 import page-act.js 复用 omxRefOf，不成环）
 import { createPageTypeTools, PAGE_TYPE_CAP } from './page-type.js';
+// r43 ref 交付集契约能力位（K4）：parseCaps 的 refContract 位；拼写与扩展共用这一份
+//（contracts.js 镜像 src/llm/nav-contracts.js，单测钉两边一致）
+import { REF_CONTRACT_CAP } from './contracts.js';
 
 // SDK MCP server 与工具名：CLI 里完整工具名为 mcp__<server>__<tool>（canUseTool 按它识别放行）
 export const PAGE_SERVER_NAME = 'vela-page';
@@ -94,6 +97,9 @@ export function parseCaps(caps) {
     shot: caps?.[PAGE_SHOT_CAP] === true,
     act: caps?.[PAGE_ACT_CAP] === true,
     type: caps?.[PAGE_TYPE_CAP] === true,
+    // r43 K4：扩展 hello caps 带 refContractV1 → 桥链走 na.delivery 交付登记路径
+    //（快照 stage / 执行前 SW verify / tool_use_id 关联提交）；缺 → legacy 旧协议（四象限）
+    refContract: caps?.[REF_CONTRACT_CAP] === true,
   };
 }
 

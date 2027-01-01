@@ -159,13 +159,14 @@ async function turn(ws, events, sessionId, text, outcome) {
   return { r, ask, slice: events.slice(mark) };
 }
 
-// ---- 1. hello 加法协商：caps 不回显、响应形状不变 ----
+// ---- 1. hello 加法协商：r43 C 包起响应带回 caps（双向协商，四态交叉表「旧桥+新扩展」
+// 判定依据=桥 hello 响应缺 refContractV1）；token 照旧不回显 ----
 {
   const ws = new WebSocket(URL, { origin: KNOWN_ORIGIN }); // 全新连接，只发一次 hello
   await once(ws, 'open');
   const res = await rawReq(ws, 'hello', { token: TOKEN, v: 2, caps: { pageReadV1: true } });
   assert('hello 带 caps 正常握手', res.ok === true && res.result?.v === 2 && typeof res.result?.bridgeVersion === 'string');
-  assert('hello 响应不回显 caps（现有字段形状不变）', res.result?.caps === undefined && res.result?.token === undefined);
+  assert('hello 响应带回 refContractV1 caps（双向协商），token 不回显', res.result?.caps?.refContractV1 === true && res.result?.token === undefined);
   ws.close();
 }
 

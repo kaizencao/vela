@@ -42,6 +42,7 @@ function createClient() {
     _url: '',
     _token: '',
     _wantConnected: false,
+    _bridgeCaps: null, // hello 响应里的桥 caps（r43 K4：桥链 refContractV1 是否生效据此判定；旧桥无 caps = null）
 
     _setStatus(s) {
       if (client.status === s) return;
@@ -112,6 +113,8 @@ function createClient() {
                   .catch(() => { /* 配对结果写不进 storage 不影响本次连接 */ });
               }
               client._retry = 0;
+              // r43 K4：记下桥 caps（四象限协商面）。旧桥无 caps 字段 = null → 桥链走 legacy 路径
+              client._bridgeCaps = res?.caps && typeof res.caps === 'object' ? res.caps : null;
               client._setStatus('ready');
               client._readyResolve?.();
             })
@@ -189,12 +192,26 @@ function createClient() {
     // 复用 r30 阶梯（screenshot-qa.js 纯函数：≤1280 宽 / JPEG 0.85→0.7→0.5 / ≤2MB），
     // 回 {data(裸 base64), bytes}。不认识的 op 回明确错误；应答帧发不出去时静默放弃
     //（桥侧 12 秒超时兜底 reject，工具层转成给模型的明确报错）。
+    // r43 K4 连接绑定：请求创建时捕获连接引用，回写前核对未换连接（断开重连换新连接后，
+    // 旧请求的迟到回执不再写上新连接——四态交叉表「连接绑定」行）
     async _handleRequest(m) {
+      const wsAtStart = client._ws;
       let ok = true;
       let result = {};
       let error = null;
       try {
-        if (m.op === 'page.shot') {
+        if (m.op === 'na.delivery.commit') {
+          // r43 C 包：桥链提交反向 op（claude.js 在 SDK tool_result 到达后发）→ 转发 SW
+          // na.delivery.commit（tool_use_id → staging 关联提交 / 失败丢弃）
+          const resp = await chrome.runtime.sendMessage({ type: 'na.delivery.commit', params: m.params ?? {} });
+          if (!resp || typeof resp !== 'object') throw new Error('后台没有回应交付提交（service worker 可能刚被回收）');
+          if (resp.ok === false) {
+            ok = false;
+            error = { code: resp.code || 'ext-error', message: '交付提交被拒绝' };
+          } else {
+            result = resp;
+          }
+        } else if (m.op === 'page.shot') {
           result = await shotForAgent(m.params ?? {});
         } else if (m.op === 'page.snapshot' || m.op === 'page.click') {
           // r40 页面操作原语（agent 的 page_snapshot_interactive / page_click）：转发给 SW
@@ -238,8 +255,10 @@ function createClient() {
         ok = false;
         error = { code: e?.code || 'ext-error', message: e?.message || String(e) };
       }
+      // 连接绑定（K4）：回写前核对未换连接——请求期间断开重连（_ws 换新对象）→ 本回执丢弃，
+      // 不写上新连接（未决请求由恢复 op / 桥侧超时兜底）
       const ws = client._ws;
-      if (!ws || ws.readyState !== WebSocket.OPEN) return;
+      if (!ws || ws.readyState !== WebSocket.OPEN || ws !== wsAtStart) return;
       try {
         ws.send(JSON.stringify(ok ? { id: m.id, ok: true, result } : { id: m.id, ok: false, error }));
       } catch { /* 连接正在断开：桥侧超时兜底 */ }
@@ -279,6 +298,8 @@ function createClient() {
       return client._request('permission.respond', { sessionId, requestId, outcome });
     },
     replay(sessionId, fromSeq) { return client._request('events.replay', { sessionId, fromSeq }); },
+    // 桥 caps（r43 K4）：hello 响应里的 caps 对象；旧桥 = null → 桥链 refContractV1 不生效
+    bridgeCaps() { return client._bridgeCaps; },
     // 审批恢复（r43 B 包 K5 契约）：断线重连后带「最后见过的 seq」问桥侧审批的权威状态
     //（还挂着 / 已收场带结果）。请求字段钉 PERM_RECOVERY_REQUEST_FIELDS（op 由 _request 加）；
     // 旧桥无此 op 回 bad-op → 翻译成 PERM_RECOVERY_UNSUPPORTED 保守信号，调用方据此

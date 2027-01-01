@@ -11,6 +11,8 @@ import { openOrFocusChatTab, rememberChatTab } from './chat-tab.js';
 import { sendOffscreen, withOffscreenLease } from './offscreen-lease.js';
 import { initFullpage, queuedCapture } from './fullpage.js';
 import { isRestrictedPageUrl, restrictedPageMessage, truncateCodepoints, PAGE_READ_MAX_CODEPOINTS } from '../agent/page-read.js';
+import { createDeliveryLedger } from '../llm/nav-guard.js';
+import { createNaDeliveryHub } from '../llm/na-delivery.js';
 
 const MENU_ROOT = 'om-root';
 const MENU_CHAT_TAB = 'om-chat-tab';
@@ -293,6 +295,14 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       .catch((e) => sendResponse({ ok: false, error: { code: e?.code || 'ext-error', message: e?.message || String(e) } }));
     return true; // 异步 sendResponse
   }
+  // ---- r43 C 包：na.* 交付登记四消息 + 就绪握手（K4 冻结：消息名/字段/返回值/幂等/失败码） ----
+  // 发送方：browser-tools（LLM 链镜像）/ SW 自身（桥链）/ guard（换代失效）/ 执行前校验。
+  // 处理核心在 src/llm/na-delivery.js（纯模块：离线 QA 驱与 SW 同一份语义）；这里只接线
+  const naResp = naHub.handle(msg);
+  if (naResp) {
+    sendResponse(naResp);
+    return true;
+  }
 });
 
 // 活动标签页选中文本：一次性注入（world 默认、主 frame——iframe 内选中不支持，PRD 裁剪项）。
@@ -456,6 +466,30 @@ const PAGE_ACT_HEADROOM_MS = 5000;
 const PAGE_ACT_NEW_TAB_MAX = 3;
 const PAGE_ACT_NEW_TAB_GRACE_MS = 700;
 
+// ---- r43 C 包：ref 交付集 SW 权威登记（K4，TRD §3.2 四消息表冻结） ----
+// naLedger 与 guard 侧交付协调器（nav-guard.js createDeliveryLedger）同一份语义：SW 按
+// taskId 隔离集合持有权威交付集；LLM 链 stage/commit 经 na.delivery.* 消息镜像到这里，
+// 执行前 verify（LLM 直接注入链 do 前 + SW 桥链 do 前）以本登记为权威——「仅在快照时登记
+// 无法证明执行前仍有效授权」。SW 实例重启 → 权威集清零重建，旧代次请求全部 'stale-generation'。
+const naLedger = createDeliveryLedger();
+// swGen：SW 顶层生成（每次实例启动新值）写 storage.session；UI 经 na.delivery.hello 请求-响应对
+// 确认当前代次后才消费——禁止凭 storage 旧戳判断新实例就绪（D4）
+const NA_SW_GEN = `sw-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+try { chrome.storage.session.set({ omSwGen: NA_SW_GEN }).catch(() => {}); } catch { /* storage 不可用（单测直驱） */ }
+// 桥链 tool_use_id → staging 关联（K4 前置验证①回填）：page.snapshot full 带 na.toolUseId 时
+// 记下（toolUseId → {taskId, batchId, entryIds, snapshotId, ts}）；桥侧 claude.js 在 SDK
+// tool_result（is_error=false）到达后经反向 op na.delivery.commit 关联提交，is_error=true
+// 或超时未 commit → staging 丢弃（证据不足一律拒绝授权）
+const naStageByToolUse = new Map();
+const NA_TOOLUSE_LIMIT = 64;
+// na.* 消息处理核心与桥链 do 前权威判定（naVerifyForBridge）都在 na-delivery.js 纯模块里，
+// SW 只生成代次并接线——离线 QA（verify-sw-lifecycle / verify-ref-contract）驱动同一份语义
+const naHub = createNaDeliveryHub({ ledger: naLedger, gen: NA_SW_GEN, stageByToolUse: naStageByToolUse });
+const naVerifyForBridge = (params) => naHub.verifyForBridge(params);
+// naGenOk：hub 内部同款核对（na-delivery.js）；pageSnapshotForAgent 的桥链 stage 在 SW 自身
+//（快照 op=桥链 stage 发送方），沿用同一判定——请求带旧代次 swGen 直接 'stale-generation'
+const naGenOk = (req) => !(req && req.swGen != null && String(req.swGen) !== NA_SW_GEN);
+
 // r40：按 tabId 定位标签页（确认间隙用户切走的防护，与读页同源），缺省取活动标签页。
 // 错误码与读页同族（tab-gone / no-tab）
 async function agentTargetTab(params = {}) {
@@ -513,13 +547,58 @@ async function pageSnapshotForAgent(params = {}) {
     e.code = 'snap-empty';
     throw e;
   }
+  const items = Array.isArray(snap.items) ? snap.items : [];
+  // r43 C 包（K4）：refContractV1 生效（params.na 在位）→ 快照进 SW 权威登记（桥链 stage
+  // 发送方=SW 自身），模型面文本改用任务内永不复用的外部整数（页内 omx-<innerN> 不暴露给
+  // 模型）；外部映射随回执 na.entries 带回桥侧换算文本行。未交付的编号 resolve 必失败——
+  // 同批猜号无路可走（R2 C06）。
+  let na = null;
+  if (params.na && params.na.taskId != null && !naGenOk(params)) {
+    const e = new Error('SW 已换代，请重新快照');
+    e.code = 'stale-generation';
+    throw e;
+  }
+  if (params.na && params.na.taskId != null) {
+    const taskId = String(params.na.taskId);
+    const batchId = naLedger.assignBatch(taskId);
+    const snapshotId = naLedger.assignSnapshotId(taskId);
+    const entries = items.map((it) => ({
+      tabId: tab.id, docGen: null, documentId: null, snapGen: null,
+      innerN: Number(it?.n) || 0, token: `omx-${Number(it?.n) || 0}`,
+    }));
+    const staged = naLedger.stageSnapshot(taskId, batchId, snapshotId, { tabId: tab.id, url }, entries);
+    if (!staged || staged.ok === false) {
+      const e = new Error('快照登记失败（重复 stage）');
+      e.code = staged?.code || 'dup-stage';
+      throw e;
+    }
+    if (params.na.toolUseId != null) {
+      // 桥链 tool_use_id → staging 关联：等 SDK tool_result 成功写入后由桥侧反向 op 提交
+      naStageByToolUse.set(String(params.na.toolUseId), {
+        taskId, batchId, snapshotId,
+        entryIds: [...staged.entries.keys()],
+        stagedTs: Date.now(),
+      });
+      if (naStageByToolUse.size > NA_TOOLUSE_LIMIT) {
+        const first = naStageByToolUse.keys().next().value;
+        naStageByToolUse.delete(first);
+      }
+    }
+    const tokenToExternal = new Map();
+    for (const [, e] of staged.entries) tokenToExternal.set(e.token, e.externalRef);
+    na = {
+      taskId, batchId, snapshotId, stagingId: staged.stagingId, swGen: NA_SW_GEN,
+      entries: items.map((it) => ({ n: Number(it?.n) || 0, external: tokenToExternal.get(`omx-${Number(it?.n) || 0}`) ?? null })),
+    };
+  }
   return {
     url: String(snap.url || url),
     title: String(snap.title || title),
     tabId: tab.id,
     total: Number(snap.total) || 0,
     truncated: snap.truncated === true,
-    items: Array.isArray(snap.items) ? snap.items : [],
+    items,
+    ...(na ? { na } : {}),
   };
 }
 
@@ -542,9 +621,20 @@ async function pageClickMetaForAgent(params = {}) {
   }
   const ref = String(params.ref || '');
   let element = null;
-  if (/^omx-\d+$/.test(ref)) {
+  // r43 C 包（四象限第 1 行）：refContractV1 生效（params.na 在位）→ 先经 SW 权威登记解析
+  // 外部整数（失败不拦审批——卡上注明执行时同款解析会明确失败，不会误点/误写别的元素）
+  let pageFactsRef = /^omx-\d+$/.test(ref) ? ref : '';
+  if (params.na && params.na.taskId != null) {
     try {
-      const exec = chrome.scripting.executeScript({ target: { tabId: tab.id }, args: [{ ref }], func: pageFacts });
+      pageFactsRef = (await naVerifyForBridge({ ...params, tabId: tab.id })).token;
+    } catch (e) {
+      element = { ok: false, naError: { code: String(e?.code || 'not-delivered'), reason: String(e?.reason || 'ref-unknown'), message: String(e?.message || e) } };
+      pageFactsRef = '';
+    }
+  }
+  if (pageFactsRef) {
+    try {
+      const exec = chrome.scripting.executeScript({ target: { tabId: tab.id }, args: [{ ref: pageFactsRef }], func: pageFacts });
       const [res] = await Promise.race([
         exec,
         new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), PAGE_ACT_EXEC_BUDGET_MS)),
@@ -579,8 +669,11 @@ async function pageClickMetaForAgent(params = {}) {
 // pushState，只比去 hash 的地址）注明旧快照序号失效
 async function pageClickForAgent(params = {}) {
   if (params.mode === 'meta') return pageClickMetaForAgent(params);
-  const ref = String(params.ref || '');
-  if (!/^omx-\d+$/.test(ref)) {
+  // r43 C 包（K4 执行前权威判定）：refContractV1 生效 → do 前经 na.delivery.verify（SW 权威），
+  // 外部整数解析不到 / 代次不符 → 结构化错误，不注入；解析成功换真实页内 token 再点
+  const naMode = !!(params.na && params.na.taskId != null);
+  let ref = String(params.ref || '');
+  if (!naMode && !/^omx-\d+$/.test(ref)) {
     const e = new Error('ref 要用 page_snapshot_interactive 返回的序号，如 "#3"');
     e.code = 'bad-ref';
     throw e;
@@ -598,6 +691,13 @@ async function pageClickForAgent(params = {}) {
     e.code = 'tab-gone';
     throw e;
   }
+  if (naMode) {
+    // 执行前权威判定（na.delivery.verify 同源语义）：外部整数 → SW 交付集解析 + tabId 复核，
+    // 失败结构化错误不注入；成功换真实页内 token（omx-<innerN>）注入，外部整数随回执带回
+    const nv = await naVerifyForBridge(params);
+    ref = nv.token;
+    naExternal = nv.externalRef;
+  }
   if (tab.active !== true || !tab.windowId) {
     const e = new Error('目标标签页已不在前台（用户切走了），为免点错页放弃本次点击');
     e.code = 'tab-inactive';
@@ -613,6 +713,7 @@ async function pageClickForAgent(params = {}) {
   const suppressNav = params.onSameTab !== 'navigate';
   // 护栏必须在点击前挂上，否则 onCreated 已错过；finally 里统一摘监听并处置
   const guard = guardNewTabsBlock(tab.id);
+  let naExternal = null; // naMode 解析到的任务内外部整数（回执带回桥侧换算文本行）
   let clicked = '';
   let note = '';
   let heldNav = null;
@@ -694,6 +795,7 @@ async function pageClickForAgent(params = {}) {
     uncertain: uncertain || undefined,
     navChanged,
     ...(navChanged ? { navTo } : {}),
+    ...(naMode && naExternal != null ? { naExternal } : {}),
     newTabs,
   };
 }
@@ -769,9 +871,20 @@ async function pageTypeMetaForAgent(params = {}) {
   }
   const ref = String(params.ref || '');
   let element = null;
-  if (/^omx-\d+$/.test(ref)) {
+  // r43 C 包（四象限第 1 行）：refContractV1 生效（params.na 在位）→ 先经 SW 权威登记解析
+  // 外部整数（失败不拦审批——卡上注明执行时同款解析会明确失败，不会误点/误写别的元素）
+  let pageFactsRef = /^omx-\d+$/.test(ref) ? ref : '';
+  if (params.na && params.na.taskId != null) {
     try {
-      const exec = chrome.scripting.executeScript({ target: { tabId: tab.id }, args: [{ ref }], func: pageFacts });
+      pageFactsRef = (await naVerifyForBridge({ ...params, tabId: tab.id })).token;
+    } catch (e) {
+      element = { ok: false, naError: { code: String(e?.code || 'not-delivered'), reason: String(e?.reason || 'ref-unknown'), message: String(e?.message || e) } };
+      pageFactsRef = '';
+    }
+  }
+  if (pageFactsRef) {
+    try {
+      const exec = chrome.scripting.executeScript({ target: { tabId: tab.id }, args: [{ ref: pageFactsRef }], func: pageFacts });
       const [res] = await Promise.race([
         exec,
         new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), PAGE_ACT_EXEC_BUDGET_MS)),
@@ -806,8 +919,11 @@ async function pageTypeMetaForAgent(params = {}) {
 // 时跳过；超时注明不报错。回执不含写入内容原文（敏感框连非敏感回执形状都没有原文可漏）
 async function pageTypeForAgent(params = {}) {
   if (params.mode === 'meta') return pageTypeMetaForAgent(params);
-  const ref = String(params.ref || '');
-  if (!/^omx-\d+$/.test(ref)) {
+  // r43 C 包（K4 执行前权威判定）：与 page.click do 同款——na 在位先权威解析换 token，
+  // 解析不到不注入（结构化错误交桥侧转述）
+  const naMode = !!(params.na && params.na.taskId != null);
+  let ref = String(params.ref || '');
+  if (!naMode && !/^omx-\d+$/.test(ref)) {
     const e = new Error('ref 要用 page_snapshot_interactive 返回的序号，如 "#3"');
     e.code = 'bad-ref';
     throw e;
@@ -830,6 +946,13 @@ async function pageTypeForAgent(params = {}) {
     e.code = 'tab-gone';
     throw e;
   }
+  if (naMode) {
+    // 执行前权威判定（na.delivery.verify 同源语义）：外部整数 → SW 交付集解析 + tabId 复核，
+    // 失败结构化错误不注入；成功换真实页内 token（omx-<innerN>）注入，外部整数随回执带回
+    const nv = await naVerifyForBridge(params);
+    ref = nv.token;
+    naExternal = nv.externalRef;
+  }
   if (tab.active !== true || !tab.windowId) {
     const e = new Error('目标标签页已不在前台（用户切走了），为免写错页放弃本次输入');
     e.code = 'tab-inactive';
@@ -846,6 +969,7 @@ async function pageTypeForAgent(params = {}) {
   const submit = params.submit === true;
   // 护栏必须在写入前挂上（submit 可能开出新标签页），否则 onCreated 已错过；finally 里统一摘监听并处置
   const guard = guardNewTabsBlock(tab.id);
+  let naExternal = null; // naMode 解析到的任务内外部整数（回执带回桥侧换算文本行）
   let typedLen = 0;
   let note = '';
   let wait = null;
@@ -925,6 +1049,7 @@ async function pageTypeForAgent(params = {}) {
     uncertain: uncertain || undefined,
     navChanged,
     ...(navChanged ? { navTo } : {}),
+    ...(naMode && naExternal != null ? { naExternal } : {}),
     newTabs,
   };
 }

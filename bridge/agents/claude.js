@@ -122,8 +122,11 @@ export function wantsPrivateAddressHook(session) {
  * turnSignal / hookSignal 中止、timeoutMs 兜底超时都按 aborted / timeout 收——审批管线自己的
  * 180 秒先到，这两个只是防御（见 bridge/turn.js 与第十四轮实验记录）。
  */
-export function preToolUseHook({ onPermission, turnSignal, timeoutMs = REDLINE_TIMEOUT_MS } = {}) {
-  return async (input, _toolUseID, { signal: hookSignal } = {}) => {
+export function preToolUseHook({ onPermission, turnSignal, onToolUse, timeoutMs = REDLINE_TIMEOUT_MS } = {}) {
+  return async (input, toolUseID, { signal: hookSignal } = {}) => {
+    // r43 C 包：钩子第二参 toolUseID（sdk.d.ts 文档化）是 bypass 档的关联通道——CLI 不调
+    // canUseTool，钩子在 handler 执行前照跑，先记下本轮当前 tool_use_id 再走内网红线扫描
+    if (typeof onToolUse === 'function') { try { onToolUse(String(toolUseID ?? '')); } catch { /* 关联失败不拦工具 */ } }
     if (turnSignal?.aborted) return redlineDeny('aborted'); // 轮已停止后才到的钩子：不再问，直接拒
     // page_type 的 text / wait_text 是自由文本（往表单里输内网地址是合法用法，r41 复审第 2 轮 B1）：
     // 原文参与扫描会把命中地址原样回显进红线卡（matched 渲染审批卡=回显），且钩子先于
@@ -174,10 +177,10 @@ function signalOutcome(signal) {
 }
 
 // 组装进 query options 的钩子段（timeoutSec 秒给测试注入用；线上 300 秒）
-export function bypassHookOptions({ onPermission, turnSignal, timeoutSec = REDLINE_HOOK_TIMEOUT_SEC } = {}) {
+export function bypassHookOptions({ onPermission, turnSignal, onToolUse, timeoutSec = REDLINE_HOOK_TIMEOUT_SEC } = {}) {
   return {
     hooks: {
-      PreToolUse: [{ matcher: '*', timeout: timeoutSec, hooks: [preToolUseHook({ onPermission, turnSignal })] }],
+      PreToolUse: [{ matcher: '*', timeout: timeoutSec, hooks: [preToolUseHook({ onPermission, turnSignal, onToolUse })] }],
     },
   };
 }
@@ -287,10 +290,33 @@ export const claudeAdapter = {
     const toolInputBuf = new Map(); // tool_use id -> input_json_delta 累积（assistant 全量块丢失时的兜底）
     const streamBlockIds = new Map(); // stream 块序号 -> tool_use id：input_json_delta 只带序号，靠它路由
 
+    // r43 C 包（refContractV1 桥链关联，TRD §3.2）：本轮交付任务域 + tool_use_id 关联通道。
+    // 关联双通道（C 前置验证①回填）：default/acceptEdits 档 canUseTool 的 options.toolUseID、
+    // bypass 档 PreToolUse 钩子第二参——都在 handler 执行前写入 naToolUseCur；页面 handler
+    // 经 deliveryCtx 读取（读取即捕获，读不改），经 deliveryRecord 建立 tool_use_id → staging
+    // 关联；SDK tool_result（is_error=false）到达后经反向 op na.delivery.commit 关联提交。
+    // 证据不足（关联缺失 / 提交超时 / is_error=true）→ SW staging 丢弃 = 拒绝授权（fail-closed）
+    const naTaskId = `b-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+    let naToolUseCur = '';
+    const naStaging = new Map(); // tool_use_id → {taskId, batchId, snapshotId, stagingId, swGen}
+    const deliveryDeps = {
+      naTaskId,
+      deliveryCtx: () => naToolUseCur,
+      deliveryRecord: {
+        record(id, rec) { if (id && rec && rec.taskId != null) naStaging.set(String(id), rec); },
+        take(id) { const k = String(id ?? ''); const rec = naStaging.get(k) || null; naStaging.delete(k); return rec; },
+      },
+    };
+
     const options = {
       ...baseQueryOptions(session),
       abortController: abort,
-      canUseTool: async (toolName, input) => {
+      canUseTool: async (toolName, input, options) => {
+        // r43 C 包：canUseTool 的 options.toolUseID（sdk.d.ts 必填字段）是关联通道之一——
+        // 先记本轮当前 tool_use_id 再走放行 / 审批，页面 handler 经 deliveryCtx 读取。
+        // 工具串行执行，下一个 canUseTool 会在本 handler 完成后才覆写（Task 子智能体并行
+        // 交错的兜底由 SW 侧证据不足拒绝授权收口，不在这里猜）
+        naToolUseCur = String(options?.toolUseID ?? '');
         // r33 读页：read_current_page 的确认在工具 handler 内置管线里做（审批卡要展示
         // 目标标签页地址，得先 page.read meta 取到；canUseTool 时机上拿不到地址）。这里对
         // 该工具名直接放行防双重询问——default / acceptEdits 档 CLI 会调 canUseTool，
@@ -310,9 +336,10 @@ export const claudeAdapter = {
       },
       // 自动放行档：bypass 下 CLI 不调 canUseTool，桥侧对操作零拦截——挂内网红线钩子补上
       // 「访问本机 / 内网地址要问一次」（每步审批档不挂，canUseTool 本来就在问）。signal 是
-      // 本轮的中止信号：停止按钮 / session.cancel 时钩子按拒绝收场、等待中的卡片由桥撤下
+      // 本轮的中止信号：停止按钮 / session.cancel 时钩子按拒绝收场、等待中的卡片由桥撤下。
+      // onToolUse：bypass 档的 tool_use_id 关联通道（canUseTool 不在场，钩子第二参顶上）
       ...(wantsPrivateAddressHook(session)
-        ? bypassHookOptions({ onPermission, turnSignal: signal })
+        ? bypassHookOptions({ onPermission, turnSignal: signal, onToolUse: (id) => { naToolUseCur = id; } })
         : {}),
       // r33 读页：扩展 hello 上报 pageReadV1 能力才挂 SDK 进程内 MCP 读页工具（旧扩展
       // 不挂载——工具不存在，模型自然不会调）；r40 起该 server（vela-page 1.1.0）同时
@@ -326,7 +353,7 @@ export const claudeAdapter = {
       // mcp__vela-page__read_current_page。
       ...(caps?.pageRead && typeof requestExt === 'function'
         ? {
-            mcpServers: { [PAGE_SERVER_NAME]: createPageReadMcpServer({ caps, requestExt, onPermission, onPermissionWithGrant, consumeGrant, isCtxLive }) },
+            mcpServers: { [PAGE_SERVER_NAME]: createPageReadMcpServer({ caps, requestExt, onPermission, onPermissionWithGrant, consumeGrant, isCtxLive, ...deliveryDeps }) },
             strictMcpConfig: true,
           }
         : {}),
@@ -433,6 +460,18 @@ export const claudeAdapter = {
                 // 防流式丢块：assistant 全量块没到过时，TodoWrite 靠累积的入参分片在这里补发计划
                 const rname = toolNameById.get(block.tool_use_id);
                 if (rname) tryEmitPlan(block.tool_use_id, rname, parseJsonOrNull(toolInputBuf.get(block.tool_use_id)));
+                // r43 C 包：快照 tool_result 已写入会话 → 关联提交 staging（is_error=true → 丢弃）。
+                // 提交条件=「SDK 工具结果已成功写入会话」（TRD §3.2 桥链提交点）；fire-and-forget，
+                // 提交失败 / 超时不收场——SW 侧 staging 未被提交同样不会进权威交付集（证据不足拒绝授权）
+                const naRec = deliveryDeps.deliveryRecord.take(block.tool_use_id);
+                if (naRec && typeof requestExt === 'function') {
+                  Promise.resolve(requestExt('na.delivery.commit', {
+                    taskId: naRec.taskId,
+                    toolUseId: block.tool_use_id,
+                    ok: !block.is_error,
+                    swGen: naRec.swGen || '',
+                  }, 8000)).catch(() => {});
+                }
               }
             }
             break;
@@ -471,6 +510,9 @@ export const claudeAdapter = {
         endTurnError(`本轮没有正常结束：${err?.message || String(err)}`);
       }
     } finally {
+      // r43 C 包：清本轮残留关联——未提交的 staging 随之失效（下轮新任务域，旧关联不跨轮）
+      naStaging.clear();
+      naToolUseCur = '';
       clearTimeout(graceTimer);
       signal.removeEventListener('abort', onAbort);
     }

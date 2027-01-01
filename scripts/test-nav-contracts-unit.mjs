@@ -29,6 +29,7 @@ import {
   HOLD_RECORD_FIELDS, HOLD_SOURCES,
 } from '../src/llm/nav-contracts.js';
 import * as extContracts from '../src/llm/nav-contracts.js';
+import { createDeliveryLedger } from '../src/llm/nav-guard.js';
 import * as bridgeContracts from '../bridge/agents/contracts.js';
 import { decide } from '../src/perm/decide.js';
 import { judge, mainDomain, openTabTargetOf, sameOrigin } from '../src/perm/runtime.js';
@@ -590,4 +591,170 @@ test('r43 K6 独立期望值：四码 / 26 reasons 逐字 / dispatch 三态 / �
   // executionHold 记录形状
   assert.deepEqual(HOLD_RECORD_FIELDS, ['holdId', 'semanticKey', 'expectedTarget', 'sinceTs', 'source']);
   assert.deepEqual(HOLD_SOURCES, ['llm', 'bridge']);
+});
+
+// ==========================================================================
+// r43 C 包契约组：K3 交付账本行为级状态转移（真实 createDeliveryLedger + 受控时钟）
+// + K4 五消息消费点镜像（SW 源结构钉）。字段形状常量已在 K2/K3 独立期望值钉过，
+// 这里钉行为：编号域 / 提交闸 / 四类拒绝 / 失效范围 / SW 权威账本同一工厂。
+// ==========================================================================
+
+test('r43 K3 行为转移：主链 stage→mark→commitPending→resolve 成功；未标记批次 commitPending 一条不提交且槽位照常消费', () => {
+  let ts = 1000;
+  const ledger = createDeliveryLedger({ now: () => ++ts });
+  const T = 'conv:c1';
+  const mk = (innerN, token) => ({ tabId: 7, docGen: 2, documentId: 'doc-a', snapGen: 1, innerN, token });
+  const staged = ledger.stageSnapshot(T, 1, 'conv:c1:1', { tabId: 7 }, [mk(1, 'tok-1'), mk(2, 'tok-2')]);
+  assert.equal(staged.stagingId, 'conv:c1:1#1');
+  assert.equal(staged.entries.size, 2, '加法带回 entries Map');
+  assert.equal(ledger.taskEntryCount(T), 2, 'staging 计入 taskEntryCount（naActive 判据）');
+  // 未 markBatchSent：commitPending 一条不提交（没发过的号不进交付集），槽位照常消费
+  assert.deepEqual(ledger.commitPending(T), { committed: 0, mirrored: [] });
+  assert.equal(ledger.deliveredCount(T), 0);
+  assert.equal(ledger.stagingCount(T), 0, '未提交槽位也被消费（staging 清空）');
+  // 清掉后引用旧编号：not-delivered / ref-unknown（naActive 场景下 browser-tools 据此拒绝）
+  const miss = ledger.resolveDeliveredRef(T, 1, { tabId: 7 });
+  assert.deepEqual({ ok: miss.ok, code: miss.code, reason: miss.reason }, { ok: false, code: 'not-delivered', reason: 'ref-unknown' });
+  // 同 snapshotId 复用重新 stage；markBatchSent 只标记子集 → commitPending 只提交子集
+  const staged2 = ledger.stageSnapshot(T, 2, 'conv:c1:1', { tabId: 7 }, [mk(1, 'tok-1'), mk(2, 'tok-2')]);
+  const ids = [...staged2.entries.keys()];
+  assert.equal(ledger.markBatchSent(T, 2, ids).marked, 2, '全标记');
+  assert.equal(ledger.markBatchSent(T, 2, ['不存在']).marked, 0, '批外 id 过滤掉（此时整体覆盖为空集——覆盖语义）');
+  assert.equal(ledger.markBatchSent(T, 2, ids).marked, 2, '重复调用整体覆盖（最后一次发送状态为准），恢复全标记');
+  const pend = ledger.commitPending(T);
+  assert.deepEqual(pend, { committed: 2, mirrored: [{ batchId: 2, entryIds: [...ids] }] });
+  assert.equal(ledger.deliveredCount(T), 2);
+  assert.equal(ledger.stagingCount(T), 0);
+  assert.equal(ledger.taskEntryCount(T), 2, '交付后计数不缩（delivered 顶替 staging）');
+  // resolve 成功：编号 3 = 第二次 stage 的第一个（编号跨批连续）
+  const hit = ledger.resolveDeliveredRef(T, 3, { tabId: 7, documentId: 'doc-a', token: 'tok-1' });
+  assert.equal(hit.ok, undefined, '成功返回不带 ok 字段（naOk = ok !== false 判定依据）');
+  assert.deepEqual(Object.keys(hit).sort(), [...DELIVERED_REF_FIELDS, 'entryId', 'externalRef'].sort());
+  assert.equal(hit.token, 'tok-1');
+  assert.equal(hit.tabId, 7);
+  assert.equal(hit.documentId, 'doc-a');
+});
+
+test('r43 K3 行为转移：编号域任务内连续永不复用；guard 侧带 externalRef/entryId stage 沿用并推高序；entryId 缺省形状', () => {
+  const ledger = createDeliveryLedger();
+  const T = 'conv:c2';
+  let s = ledger.stageSnapshot(T, 1, `${T}:1`, null, [{ tabId: 7, innerN: 1, token: 'a' }]);
+  let e = [...s.entries.values()][0];
+  assert.equal(e.externalRef, 1, '自分配从 1 起');
+  assert.equal(e.entryId, 'conv:c2:1:1:1', 'entryId 缺省形状 taskId:batch:snapSeq:innerN');
+  ledger.commitDelivery(T, 1, [...s.entries.keys()], null);
+  s = ledger.stageSnapshot(T, 2, `${T}:2`, null, [{ tabId: 7, innerN: 1, token: 'b' }]);
+  assert.equal([...s.entries.values()][0].externalRef, 2, '跨批连续');
+  ledger.discardStaging(T, 2);
+  s = ledger.stageSnapshot(T, 3, `${T}:3`, null, [{ tabId: 7, innerN: 1, token: 'c' }]);
+  assert.equal([...s.entries.values()][0].externalRef, 3, 'discard / 作废的号永不复用');
+  // guard 侧已分配编号域（externalRef + entryId 显式带）：沿用并推高自分配序
+  s = ledger.stageSnapshot(T, 4, `${T}:4`, null, [{ tabId: 7, innerN: 1, token: 'd', externalRef: 99, entryId: 'ext-99' }]);
+  e = [...s.entries.values()][0];
+  assert.equal(e.externalRef, 99);
+  assert.equal(e.entryId, 'ext-99');
+  s = ledger.stageSnapshot(T, 5, `${T}:5`, null, [{ tabId: 7, innerN: 1, token: 'e' }]);
+  assert.equal([...s.entries.values()][0].externalRef, 100, '自分配序被显式编号推高');
+  // 非法 / 越过自分配序的显式编号也推高（两实例共享编号域不撞号）
+  s = ledger.stageSnapshot(T, 7, `${T}:7`, null, [{ tabId: 7, innerN: 1, token: 'f', externalRef: 500 }]);
+  assert.equal([...s.entries.values()][0].externalRef, 500);
+  s = ledger.stageSnapshot(T, 8, `${T}:8`, null, [{ tabId: 7, innerN: 1, token: 'g' }]);
+  assert.equal([...s.entries.values()][0].externalRef, 501);
+  // 非法条目跳过不炸
+  s = ledger.stageSnapshot(T, 9, `${T}:9`, null, [null, 'x', { tabId: 7, innerN: 2, token: 'h' }]);
+  assert.equal(s.entries.size, 1);
+  // 不同任务编号域独立
+  s = ledger.stageSnapshot('conv:other', 1, 'conv:other:1', null, [{ tabId: 7, innerN: 1, token: 'i' }]);
+  assert.equal([...s.entries.values()][0].externalRef, 1, '任务间互不串号');
+});
+
+test('r43 K3 行为转移：resolveDeliveredRef 四类拒绝逐类钉（ref-unknown / tab-changed / doc-changed / elem-replaced）；复核缺一项只查在场项', () => {
+  const ledger = createDeliveryLedger();
+  const T = 'conv:c3';
+  const s = ledger.stageSnapshot(T, 1, `${T}:1`, null, [
+    { tabId: 7, docGen: 2, documentId: 'doc-a', snapGen: 1, innerN: 1, token: 'tok-1' },
+    { tabId: 7, docGen: 2, documentId: null, snapGen: 1, innerN: 2, token: 'tok-2' },
+  ]);
+  ledger.commitDelivery(T, 1, [...s.entries.keys()], null);
+  // 未知 / 非正整数编号
+  for (const bad of [404, 0, -1, 1.5, 'x', null, undefined]) {
+    const v = ledger.resolveDeliveredRef(T, bad, { tabId: 7 });
+    assert.deepEqual({ ok: v.ok, code: v.code, reason: v.reason }, { ok: false, code: 'not-delivered', reason: 'ref-unknown' }, `bad=${JSON.stringify(bad)}`);
+  }
+  // 逐类身份复核
+  let v = ledger.resolveDeliveredRef(T, 1, { tabId: 8 });
+  assert.deepEqual({ ok: v.ok, code: v.code, reason: v.reason }, { ok: false, code: 'stale-generation', reason: 'tab-changed' });
+  v = ledger.resolveDeliveredRef(T, 1, { documentId: 'doc-b' });
+  assert.deepEqual({ ok: v.ok, code: v.code, reason: v.reason }, { ok: false, code: 'stale-generation', reason: 'doc-changed' });
+  v = ledger.resolveDeliveredRef(T, 1, { token: 'tok-x' });
+  assert.deepEqual({ ok: v.ok, code: v.code, reason: v.reason }, { ok: false, code: 'stale-generation', reason: 'elem-replaced' });
+  // 复核项逐项独立：只带 tabId 时 doc/token 不查
+  assert.equal(ledger.resolveDeliveredRef(T, 1, { tabId: 7 }).token, 'tok-1');
+  // 条目 documentId 为 null（旧快照没带）时 documentId 复核跳过不误杀
+  v = ledger.resolveDeliveredRef(T, 2, { documentId: 'doc-b', tabId: 7 });
+  assert.equal(v.ok, undefined, 'null documentId 条目不参与 doc 复核');
+  assert.equal(v.token, 'tok-2');
+  // 无 expectedIdentity：只查交付在册
+  assert.equal(ledger.resolveDeliveredRef(T, 1).token, 'tok-1');
+});
+
+test('r43 K3 行为转移：dup-stage 拒绝与 snapshotId 复用；commitDelivery generation 跨文档拒绝；invalidateDelivery 三 scope + 幂等', () => {
+  const ledger = createDeliveryLedger();
+  const T = 'conv:c4';
+  const mk = (innerN, token, docId) => ({ tabId: 7, docGen: 1, documentId: docId ?? 'doc-a', snapGen: 1, innerN, token });
+  const s1 = ledger.stageSnapshot(T, 1, `${T}:1`, null, [mk(1, 'a')]);
+  const dup = ledger.stageSnapshot(T, 1, `${T}:1`, null, [mk(1, 'a')]);
+  assert.deepEqual({ ok: dup.ok, code: dup.code }, { ok: false, code: 'dup-stage' });
+  // commitDelivery：条目带 documentId 且与 generation 不符 → rejected 不提交（防跨文档提交）；
+  // 槽位照常消费（staging 一并清——拒绝批不留残骸）
+  const rej = ledger.commitDelivery(T, 1, [...s1.entries.keys()], { documentId: 'doc-new' });
+  assert.deepEqual(rej, { committed: 0, rejected: [...s1.entries.keys()], committedEntryIds: [] });
+  assert.equal(ledger.deliveredCount(T), 0);
+  assert.equal(ledger.stagingCount(T), 0, '拒绝批槽位照常消费');
+  // 匹配的 generation 照常提交；同 snapshotId（已消费）可复用重新 stage
+  const s1b = ledger.stageSnapshot(T, 2, `${T}:1`, null, [mk(1, 'a2')]);
+  assert.ok(s1b.ok !== false, 'commit 后同 snapshotId 重新 stage 不算重复');
+  assert.equal(ledger.commitDelivery(T, 2, [...s1b.entries.keys()], { documentId: 'doc-a' }).committed, 1);
+  // scope 'batch'：只清该批 staging，delivered 不动
+  ledger.stageSnapshot(T, 3, `${T}:3`, null, [mk(1, 'b')]);
+  assert.deepEqual(ledger.invalidateDelivery(T, 'batch', { batchId: 3 }), { invalidated: 1 });
+  assert.equal(ledger.deliveredCount(T), 1);
+  assert.equal(ledger.stagingCount(T), 0);
+  // scope 'tab'：按条目 tabId 清 delivered、按 identity.tabId 清 staging；别 tab 保留
+  ledger.stageSnapshot(T, 4, `${T}:4`, { tabId: 9 }, [mk(1, 'c')]);
+  const s2 = ledger.stageSnapshot(T, 5, `${T}:5`, null, [{ ...mk(1, 'd'), tabId: 9, documentId: null }]);
+  ledger.commitDelivery(T, 5, [...s2.entries.keys()], null);
+  assert.deepEqual(ledger.invalidateDelivery(T, 'tab', { tabId: 7 }), { invalidated: 1 });
+  assert.equal(ledger.deliveredCount(T), 1, 'tab 9 的条目保留');
+  assert.equal(ledger.resolveDeliveredRef(T, 5, null).token, 'd', 'tab 9 条目仍可解析');
+  assert.equal(ledger.stagingCount(T), 1, 'identity.tabId=9 的 staging 保留');
+  assert.deepEqual(ledger.invalidateDelivery(T, 'tab', { tabId: 7 }), { invalidated: 0 }, '幂等：重复同范围 0');
+  // scope 'task'：delivered + staging 全清
+  assert.equal(ledger.invalidateDelivery(T, 'task', {}).invalidated, 2);
+  assert.equal(ledger.deliveredCount(T), 0);
+  assert.equal(ledger.stagingCount(T), 0);
+  assert.equal(ledger.taskEntryCount(T), 0, '全清后 naActive 判据归零');
+  // no-staging：commit/discard 未知批
+  assert.deepEqual({ ok: ledger.commitDelivery(T, 99, ['x'], null).ok, code: ledger.commitDelivery(T, 99, ['x'], null).code }, { ok: false, code: 'no-staging' });
+  assert.deepEqual(ledger.discardStaging(T, 99), { discarded: 0 });
+});
+
+test('r43 K4 镜像消费点：SW 权威账本同一工厂 + na 处理核纯模块消费五消息常量 + REF_CONTRACT_CAP + do 链两工具四处权威判定调用', () => {
+  // r43 C 收尾重构：na.* 五消息处理核心抽进 src/llm/na-delivery.js（纯模块，离线 QA 驱
+  // 与 SW 同一份语义）；SW 只生成代次、创建账本并接线（naHub.handle + naVerifyForBridge）。
+  // 消息常量的文本消费点随之移进纯模块——这里钉两处：模块逐一消费五常量，SW 接线三件套。
+  const hubSrc = read('../src/llm/na-delivery.js');
+  for (const [k, v] of Object.entries(NA_DELIVERY_MESSAGES)) {
+    assert.ok(hubSrc.includes(`NA_DELIVERY_MESSAGES.${k}`), `na 处理核消费 ${v} 消息常量（K4 镜像消费点）`);
+  }
+  const sw = read('../src/background/service-worker.js');
+  assert.ok(sw.includes("from '../llm/na-delivery.js'"), 'SW 接线 na 处理核（同一模块=同一语义）');
+  assert.ok(sw.includes('naHub.handle('), 'SW onMessage 经 naHub.handle 分发五消息');
+  assert.ok(sw.includes('createNaDeliveryHub({ ledger: naLedger'), 'SW 权威账本喂给处理核（hello/stage/commit/invalidate/verify 同一账本）');
+  const proto = read('../src/agent/protocol.js');
+  assert.ok(/helloCaps[^}]*REF_CONTRACT_CAP/s.test(proto), '扩展 WS hello 消费 refContractV1 能力位（caps 协商在 protocol.js，SW 只管 na.* 消息路由）');
+  assert.ok(sw.includes('createDeliveryLedger()'), 'SW 权威账本与 guard 侧同一工厂（同一语义）');
+  assert.ok(sw.includes('naVerifyForBridge'), 'SW do 链权威判定入口在场');
+  const calls = sw.split('\n').filter((l) => l.includes('await naVerifyForBridge(')).length;
+  assert.equal(calls, 4, `do 链 verify 调用点恰 4 处（page_click/page_type 各 facts+run；实际 ${calls}）`);
 });

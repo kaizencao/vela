@@ -468,7 +468,7 @@ const clickFacts = async (spec, ctx = {}) => {
     if (!last.has) return { ...noFacts(), url, probeError: 'refStale' };
     if (last.tabId !== tab.id) return { ...noFacts(), url, probeError: 'refForeignTab' };
   }
-  const facts = await pageFactsOf(tab, spec);
+  const facts = await pageFactsOf(tab, naOk ? { ...spec, ref: refTok } : spec); // na 模式换出真实页内 token 再注：facts 与执行解析同一元素（页内只认 omx-<innerN>）
   // 页面读不了（注入超时、不可注入的页面）时地址也留着：网站规则和网址上的红线还判得了
   return facts.ok ? facts : { ...noFacts(), url };
 };
@@ -1860,7 +1860,7 @@ export const BROWSER_TOOLS = [
         const c = await runIn(tab.id, injected.clickByRef, [ref, args.on_same_tab !== 'navigate']);
         if (!c) throw new Error('页面没有返回内容');
         if (!c.ok) throw new Error(c.error || '点击失败');
-        note = `已点击 ${c.clicked || (naRes ? `#${citedRef}` : ref)}`; // na 模式回显模型引用的编号，不回显页内 token
+        note = `已点击 ${naOk ? `#${citedRef}` : (c.clicked || ref)}`; // na 模式回显模型引用的编号（K3：页内 token 不出页），不回显 c.clicked 里的页内 token
         if (c.note) note += `（${c.note}）`; // 点的是敏感输入框：返回文本没有原值，行内标注（PS-3）
         if (c.heldNav) {
           note += '（已拦截同页跳转，当前页保持不动）';

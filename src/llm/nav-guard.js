@@ -1254,7 +1254,10 @@ export function createDeliveryLedger(deps = {}) {
   // 任务从未快照过），引用解析失败回落旧接线 omxRef 既有机械，不抢旧拒绝文案
   const taskEntryCount = (taskId) => {
     const t = tasks.get(String(taskId ?? ''));
-    return t ? t.delivered.size + t.staging.size : 0;
+    if (!t) return 0;
+    let n = t.delivered.size;
+    for (const st of t.staging.values()) n += st.entries.size;
+    return n;
   };
 
   // invalidateDelivery：换代/取消失效。scope 'task' 清整个任务；'tab' 按 generation.tabId；

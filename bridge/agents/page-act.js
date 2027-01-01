@@ -88,15 +88,25 @@ function textResult(text) {
   return { content: [{ type: 'text', text }], isError: true };
 }
 
-// 快照结果的文本形态（镜像 LLM 侧 snapshot_interactive 的 run 输出，追加 page_click 用法提示）
+// 快照结果的文本形态（镜像 LLM 侧 snapshot_interactive 的 run 输出，追加 page_click 用法提示）。
+// r43 C 包：refContractV1 生效时扩展回执带 na.entries（omx 序号 → 任务内外部整数映射），
+// 文本行改用外部整数——页内 omx-<innerN> 不暴露给模型（R2 C05）；旧协议（无 na）维持原编号
 export function formatPageSnapshotResult(snap = {}) {
   const items = Array.isArray(snap.items) ? snap.items : [];
+  const naEntries = Array.isArray(snap?.na?.entries) ? snap.na.entries : [];
+  const extByN = new Map();
+  for (const e of naEntries) {
+    if (e && Number.isInteger(e.n) && Number.isInteger(e.external) && e.external > 0) extByN.set(e.n, e.external);
+  }
+  const labelOf = (it) => `#${extByN.get(Number(it?.n)) ?? Number(it?.n)}`;
   const lines = items.map((it) =>
-    `#${it.n} <${it.tag}${it.role ? ` role=${it.role}` : ''}> ${it.text || it.aria || it.value || '（无文本）'}${it.note ? `（${it.note}）` : ''} | ${it.path}`);
+    `${labelOf(it)} <${it.tag}${it.role ? ` role=${it.role}` : ''}> ${it.text || it.aria || it.value || '（无文本）'}${it.note ? `（${it.note}）` : ''} | ${it.path}`);
   const tail = snap.truncated
     ? `\n（可交互元素共 ${snap.total} 个，只列出前 ${items.length} 个；更靠后的元素没有编号，可调大 max_items）`
     : `\n（可交互元素共 ${snap.total} 个）`;
-  const hint = '\n（用 page_click 点击元素时引用这里的序号，如 "#3"）';
+  const hint = snap?.na
+    ? '\n（编号在本任务内有效且不复用；页面刷新 / 跳转后旧编号作废，要重新 page_snapshot_interactive）'
+    : '\n（用 page_click 点击元素时引用这里的序号，如 "#3"）';
   return `页面：${snap.title || '（无标题）'}（${snap.url || '（未知）'}）\n${lines.join('\n') || '（页面没有可见的可交互元素）'}${tail}${hint}`;
 }
 
@@ -151,7 +161,10 @@ export function formatPageClickResult(r = {}) {
     // 页面去了哪仍会注明——那是「页面可能正在跳转」的实证）
     note = '点击已发出，但页面没有按时返回点击结果（页面可能正在跳转或没有响应），不能确认点击是否已经生效；不要假定点击成功，请重新 page_snapshot_interactive 确认页面状态后再决定下一步';
   } else {
-    note = `已点击 ${r.clicked || ref}`;
+    // r43 C 包：na 回执带 naExternal（任务内外部整数）→ 展示模型引用的编号；旧协议维持
+    // 扩展带回的 clicked（页内 omx 序号）——页内 token 不暴露给模型
+    const refShown = r.naExternal != null ? `#${r.naExternal}` : (r.clicked || ref);
+    note = `已点击 ${refShown}`;
     if (r.note) note += `（${r.note}）`; // 点的是敏感输入框：返回文本没有原值，行内标注（PS-3）
     const before = String(r.before || '').split('#')[0];
     if (r.heldNav) {
@@ -250,9 +263,15 @@ const PAGE_ACT_INPUT_SCHEMA = actToolSchema();
 //（server.runTurn 注入，绑本轮不可变上下文）；allow 后 consumeGrant(grantTicket, expected)
 // 同步核销（票据失效 / 身份不符 / 任务已取消 → 操作不发生）。每次调用恰好一次确认（红线）。
 export async function pageSnapshotHandler(deps = {}, input = {}) {
-  const { caps, requestExt, onPermissionWithGrant, consumeGrant } = deps;
+  const { caps, requestExt, onPermissionWithGrant, consumeGrant, naTaskId, deliveryCtx, deliveryRecord } = deps;
   if (!caps?.act) return textResult(PAGE_ACT_UNSUPPORTED_TEXT);
   if (typeof onPermissionWithGrant !== 'function') return textResult(PAGE_SNAPSHOT_DENIED_TEXT);
+  // r43 C 包：refContractV1 双向生效（桥 hello caps 已带 + 扩展 caps.refContract）才走交付
+  // 登记链——关联通道（canUseTool / PreToolUse 钩子）写下的 tool_use_id 在 handler 开头捕获，
+  // 快照经 na 参数进 SW 权威登记并带回外部整数映射；关联缺失（两条通道都没到）→ 不带 na，
+  // 走旧协议（fail-closed 由提交缺口兜底：staging 没建立就不会有授权）
+  const toolUseId = typeof deliveryCtx === 'function' ? String(deliveryCtx() || '') : '';
+  const naOn = caps?.refContract === true && !!naTaskId && !!toolUseId;
   let meta;
   try {
     meta = await requestExt(PAGE_SNAPSHOT_OP, { mode: 'meta' }, PAGE_SNAPSHOT_TIMEOUT_MS);
@@ -271,15 +290,31 @@ export async function pageSnapshotHandler(deps = {}, input = {}) {
   if (!consumeGrant?.(grant.grantTicket, { actionRef, tabId })) return textResult(PAGE_ACT_GRANT_STALE_TEXT);
   let snap;
   try {
-    snap = await requestExt(PAGE_SNAPSHOT_OP, { mode: 'full', tabId: meta?.tabId, maxItems: input?.max_items }, PAGE_SNAPSHOT_TIMEOUT_MS);
+    snap = await requestExt(PAGE_SNAPSHOT_OP, {
+      mode: 'full',
+      tabId: meta?.tabId,
+      maxItems: input?.max_items,
+      ...(naOn ? { na: { taskId: naTaskId, toolUseId } } : {}),
+    }, PAGE_SNAPSHOT_TIMEOUT_MS);
   } catch (e) {
     return textResult(`读取当前页面失败：${e?.message || e}`);
+  }
+  if (naOn && snap?.na && snap.na?.batchId != null) {
+    // staging 关联：SDK tool_result（is_error=false）到达后由 claude.js 经反向 op
+    // na.delivery.commit 提交进 SW 权威交付集；is_error=true / 超时未提交 → 丢弃
+    deliveryRecord?.record?.(toolUseId, {
+      taskId: String(snap.na.taskId || naTaskId),
+      batchId: snap.na.batchId,
+      snapshotId: snap.na.snapshotId,
+      stagingId: snap.na.stagingId,
+      swGen: String(snap.na.swGen || ''),
+    });
   }
   return { content: [{ type: 'text', text: formatPageSnapshotResult(snap) }] };
 }
 
 export async function pageClickHandler(deps = {}, input = {}) {
-  const { caps, requestExt, onPermissionWithGrant, consumeGrant } = deps;
+  const { caps, requestExt, onPermissionWithGrant, consumeGrant, naTaskId, deliveryCtx } = deps;
   if (!caps?.act) return textResult(PAGE_ACT_UNSUPPORTED_TEXT);
   if (typeof onPermissionWithGrant !== 'function') return textResult(PAGE_CLICK_DENIED_TEXT);
   const ref = omxRefOf(input?.ref);
@@ -292,9 +327,14 @@ export async function pageClickHandler(deps = {}, input = {}) {
   const waitMs = input?.wait_ms;
   const gone = input?.gone === true;
   const onSameTab = input?.on_same_tab === 'navigate' ? 'navigate' : 'fetch';
+  // r43 C 包：refContractV1 生效 → meta/do 都带 na，扩展侧先经 SW 权威登记解析外部整数
+  //（meta 反查预览、do 执行前复核），解析失败结构化报错不注入
+  const toolUseId = typeof deliveryCtx === 'function' ? String(deliveryCtx() || '') : '';
+  const naOn = caps?.refContract === true && !!naTaskId && !!toolUseId;
+  const naParam = naOn ? { na: { taskId: naTaskId, toolUseId } } : {};
   let meta;
   try {
-    meta = await requestExt(PAGE_CLICK_OP, { mode: 'meta', ref }, PAGE_CLICK_TIMEOUT_MS);
+    meta = await requestExt(PAGE_CLICK_OP, { mode: 'meta', ref, ...naParam }, PAGE_CLICK_TIMEOUT_MS);
   } catch (e) {
     return textResult(`页面点击失败：${e?.message || e}`);
   }
@@ -315,7 +355,7 @@ export async function pageClickHandler(deps = {}, input = {}) {
     // failText：桥侧超时 / 断开时点没点上不确定（pageClickHandler 的 catch 按 code 区分两类失败）
     r = await requestExt(PAGE_CLICK_OP, {
       mode: 'do', ref, tabId: meta?.tabId,
-      waitText, waitSelector, waitMs, gone, onSameTab,
+      waitText, waitSelector, waitMs, gone, onSameTab, ...naParam,
     }, PAGE_CLICK_TIMEOUT_MS, PAGE_CLICK_UNCERTAIN_TEXT);
   } catch (e) {
     if (e?.code) return textResult(`点击执行失败：${e?.message || e}`); // 扩展明确报错：点击结果已知

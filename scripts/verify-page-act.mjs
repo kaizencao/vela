@@ -96,26 +96,43 @@ function askExt(op, params, timeoutMs = 12000, failText = null) {
   });
 }
 
-// 真桥的 DI 装配（caps / requestExt / onPermission——连接级闭包，与 bridge/server.js 同构）
-function depsFor() {
+// 真桥的 DI 装配（caps / requestExt / 执行授权通道 / 身份关联——连接级闭包，与 bridge/server.js
+// + claude.js 同构）。r43 修复 B06 身份严格：mock 桥同真桥一样带全身份链（refContract 能力位 +
+// taskId + toolUseId + swGen 代次），快照 staging 经 deliveryRecord 落账、tool_result 落定后
+// 提交进 SW 权威交付集（na.delivery.commit，失败轮 ok:false 丢弃）
+const stagingByToolUse = new Map(); // toolUseId → 快照 staging 关联（deliveryRecord.record 落）
+let swGenCur = ''; // 桥侧当前代次（快照回执带回）
+let curToolUseId = ''; // 当前 turn 的 tool_use_id（deliveryCtx 读）
+function depsFor(over = {}) {
   return {
-    caps: { pageRead: true, shot: true, act: true },
+    caps: { pageRead: true, shot: true, act: true, refContract: true, ...over.caps },
     requestExt: (op, params, timeoutMs, failText) => askExt(op, params, timeoutMs, failText),
-    onPermission: ({ title, detail }) => new Promise((resolve) => {
+    naTaskId: 'e2t',
+    deliveryCtx: () => curToolUseId,
+    deliverySwGen: () => swGenCur,
+    deliveryRecord: { record: (id, rec) => { stagingByToolUse.set(id, rec); if (rec?.swGen) swGenCur = String(rec.swGen); } },
+    onPermissionWithGrant: ({ title, detail }) => new Promise((resolve) => {
       emit({ kind: 'permission_request', requestId: `p${++permSeq}`, title, detail });
       onRespond = resolve;
-      setTimeout(() => resolve('timeout'), 30000);
+      setTimeout(() => resolve({ ok: false, outcome: 'timeout' }), 30000);
     }),
+    consumeGrant: () => true,
   };
 }
 
 // 一轮工具 turn：真 handler → tool_call_update 上屏 → turn_end
 async function runToolTurn(toolId, title, run) {
   rec.turns += 1;
+  curToolUseId = toolId;
   try {
     emit({ kind: 'session_info', agentSessionId: 'mock-as-1' });
     emit({ kind: 'tool_call', id: toolId, title, ts: Date.now(), parentId: '' });
     const r = await run();
+    // 与真桥 claude.js 同款：tool_result 落定后把本轮快照 staging 提交（或失败丢弃）
+    const st = stagingByToolUse.get(toolId);
+    if (st) {
+      try { await askExt('na.delivery.commit', { taskId: st.taskId, toolUseId: toolId, ok: !!(r && !r.isError), swGen: st.swGen }); } catch {}
+    }
     emit({ kind: 'tool_call_update', id: toolId, status: r.isError ? 'failed' : 'completed', result: resultText(r) });
     emit({ kind: 'message_chunk', text: r.isError ? '这一步没做成，就按上面的说明来。' : '已按你的要求操作页面，详情看上面的步骤结果。' });
     emit({ kind: 'turn_end', stopReason: r.isError ? 'error' : 'end' });
@@ -145,13 +162,26 @@ wss.on('connection', (ws) => {
       clearTimeout(p.timer);
       rec.extReplies.push({ id: m.id, ok: m.ok, result: m.result, error: m.error });
       if (m.ok) p.resolve(m.result ?? {});
-      else { const e = new Error(m.error?.message || '扩展错误'); e.code = m.error?.code; p.reject(e); }
+      else {
+        const e = new Error(m.error?.message || '扩展错误');
+        e.code = m.error?.code;
+        // 与真桥 server.js 同形：D6 错误协议字段挂上 Error（handler 据 e.deterministic === true
+        // 判「扩展结构化明确回执」；缺这些字段会误走桥侧超时分支）
+        if (m.error?.deterministic === true) {
+          e.reason = m.error.reason;
+          e.deterministic = true;
+          e.dispatchState = m.error.dispatchState;
+          if (m.error.navCode) e.navCode = m.error.navCode;
+        }
+        p.reject(e);
+      }
       return;
     }
     switch (m.op) {
       case 'hello':
         rec.hellos.push(m.params ?? {});
-        reply({ v: 2, token: 'mock-token' });
+        // 与真桥 server.js 同形：hello 应答带 refContractV1 能力位（扩展侧 _bridgeCaps 四象限判定）
+        reply({ v: 2, token: 'mock-token', caps: { refContractV1: true } });
         break;
       case 'agents.list':
         reply({ agents: [{ id: 'claude-code', name: 'Claude Code', authed: true, version: 'mock', defaultModel: 'claude-def' }] });
@@ -191,7 +221,8 @@ wss.on('connection', (ws) => {
       case 'permission.respond':
         rec.responds.push(m.params ?? {});
         reply({ ok: true });
-        if (onRespond) { const f = onRespond; onRespond = null; f(m.params?.outcome); }
+        // r43 B 包 grant 分路：allow 回执行授权形状（{ok, grantTicket}），其余按拒绝收口
+        if (onRespond) { const f = onRespond; onRespond = null; f(String(m.params?.outcome || '') === 'allow' ? { ok: true, grantTicket: `g-${++permSeq}` } : { ok: false, outcome: m.params?.outcome }); }
         break;
       case 'session.cancel':
         reply({ ok: true });
@@ -343,19 +374,25 @@ try {
   check('审批卡 detail=目标页地址（meta 取的活动标签）', cards1[0].detail === PAGE_URL, cards1[0].detail);
   await shot(chat, 'r40-snapshot-card.png');
   await clickCard('.om-perm-allow');
+  // r43 C 包 na 世界：模型面文本用外部整数编号，用法提示是「编号在本任务内有效」
+  //（旧协议提示「用 page_click…引用序号」只在无 na 快照出现——本场景带全身份链）
   const reply1 = await waitFor(async () => {
     const t = await domText();
-    return t.includes('（可交互元素共') && t.includes('用 page_click 点击元素时引用这里的序号') ? t : '';
+    return t.includes('（可交互元素共') && t.includes('编号在本任务内有效') ? t : '';
   }, '快照结果上屏');
-  check('快照结果带编号行 / 总数尾注 / 用法提示', /#\d+ </.test(reply1) && reply1.includes(`（可交互元素共`), reply1.slice(0, 200));
+  check('快照结果带编号行 / 总数尾注 / na 用法提示', /#\d+ </.test(reply1) && reply1.includes(`（可交互元素共`) && reply1.includes('编号在本任务内有效'), reply1.slice(0, 200));
   check('敏感输入框值隐藏 + 行内标注（PS-3）', reply1.includes('（已隐藏）') && reply1.includes('这是敏感输入框'), reply1.slice(0, 300));
   check('真实密码值全 DOM 零出现', !(await allDom()).includes(SECRET));
   check('整轮恰好一次 permission.respond（allow）', roundResponds(mark1).length === 1 && roundResponds(mark1)[0].outcome === 'allow', JSON.stringify(roundResponds(mark1)));
   const reqs1 = rec.extRequests.slice(reqMark1);
-  check('meta→full 两步反向请求，full 钉 meta 的 tabId',
-    reqs1.length === 2 && reqs1[0].op === 'page.snapshot' && reqs1[0].params.mode === 'meta'
+  // r43 C 包 + B06：na 世界里 tool_result 落定后 runToolTurn 追加一次交付提交（na.delivery.commit，
+  // 与真桥 claude.js 同形）——反向请求序列是 meta → full → commit 三步
+  check('meta→full→commit 三步反向请求，full 钉 meta 的 tabId，commit 带成功回执',
+    reqs1.length === 3 && reqs1[0].op === 'page.snapshot' && reqs1[0].params.mode === 'meta'
     && reqs1[1].params.mode === 'full' && reqs1[1].params.tabId != null
-    && reqs1[1].params.tabId === rec.extReplies[rec.extReplies.length - 2]?.result?.tabId,
+    && reqs1[1].params.tabId === rec.extReplies.find((r) => r.id === reqs1[1].id)?.result?.tabId
+    && reqs1[2].op === 'na.delivery.commit' && reqs1[2].params.ok === true
+    && reqs1[2].params.toolUseId === 'tu-snap',
     JSON.stringify(reqs1.map((r) => ({ op: r.op, mode: r.params?.mode, tabId: r.params?.tabId }))));
 
   // ---- 场景 ②：点击 + 等待信号满足 ----
@@ -368,9 +405,12 @@ try {
     && cards2[0].detail.includes('目标元素：<button>「加载内容」')
     && cards2[0].detail.includes(`点击后等待文本出现：${WAIT_TEXT}`), cards2[0].detail);
   await clickCard('.om-perm-allow');
+  // r43 B06 链上屏：na 回执带外部整数 → 结果行展示模型引用的编号（#外部号）——
+  // 首次 na 快照内外编号同域，用 refOf 拿到的序号断言「引用编号 ↔ 回执编号」同一条链
+  const btnRef = refOf('加载内容', 'button');
   const reply2 = await waitFor(async () => {
     const t = await domText();
-    return t.includes('已点击 加载内容') && t.includes('；等待信号已满足') ? t : '';
+    return t.includes(`已点击 ${btnRef}`) && t.includes('；等待信号已满足') ? t : '';
   }, '点击结果上屏');
   const doReply2 = rec.extReplies.filter((r) => r.ok && r.result?.clicked !== undefined).pop();
   check('do 回执带 clicked 与 wait.ok（扩展真点了真等到）', doReply2?.result?.clicked?.includes('加载内容') && doReply2?.result?.wait?.ok === true, JSON.stringify(doReply2?.result));

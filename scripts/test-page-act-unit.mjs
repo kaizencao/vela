@@ -91,15 +91,25 @@ test('MCP 形状：一个 server 四个工具（vela-page 1.2.0）', () => {
 // ---- handler 全路径（假依赖，与 page-tool.test.js 的 makeDeps 同形）----
 
 function makeDeps({
-  caps = { pageRead: true, act: true },
+  // r43 C + B06：默认新桥+新扩展全要素（caps 带 refContract + 身份关联依赖在位）——
+  // 缺位场景由各测试显式传入（缺任一身份要素 → 结构化拒绝，有专项测试）
+  caps = { pageRead: true, act: true, refContract: true },
   meta = { url: 'https://vela.test/page', title: '例页', tabId: 42, element: null },
   metaErr = null, doErr = null, outcome = 'allow',
-  snap = { url: 'https://vela.test/page', title: '例页', total: 2, truncated: false, items: [{ n: 1, tag: 'button', role: '', text: '保存', aria: '', value: '', path: 'body > button' }] },
+  snap = {
+    url: 'https://vela.test/page', title: '例页', total: 2, truncated: false,
+    items: [{ n: 1, tag: 'button', role: '', text: '保存', aria: '', value: '', path: 'body > button' }],
+    na: { taskId: 'b-test', batchId: 1, snapshotId: 'b-test:1', stagingId: 'b-test:1#1', swGen: 'sw-gen-1', entries: [{ n: 1, external: 1 }, { n: 2, external: 2 }] },
+  },
   click = { url: 'https://vela.test/page', before: 'https://vela.test/page', clicked: '保存', note: '', heldNav: null, wait: null, navChanged: false, newTabs: { closed: [], extra: 0 } },
 } = {}) {
   const calls = { asked: 0, askReq: null, [PAGE_SNAPSHOT_OP]: [], [PAGE_CLICK_OP]: [] };
   const deps = {
     caps,
+    naTaskId: 'b-test',
+    deliveryCtx: () => 'tu-1',
+    deliverySwGen: () => 'sw-gen-1',
+    deliveryRecord: { record: () => {}, take: () => null },
     requestExt: async (op, params, timeoutMs, failText) => {
       calls[op]?.push({ params, timeoutMs, failText });
       if (op === PAGE_SNAPSHOT_OP) {
@@ -150,7 +160,7 @@ test('快照 handler：meta → 恰一次确认 → full 钉 tabId，结果编�
   assert.deepEqual(calls[PAGE_SNAPSHOT_OP][0], { params: { mode: 'meta' }, timeoutMs: 12000, failText: undefined });
   assert.equal(calls[PAGE_SNAPSHOT_OP][1].params.tabId, 42, 'full 钉 meta 的 tabId');
   assert.ok(resultText(r).includes('#1 <button> 保存'), resultText(r));
-  assert.ok(resultText(r).includes('page_click'), '结果带用法提示');
+  assert.ok(resultText(r).includes('编号在本任务内有效'), '结果带用法提示（na 登记后的口径；外部映射与页内序号一致时编号不变）');
 });
 
 test('快照 handler：无 act caps 自报升级提示，不问不读', async () => {
@@ -213,7 +223,10 @@ test('点击 handler：meta（反查目标）→ 恰一次确认（卡带元素�
   assert.deepEqual(calls.grantIds, { actionRef: 'omx-3', tabId: 42 }, '授权带归一后的 ref 与 meta 的 tabId');
   assert.equal(calls.consume, 1, '票据核销恰一次');
   assert.equal(calls[PAGE_CLICK_OP].length, 2, 'meta + do 两步');
-  assert.deepEqual(calls[PAGE_CLICK_OP][0].params, { mode: 'meta', ref: 'omx-3' }, 'ref 归一后进 meta');
+  assert.deepEqual(calls[PAGE_CLICK_OP][0].params, {
+    mode: 'meta', ref: 'omx-3',
+    na: { taskId: 'b-test', toolUseId: 'tu-1', swGen: 'sw-gen-1' },
+  }, 'ref 归一后进 meta（默认世界新桥+新扩展：na 全要素随行）');
   const doCall = calls[PAGE_CLICK_OP][1];
   assert.equal(doCall.params.mode, 'do');
   assert.equal(doCall.params.ref, 'omx-3');
@@ -263,6 +276,27 @@ test('B07 点击 handler：refContract 生效时 meta 与 do 的 na 都携带 sw
   assert.ok(ops.some((c) => c.params?.mode === 'meta') && ops.some((c) => c.params?.mode !== 'meta'), 'meta 与 do 各至少一次');
   for (const c of ops) {
     assert.deepEqual(c.params?.na, { taskId: 'b-test', toolUseId: 'tu-sw1', swGen: 'sw-gen-1' }, `na 三元组（${c.params?.mode || 'do'}）`);
+  }
+});
+
+// ---- B06 身份严格：缺任一身份要素 → 结构化拒绝（cap-missing），零请求零审批 ----
+
+test('B06 点击 handler：缺任一身份要素（refContract 能力位 / taskId / toolUseId 关联 / swGen 代次）→ 结构化拒绝，不发生点击', async () => {
+  const cases = [
+    ['refContract 能力位缺失', (d) => { d.caps = { pageRead: true, act: true }; }],
+    ['taskId 缺失', (d) => { delete d.naTaskId; }],
+    ['toolUseId 关联缺失', (d) => { d.deliveryCtx = () => ''; }],
+    ['swGen 代次缺失', (d) => { d.deliverySwGen = () => ''; }],
+  ];
+  for (const [label, mutate] of cases) {
+    const base = makeDeps();
+    const { calls } = base;
+    mutate(base.deps);
+    const r = await pageClickHandler(base.deps, { ref: '#1' });
+    assert.ok(r.isError, `${label}：拒绝`);
+    assert.ok(resultText(r).includes('cap-missing'), `${label}：拒绝码写进文案（${resultText(r)}）`);
+    assert.equal(calls[PAGE_CLICK_OP].length, 0, `${label}：零点击反向请求（先拒绝后 meta）`);
+    assert.equal(calls.asked, 0, `${label}：不弹审批`);
   }
 });
 

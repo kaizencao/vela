@@ -679,25 +679,6 @@ async function pageClickForAgent(params = {}) {
     // D6 出口映射「SW do tab-gone」行
     throw navError('tab-gone', '目标标签页已关闭或不存在', { k6Code: 'stale_ref', k6Reason: 'tab-gone', messageKey: 'err-tab-gone' });
   }
-  if (naMode) {
-    // 执行前权威判定（na.delivery.verify 同源语义）：外部整数 → SW 交付集解析 + tabId 复核，
-    // 失败结构化错误不注入；成功换真实页内 token（omx-<innerN>）注入，外部整数随回执带回。
-    // D6：复核拒绝发生在真输入之前（页面零接触）= 结构化明确回执——reason 是 K6 词表内的
-    // 身份理由（ref-unknown / not-delivered）→ stale_ref 映射（出口映射「注入明确身份错误」行）；
-    // 其余失败码（stale-generation 等协议行）保留原码
-    let nv;
-    try {
-      nv = await naVerifyForBridge(params);
-    } catch (err) {
-      const rsn = err?.reason != null ? String(err.reason) : '';
-      const msg0 = String(err?.message || err);
-      throw (rsn === 'ref-unknown' || rsn === 'not-delivered')
-        ? navError(String(err?.code || 'not-delivered'), msg0, { k6Code: 'stale_ref', k6Reason: rsn, messageKey: 'err-identity' })
-        : navError(String(err?.code || 'not-delivered'), msg0);
-    }
-    ref = nv.token;
-    naExternal = nv.externalRef;
-  }
   if (tab.active !== true || !tab.windowId) {
     // D6 出口映射「SW do tab-inactive」行
     throw navError('tab-inactive', '目标标签页已不在前台（用户切走了），为免点错页放弃本次点击', { k6Code: 'stale_ref', k6Reason: 'tab-inactive', messageKey: 'err-tab-inactive' });
@@ -706,6 +687,30 @@ async function pageClickForAgent(params = {}) {
   if (isRestrictedPageUrl(url)) {
     throw navError('restricted-page', restrictedPageMessage(url)); // D6 非副作用协议错误行（保留原码）
   }
+  // r43 修复 B06 身份严格（PRD §四 P0-3 / 验收 10，双向拒绝扩展侧半边）：旧桥不带 na
+  //（没有交付登记链）的点击一律结构化拒绝，不再降级直注页内 token——缺证据链的副作用
+  // 宁可不执行。排在页面级检查之后：先报页面本身的问题（tab-gone / 切走 / 受限页），
+  // 再报版本问题；在权威判定之前：没有身份链就轮不到判定
+  if (!naMode) {
+    throw navError('cap-missing', '缺少身份关联（Vela 桥接组件版本过旧），为防无证据执行，本次点击不执行。请更新 Vela 桥接组件后重试');
+  }
+  // 执行前权威判定（na.delivery.verify 同源语义）：外部整数 → SW 交付集解析 + tabId 复核，
+  // 失败结构化错误不注入；成功换真实页内 token（omx-<innerN>）注入，外部整数随回执带回。
+  // D6：复核拒绝发生在真输入之前（页面零接触）= 结构化明确回执——reason 是 K6 词表内的
+  // 身份理由（ref-unknown / not-delivered）→ stale_ref 映射（出口映射「注入明确身份错误」行）；
+  // 其余失败码（stale-generation 等协议行）保留原码
+  let nv;
+  try {
+    nv = await naVerifyForBridge(params);
+  } catch (err) {
+    const rsn = err?.reason != null ? String(err.reason) : '';
+    const msg0 = String(err?.message || err);
+    throw (rsn === 'ref-unknown' || rsn === 'not-delivered')
+      ? navError(String(err?.code || 'not-delivered'), msg0, { k6Code: 'stale_ref', k6Reason: rsn, messageKey: 'err-identity' })
+      : navError(String(err?.code || 'not-delivered'), msg0);
+  }
+  ref = nv.token;
+  naExternal = nv.externalRef;
   const before = url.split('#')[0];
   const suppressNav = params.onSameTab !== 'navigate';
   // 护栏必须在点击前挂上，否则 onCreated 已错过；finally 里统一摘监听并处置
@@ -936,25 +941,6 @@ async function pageTypeForAgent(params = {}) {
     // D6 出口映射「SW do tab-gone」行
     throw navError('tab-gone', '目标标签页已关闭或不存在', { k6Code: 'stale_ref', k6Reason: 'tab-gone', messageKey: 'err-tab-gone' });
   }
-  if (naMode) {
-    // 执行前权威判定（na.delivery.verify 同源语义）：外部整数 → SW 交付集解析 + tabId 复核，
-    // 失败结构化错误不注入；成功换真实页内 token（omx-<innerN>）注入，外部整数随回执带回。
-    // D6：复核拒绝发生在真输入之前（页面零接触）= 结构化明确回执——reason 是 K6 词表内的
-    // 身份理由（ref-unknown / not-delivered）→ stale_ref 映射（出口映射「注入明确身份错误」行）；
-    // 其余失败码（stale-generation 等协议行）保留原码
-    let nv;
-    try {
-      nv = await naVerifyForBridge(params);
-    } catch (err) {
-      const rsn = err?.reason != null ? String(err.reason) : '';
-      const msg0 = String(err?.message || err);
-      throw (rsn === 'ref-unknown' || rsn === 'not-delivered')
-        ? navError(String(err?.code || 'not-delivered'), msg0, { k6Code: 'stale_ref', k6Reason: rsn, messageKey: 'err-identity' })
-        : navError(String(err?.code || 'not-delivered'), msg0);
-    }
-    ref = nv.token;
-    naExternal = nv.externalRef;
-  }
   if (tab.active !== true || !tab.windowId) {
     // D6 出口映射「SW do tab-inactive」行
     throw navError('tab-inactive', '目标标签页已不在前台（用户切走了），为免写错页放弃本次输入', { k6Code: 'stale_ref', k6Reason: 'tab-inactive', messageKey: 'err-tab-inactive' });
@@ -963,6 +949,29 @@ async function pageTypeForAgent(params = {}) {
   if (isRestrictedPageUrl(url)) {
     throw navError('restricted-page', restrictedPageMessage(url)); // D6 非副作用协议错误行（保留原码）
   }
+  // r43 修复 B06 身份严格（PRD §四 P0-3 / 验收 10，双向拒绝扩展侧半边）：旧桥不带 na
+  //（没有交付登记链）的写入一律结构化拒绝，不再降级直注页内 token——缺证据链的写入宁可
+  // 不执行（敏感框零回显防线依赖登记复核）。排在页面级检查之后、权威判定之前，与点击同序
+  if (!naMode) {
+    throw navError('cap-missing', '缺少身份关联（Vela 桥接组件版本过旧），为防无证据执行，本次输入不执行。请更新 Vela 桥接组件后重试');
+  }
+  // 执行前权威判定（na.delivery.verify 同源语义）：外部整数 → SW 交付集解析 + tabId 复核，
+  // 失败结构化错误不注入；成功换真实页内 token（omx-<innerN>）注入，外部整数随回执带回。
+  // D6：复核拒绝发生在真输入之前（页面零接触）= 结构化明确回执——reason 是 K6 词表内的
+  // 身份理由（ref-unknown / not-delivered）→ stale_ref 映射（出口映射「注入明确身份错误」行）；
+  // 其余失败码（stale-generation 等协议行）保留原码
+  let nv;
+  try {
+    nv = await naVerifyForBridge(params);
+  } catch (err) {
+    const rsn = err?.reason != null ? String(err.reason) : '';
+    const msg0 = String(err?.message || err);
+    throw (rsn === 'ref-unknown' || rsn === 'not-delivered')
+      ? navError(String(err?.code || 'not-delivered'), msg0, { k6Code: 'stale_ref', k6Reason: rsn, messageKey: 'err-identity' })
+      : navError(String(err?.code || 'not-delivered'), msg0);
+  }
+  ref = nv.token;
+  naExternal = nv.externalRef;
   const before = url.split('#')[0];
   const clearFirst = params.clearFirst !== false;
   const submit = params.submit === true;

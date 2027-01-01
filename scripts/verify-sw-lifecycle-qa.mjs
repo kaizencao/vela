@@ -467,7 +467,7 @@ test('四态交叉表① 新桥+新扩展：refContractV1 生效——快照反�
   assert.ok(clickRes.content[0].text.startsWith('已点击 #5'), `回执 #外部号；实际：${clickRes.content[0].text.slice(0, 40)}`);
 });
 
-test('四态交叉表②③ 旧协议降级（新桥+旧扩展 / 旧桥+新扩展收敛同一 naOn=false 路径）：反向请求不带 na、文本行用页内序号、审批照旧；扩展侧 naMode 门按 params.na 收口', async () => {
+test('四态交叉表②③ 旧协议降级（只读快照不受限，B06 后副作用点击双向拒绝）：快照反向请求不带 na、文本行用页内序号、审批照旧；扩展侧 naMode 门按 params.na 收口', async () => {
   // 行② 新桥+旧扩展：扩展 hello 没带 refContractV1 → 桥 caps.refContract 不成立 → naOn=false
   const row2 = mkBridge({ refContract: false });
   const r2 = await pageSnapshotHandler(row2.deps, {});
@@ -477,9 +477,13 @@ test('四态交叉表②③ 旧协议降级（新桥+旧扩展 / 旧桥+新扩�
   assert.ok(r2.content[0].text.includes('#1 <button> 按钮1'), '② 文本行用页内序号（旧编号口径）');
   assert.ok(!r2.content[0].text.includes('编号在本任务内有效'), '② 无 na 提示行');
   assert.ok(r2.content[0].text.includes('引用这里的序号'), '② 旧协议用法提示');
-  assert.equal(row2.permCount(), 1, '② 审批照常');
+  assert.equal(row2.permCount(), 1, '② 审批照常（只有快照那次——点击拒绝不弹卡）');
+  // B06：缺身份契约不降 legacy——page_click 结构化拒绝（PRD §四 P0-3：缺任一必需身份
+  // 能力即拒绝副作用执行，新旧组合同口径；只读快照不受限）
   const click2 = await pageClickHandler(row2.deps, { ref: '#1' });
-  assert.ok(click2.content[0].text.startsWith('已点击 omx-1'), '② 旧协议回执回显扩展带回的 omx 序号');
+  assert.ok(click2.isError, '② B06：点击结构化拒绝');
+  assert.ok(click2.content[0].text.includes('cap-missing'), '② 拒绝码写进文案');
+  assert.ok(!row2.ops.some((o) => o.op === PAGE_CLICK_OP), '② 零点击反向请求（不注入）');
 
   // 行③ 旧桥+新扩展：扩展 hello 带了 refContractV1（helloCaps 在场），但旧桥 parseCaps
   // 丢弃不认识的能力位 → 桥侧行为收敛到同一条 naOn=false 路径（不加法字段强求，按旧协议响应）
@@ -492,7 +496,7 @@ test('四态交叉表②③ 旧协议降级（新桥+旧扩展 / 旧桥+新扩�
   // 扩展侧（SW）naMode 门：桥不带 na → 旧协议校验，扩展不要求加法字段。
   // 结构钉 SW 源的 naMode 判定形状（四象限浏览器行为面由 verify-error-contract 盖）
   const sw = readFileSync(new URL('../src/background/service-worker.js', import.meta.url), 'utf8');
-  assert.ok(sw.includes('const naMode = !!(params.na && params.na.taskId != null)'), '扩展 naMode 门按 params.na 收口（旧桥不带 na → 旧协议）');
+  assert.ok(sw.includes('const naMode = !!(params.na && params.na.taskId != null)'), '扩展 naMode 门按 params.na 收口（旧桥不带 na → B06 结构化拒绝，不再旧协议）');
   assert.equal(fullOp3.params.swGen, undefined, '③ 旧协议请求不带代次字段（不加法强求）');
 });
 

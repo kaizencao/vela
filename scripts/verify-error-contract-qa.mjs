@@ -219,11 +219,12 @@ const errFromPayload = (payload) => {
 
 // ---------- 基建：桥侧 handler 假 deps（同 test-page-act makeDeps 形状） ----------
 
-const mkClickDeps = ({ meta = { url: 'https://vela.test/list', title: '列表页', tabId: 5, element: { ok: true, tag: 'button', text: '保存' } }, doErr = null, click = { ok: true, clicked: 'omx-1', url: 'https://vela.test/list', before: 'https://vela.test/list', clicked_omx: '' }, refContract = false, naTaskId = undefined, outcome = 'allow', holds = null } = {}) => {
+const mkClickDeps = ({ meta = { url: 'https://vela.test/list', title: '列表页', tabId: 5, element: { ok: true, tag: 'button', text: '保存' } }, doErr = null, click = { ok: true, clicked: 'omx-1', url: 'https://vela.test/list', before: 'https://vela.test/list', clicked_omx: '' }, refContract = true, naTaskId = 't-qa', outcome = 'allow', holds = null } = {}) => {
   const calls = { [PAGE_CLICK_OP]: [], asked: 0, consumed: 0, grantReq: null };
   const deps = {
     caps: { act: true, refContract },
-    // B07③：桥链 na 携带桥侧当前代次（快照回执绑定），SW do 前权威判定核换代
+    // B07③：桥链 na 携带桥侧当前代次（快照回执绑定），SW do 前权威判定核换代。
+    // B06：默认身份全要素在场（新桥+新扩展是测试世界的默认态）；缺位场景各测试显式传
     ...(naTaskId != null ? { naTaskId, deliveryCtx: () => 'tu-qa-1', deliverySwGen: () => 'sw-qa-1' } : {}),
     ...(holds ? { holds } : {}),
     deliveryRecord: { record: () => {}, take: () => null },
@@ -238,11 +239,11 @@ const mkClickDeps = ({ meta = { url: 'https://vela.test/list', title: '列表页
   };
   return { deps, calls };
 };
-const mkTypeDeps = ({ meta = { url: 'https://vela.test/list', title: '列表页', tabId: 5, element: { ok: true, tag: 'input', note: '' } }, doErr = null, refContract = false, naTaskId = undefined, outcome = 'allow', holds = null, typed = { ok: true, url: 'https://vela.test/list', typedLen: 2 } } = {}) => {
+const mkTypeDeps = ({ meta = { url: 'https://vela.test/list', title: '列表页', tabId: 5, element: { ok: true, tag: 'input', note: '' } }, doErr = null, refContract = true, naTaskId = 't-qa', outcome = 'allow', holds = null, typed = { ok: true, url: 'https://vela.test/list', typedLen: 2 } } = {}) => {
   const calls = { [PAGE_TYPE_OP]: [], asked: 0, grantReq: null };
   const deps = {
     caps: { type: true, refContract },
-    // B07③：同 mkClickDeps——na 携带桥侧当前代次
+    // B07③：同 mkClickDeps——na 携带桥侧当前代次；B06：默认身份全要素在场
     ...(naTaskId != null ? { naTaskId, deliveryCtx: () => 'tu-qa-1', deliverySwGen: () => 'sw-qa-1' } : {}),
     ...(holds ? { holds } : {}),
     deliveryRecord: { record: () => {}, take: () => null },
@@ -462,6 +463,20 @@ test('验收 6·SW 原始出口⑥（桥链拒绝）：click do na 引用未交�
   assert.ok(click.error.message.length > 0 && !click.error.message.includes('保存'), '拒绝信息不回显页面条目内容');
 });
 
+test('B06·SW 裸编号拒绝：旧桥不带 na 的 click/type do 一律 cap-missing 结构化拒绝——不注入（PRD 双向拒绝：旧桥+新扩展同口径）', async () => {
+  swTab({ id: TAB_ID });
+  const before = SWENV.execLog.length;
+  const click = await swMsg('om:page-click', { mode: 'do', ref: 'omx-1', tabId: TAB_ID });
+  assert.equal(click.ok, false, '裸编号点击拒绝');
+  assert.equal(click.error.code, 'cap-missing');
+  assert.equal(click.error.deterministic, true, '拒绝发生在真输入前 = 结构化明确回执');
+  assert.equal(click.error.dispatchState, 'not-dispatched');
+  const ty = await swMsg('om:page-type', { mode: 'do', ref: 'omx-1', tabId: TAB_ID, text: 'x' });
+  assert.equal(ty.ok, false, '裸编号写入拒绝');
+  assert.equal(ty.error.code, 'cap-missing');
+  assert.equal(SWENV.execLog.length, before, '裸编号不注入（页面零接触）');
+});
+
 // ==========================================================================
 // §2 扩展内入口（client.js）转发 + 连接绑定行（六类状态表第 5 行的回执侧）
 // ==========================================================================
@@ -669,7 +684,7 @@ test('验收 8·降级线两阶段：真 SW 出口的失败路径 not-dispatched
 // §6 验收 10：四态交叉表④行（cap-missing）+ S13 四类输入分别断言是否真实注入
 // ==========================================================================
 
-test('验收 10·交叉表④（身份严格场景）：新桥+旧扩展（caps 无 refContractV1）+ 敏感输入框写入 → cap-missing 结构化拒绝——不弹卡、不注入', async () => {
+test('验收 10·交叉表④（身份严格场景，B06 收严）：新桥+旧扩展（caps 无 refContractV1）→ cap-missing 结构化拒绝——不弹卡、零反向请求（敏感与否同口径，页面零接触）', async () => {
   const { deps, calls } = mkTypeDeps({
     refContract: false,
     meta: { url: 'https://pay.test/form', title: '付款页', tabId: 5, element: { ok: true, tag: 'input', note: '这是敏感输入框' } },
@@ -678,8 +693,7 @@ test('验收 10·交叉表④（身份严格场景）：新桥+旧扩展（caps 
   assert.ok(resultText(r).includes('cap-missing'), '拒绝码写进文案');
   assert.ok(resultText(r).includes('更新 Vela 扩展'), '升级路径中文提示');
   assert.ok(!resultText(r).includes('机密内容'), '拒绝文本零回显写入内容');
-  assert.equal(calls[PAGE_TYPE_OP].length, 1, '只有 meta 反查（目标识别必需）；do 零调用');
-  assert.equal(calls[PAGE_TYPE_OP][0].params.mode, 'meta');
+  assert.equal(calls[PAGE_TYPE_OP].length, 0, 'B06：零反向请求（拒绝发生在 meta 之前，页面零接触）');
   assert.equal(calls.asked, 0, '身份严格场景不弹审批卡');
 });
 
@@ -698,7 +712,7 @@ test('验收 10·方案 A 对照（桥接写入审批后可写）：同目标 re
   assert.equal(doCall.params.text, '机密内容', 'do 参数本就是要写入的内容（红线在展示面掩码，不在协议面）');
 });
 
-test('验收 10·S13 四类输入：缺 caps / 畸形 caps → 工具自报不可用零请求；缺身份字段 → legacy 真实注入（不加法强求）；正常新协议 → na 在场真实注入', async () => {
+test('验收 10·S13 四类输入：缺 caps / 畸形 caps → 工具自报不可用零请求；缺身份字段 → 结构化拒绝（B06 收严，不降 legacy 注入）；正常新协议 → na 在场真实注入', async () => {
   // 类 1 缺 caps：工具不在能力集 → 自报不可用，requestExt 零调用（不注入）
   const c1 = mkTypeDeps({});
   c1.deps.caps = undefined;
@@ -715,16 +729,16 @@ test('验收 10·S13 四类输入：缺 caps / 畸形 caps → 工具自报不�
   const r2 = await pageTypeHandler(c2.deps, { ref: '#1', text: 'x' });
   assert.equal(resultText(r2), PAGE_TYPE_UNSUPPORTED_TEXT, '畸形 caps 与缺 caps 同一自报不可用文案');
   assert.equal(c2.calls[PAGE_TYPE_OP].length, 0, '畸形 caps：零反向请求');
-  // 类 3 缺身份字段（naTaskId 缺 → naOn=false）：降 legacy 真实注入——do 带 omx 页内序号、不带 na、不带 swGen
-  const c3 = mkClickDeps({ refContract: true, naTaskId: undefined });
+  // 类 3 缺身份字段（naTaskId 缺 → 身份四要素不全）：B06 结构化拒绝——不降 legacy 真实注入
+  //（PRD §四 P0-3 / 验收 10：缺任一必需身份能力即拒绝副作用执行，新旧组合同口径）。
+  // mkClickDeps 默认已带 naTaskId（默认世界=新桥+新扩展），这里删字段构造缺位
+  const c3 = mkClickDeps({});
+  delete c3.deps.naTaskId;
   const r3 = await pageClickHandler(c3.deps, { ref: '#1' });
-  assert.ok(!r3.isError, 'legacy 路径照常执行（不加法字段强求）');
-  assert.equal(c3.calls[PAGE_CLICK_OP].length, 2, 'meta + do 两跳（真实注入发生）');
-  const do3 = c3.calls[PAGE_CLICK_OP][1].params;
-  assert.equal(do3.mode, 'do');
-  assert.equal(do3.na, undefined, '缺身份字段：不带 na');
-  assert.equal(do3.ref, 'omx-1', 'legacy 用页内序号');
-  assert.equal(do3.swGen, undefined, '不带代次字段');
+  assert.ok(r3.isError, '缺身份字段：结构化拒绝');
+  assert.ok(resultText(r3).includes('cap-missing'), '拒绝码写进文案');
+  assert.equal(c3.calls[PAGE_CLICK_OP].length, 0, '零反向请求（不注入）');
+  assert.equal(c3.calls.asked, 0, '不弹审批卡');
   // 类 4 正常新协议：na 在场 → do 带 na + 外部编号换算（真实注入走 SW 权威复核）
   const c4 = mkClickDeps({ refContract: true, naTaskId: 't-qa' });
   const r4 = await pageClickHandler(c4.deps, { ref: '#1' });
@@ -1106,11 +1120,16 @@ test('r43 E·哨兵矩阵③（诊断记录）：type_text 步骤 / 审批展示
 
 test('r43 E·哨兵矩阵④（交还 JSON）：SW type do 收到哨兵写入参数——结构化身份拒绝的交还载荷零回显', async () => {
   swTab({ id: TAB_ID });
+  // B06：do 必须走 na 链——先快照 staging + 关联提交拿交付证据，再带 na+swGen 写入
+  const snap = await swMsg('om:page-snapshot', { mode: 'full', na: { taskId: 'e2t', toolUseId: 'tu-x' } });
+  assert.equal(snap.ok, true);
+  const cm = await swMsg(NA_DELIVERY_MESSAGES.commit, { toolUseId: 'tu-x', taskId: 'e2t', ok: true, swGen: snap.result.na.swGen });
+  assert.notEqual(cm.ok, false, '交付证据提交成功');
   const oldType = SWENV.typeResult;
   SWENV.typeResult = { ok: false, error: 'identity-changed' }; // 页内身份复核拒绝（结构化明确回执）
   const before = SWENV.execLog.length;
   // SW do 路径挂注入预算 / 600ms 宽限定时器——必须并发驱动，裸 await 永不落定
-  const pending = swMsg('om:page-type', { mode: 'do', ref: 'omx-2', tabId: TAB_ID, text: SENTINEL, clearFirst: true, submit: false });
+  const pending = swMsg('om:page-type', { mode: 'do', ref: 'omx-2', tabId: TAB_ID, text: SENTINEL, clearFirst: true, submit: false, na: { taskId: 'e2t', toolUseId: 'tu-x', swGen: snap.result.na.swGen } });
   try {
     await tick();
     await flushTimers(20000);

@@ -79,14 +79,19 @@ export const PAGE_TYPE_UNSUPPORTED_TEXT =
 export const PAGE_TYPE_DENIED_TEXT =
   '用户在 Vela 中拒绝了这次页面输入。不要重复尝试输入，向用户说明你想做什么，或改用其他方式。';
 
-// r43 C 包（四态交叉表第 4 行）身份严格场景的结构化拒绝：新桥 + 旧扩展（caps 无
-// refContractV1）+ 敏感输入框写入——没有交付契约，执行前无法经 SW 权威登记复核
-// 「审批过的那个输入框」还是不是同一个（审批与执行之间被页面换掉无法察觉），拒绝并注明
-// 升级路径。错误码 cap-missing 写进文案供测试钉住
+// r43 修复 B06 身份严格（四态交叉表第 4 行收严为全场景，双向拒绝桥侧半边）：新桥 + 旧扩展
+// （caps 无 refContractV1）的输入写入一律结构化拒绝——没有交付契约，执行前无法经 SW 权威
+// 登记复核「审批过的那个输入框」还是不是同一个（审批与执行之间被页面换掉无法察觉；敏感框
+// 零回显防线依赖这份复核），拒绝并注明升级路径。错误码 cap-missing 写进文案供测试钉住
 export const PAGE_TYPE_CAP_MISSING_TEXT =
-  '当前连接的 Vela 扩展缺少身份契约能力（refContractV1，扩展版本过旧），对敏感输入框的写入'
+  '当前连接的 Vela 扩展缺少身份契约能力（refContractV1，扩展版本过旧），对输入框的写入'
   + '无法在执行前复核目标身份（错误码 cap-missing）。请让用户在浏览器里更新 Vela 扩展后重试；'
-  + '在此之前不要对本页敏感输入框发起写入。';
+  + '在此之前不要对本页输入框发起写入。';
+
+// B06 身份要素缺失（桥接组件没把关联带到：taskId / toolUseId / swGen 任一）——同收 cap-missing
+export const PAGE_TYPE_IDENTITY_TEXT =
+  '这次页面输入缺少身份关联（taskId / toolUseId / swGen 任一缺失，错误码 cap-missing）：'
+  + '没有交付证据的写入不执行。请更新 Vela 桥接组件后重试。';
 
 function textResult(text) {
   return { content: [{ type: 'text', text }], isError: true };
@@ -269,22 +274,19 @@ export async function pageTypeHandler(deps = {}, input = {}) {
   const gone = input?.gone === true;
   // r43 C 包：refContractV1 生效 → meta/do 都带 na，扩展侧先经 SW 权威登记解析外部整数
   //（meta 反查预览、do 执行前复核），解析失败结构化报错不注入。
-  // B07③：na 携带 swGen（同 page_click——快照回执绑定的桥侧当前代次，SW do 前核换代）
+  // B07③：na 携带 swGen（同 page_click——快照回执绑定的桥侧当前代次，SW do 前核换代）。
+  // B06 身份严格（双向拒绝桥侧半边）：写入不再退旧协议——身份链四要素缺任一 → 结构化拒绝
+  //（cap-missing），零请求零审批（覆盖原「敏感框 + 缺 refContractV1」分支：全场景收严）
   const toolUseId = typeof deliveryCtx === 'function' ? String(deliveryCtx() || '') : '';
-  const naOn = caps?.refContract === true && !!naTaskId && !!toolUseId;
-  const naParam = naOn ? { na: { taskId: naTaskId, toolUseId, swGen: String(deliverySwGen?.() ?? '') } } : {};
+  const swGen = String(deliverySwGen?.() ?? '');
+  if (caps?.refContract !== true) return textResult(PAGE_TYPE_CAP_MISSING_TEXT);
+  if (!naTaskId || !toolUseId || !swGen) return textResult(PAGE_TYPE_IDENTITY_TEXT);
+  const naParam = { na: { taskId: naTaskId, toolUseId, swGen } };
   let meta;
   try {
     meta = await requestExt(PAGE_TYPE_OP, { mode: 'meta', ref, ...naParam }, PAGE_TYPE_META_TIMEOUT_MS, PAGE_TYPE_META_TIMEOUT_TEXT);
   } catch (e) {
     return textResult(`页面输入失败：${e?.message || e}`);
-  }
-  // 身份严格场景（四态交叉表第 4 行）：敏感输入框 + 扩展缺 refContractV1 → 拒绝（不弹卡
-  // 不注入）。meta 反查命中敏感标注（typeDetail 同一份判定）即按敏感收口
-  if (meta?.element
-    && (meta.element.note === '这是敏感输入框' || meta.element.sensitive === true)
-    && caps?.refContract !== true) {
-    return textResult(PAGE_TYPE_CAP_MISSING_TEXT);
   }
   // 恰好一次确认：detail=反查到的目标输入框 + 要写入什么（敏感框只给字符数，零回显——红线；
   // 反查失败不拦审批——执行时同款查找会明确失败，不会误写别的元素）。actionRef=ref、

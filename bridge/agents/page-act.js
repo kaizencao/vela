@@ -79,6 +79,18 @@ export const PAGE_CLICK_DENIED_TEXT =
 export const PAGE_ACT_GRANT_STALE_TEXT =
   '这次页面操作的执行授权已失效（任务已取消、审批已过期或目标已变化），操作没有发生；请重新发起或向用户说明。';
 
+// r43 修复 B06 身份严格（PRD §四 P0-3 / 验收 10，双向拒绝桥侧半边）：页面点击不再有旧协议
+// 降级——身份链任一要素缺失就结构化拒绝。两条文案分工：能力位缺失 = 扩展版本过旧（协商
+// 不出 refContractV1）；身份要素缺失 = 桥接组件没把关联带到（taskId / toolUseId / swGen 任一）。
+// 错误码 cap-missing 写进文案（两端冻结的 NA_FAILURE_CODES 成员），供测试与用户钉住
+export const PAGE_CLICK_CAP_MISSING_TEXT =
+  '当前连接的 Vela 扩展缺少身份契约能力（refContractV1，扩展版本过旧），页面点击无法在执行前'
+  + '经交付登记复核「审批过的那个元素还是不是同一个」（错误码 cap-missing）。'
+  + '请让用户在浏览器里更新 Vela 扩展后重试；在此之前不要对本页发起点击。';
+export const PAGE_CLICK_IDENTITY_TEXT =
+  '这次页面点击缺少身份关联（taskId / toolUseId / swGen 任一缺失，错误码 cap-missing）：'
+  + '没有交付证据的点击不执行。请更新 Vela 桥接组件后重试。';
+
 // snapshot 序号归一化（与 src/llm/browser-tools.js 的 omxRef 同一条算法：桥侧零扩展源码
 // 依赖，一行复制 + 单测钉两边同形）。'#3' / 'omx-3' / '3' 都收，统一成页内 data-om-ref 的值
 export function omxRefOf(raw) {
@@ -331,10 +343,15 @@ export async function pageClickHandler(deps = {}, input = {}) {
   // r43 C 包：refContractV1 生效 → meta/do 都带 na，扩展侧先经 SW 权威登记解析外部整数
   //（meta 反查预览、do 执行前复核），解析失败结构化报错不注入。
   // B07③：na 携带 swGen（桥侧当前代次 = 最近一次快照回执带回的）——SW do 前权威判定核换代，
-  // SW 重建后外部编号重新分配，旧请求解析不到新代次编号（fail-closed）
+  // SW 重建后外部编号重新分配，旧请求解析不到新代次编号（fail-closed）。
+  // B06 身份严格（双向拒绝桥侧半边）：点击不再退旧协议——身份链四要素（能力位 / taskId /
+  // toolUseId 关联 / swGen 代次）缺任一 → 结构化拒绝（cap-missing），零请求零审批。
+  // 快照（只读）不受限，旧协议照旧
   const toolUseId = typeof deliveryCtx === 'function' ? String(deliveryCtx() || '') : '';
-  const naOn = caps?.refContract === true && !!naTaskId && !!toolUseId;
-  const naParam = naOn ? { na: { taskId: naTaskId, toolUseId, swGen: String(deliverySwGen?.() ?? '') } } : {};
+  const swGen = String(deliverySwGen?.() ?? '');
+  if (caps?.refContract !== true) return textResult(PAGE_CLICK_CAP_MISSING_TEXT);
+  if (!naTaskId || !toolUseId || !swGen) return textResult(PAGE_CLICK_IDENTITY_TEXT);
+  const naParam = { na: { taskId: naTaskId, toolUseId, swGen } };
   let meta;
   try {
     meta = await requestExt(PAGE_CLICK_OP, { mode: 'meta', ref, ...naParam }, PAGE_CLICK_TIMEOUT_MS);

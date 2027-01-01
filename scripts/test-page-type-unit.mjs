@@ -83,6 +83,10 @@ function makeDeps({
   const calls = { asked: 0, askReq: null, [PAGE_TYPE_OP]: [] };
   const deps = {
     caps,
+    // r43 B06：身份关联依赖默认在位（同 test-page-act-unit 的默认世界：新桥+新扩展全要素）
+    naTaskId: 'b-test',
+    deliveryCtx: () => 'tu-1',
+    deliverySwGen: () => 'sw-gen-1',
     requestExt: async (op, params, timeoutMs, failText) => {
       calls[op]?.push({ params, timeoutMs, failText });
       if (params?.mode === 'meta') {
@@ -161,7 +165,10 @@ test('输入 handler：meta（带 ref 反查）→ 恰一次确认（卡带元�
   assert.equal(calls.consume, 1, '票据核销恰一次');
   assert.deepEqual(calls.consumeExpected, { actionRef: 'omx-3', tabId: 42 }, '核销比对同一身份');
   assert.equal(calls[PAGE_TYPE_OP].length, 2, 'meta + do 两步');
-  assert.deepEqual(calls[PAGE_TYPE_OP][0].params, { mode: 'meta', ref: 'omx-3' }, 'ref 归一后进 meta');
+  assert.deepEqual(calls[PAGE_TYPE_OP][0].params, {
+    mode: 'meta', ref: 'omx-3',
+    na: { taskId: 'b-test', toolUseId: 'tu-1', swGen: 'sw-gen-1' },
+  }, 'ref 归一后进 meta（默认世界新桥+新扩展：na 全要素随行）');
   assert.equal(calls[PAGE_TYPE_OP][0].timeoutMs, 12000, 'meta 用 12s 反向超时');
   assert.equal(calls[PAGE_TYPE_OP][0].failText, PAGE_TYPE_META_TIMEOUT_TEXT, 'meta 带 page_type 专用超时文案（r41 复审采纳；requestExt 默认文案不动）');
   const doCall = calls[PAGE_TYPE_OP][1];
@@ -262,6 +269,27 @@ test('B07 输入 handler：refContract 生效时 meta 与 do 的 na 都携带 sw
   assert.ok(ops.some((c) => c.params?.mode === 'meta') && ops.some((c) => c.params?.mode !== 'meta'), 'meta 与 do 各至少一次');
   for (const c of ops) {
     assert.deepEqual(c.params?.na, { taskId: 'b-test', toolUseId: 'tu-sw1', swGen: 'sw-gen-1' }, `na 三元组（${c.params?.mode || 'do'}）`);
+  }
+});
+
+// ---- B06 身份严格：缺任一身份要素 → 结构化拒绝（cap-missing），零请求零审批 ----
+
+test('B06 输入 handler：缺任一身份要素（refContract 能力位 / taskId / toolUseId 关联 / swGen 代次）→ 结构化拒绝，不发生输入', async () => {
+  const cases = [
+    ['refContract 能力位缺失', (d) => { d.caps = { pageRead: true, type: true }; }],
+    ['taskId 缺失', (d) => { delete d.naTaskId; }],
+    ['toolUseId 关联缺失', (d) => { d.deliveryCtx = () => ''; }],
+    ['swGen 代次缺失', (d) => { d.deliverySwGen = () => ''; }],
+  ];
+  for (const [label, mutate] of cases) {
+    const base = makeDeps();
+    const { calls } = base;
+    mutate(base.deps);
+    const r = await pageTypeHandler(base.deps, { ref: '#1', text: 'hello' });
+    assert.ok(r.isError, `${label}：拒绝`);
+    assert.ok(resultText(r).includes('cap-missing'), `${label}：拒绝码写进文案（${resultText(r)}）`);
+    assert.equal(calls[PAGE_TYPE_OP].length, 0, `${label}：零输入反向请求（先拒绝后 meta）`);
+    assert.equal(calls.asked, 0, `${label}：不弹审批`);
   }
 });
 
@@ -569,7 +597,11 @@ test('S1 行为级掩码回归：真 startTurn→turnStateToMeta，持久化步�
   // 第一段：真 handler 产出敏感结果（meta 判敏 + do 回执 note 合并 + 地址 origin-only）
   const handlerDeps = {
     // r43 C：caps 带 refContract（新桥+新扩展默认态；缺位场景走 cap-missing 拒绝，有专项测试）
+    // B06：身份关联依赖在位（同 makeDeps 默认世界），否则处理器先拒绝、到不了敏感结果
     caps: { pageRead: true, type: true, refContract: true },
+    naTaskId: 't-s1',
+    deliveryCtx: () => 'tu-s1',
+    deliverySwGen: () => 'sw-gen-s1',
     requestExt: async (op, params) => (params?.mode === 'meta'
       ? { url: 'https://vela.test/pay', title: '登录页', tabId: 7, element: { tag: 'input', role: '', text: '', aria: '', value: '（已隐藏）', note: '这是敏感输入框', href: '', link: null, disabled: false } }
       : { url: `https://vela.test/typed?code=${SECRET}`, typedLen: SECRET.length, note: '这是敏感输入框', submit: true, navChanged: true, navTo: `https://vela.test/typed?code=${SECRET}&t=2`, newTabs: { closed: [], extra: 0 } }),

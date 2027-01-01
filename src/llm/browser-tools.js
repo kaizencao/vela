@@ -1023,7 +1023,15 @@ function guardNewTabs(sourceTabId, mode, allowedLocal = '', sourceUrl = '', navC
         try {
           const a = await runIn(tabId, injected.extractArticle);
           const doc2 = await probeDocId(tabId, 4000);
-          nav.noteProbe({ candidateId: reg.candidateId, documentId: doc2 || null, probe: { url: String(a && a.url || ''), title: String(a && a.title || ''), text: String(a && a.text || ''), hitIsNavLink: false } });
+          // r43 R2-03（S03）：提交词命中位置真实采集——不再恒 false。正文 / 标题命中若全部
+          // 来自导航链接文本（页面菜单恰好列着提交词），classifyContentEvidence 的 navBlocked
+          // 口径据此不算结果页证据。探针读不到 / 没有提交词按 false 算（维持既有保守接受口径）
+          let navLink = null;
+          const word = String(navCtx.submitWord || '').trim();
+          if (word) {
+            try { navLink = await runIn(tabId, injected.navLinkProbe, [word], 4000); } catch { navLink = null; }
+          }
+          nav.noteProbe({ candidateId: reg.candidateId, documentId: doc2 || null, probe: { url: String(a && a.url || ''), title: String(a && a.title || ''), text: String(a && a.text || ''), hitIsNavLink: !!(navLink && navLink.hit === true && navLink.navOnly === true) } });
         } catch { /* 探针失败：候选无 verified-success 证据，propose 不会选中它 */ }
       })();
       if (typeof nav.registerProbe === 'function') nav.registerProbe({ promise: p, abort: () => {} });
@@ -2062,7 +2070,8 @@ export const BROWSER_TOOLS = [
         }
         return '';
       })();
-      const guard = guardNewTabs(tab.id, args.on_new_tab || 'capture', allowedLocalAddress(ctx.decision), String(tab.url || ''), nav ? { nav, submitWord } : null);
+      const guardMode = args.on_new_tab || 'capture';
+      const guard = guardNewTabs(tab.id, guardMode, allowedLocalAddress(ctx.decision), String(tab.url || ''), nav ? { nav, submitWord } : null);
       let note = '';
       let clickErr = null; // 重试账本用：finally 里统一按键记账，成功清键、失败记键（B10④）
       let unknownOut = false; // r43 B12：结果未知（uncertain 回执 / 非确定性异常）——finally 按未知收口
@@ -2204,8 +2213,22 @@ export const BROWSER_TOOLS = [
           if (!clickErr && readFailKey) nav.recordAttempt(readFailKey, true, tab.id, readArmed && readArmed.actionId);
         }
         if (!clickErr && !unknownOut) await noteObsBounded(nav, { tabId: tab.id, url: now || String(tab.url || '') });
-        const g = await guard?.finish();
-        if (g) note += `\n${g}`;
+        // r43 R2-03（B01）：allow 的候选观察生命周期长于本工具调用——新标签页的 complete
+        // 可能晚于返回（评审复现：complete 到达时监听已摘、候选丢失，收尾等满窗口也补不回
+        // 已丢的事件）。finishAwait（宽限 → 有界等已出现标签页加载 → 摘监听）挂为守卫探针：
+        // settleAsync 收尾等待覆盖其证据结算，dispose 中止。capture / block 语义不变（要同步
+        // 等 notes 与拦截处置，finish 本身就等到加载）
+        if (guard && guardMode === 'allow') {
+          const p = guard.finishAwait().catch(() => '');
+          if (nav && typeof nav.registerProbe === 'function') {
+            try {
+              nav.registerProbe({ promise: p, abort: () => { try { guard.finish(); } catch { /* 幂等 */ } } });
+            } catch { /* 登记失败不影响回执；护栏自行收敛 */ }
+          }
+        } else {
+          const g = await guard?.finish();
+          if (g) note += `\n${g}`;
+        }
       }
       if (unknownOut) {
         // r43 B12：结果未知回执——不声明成功也不声明失败，K6 五字段块明示（deterministic:false /

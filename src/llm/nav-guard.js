@@ -1208,7 +1208,10 @@ export function createNavGuard(deps = {}) {
   // 目标提案（D2④ 条件冻结）：候选合法 + tab 存活 + verified-success + 无优先阻断 + 权限已过。
   // 触发点冻结在 nextToolGate 与 resolveTarget 同点串行（接线在 browser-tools / tool-loop）
   g.proposeCandidateTarget = async ({ taskId, actionId } = {}) => {
+    // r43 R2-03（B02）：目标提案要求有效且唯一的归属——只排除 ambiguous 不够，零归属候选
+    //（opener 上没有在途动作）同样不是任何已记账动作的结果页，提案会把无关页当成任务目标
     const ok = (c) => !c.superseded && !c.ambiguous
+      && c.actionIds.length === 1
       && c.permissionState === 'granted'
       && c.probes.some((pr) => pr.verdict === 'verified-success');
     const pool = g.candidates.filter(ok);

@@ -360,16 +360,22 @@ const byName = (n) => BROWSER_TOOLS.find((t) => t.name === n);
 // gate 前探针已回写）。登记是点击返回后的异步链（tabs 事件 → 权限检查 → 基线 docId →
 // noteCandidate → 探针），真实浏览器里发生在点击工具的宽限等待（真 timer）期间；Node 假
 // 浏览器全微任务、可能晚于工具返回排空——先泵宏任务补拍等价时序，再等探针清空
+// 探针排空：等在途探针落定。R2-03 起 allow 候选观察生命周期（finishAwait，真实 700ms
+// 宽限 timer）也挂为守卫探针，不再假定微任务排空即清空——宏任务竞速泵，有界（挂死探针
+// 最多等 ~20s 泵窗），结束断言清空
 const drainProbes = async (g) => {
   for (let n = 0; n < 50; n++) await new Promise((r) => setTimeout(r, 0));
-  for (let n = 0; n < 500 && g.probes.size > 0; n++) await new Promise((r) => setImmediate(r));
-  assert.equal(g.probes.size, 0, '探针在下一轮 gate 前全部落定');
+  for (let n = 0; n < 4000 && g.probes.size > 0; n++) {
+    const ps = [...g.probes.values()].map((p) => (p.promise || Promise.resolve()).catch(() => {}));
+    await Promise.race([...ps, new Promise((r) => setTimeout(r, 5))]);
+  }
+  assert.equal(g.probes.size, 0, '探针（含观察护栏生命周期）在下一轮 gate 前排空');
 };
 
 // 假浏览器（无 chrome.runtime → na 镜像按 Node 本地收口，编号链端到端走 guard 侧账本）。
 // 第一幕的 clickByRef 回执由 clickReply 控制；首次点击后经真实 tabs 事件开出新标签页。
 // onNewTab 回调在 events 队列里把「审批期失效」等各幕钩子留给用例
-const fakeBrowser = ({ orderUrl, orderTitle, orderText, orderSignalsLogin = false }) => {
+const fakeBrowser = ({ orderUrl, orderTitle, orderText, orderSignalsLogin = false, deferNewTabComplete = false, navLinkOnly = false }) => {
   const SRC = 1, NEW = 2;
   // fixture 口径：源页路径与点击目标文本都不能撞红线词表（'checkout' 是敏感页路径词、
   // '提交订单' 是第 2 类危险目标词——撞了任何一类，点击在生产 gate 上直接红线拒绝，链路走不到候选）
@@ -408,7 +414,9 @@ const fakeBrowser = ({ orderUrl, orderTitle, orderText, orderSignalsLogin = fals
           if (clickSeq++ === 0) {
             queueMicrotask(() => {
               for (const f of [...listeners.created]) f({ id: NEW, openerTabId: SRC, url: '', title: '' });
-              for (const f of [...listeners.updated]) f(NEW, { status: 'complete', url: orderUrl, title: orderTitle });
+              // deferNewTabComplete（R2-03a 评审复现时序）：complete 晚于点击工具返回才到
+              // ——监听生命周期短于关联窗口时事件丢失，候选登记不出来
+              if (!deferNewTabComplete) releaseNewTab();
             });
           }
           const r = clickReply;
@@ -436,6 +444,12 @@ const fakeBrowser = ({ orderUrl, orderTitle, orderText, orderSignalsLogin = fals
           inj.push({ func: 'overlay', tabId: tid });
           return [{ result: { maskCount: 0 } }];
         }
+        // R2-03 S03：提交词命中位置探针——navLinkOnly 夹具模拟「正文命中全部来自导航链接」
+        //（候选页正文/标题带提交词、但活 DOM 里词只在 <a> 文本里、标题没有）
+        if (func === injected.navLinkProbe) {
+          inj.push({ func: 'navlink', tabId: tid });
+          return [{ result: tid === NEW && navLinkOnly ? { hit: true, navOnly: true } : { hit: true, navOnly: false } }];
+        }
         if (func === injected.pageFacts) {
           inj.push({ func: 'facts', tabId: tid });
           return [{
@@ -454,8 +468,13 @@ const fakeBrowser = ({ orderUrl, orderTitle, orderText, orderSignalsLogin = fals
       },
     },
   };
+  // complete 事件的延迟释放（R2-03a：点击工具返回后才发 complete 的评审复现时序）
+  const releaseNewTab = () => {
+    for (const f of [...listeners.updated]) f(NEW, { status: 'complete', url: orderUrl, title: orderTitle });
+  };
   return { SRC, NEW, SHOP, SUBMIT_WORD, listeners, removed, inj, srcTab, newTab,
     setClickReply: (r) => { clickReply = r; },
+    releaseNewTab,
     closeNewTab: () => { newTabGone = true; } };
 };
 
@@ -756,6 +775,11 @@ const fakeTypeBrowser = ({ query, orderUrl, orderTitle, orderText }) => {
           inj.push({ func: 'overlay', tabId: tid });
           return [{ result: { maskCount: 0 } }];
         }
+        // R2-03 S03：提交词命中位置探针——夹具页词在正文里（链接外也有），navOnly=false
+        if (func === injected.navLinkProbe) {
+          inj.push({ func: 'navlink', tabId: tid });
+          return [{ result: { hit: true, navOnly: false } }];
+        }
         if (func === injected.pageFacts) {
           inj.push({ func: 'facts', tabId: tid });
           return [{
@@ -780,16 +804,8 @@ const fakeTypeBrowser = ({ query, orderUrl, orderTitle, orderText }) => {
   return { SRC, NEW, SHOP, emitNewTab, inj, setOrigPageChanged: (v) => { origPageChanged = v; } };
 };
 
-// 提交路径的探针排空：等在途探针（含提交护栏生命周期——真实 700ms 宽限 timer）落定，
-// 不像 drainProbes 那样假定微任务排空即清空（提交护栏是宏任务计时）
-const drainProbesType = async (g) => {
-  for (let n = 0; n < 50; n++) await new Promise((r) => setTimeout(r, 0));
-  for (let n = 0; n < 4000 && g.probes.size > 0; n++) {
-    const ps = [...g.probes.values()].map((p) => (p.promise || Promise.resolve()).catch(() => {}));
-    await Promise.race([...ps, new Promise((r) => setTimeout(r, 5))]);
-  }
-  assert.equal(g.probes.size, 0, '探针（含护栏生命周期）在新页证据结算前排空');
-};
+// 提交路径的探针排空与通用 drainProbes 同一实现（R2-03 起点击 allow 也挂生命周期探针）
+const drainProbesType = drainProbes;
 
 test('验收 R2-01d：生产链全闭环——真实 type_text submit 经真实 tabs 事件登记候选（提交词基线），原页快照验证失败在前、新页候选探针成功在后完整冲销，收尾正常完成', async () => {
   const clk = mkClock();
@@ -852,6 +868,131 @@ test('验收 R2-01d：生产链全闭环——真实 type_text submit 经真实 
 
   const fin = await finishNavTurn(g, 'end');
   assert.deepEqual(fin, { terminal: 'completed' }, '提交候选链闭环后正常收尾，不交还');
+});
+
+// ---------- 验收 R2-03：候选观察生命周期 / 目标提案归属 / 生产探针真实内容证据 ----------
+
+test('验收 R2-03a：allow 候选观察生命周期长于工具调用——complete 晚于点击返回才到（评审复现），候选照常登记、目标提案照常跟随', async () => {
+  const clk = mkClock();
+  const ORDER = 'https://vela.test/order?no=9';
+  const fb = fakeBrowser({
+    orderUrl: ORDER, orderTitle: '订单详情',
+    orderText: '您的下一步操作已成功处理，订单已生成，预计 3 天送达。',
+    deferNewTabComplete: true, // 新页在点击期间创建、complete 在工具返回后才发（监听已摘则事件丢失）
+  });
+  const g = mkGuard(clk, async (id) => {
+    try { return await globalThis.chrome.tabs.get(id); } catch { return null; }
+  });
+  const gate = async ({ tool, args, bag }) => {
+    const target = await resolveTarget(tool, args, bag && bag.navGuard);
+    if (bag) bag.target = target;
+    const gv = bag && bag.navGuard ? await bag.navGuard.gateTool({ tool, args, target }) : null;
+    if (gv) return gv;
+    const pg = createPermGate({ getMode: () => 'bypassPermissions', isAllowed: () => false, getSiteState: async () => 'none' });
+    return pg({ tool, args, target, nav: bag && bag.navGuard });
+  };
+  const tools = [byName('snapshot_interactive'), byName('click_element')];
+  let turn = 0;
+  const callModel = async () => {
+    turn += 1;
+    if (turn === 1) return { toolCalls: [{ id: 't1', name: 'snapshot_interactive', arguments: {} }] };
+    if (turn === 2) return { toolCalls: [{ id: 't2', name: 'click_element', arguments: { ref: '#1', on_new_tab: 'allow' } }] };
+    return {};
+  };
+  const r = await runToolLoop({
+    messages: [{ role: 'user', content: '下单并确认' }],
+    tools, callModel, gate, state: { navGuard: g }, maxSteps: 6,
+  });
+  assert.equal(r.stopReason, 'end');
+  // complete 现在才到（评审复现：到达时监听数量为 0、候选数量为 0）
+  fb.releaseNewTab();
+  await drainProbesType(g);
+
+  const cand = g.candidates[0];
+  assert.ok(cand, '候选已登记（修复点①：观察生命周期长于工具调用，complete 迟到不丢事件）');
+  assert.equal(cand.tabId, fb.NEW, '候选是点击开出的新标签页');
+  assert.equal(cand.source, 'tabs-event', '登记来源是真实 tabs 事件');
+  assert.equal(cand.permissionState, 'granted', '探针权限检查通过后置 granted');
+  assert.equal(cand.actionIds.length, 1, '归属唯一');
+  assert.ok(cand.probes.some((p) => p.verdict === 'verified-success'), '绑定探针验证成功');
+
+  const prop = await g.proposeCandidateTarget({ taskId: g.taskId });
+  assert.equal(prop.tabId, fb.NEW, '目标提案跟随候选页（有效且唯一归属）');
+  const fin = await finishNavTurn(g, 'end');
+  assert.deepEqual(fin, { terminal: 'completed' }, '正常收尾');
+});
+
+test('验收 R2-03b：目标提案要求有效且唯一归属——零归属候选（探针成功 + granted）不得提案', async () => {
+  const g = mkGuard(mkClock());
+  // 零归属：候选的 opener 上没有任何在途动作（owners=[]，不 ambiguous 但无有效归属）
+  const c = g.noteCandidate({ tabId: 2, openerTabId: 9, source: 'tabs-event', baseline: { submitWord: '下一步', documentId: 42 } });
+  assert.deepEqual(c.actionIds, [], '前置：候选零归属');
+  g.noteCandidatePermission(c.candidateId, true);
+  probeOk(g, c);
+  // 零归属候选不该成为目标页——它不是任何已记账动作的结果
+  const prop = await g.proposeCandidateTarget({ taskId: 'T' });
+  assert.deepEqual(prop, { ...TARGET_INVALID }, '修复点②：零归属候选不提案（不再只排除 ambiguous）');
+
+  // 对照：有效且唯一归属的候选照常提案
+  const g2 = mkGuard(mkClock());
+  const a = clickInst(g2, { key: 'click_element #1', tabId: 1 });
+  const c2 = candidate(g2, { tabId: 2 });
+  assert.equal(g2.candidates.at(-1).ambiguous, false, '前置：归属唯一');
+  g2.noteCandidatePermission(c2.candidateId, true);
+  probeOk(g2, c2);
+  const prop2 = await g2.proposeCandidateTarget({ taskId: 'T2' });
+  assert.equal(prop2.tabId, 2, '唯一归属候选照常提案');
+  assert.equal(prop2.proposedByActionId, a.actionId, '提案携带归属动作');
+});
+
+test('验收 R2-03c：生产探针真实采集命中位置——提交词命中全部来自导航链接时不算结果页证据，保守交还', async () => {
+  // 新页是导航菜单页：正文文本带提交词（extractArticle 兜底整页文本），但活 DOM 里词只在
+  // <a> 文本里、标题没有——真实探针应报告 navOnly=true，classifyContentEvidence 据此判证据不足
+  const clk = mkClock();
+  const fb = fakeBrowser({
+    orderUrl: 'https://vela.test/menu', orderTitle: '站内导航',
+    orderText: '导航：下一步 · 我的订单 · 首页 · 帮助',
+    navLinkOnly: true,
+  });
+  const g = mkGuard(clk, async (id) => {
+    try { return await globalThis.chrome.tabs.get(id); } catch { return null; }
+  });
+  const gate = async ({ tool, args, bag }) => {
+    const target = await resolveTarget(tool, args, bag && bag.navGuard);
+    if (bag) bag.target = target;
+    const gv = bag && bag.navGuard ? await bag.navGuard.gateTool({ tool, args, target }) : null;
+    if (gv) return gv;
+    const pg = createPermGate({ getMode: () => 'bypassPermissions', isAllowed: () => false, getSiteState: async () => 'none' });
+    return pg({ tool, args, target, nav: bag && bag.navGuard });
+  };
+  const tools = [byName('snapshot_interactive'), byName('click_element')];
+  let turn = 0;
+  const callModel = async () => {
+    turn += 1;
+    if (turn === 1) return { toolCalls: [{ id: 't1', name: 'snapshot_interactive', arguments: {} }] };
+    if (turn === 2) return { toolCalls: [{ id: 't2', name: 'click_element', arguments: { ref: '#1', on_new_tab: 'allow' } }] };
+    return {};
+  };
+  // 点击回执给明确失败（页面实际跳走、扩展读回执丢失的形态）——实例进可恢复态，
+  // 等候选证据冲销；证据不足则保守保留失败
+  fb.setClickReply({ ok: false, error: 'identity-changed', ref: 'omx-1' });
+  const r = await runToolLoop({
+    messages: [{ role: 'user', content: '进入下一步' }],
+    tools, callModel, gate, state: { navGuard: g }, maxSteps: 6,
+  });
+  assert.equal(r.stopReason, 'end');
+  await drainProbesType(g);
+
+  const cand = g.candidates[0];
+  assert.ok(cand, '候选已登记（tabs 事件链不受影响）');
+  assert.ok(cand.probes.length >= 1, '绑定探针跑过');
+  assert.equal(cand.probes.at(-1).verdict, 'insufficient', '修复点③：导航链接命中不算结果页证据（不再恒 hitIsNavLink:false）');
+  const clickAct = g.actions.get(cand.actionIds[0]);
+  assert.equal(clickAct.status, 'pending_settle', '证据不足：可恢复态保守保留（不误冲销）');
+  const prop = await g.proposeCandidateTarget({ taskId: g.taskId });
+  assert.deepEqual(prop, { ...TARGET_INVALID }, '无 verified-success 证据的候选不提案');
+  const fin = await finishNavTurn(g, 'end');
+  assert.equal(fin.terminal, 'returned', '证据不足保守交还（提交词只在导航链接里的新页不是完成证据）');
 });
 
 test('max_steps 时序与生命周期矩阵：pause（先于收尾、账本保留、窗口不终判）→ resume（原窗口）→ settleAsync 幂等 → dispose 隔离', async () => {

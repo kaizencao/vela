@@ -524,6 +524,28 @@ export function overlayProbe(ref) {
   return out;
 }
 
+// R2-03 S03：提交词命中位置探针——候选内容证据的真实采集端。判定一个词（提交词）在活
+// DOM 里是否【只】出现在导航链接（<a> 文本）里：hit=链接文本里找得到；navOnly=找得到
+// 且去掉全部链接文本后的正文剩余部分与 document.title 都不再包含它。正文 / 标题命中若
+// 全部来自导航链接（页面菜单恰好列着提交词），不算「提交结果页」的证据。自包含：
+// executeScript func 注入（只序列化函数本体，不引外部辅助）
+export function navLinkProbe(word) {
+  try {
+    const w = String(word || '').trim().toLowerCase();
+    if (!w) return { hit: false, navOnly: false };
+    const links = [];
+    for (const a of document.querySelectorAll('a')) {
+      const t = String(a.textContent || '').toLowerCase();
+      if (t && t.includes(w)) links.push(t);
+    }
+    if (!links.length) return { hit: false, navOnly: false };
+    let rest = String((document.body && document.body.textContent) || '').toLowerCase();
+    for (const t of links) rest = rest.split(t).join(' ');
+    const title = String(document.title || '').toLowerCase();
+    return { hit: true, navOnly: !rest.includes(w) && !title.includes(w) };
+  } catch { return { hit: false, navOnly: false }; }
+}
+
 // 按 ref 真实点击：完整鼠标事件序列（pointer/mouse down-up-click，中心点坐标，事件冒泡穿透
 // shadow 边界），比 el.click() 兼容 React 合成事件与 mousedown/mouseup 分步监听的站点。
 // 合成事件 isTrusted=false，行为检测严格的站点可能不响应——已知边界。

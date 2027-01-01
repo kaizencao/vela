@@ -369,17 +369,18 @@ try {
   const refGo = await evalIn(pageSess, `document.getElementById('go')?.getAttribute('data-om-ref')`);
   check('快照给三个目标都种了 ref', !!refQ && !!refCode && !!refGo, JSON.stringify({ refQ, refCode, refGo }));
 
-  // ---- 场景 ②：覆盖写入（审批卡显示明文）----
+  // ---- 场景 ②：覆盖写入（审批卡只给字符数，B14 写入预览全量掩码）----
   const mark2 = rec.responds.length;
   const reqMark2 = rec.extRequests.length;
   await sendMsg('输入覆盖搜索框');
   const cards2 = await waitFor(permCards, '覆盖写入审批卡出现');
   const c2 = cards2[cards2.length - 1];
   check('写入审批卡 title=请求执行：page_type', c2.title === '请求执行：page_type', JSON.stringify(cards2));
-  check('审批卡带反查到的目标元素与明文（非敏感框用户必须看得见要写什么）',
+  check('审批卡带反查到的目标元素与字符数，不回显写入原文（B14）',
     c2.detail.includes(`向页面输入框写入 ${refQ}`)
     && c2.detail.includes('目标元素：<input>「站内搜索」')
-    && c2.detail.includes(`将写入：「${TYPE_PLAIN}」`), c2.detail);
+    && c2.detail.includes(`将写入 ${TYPE_PLAIN.length} 个字符（内容不展示）`)
+    && !c2.detail.includes(TYPE_PLAIN), c2.detail);
   await shot(chat, 'r41-type-card.png');
   await clickCard('.om-perm-allow');
   const reply2 = await waitFor(async () => {
@@ -438,7 +439,7 @@ try {
   // ---- 场景 ⑤：非 input 元素明确报 not-editable（页上不被误写）----
   await sendMsg('输入到按钮上');
   await waitFor(permCards, '按钮写入审批卡出现');
-  check('按钮卡显示目标元素与明文（审批照常，执行才拦）', (await lastCard()).detail.includes('目标元素：<button>「普通按钮」') && (await lastCard()).detail.includes('将写入：「abc」'), (await lastCard()).detail);
+  check('按钮卡显示目标元素与字符数（审批照常，执行才拦；B14 写入行只给字符数）', (await lastCard()).detail.includes('目标元素：<button>「普通按钮」') && (await lastCard()).detail.includes(`将写入 ${'abc'.length} 个字符（内容不展示）`) && !(await lastCard()).detail.includes('将写入：「abc」'), (await lastCard()).detail);
   await clickCard('.om-perm-allow');
   const reply5 = await waitFor(async () => {
     const t = await domText();

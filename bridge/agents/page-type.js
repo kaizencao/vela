@@ -93,10 +93,9 @@ function textResult(text) {
 }
 
 // page_type 审批卡 detail：把 meta 反查到的目标输入框与要写入的内容翻成一行行文字（镜像
-// clickDetail——#3 是什么用户判断不了）。红线：敏感输入框（meta 回执 note === '这是敏感输入框'，
-// 防回执形状变化兼容 element.sensitive === true）只给字符数、目标行只给标签与标注（不引用
-// 任何 text/aria/value 引号文本——textarea 的 text 是已有内容，r41 复审第 2 条），绝不回显
-// 要写的内容；非敏感框显示明文——用户必须看得见要写什么才能批准。反查失败不拦审批（沿 click 文案）
+// clickDetail——#3 是什么用户判断不了）。红线（TRD §3.5 冻结口径，r43 修复轮 B14 收口）：
+// 写入预览一律只给字符数、绝不回显要写的内容；目标行只给标签与无障碍名（字段的「名字」），
+// 不引任何 text/value 内容文本。反查失败不拦审批（沿 click 文案）
 export function typeDetail({ ref, element, text, clearFirst, submit }) {
   const lines = [];
   const d = element && typeof element === 'object' ? element : null;
@@ -106,16 +105,20 @@ export function typeDetail({ ref, element, text, clearFirst, submit }) {
   } else if (d.ok === false) {
     lines.push('（快照序号已找不到对应元素——页面可能刷新或重渲染过；执行时同样找不到会失败，不会误写别的元素）');
   } else {
+    // r43 修复轮 B14（TRD §3.5 冻结口径）：写入预览一律只给字符数、绝不回显原文——不再按
+    // meta 敏感标注分流（meta 未识别的敏感框 / 普通框里已有的内容都会从旧明文分支漏出去）。
+    // 目标行：字段（input/textarea）只引无障碍名（aria-label/title/placeholder，是字段的
+    // 「名字」不是「内容」），已有内容（text = textarea 的 innerText、value = 现值）不进卡面；
+    // 非字段元素（page_type 写不了，防御面）照旧给自身文本帮助辨认
     const sensitive = d.note === '这是敏感输入框' || d.sensitive === true;
-    if (sensitive) {
-      // 敏感输入框：目标行只给标签与行内标注，不引用任何 text/aria/value 引号文本——
-      // textarea 的 text 是 innerText（已有内容），只掩 value 救不了别的字段（r41 复审第 2 条）
-      lines.push(`目标元素：<${d.tag}>（这是敏感输入框）`);
-      lines.push(`将写入 ${content.length} 个字符（内容不展示）`);
-    } else {
-      lines.push(`目标元素：<${d.tag}${d.role ? ` role=${d.role}` : ''}>「${d.text || d.aria || d.value || '（无文本）'}」`);
-      lines.push(`将写入：「${content}」`);
-    }
+    const isField = d.tag === 'input' || d.tag === 'textarea';
+    const label = isField
+      ? String(d.aria || '').trim()
+      : String(d.text || d.aria || d.value || '').replace(/\s+/g, ' ').trim();
+    lines.push(sensitive
+      ? `目标元素：<${d.tag}>（这是敏感输入框）`
+      : `目标元素：<${d.tag}${d.role ? ` role=${d.role}` : ''}>${label ? `「${label}」` : '（无文本）'}`);
+    lines.push(`将写入 ${content.length} 个字符（内容不展示）`);
     if (d.disabled) lines.push('（该元素当前是禁用状态）');
   }
   if (clearFirst === false) lines.push('保留输入框已有内容，追加写入');
@@ -127,10 +130,13 @@ export function typeDetail({ ref, element, text, clearFirst, submit }) {
 // 回执 + ref + meta 反查的目标元素（handler 并进去，给「写到哪了」一个名字）。回执不含写入
 // 内容原文，这里也翻不出来
 export function formatPageTypeResult(r = {}) {
-  // 敏感合并两阶段信号（r41 复审第 2 轮 B3）：meta 反查（element.note / element.sensitive）
-  // 与 do 回执（r.note）分别执行敏感判定，间隙字段可变——任一阶段命中即按敏感收口
+  // 敏感合并全阶段信号（r41 复审第 2 轮 B3 + r43 修复轮 B14②）：meta 反查
+  //（element.note / element.sensitive）、do 回执（r.note）、结果不确定（r.uncertain）——
+  // 任一命中即按敏感收口。uncertain 并入：未知回执往往伴随 submit 跳转，navTo / newTabs
+  // 带着写入值的查询串回显=泄漏（B14③ 复现：uncertain 回执完整输出跳转地址）；未知回执
+  // 的动态地址一律只留 origin（「未知回执不输出动态地址」）
   const d = r.element && typeof r.element === 'object' && r.element.ok !== false ? r.element : null;
-  const sensitive = r.note === '这是敏感输入框' || d?.note === '这是敏感输入框' || d?.sensitive === true;
+  const sensitive = r.uncertain === true || r.note === '这是敏感输入框' || d?.note === '这是敏感输入框' || d?.sensitive === true;
   // 敏感时的地址脱敏（r41 复审第 2 轮 B4）：submit 的表单 GET 跳转会把写入值带进 URL 查询
   // 参数，r.url / r.navTo / newTabs.closed 三个地址出口原样拼进结果文本=回显敏感原文（含
   // 查询参数值）。sensitive 为真只保留 origin（协议+主机+端口），path / query / hash 全去；
@@ -154,7 +160,14 @@ export function formatPageTypeResult(r = {}) {
       ? (sensitive
         // 敏感框目标不带引号文本（textarea 的 text 是已有内容，r41 复审第 2 条）：只给标签与标注
         ? `到 <${d.tag}>（这是敏感输入框）`
-        : `到 <${d.tag}${d.role ? ` role=${d.role}` : ''}>「${d.text || d.aria || d.value || '（无文本）'}」`)
+        // 非敏感目标（B14 同口径）：字段只引无障碍名（字段「名字」），不引 text/value 内容文本
+        : `到 <${d.tag}${d.role ? ` role=${d.role}` : ''}>${(() => {
+          const isField = d.tag === 'input' || d.tag === 'textarea';
+          const label = isField
+            ? String(d.aria || '').trim()
+            : String(d.text || d.aria || d.value || '').replace(/\s+/g, ' ').trim();
+          return label ? `「${label}」` : '（无文本）';
+        })()}`)
       : '';
     note = `已写入 ${Number(r.typedLen) || 0} 个字符${where}`;
     // 回执注记去重（B3）：敏感标注已在目标行里时不重复追加；element 缺失（meta 反查失败）

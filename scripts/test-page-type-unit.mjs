@@ -153,7 +153,10 @@ test('输入 handler：meta（带 ref 反查）→ 恰一次确认（卡带元�
   assert.equal(calls.askReq?.title, PAGE_TYPE_TOOL_NAME);
   assert.ok(calls.askReq?.detail.includes('向页面输入框写入 omx-3'), calls.askReq?.detail);
   assert.ok(calls.askReq?.detail.includes('目标元素：<input role=searchbox>「站内搜索」'), calls.askReq?.detail);
-  assert.ok(calls.askReq?.detail.includes('将写入：「你好」'), '非敏感框审批卡显示明文');
+  // r43 修复轮 B14（TRD §3.5 冻结口径）：写入预览一律只给字符数，普通框也不回显原文
+  //（旧断言「将写入：「你好」」冻结的是泄漏行为，申报清单第 1 条）
+  assert.ok(calls.askReq?.detail.includes(`将写入 ${'你好'.length} 个字符（内容不展示）`), calls.askReq?.detail);
+  assert.ok(!calls.askReq?.detail.includes('你好'), '审批卡不回显写入原文（B14）');
   assert.deepEqual(calls.grantIds, { actionRef: 'omx-3', tabId: 42 }, '授权带归一后的 ref 与 meta 的 tabId');
   assert.equal(calls.consume, 1, '票据核销恰一次');
   assert.deepEqual(calls.consumeExpected, { actionRef: 'omx-3', tabId: 42 }, '核销比对同一身份');
@@ -293,6 +296,59 @@ test('formatPageTypeResult / typeDetail：敏感框全链路零原文（note 在
   // 敏感判定来自回执 note（element 缺失时目标名拼不出来，标注照旧走行内）
   const outNoEl = formatPageTypeResult({ before: 'u', url: 'u', typedLen: SECRET.length, note: '这是敏感输入框', element: null, newTabs: { closed: [], extra: 0 } });
   assert.ok(outNoEl.includes('（这是敏感输入框）') && !outNoEl.includes(SECRET), outNoEl);
+});
+
+// r43 修复轮 B14（TRD §3.5 冻结口径）：写入预览一律只给字符数——meta 判普通的框同样不回显
+// 要写的内容；字段已有内容（input 的 value / textarea 的正文）不上卡，只给无障碍名
+test('B14 写入预览全量掩码：普通框卡只给字符数；字段已有内容（value/text）不上卡', () => {
+  const CODE = '654321';
+  // 反例①（Codex B14 复现 1）：空普通输入框写入六位数字——meta 未标敏感，旧实现卡上直接
+  // 显示完整数字
+  const d = typeDetail({
+    ref: 'omx-4',
+    element: { tag: 'input', role: '', text: '', aria: '站内搜索', value: '', href: '', link: null, disabled: false },
+    text: CODE, clearFirst: true, submit: false,
+  });
+  assert.ok(d.includes(`将写入 ${CODE.length} 个字符（内容不展示）`), d);
+  assert.ok(!d.includes(CODE), `写入原文不上卡：${d}`);
+  // 反例②：普通 textarea 已有正文 / input 预置值——内容不上卡，无障碍名照常显示
+  const d2 = typeDetail({
+    ref: 'omx-6',
+    element: { tag: 'textarea', role: '', text: '草稿正文机密内容', aria: '', value: '', href: '', link: null, disabled: false },
+    text: 'x', clearFirst: false, submit: false,
+  });
+  assert.ok(d2.includes('目标元素：<textarea>（无文本）'), d2);
+  assert.ok(!d2.includes('草稿正文机密内容'), d2);
+  const d3 = typeDetail({
+    ref: 'omx-7',
+    element: { tag: 'input', role: '', text: '', aria: '', value: '预置内容不上卡', href: '', link: null, disabled: false },
+    text: 'x', clearFirst: false, submit: false,
+  });
+  assert.ok(d3.includes('目标元素：<input>（无文本）'), d3);
+  assert.ok(!d3.includes('预置内容不上卡'), d3);
+  // 结果面同口径：非敏感目标行只引无障碍名，不引 text/value 内容
+  const el = { tag: 'textarea', role: '', text: '草稿正文机密内容', aria: '', value: '', href: '', link: null, disabled: false };
+  const out = formatPageTypeResult({ before: 'u', url: 'https://vela.test/f', typedLen: 3, note: '', element: el, newTabs: { closed: [], extra: 0 } });
+  assert.ok(!out.includes('草稿正文机密内容'), out);
+  assert.ok(out.includes('到 <textarea>（无文本）'), out);
+});
+
+// r43 修复轮 B14②③：敏感信号并集补 uncertain——未知回执的动态地址（navTo / newTabs）
+// 只留 origin，查询串里的写入值不回显（Codex B14 反例 2：uncertain 回执完整输出跳转地址）
+test('B14 uncertain 信号并集：未知回执动态地址只留 origin（无敏感标注也脱敏）', () => {
+  const CODE = '123456';
+  const out = formatPageTypeResult({
+    before: '', url: '', typedLen: 0, note: '',
+    element: { tag: 'input', role: '', text: '', aria: 'q', value: '', href: '', link: null, disabled: false },
+    uncertain: true, navChanged: true, navTo: `https://vela.test/next?code=${CODE}`,
+    newTabs: { closed: [`https://vela.test/pop?code=${CODE}`], extra: 1 },
+  });
+  assert.ok(out.includes('不能确认输入是否已经生效'), out);
+  assert.ok(!out.includes(CODE), `未知回执不回显查询串：${out}`);
+  assert.ok(!out.includes('?code='), out);
+  assert.ok(out.includes('导航到了 https://vela.test'), '导航事实照常注明');
+  assert.ok(out.includes('已拦截并关闭新标签页：https://vela.test'), '拦截事实照常注明');
+  assert.ok(out.includes('另有 1 个新标签页多开超上限'), out);
 });
 
 test('typeDetail：反查失败两种收口 / 禁用标注', () => {

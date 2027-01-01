@@ -91,13 +91,16 @@ const tick = async () => {
 const SWENV = {
   tabs: new Map(),   // id → {id, url, active, windowId, title}
   hang: null,        // 函数名 → 注入永不落定（预算兜底路径）
-  execLog: [],       // 每次 executeScript 记 {fn, args}——「是否真实注入」据此断言
+  execLog: [],       // 每次 executeScript 记 {fn, args, target}——「是否真实注入」据此断言
   clickResult: { ok: true, clicked: '', note: '', url: '' },
   typeResult: { ok: true, url: '' },
   snapItems: [
     { n: 1, tag: 'button', text: '保存', aria: '', path: 'body > button' },
     { n: 2, tag: 'input', aria: '邮箱', path: 'body > input' },
   ],
+  snapTokens: null,  // r43 B04：置位时快照回执带页内真 token（模拟真实 snapInteractive 的 tokens）
+  snapDocId: null,   // r43 B04：置位时快照注入行带 documentId（主帧文档身份）
+  factsDocId: null,  // r43 B04：置位时 pageFacts 探针行带当前主帧 documentId（主帧换代拒绝用）
   sendMessage: null, // chrome.runtime.sendMessage 桩（client.js 测试换）
 };
 const swTab = (o = {}) => {
@@ -141,19 +144,20 @@ globalThis.chrome = {
     group: async () => {},
   },
   scripting: {
-    executeScript: async ({ args, func }) => {
-      SWENV.execLog.push({ fn: func?.name, args });
+    executeScript: async ({ args, func, target }) => {
+      SWENV.execLog.push({ fn: func?.name, args, target });
       if (SWENV.hang === func?.name) return new Promise(() => {}); // 永不落定（预算兜底）
       if (func === injected.snapInteractive) {
         return [{ result: {
           url: 'https://vela.test/list', title: '列表页', total: SWENV.snapItems.length, truncated: false,
           items: SWENV.snapItems.map((it, i) => ({ ...it, path: it.path || `body > *[${i + 1}]` })),
-        } }];
+          ...(SWENV.snapTokens ? { tokens: SWENV.snapTokens } : {}),
+        }, documentId: SWENV.snapDocId ?? null }];
       }
       if (func === injected.clickByRef) return [{ result: { ...SWENV.clickResult, url: SWENV.clickResult.url || 'https://vela.test/list' } }];
       if (func === injected.typeByRef) return [{ result: { ...SWENV.typeResult, url: 'https://vela.test/list' } }];
       if (func === injected.overlayProbe) return [{ result: { maskCount: 0 } }];
-      if (func === injected.pageFacts) return [{ result: { top: true, url: 'https://vela.test/list', signals: { password: false, otpInputs: 0, oneCharInputs: 0, cardNumber: false }, target: { kind: 'element', ok: true, tag: 'button', text: '保存' } } }];
+      if (func === injected.pageFacts) return [{ result: { top: true, url: 'https://vela.test/list', signals: { password: false, otpInputs: 0, oneCharInputs: 0, cardNumber: false }, target: { kind: 'element', ok: true, tag: 'button', text: '保存' } }, documentId: SWENV.factsDocId ?? null }];
       if (func === injected.waitSignal) return [{ result: { ok: true, ms: 5 } }];
       throw new Error(`unexpected inject fn: ${func?.name}`);
     },
@@ -444,6 +448,152 @@ test('验收 6·SW 原始出口⑤（桥链成功链路端到端）：snapshot f
   assert.equal(click.result.naExternal, ext1, '回执带回外部编号（桥侧换算文本行）');
   assert.equal(click.result.clicked, 'omx-1');
   await drain();
+});
+
+// r43 B04：契约 do 注入硬化形状——快照登记页内真 token（交付项 token ≠ 可复用 omx-<n>），
+// click/type do 注入带 expect 身份载荷 + identityStrict/sensitiveHardReject 独立布尔 + documentId
+// 定点（页内核据载荷做对象身份复核，复制属性替换节点在派发 / 写入前被拒——行为面在
+// verify-ref-contract-qa（假 DOM）与 verify-humanize-qa §8（真浏览器）盖）
+test('B04·SW 契约注入硬化形状：快照带页内真 token 登记；click/type do 注入带 expect 载荷 + 双布尔 + documentId 定点', async () => {
+  swTab({ id: TAB_ID });
+  SWENV.snapTokens = { 'omx-1': 'tok-real-1', 'omx-2': 'tok-real-2' };
+  SWENV.snapDocId = 'doc-sw-9';
+  try {
+    const snap = await swMsg('om:page-snapshot', { mode: 'full', na: { taskId: 'e2t-b04', toolUseId: 'tu-b04-s' } });
+    assert.equal(snap.ok, true);
+    const cm = await swMsg(NA_DELIVERY_MESSAGES.commit, { toolUseId: 'tu-b04-s', taskId: 'e2t-b04', ok: true, swGen: snap.result.na.swGen });
+    assert.equal(cm.ok === false, false, '提交不按失败收口');
+    const ext1 = snap.result.na.entries.find((e) => e.n === 1).external;
+    const vRes = await swMsgRaw({ type: NA_DELIVERY_MESSAGES.verify, params: { taskId: 'e2t-b04', externalRef: ext1, expectedIdentity: { tabId: TAB_ID }, swGen: snap.result.na.swGen } });
+    assert.equal(vRes.entry.token, 'tok-real-1', '交付项 token 是快照页内真随机 token（修复前是可复用 omx-1）');
+    assert.notEqual(vRes.entry.token, `omx-${vRes.entry.innerN}`, 'token 与页内定位编号分离');
+    assert.equal(vRes.entry.docGen, 'doc-sw-9', 'docGen 钉主帧文档身份（修复前 null）');
+    assert.equal(vRes.entry.snapGen, snap.result.na.snapshotId, 'snapGen 钉本批快照序次（修复前 null）');
+
+    // click do：五参硬化 + documentId 定点
+    const before = SWENV.execLog.length;
+    SWENV.clickResult = { ok: true, clicked: '保存', note: '', url: '' };
+    const pending = swMsg('om:page-click', { mode: 'do', ref: `omx-${ext1}`, tabId: TAB_ID, na: { taskId: 'e2t-b04', toolUseId: 'tu-b04-c', swGen: snap.result.na.swGen } });
+    await tick();
+    await flushTimers(15000); // 注入预算 + 600ms 导航宽限
+    const click = await pending;
+    assert.equal(click.ok, true);
+    const clickExec = SWENV.execLog.slice(before).find((e) => e.fn === 'clickByRef');
+    assert.ok(clickExec, 'click do 真实注入');
+    assert.equal(clickExec.args[0], 'omx-1', '注入 ref = 页内定位编号');
+    assert.deepEqual(clickExec.args[2], { token: 'tok-real-1', ref: 'omx-1' }, 'expect 身份载荷带快照真 token（修复前第三参缺位）');
+    assert.equal(clickExec.args[3], true, 'identityStrict=true');
+    assert.equal(clickExec.args[4], false, 'sensitiveHardReject=false（点击保留遮罩回执语义）');
+    assert.deepEqual(clickExec.target, { tabId: TAB_ID, documentIds: ['doc-sw-9'] }, 'documentId 定点注入（修复前 target 只带 tabId）');
+
+    // type do：五参硬化 + documentId 定点（修复前四参旧路径）。引用第 2 条目（omx-2 / tok-real-2）
+    const ext2 = snap.result.na.entries.find((e) => e.n === 2).external;
+    const beforeT = SWENV.execLog.length;
+    SWENV.typeResult = { ok: true, url: '' };
+    const pendingT = swMsg('om:page-type', { mode: 'do', ref: `omx-${ext2}`, tabId: TAB_ID, text: '你好', na: { taskId: 'e2t-b04', toolUseId: 'tu-b04-t', swGen: snap.result.na.swGen } });
+    await tick();
+    await flushTimers(15000);
+    const ty = await pendingT;
+    assert.equal(ty.ok, true);
+    const typeExec = SWENV.execLog.slice(beforeT).find((e) => e.fn === 'typeByRef');
+    assert.ok(typeExec, 'type do 真实注入');
+    assert.equal(typeExec.args[0], 'omx-2', '注入 ref = 页内定位编号');
+    assert.deepEqual(typeExec.args[4], { token: 'tok-real-2', ref: 'omx-2' }, 'expect 身份载荷（修复前第五参缺位）');
+    assert.deepEqual(typeExec.target, { tabId: TAB_ID, documentIds: ['doc-sw-9'] }, 'type do documentId 定点');
+    await drain();
+  } finally {
+    SWENV.snapTokens = null;
+    SWENV.snapDocId = null;
+    await drain();
+  }
+});
+
+// r43 B04：桥 page_type 敏感写入拒绝走冻结出口行——注入层硬化回执 {ok:false,error:'sensitive'}
+// → do 映射 blocked_by_policy / sensitive-input / err-sensitive（与 LLM type_text 同一句文案，
+// TYPE_TEXT_MESSAGES.sensitive），真输入前、未分发。修复前（SW 还原 HEAD）同场景走旧 4 参路径
+// 照写入、按普通身份失败映射 stale_ref/ref-unknown——本测试红即证明行为翻转
+test('B04·SW 敏感写入拒绝：注入层 sensitive 回执 → blocked_by_policy/sensitive-input 冻结出口，真输入前未分发', async () => {
+  swTab({ id: TAB_ID });
+  SWENV.snapTokens = { 'omx-1': 'tok-real-1', 'omx-2': 'tok-real-2' };
+  SWENV.snapDocId = 'doc-sw-9';
+  SWENV.factsDocId = 'doc-sw-9'; // 主帧未换代：拒绝只来自敏感回执本身
+  try {
+    const snap = await swMsg('om:page-snapshot', { mode: 'full', na: { taskId: 'e2t-b04s', toolUseId: 'tu-b04s-s' } });
+    assert.equal(snap.ok, true);
+    const cm = await swMsg(NA_DELIVERY_MESSAGES.commit, { toolUseId: 'tu-b04s-s', taskId: 'e2t-b04s', ok: true, swGen: snap.result.na.swGen });
+    assert.equal(cm.ok === false, false);
+    const ext2 = snap.result.na.entries.find((e) => e.n === 2).external;
+    const before = SWENV.execLog.length;
+    SWENV.typeResult = { ok: false, error: 'sensitive' }; // 注入层硬化回执（敏感硬拒）
+    const pendingT = swMsg('om:page-type', { mode: 'do', ref: `omx-${ext2}`, tabId: TAB_ID, text: '你好', na: { taskId: 'e2t-b04s', toolUseId: 'tu-b04s-t', swGen: snap.result.na.swGen } });
+    await tick();
+    await flushTimers(15000);
+    const ty = await pendingT;
+    assert.equal(ty.ok, false, '敏感写入按拒绝收口（修复前照写入 ok:true）');
+    const payload = ty.error || {};
+    assert.equal(payload.code, 'type-failed');
+    assert.equal(payload.navCode, 'blocked_by_policy', 'K6 四码走冻结出口（修复前同场景是 stale_ref 或无）');
+    assert.equal(payload.reason, 'sensitive-input', 'reason=sensitive-input（修复前 ref-unknown 兜底或无）');
+    assert.equal(payload.message, '这是敏感输入框，不能代填', '文案与 TYPE_TEXT_MESSAGES.sensitive 同源');
+    assert.equal(payload.deterministic, true, '出口证明：结构化明确回执');
+    assert.equal(payload.dispatchState, 'not-dispatched', '真输入前拒绝：未分发');
+    const injected = SWENV.execLog.slice(before).find((e) => e.fn === 'typeByRef');
+    assert.ok(injected, '注入确实发生了（拒绝在注入层回执之后、由 do 收口）');
+    assert.equal(injected.args[4] && injected.args[4].token, 'tok-real-2', '身份载荷在场（拒绝不是缺载荷的旧路径）');
+    await drain();
+  } finally {
+    SWENV.snapTokens = null;
+    SWENV.snapDocId = null;
+    SWENV.factsDocId = null;
+    await drain();
+  }
+});
+
+// r43 B04：主帧换代拒绝——当前主帧 documentId ≠ 快照登记文档（页面跳转 / 换文档）→ do 在
+// 副作用之前确定性拒绝（stale-generation / doc-changed），零点击注入。浏览器 e2e 对应
+// verify-page-act 场景④续（navigate 后用旧序号点击）
+test('B04·SW 主帧换代拒绝：当前主帧 ≠ 快照登记文档 → 确定性 stale-generation/doc-changed，零点击注入', async () => {
+  swTab({ id: TAB_ID });
+  SWENV.snapTokens = { 'omx-1': 'tok-real-1', 'omx-2': 'tok-real-2' };
+  SWENV.snapDocId = 'doc-sw-9';
+  SWENV.factsDocId = 'doc-now-2'; // 主帧已换代
+  try {
+    const snap = await swMsg('om:page-snapshot', { mode: 'full', na: { taskId: 'e2t-b04d', toolUseId: 'tu-b04d-s' } });
+    assert.equal(snap.ok, true);
+    const cm = await swMsg(NA_DELIVERY_MESSAGES.commit, { toolUseId: 'tu-b04d-s', taskId: 'e2t-b04d', ok: true, swGen: snap.result.na.swGen });
+    assert.equal(cm.ok === false, false);
+    const ext1 = snap.result.na.entries.find((e) => e.n === 1).external;
+    const before = SWENV.execLog.length;
+    SWENV.clickResult = { ok: true, clicked: '保存', note: '', url: '' };
+    const pending = swMsg('om:page-click', { mode: 'do', ref: `omx-${ext1}`, tabId: TAB_ID, na: { taskId: 'e2t-b04d', toolUseId: 'tu-b04d-c', swGen: snap.result.na.swGen } });
+    await tick();
+    await flushTimers(15000);
+    const click = await pending;
+    assert.equal(click.ok, false, '主帧换代 → do 确定性拒绝（修复前：硬化注入打不进旧文档按不确定收口，更早版本两参直点新文档）');
+    assert.equal(click.error.code, 'stale-generation');
+    assert.equal(click.error.reason, 'doc-changed');
+    assert.equal(click.error.navCode, 'stale_ref');
+    assert.equal(click.error.deterministic, true, '拒绝发生在真输入前 = 结构化明确回执');
+    assert.equal(click.error.dispatchState, 'not-dispatched');
+    assert.equal(SWENV.execLog.slice(before).some((e) => e.fn === 'clickByRef'), false, '零点击注入（拒绝在副作用之前）');
+    // type do 同款
+    const beforeT = SWENV.execLog.length;
+    SWENV.typeResult = { ok: true, url: '' };
+    const pendingT = swMsg('om:page-type', { mode: 'do', ref: `omx-${ext1}`, tabId: TAB_ID, text: 'x', na: { taskId: 'e2t-b04d', toolUseId: 'tu-b04d-t', swGen: snap.result.na.swGen } });
+    await tick();
+    await flushTimers(15000);
+    const ty = await pendingT;
+    assert.equal(ty.ok, false);
+    assert.equal(ty.error.code, 'stale-generation');
+    assert.equal(ty.error.reason, 'doc-changed');
+    assert.equal(SWENV.execLog.slice(beforeT).some((e) => e.fn === 'typeByRef'), false, '零写入注入');
+    await drain();
+  } finally {
+    SWENV.snapTokens = null;
+    SWENV.snapDocId = null;
+    SWENV.factsDocId = null;
+    await drain();
+  }
 });
 
 test('验收 6·SW 原始出口⑥（桥链拒绝）：click do na 引用未交付编号——结构化 not-delivered/ref-unknown→stale_ref 不注入；条目内容零回显', async () => {

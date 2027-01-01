@@ -444,7 +444,10 @@ test('接线结构钉：SW om:page-snapshot / om:page-click 处理端（页内�
   assert.ok(src.includes('pageClickForAgent'));
   assert.ok(src.includes('guardNewTabsBlock'));
   assert.ok(src.includes('snapInteractive, clickByRef, waitSignal, pageFacts') || src.includes('snapInteractive, clickByRef, typeByRef, waitSignal, pageFacts'), '页内核从 injected.js 复用（r41 起 import 清单加法加 typeByRef）');
-  assert.ok(src.includes("args: [ref, suppressNav]"), 'clickByRef 带拦截模式注入');
+  // r43 B04：契约 do 注入带身份复核载荷 + identityStrict/sensitiveHardReject 独立布尔 + documentId 定点（旧两参形状已升级）
+  assert.ok(src.includes('args: clickArgs'), 'clickByRef 契约注入走组装好的 args（expect+双布尔）');
+  assert.ok(src.includes('[ref, suppressNav, clickExpect, true, false]'), 'clickByRef 五参硬化形状（identityStrict=true / sensitiveHardReject=false）');
+  assert.ok(src.includes('documentIds: [String(nv.documentId)]'), 'documentId 在场时注入定点到快照看到的主帧文档');
   assert.ok(src.includes("tab.active !== true || !tab.windowId"), 'do 前核对仍是活动标签');
   // r43 D6 七层映射反转：click/type 路径的旧 e.code 赋值改走 navError（K6 字段加法钉死）；
   // read/shot 两条读类路径不在 D 包范围，旧形状保留（tab-inactive=shot、restricted-page=read）

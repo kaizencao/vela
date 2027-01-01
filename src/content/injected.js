@@ -532,9 +532,47 @@ export function overlayProbe(ref) {
 // 调用方拿到 href 后就地读内容，原页面保持不动。只拦会整页跳转的 http(s) 链接（排除
 // target=_blank 与 download）；页面 JS 处理器里的跳转（location.href=）拦不住，由调用方
 // 的 tabs API 地址比对兜底告知
-export function clickByRef(ref, suppressNav) {
-  const el = document.querySelector(`[data-om-ref="${ref}"]`);
-  if (!el) return { ok: false, error: 'ref 已过期（页面可能已重渲染或已跳转），请重新 snapshot_interactive' };
+// r43 B04：第 3~5 参为契约注入载荷（五参拆分，TRD：identityStrict / sensitiveHardReject 独立布尔）。
+// expect 非 null 且 identityStrict=true = 契约硬化路径（LLM click_element / 桥 page_click 的 do）：
+// 副作用发生前按固定次序复核——①ref 全量唯一命中（多个同 ref 重打编号撞车都算过期）②对象身份
+// （isConnected + 隔离世界 __omState.elems 的 (token, ref) 成对校验，复制属性替换节点拿不到原对象
+// 的在册记录）③sensitiveHardReject=true 时敏感输入框硬拒（不派发不点击，回执 error:'sensitive'；
+// =false 保留遮罩回执语义：点击照常、回执脱敏）④focus 触发可能的友重渲染 ⑤复核二段（重新唯一
+// 命中 + 对象同一 + 成对一致——过不了在挂同页拦截与派发之前收口，拒绝路径不泄漏 once 监听）。
+// 身份拒绝回执独立 code：ref-stale / identity-changed / sensitive，都在任何鼠标事件派发之前返回。
+// 两参旧调用（无 expect）保持既有行为逐字节不变：只按 DOM 属性查找，缺属性给过期报错
+export function clickByRef(ref, suppressNav, expect, identityStrict, sensitiveHardReject) {
+  const hardened = expect != null && typeof expect === 'object' && identityStrict === true;
+  let el = null;
+  let S = null;
+  let rec = null;
+  if (hardened) {
+    // ①ref 查询：全量唯一命中——多个同 ref（重打编号撞车）与没有都按过期拒
+    const hits = document.querySelectorAll(`[data-om-ref="${ref}"]`);
+    if (hits.length !== 1) return { ok: false, error: 'ref-stale' };
+    el = hits[0];
+    if (!el || !el.isConnected) return { ok: false, error: 'ref-stale' };
+    // ②身份：对象同一（WeakMap 按元素对象记，换新对象就没有记录）+ token/ref 成对一致
+    S = (globalThis.__omState ||= { elems: new WeakMap() });
+    rec = S.elems.get(el);
+    if (!rec || rec.token !== expect.token || rec.ref !== expect.ref) return { ok: false, error: 'identity-changed' };
+    // ③敏感硬拒（sensitiveHardReject 独立布尔）：密码 / 验证码 / 卡号框即便身份一致也不点
+    if (sensitiveHardReject === true
+      && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA')) {
+      const hitView = sensitiveFieldView(el);
+      if (hitView) return { ok: false, error: 'sensitive', ...(hitView.note ? { note: hitView.note } : {}) };
+    }
+    // ④focus 提前：触发页面可能的友重渲染，复核二段在同页拦截挂载与派发之前收口
+    try { if (typeof el.focus === 'function') el.focus(); } catch { /* 不可聚焦元素 */ }
+    // ⑤复核二段：focus 重渲染后重新唯一命中 + 对象同一 + 成对一致
+    const hits2 = document.querySelectorAll(`[data-om-ref="${ref}"]`);
+    if (hits2.length !== 1 || hits2[0] !== el || !el.isConnected) return { ok: false, error: 'ref-stale' };
+    const rec2 = S.elems.get(el);
+    if (!rec2 || rec2.token !== rec.token || rec2.ref !== rec.ref) return { ok: false, error: 'identity-changed' };
+  } else {
+    el = document.querySelector(`[data-om-ref="${ref}"]`);
+    if (!el) return { ok: false, error: 'ref 已过期（页面可能已重渲染或已跳转），请重新 snapshot_interactive' };
+  }
   // 下面两个函数是 src/perm/sensitive-input.js 与 src/perm/sensitive-view.js 的源码原样嵌入
   //（规则只留一份：那边改了，单测会比较五个出口嵌入的文字，不一致就红）。除此之外完全自包含
 

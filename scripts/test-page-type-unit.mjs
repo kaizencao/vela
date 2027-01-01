@@ -439,17 +439,23 @@ test('接线结构钉：SW om:page-type 处理端（meta/do 同形复用 / typeB
   assert.ok(src.includes("msg?.type === 'om:page-type'"));
   assert.ok(src.includes('pageTypeForAgent'));
   assert.ok(src.includes('pageTypeMetaForAgent'));
-  assert.ok(src.includes("args: [ref, params.text, clearFirst, submit]"), 'typeByRef 按位注入（ref/text/clearFirst/submit）');
+  // r43 B04：契约 do 改走五参硬化路径（expect 身份载荷 + identityStrict）——旧四参形状升级
+  assert.ok(src.includes('args: [ref, params.text, clearFirst, submit, typeExpect]'), 'typeByRef 五参硬化注入（expect 载荷在位，写前复核/复核二段/敏感硬拒生效）');
   assert.ok(src.includes('func: typeByRef'));
+  // r43 B04：注入层敏感回执走冻结出口行（与 LLM type_text 同款：blocked_by_policy /
+  // sensitive-input / err-sensitive，文案 TYPE_TEXT_MESSAGES.sensitive）——旧路径「照写入、
+  // 回执遮罩」随身份复核强制作废
+  assert.ok(src.includes("k6Code: 'blocked_by_policy', k6Reason: 'sensitive-input', messageKey: 'err-sensitive'"), '敏感写入拒绝走冻结出口（修复前无此分支）');
+  assert.ok(src.includes("'这是敏感输入框，不能代填'"), '敏感拒绝文案与 TYPE_TEXT_MESSAGES.sensitive 同源');
   // r43 D6 七层映射反转：SW 侧 type-failed / click-failed 改走 navError（K6 stale_ref/ref-unknown）
   assert.ok(src.includes("navError('type-failed'"), 'type do 明确失败改走 navError');
   assert.ok(src.includes('为免写错页放弃本次输入'), 'do 前核对仍是活动标签的文案');
   assert.ok(src.includes('guardNewTabsBlock(tab.id)'), '写入前挂新标签页护栏');
   assert.ok(src.includes('const PAGE_ACT_EXEC_BUDGET_MS = 8000'), '写入注入预算复用 click 的 8s 常量');
   assert.ok(src.includes('Math.min(Math.max(Number(params.waitMs) || 8000, 200), 30000)'), '等待信号钳制 200~30000');
-  // r40 的处理端原样（frozen 面：只加不改）；r43 D6：click-failed 同走 navError
+  // r40 的处理端原样（frozen 面：只加不改）；r43 D6：click-failed 同走 navError；r43 B04：click do 契约注入同款硬化
   assert.ok(src.includes("msg?.type === 'om:page-click'"));
-  assert.ok(src.includes("args: [ref, suppressNav]"));
+  assert.ok(src.includes('args: clickArgs'), 'clickByRef 契约注入走组装好的 args（expect+双布尔，B04 五参拆分）');
   assert.ok(src.includes("navError('click-failed'"), 'click do 明确失败改走 navError');
   assert.ok(src.includes('snapInteractive, clickByRef, typeByRef, waitSignal, pageFacts'), 'typeByRef 加入 injected.js 复用清单');
 });

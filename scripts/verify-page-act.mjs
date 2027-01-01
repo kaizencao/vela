@@ -475,6 +475,8 @@ try {
   check('navigate 轮恰好一次 permission.respond', roundResponds(mark4).length === 1 && roundResponds(mark4)[0].outcome === 'allow', JSON.stringify(roundResponds(mark4)));
 
   // ---- 场景 ④ 续：旧序号在跳转后的页上明确失败（不误点别的元素）----
+  // r43 B04：失败模式升级——do 在副作用之前核主帧文档身份（探当前 documentId ≠ 快照登记
+  // 文档 → 确定性 stale-generation/doc-changed），不再依赖页内裸 DOM 查找的「ref 已过期」文案
   const mark7 = rec.responds.length;
   await sendMsg('用旧序号 #3 点一下');
   const cards7 = await waitFor(() => permCards(), '旧序号审批卡出现');
@@ -482,9 +484,9 @@ try {
   await clickCard('.om-perm-allow');
   const reply7 = await waitFor(async () => {
     const t = await domText();
-    return t.includes('点击执行失败') && t.includes('ref 已过期') ? t : '';
+    return t.includes('点击执行失败') && t.includes('页面已跳转') ? t : '';
   }, '旧序号失败上屏');
-  check('旧序号明确报错（会话未挂）', reply7.includes('点击执行失败'), reply7.slice(-200));
+  check('旧序号在换文档后按主帧换代确定性拒绝（零点击接触）', reply7.includes('点击执行失败') && reply7.includes('页面已跳转或已更换文档'), reply7.slice(-300));
   check('旧序号轮恰一次 respond', roundResponds(mark7).length === 1 && roundResponds(mark7)[0].outcome === 'allow', JSON.stringify(roundResponds(mark7)));
 
   // ---- 场景 ⑦：旧扩展路径（真 handler + 缺 act 位 → 升级提示上屏）----

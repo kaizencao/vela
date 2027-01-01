@@ -502,7 +502,8 @@ const clickFacts = async (spec, ctx = {}) => {
       if (naActive(ctx?.nav)) return { ...noFacts(), url, probeError: naProbeErrorOf(na) };
       refTok = omxRef(spec.ref);
     } else if (na) {
-      refTok = String(na.token); // 解析成功：na 归属判定已含 tabId 复核，下方旧锚预检跳过
+      // r43 B04：token 是元素身份（快照随机 token），页内只认定位编号——换出 omx-<innerN>
+      refTok = `omx-${na.innerN}`; // 解析成功：na 归属判定已含 tabId 复核，下方旧锚预检跳过
       naOk = true;
     } else {
       refTok = omxRef(spec.ref);
@@ -513,7 +514,7 @@ const clickFacts = async (spec, ctx = {}) => {
     if (!last.has) return { ...noFacts(), url, probeError: 'refStale' };
     if (last.tabId !== tab.id) return { ...noFacts(), url, probeError: 'refForeignTab' };
   }
-  const facts = await pageFactsOf(tab, naOk ? { ...spec, ref: refTok } : spec); // na 模式换出真实页内 token 再注：facts 与执行解析同一元素（页内只认 omx-<innerN>）
+  const facts = await pageFactsOf(tab, naOk ? { ...spec, ref: refTok } : spec); // na 模式换出页内定位编号再注：facts 与执行解析同一元素（页内只认 omx-<innerN>）
   // 页面读不了（注入超时、不可注入的页面）时地址也留着：网站规则和网址上的红线还判得了
   return facts.ok ? facts : { ...noFacts(), url };
 };
@@ -534,9 +535,10 @@ async function typeFacts(a, ctx = {}) {
   const text = typeof a.text === 'string' && a.text ? a.text : '';
   const cueTarget = text ? { kind: 'element', ok: false, cues: [text] } : undefined;
   const out = { ...noFacts(), url, ...(cueTarget ? { target: cueTarget } : {}) };
-  // r43 C：na 模式下先把模型引用的任务内外部整数换出页内 token——na 激活（守卫带交付账本，
-  // 契约任务全程激活——B05）时解析失败映射 probeError 早退、不注入探针；未激活（旧世界）
-  // 回落 omxRef 走既有机械。之后的归属预检 / 探针 / 绑定全部按 token 走既有机械
+  // r43 C：na 模式下先把模型引用的任务内外部整数换出页内定位编号（B04：token 是元素身份，
+  // 页内只认 omx-<innerN>）——na 激活（守卫带交付账本，契约任务全程激活——B05）时解析失败映射
+  // probeError 早退、不注入探针；未激活（旧世界）回落 omxRef 走既有机械。之后的归属预检 /
+  // 探针 / 绑定全部按定位编号走既有机械
   let ref;
   let naOk = false;
   if (a.ref == null) {
@@ -550,7 +552,8 @@ async function typeFacts(a, ctx = {}) {
       }
       ref = omxRef(a.ref); // 旧世界：回落 omxRef，归属预检照旧
     } else if (na) {
-      ref = String(na.token); // 解析成功：na 归属判定已含 tabId 复核，下方旧锚预检跳过
+      // r43 B04：token 是元素身份（快照随机 token），页内只认定位编号——换出 omx-<innerN>
+      ref = `omx-${na.innerN}`; // 解析成功：na 归属判定已含 tabId 复核，下方旧锚预检跳过
       naOk = true;
     } else {
       ref = omxRef(a.ref);
@@ -1736,7 +1739,11 @@ export const BROWSER_TOOLS = [
           const items = Array.isArray(r.items) ? r.items : [];
           const staged = ledger.stageSnapshot(taskId, batchId, snapshotId, identity, items.map((it) => {
             const n = Number(it?.n) || 0;
-            return { tabId: tab.id, docGen: null, documentId: documentId ?? null, snapGen: null, innerN: n, token: `omx-${n}` };
+            // r43 B04：交付项 token = 快照时页内登记的真实元素身份（随机 token，页内核 WeakMap
+            // 成对校验用），不再复用可猜的 omx-<n> 字符串——页内定位编号另存 innerN（注入时换算
+            // omx-<innerN>）。docGen 钉主帧文档身份（documentId 同源），snapGen 钉本批快照序次
+            const tok = r.tokens && typeof r.tokens === 'object' ? r.tokens[`omx-${n}`] : null;
+            return { tabId: tab.id, docGen: documentId ?? null, documentId: documentId ?? null, snapGen: snapshotId, innerN: n, token: String(tok ?? '') };
           }));
           if (staged && staged.ok !== false && staged.entries instanceof Map && staged.entries.size) {
             const mirror = [...staged.entries.values()].map((e) => ({
@@ -1853,7 +1860,8 @@ export const BROWSER_TOOLS = [
       if (naRes && naRes.ok === false && naActive(nav)) return { text: naRefuseText(naRes), isError: true };
       const citedRef = String(args.ref ?? '').replace(/^#?(omx-)?/, '').trim();
       const naOk = !!naRes && naRes.ok !== false;
-      const ref = naOk ? String(naRes.token) : omxRef(args.ref);
+      // r43 B04：token 是元素身份，页内定位编号 = omx-<innerN>（交付项真 token 见快照 staging）
+      const ref = naOk ? `omx-${naRes.innerN}` : omxRef(args.ref);
       if (!/^omx-\d+$/.test(ref)) throw new Error('ref 要用 snapshot_interactive 返回的序号，如 "#3"');
       // ref 最近快照归属（Codex R1 B1/B2）：快照序号每轮重新编号，ref 有效性只以最近一次
       // 快照所在标签页为准。守卫在场时硬检查：从未快照过 → 指路先快照；ref 不在最近账 →
@@ -1933,8 +1941,18 @@ export const BROWSER_TOOLS = [
       try {
         // 同页链接默认拦截跳转（fetch）：原页面保持不动、链接内容就地读取——聊天卡里的
         // 任务会随宿主页跳转销毁中止，模型照字面「点击」执行也不该把用户正在看的页面跳走；
-        // navigate 是显式逃生口（翻页、多步流程），真跳
-        const c = await runIn(tab.id, injected.clickByRef, [ref, args.on_same_tab !== 'navigate']);
+        // navigate 是显式逃生口（翻页、多步流程），真跳。
+        // r43 B04：契约注入带身份复核载荷（expect { token, ref }：token=快照时页内登记的真实
+        // 元素身份，ref=页内定位编号）+ identityStrict / sensitiveHardReject 独立布尔（TRD 五参
+        // 拆分；点击保留遮罩回执语义，sensitiveHardReject=false）；documentId 在场时注入定点到
+        // 快照看到的那个主帧文档（与 type_text 同款 B02①）。旧世界（无账本）保持两参旧路径
+        const clickExpect = naOk ? { token: String(naRes.token ?? ''), ref } : null;
+        const clickArgs = clickExpect
+          ? [ref, args.on_same_tab !== 'navigate', clickExpect, true, false]
+          : [ref, args.on_same_tab !== 'navigate'];
+        const c = clickExpect && naRes.documentId
+          ? (await runInDoc(tab.id, injected.clickByRef, clickArgs, 8000, [String(naRes.documentId)])).result
+          : await runIn(tab.id, injected.clickByRef, clickArgs);
         if (!c) throw new Error('页面没有返回内容');
         if (!c.ok) {
           holdKnown = true; // 页内结构化回执（ref-stale / identity-changed / sensitive…）：未分发证明
@@ -2092,12 +2110,14 @@ export const BROWSER_TOOLS = [
     run: async (args, ctx = {}) => {
       const nav = ctx?.state?.navGuard;
       const decision = ctx?.decision && typeof ctx.decision === 'object' ? ctx.decision : {};
-      // r43 C：na 模式先经交付集解析换出真实页内 token——na 激活（守卫带交付账本，契约任务
-      // 全程激活——B05）时解析失败给结构化拒绝；未激活（旧世界）回落 omxRef 走既有机械
+      // r43 C：na 模式先经交付集解析换出页内定位编号（B04：token 是元素身份，页内只认
+      // omx-<innerN>）——na 激活（守卫带交付账本，契约任务全程激活——B05）时解析失败给结构化
+      // 拒绝；未激活（旧世界）回落 omxRef 走既有机械
       const naRes = naRefOf(nav, args.ref, decision.target?.tabId ?? null);
       if (naRes && naRes.ok === false && naActive(nav)) return { text: naRefuseText(naRes), isError: true };
       const naOk = !!naRes && naRes.ok !== false;
-      const ref = naOk ? String(naRes.token) : omxRef(args.ref);
+      // r43 B04：token 是元素身份，页内定位编号 = omx-<innerN>
+      const ref = naOk ? `omx-${naRes.innerN}` : omxRef(args.ref);
       const text = String(args.text ?? '');
       // 复核 1：探针绑定（facts 探针没读到 / 分类失败时没有绑定，按分类给固定文案）
       const bind = decision.target && typeof decision.target === 'object'

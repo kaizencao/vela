@@ -428,3 +428,160 @@ test('token 身份：expectedIdentity.token 匹配放行；复制属性替换节
   assert.equal(rej.reason, 'elem-replaced');
   assert.ok(rej.message.includes('目标元素已被页面替换'), '拒绝文案点名元素被替换');
 });
+
+// ---------- r43 B04：clickByRef 五参硬化（真实元素身份复核在派发之前）+ 交付项真 token ----------
+
+// 假 DOM 最小集：clickByRef 在隔离世界按裸标识符 document/window/location/MouseEvent 解析，
+// Node 里全落到 globalThis。两个元素：ref=omx-1 的原始按钮（快照时见过、__omState.elems 已登记）
+// 与它的 cloneNode 替身（DOM 属性逐字复制——复制属性攻击的真实形状，B04 审查点名此前测试
+// 人为传 omx-cloned 不算数）。isConnected 按在册节点表算，改表即模拟 SPA 摘旧挂新
+test('B04 clickByRef 五参硬化：复制属性克隆节点 hardened 注入按 identity-changed 拒绝且零事件派发；双胞胎并存 ref-stale；成对一致放行；sensitiveHardReject 独立布尔生效；legacy 两参行为不变', () => {
+  const saved = {
+    document: globalThis.document, window: globalThis.window, location: globalThis.location,
+    MouseEvent: globalThis.MouseEvent, PointerEvent: globalThis.PointerEvent, __omState: globalThis.__omState,
+  };
+  const events = [];
+  const nodes = [];
+  const mkEl = (tagName, attrs, extra = {}) => {
+    const el = {
+      tagName,
+      isConnected: false,
+      getAttribute: (n) => (n in attrs ? attrs[n] : null),
+      hasAttribute: (n) => n in attrs,
+      contains: () => false,
+      scrollIntoView() {},
+      getBoundingClientRect: () => ({ left: 0, top: 0, width: 10, height: 10 }),
+      focus() {},
+      dispatchEvent(ev) { events.push(`${ev.type}@${attrs['data-om-ref']}`); },
+      innerText: attrs['data-om-label'] || '',
+      value: '',
+      ...extra,
+    };
+    Object.defineProperty(el, 'isConnected', { get: () => nodes.includes(el) });
+    return el;
+  };
+  const buttonAttrs = { 'data-om-ref': 'omx-1', 'data-om-label': '按钮1' };
+  const orig = mkEl('BUTTON', buttonAttrs);
+  const clone = mkEl('BUTTON', { ...buttonAttrs }); // cloneNode 复制属性：DOM 查询结果逐字全同
+  const pwdAttrs = { 'data-om-ref': 'omx-2', type: 'password', name: 'pwd', value: 'secret123' };
+  const pwd = mkEl('INPUT', pwdAttrs, { type: 'password' });
+  const doc = {
+    querySelector: (sel) => doc.querySelectorAll(sel)[0] ?? null,
+    querySelectorAll: (sel) => {
+      const m = sel.match(/^\[data-om-ref="(.*)"\]$/);
+      return m ? nodes.filter((n) => n.getAttribute('data-om-ref') === m[1]) : [];
+    },
+    addEventListener() {}, removeEventListener() {}, getElementById: () => null,
+  };
+  try {
+    globalThis.document = doc;
+    globalThis.window = { PointerEvent: undefined };
+    globalThis.location = { href: `${TAB.url}#x` };
+    globalThis.MouseEvent = class MouseEvent { constructor(type, opts) { this.type = type; Object.assign(this, opts); } };
+    globalThis.PointerEvent = undefined;
+    globalThis.__omState = { elems: new WeakMap() };
+    globalThis.__omState.elems.set(orig, { token: 'tok-snap-1', ref: 'omx-1' });
+    globalThis.__omState.elems.set(pwd, { token: 'tok-snap-2', ref: 'omx-2' });
+
+    // ① 正例：对象成对一致（快照发出去的 token 与页内登记同一对象）→ 放行，五个鼠标事件派到原对象
+    nodes.length = 0; nodes.push(orig);
+    const n0 = events.length;
+    const okHit = injected.clickByRef('omx-1', false, { token: 'tok-snap-1', ref: 'omx-1' }, true, false);
+    assert.equal(okHit.ok, true, '成对一致 → 放行');
+    assert.equal(events.length - n0, 5, '五个鼠标事件（pointerdown/mousedown/pointerup/mouseup/click）');
+    assert.ok(events.slice(n0).every((t) => t.endsWith('@omx-1')), '事件都派在目标上');
+    assert.equal(okHit.clicked, '按钮1');
+
+    // ② 错 token（对象在册但 token 不成对——另一快照的 token）→ identity-changed，零事件
+    const n1 = events.length;
+    const badTok = injected.clickByRef('omx-1', false, { token: 'tok-snap-9', ref: 'omx-1' }, true, false);
+    assert.equal(badTok.ok, false, 'token 不成对 → 拒绝');
+    assert.equal(badTok.error, 'identity-changed');
+    assert.equal(events.length - n1, 0, '拒绝在任何鼠标事件派发之前');
+
+    // ③ 双胞胎并存（重打编号撞车 / 克隆已挂未摘旧）→ ref-stale（唯一命中失败），零事件
+    nodes.push(clone);
+    const n2 = events.length;
+    const twins = injected.clickByRef('omx-1', false, { token: 'tok-snap-1', ref: 'omx-1' }, true, false);
+    assert.equal(twins.ok, false, '双命中 → 拒绝');
+    assert.equal(twins.error, 'ref-stale');
+    assert.equal(events.length - n2, 0, '双命中零派发');
+    nodes.length = 0;
+
+    // ④ B04 审查复现：SPA 摘旧挂新，克隆保留原 data-om-ref 且是唯一命中——真实旧版对它派发
+    //   完整五事件；硬化版按对象身份（WeakMap 没有这个新对象）拒 identity-changed，零派发
+    nodes.push(clone);
+    const n3 = events.length;
+    const swapped = injected.clickByRef('omx-1', false, { token: 'tok-snap-1', ref: 'omx-1' }, true, false);
+    assert.equal(swapped.ok, false, '克隆唯一命中但对象身份不在册 → 拒绝（修复前这里 ok:true 且派发五事件）');
+    assert.equal(swapped.error, 'identity-changed');
+    assert.equal(events.length - n3, 0, '克隆零派发（修复前这里 5 个事件）');
+
+    // ⑤ legacy 两参调用行为不变（历史调用方兼容）：对克隆照旧按 DOM 属性派发（修复前后都绿）
+    const n4 = events.length;
+    const legacy = injected.clickByRef('omx-1', false);
+    assert.equal(legacy.ok, true, 'legacy 两参不改行为');
+    assert.equal(events.length - n4, 5, 'legacy 照常派发五事件');
+
+    // ⑥ sensitiveHardReject=true 独立布尔：密码框即便成对一致也硬拒（不派发不点击）；
+    //    =false（LLM click 路径传的值）保留遮罩回执语义（点击照常、回执脱敏）
+    nodes.length = 0; nodes.push(pwd);
+    const n5 = events.length;
+    const hardSensitive = injected.clickByRef('omx-2', false, { token: 'tok-snap-2', ref: 'omx-2' }, true, true);
+    assert.equal(hardSensitive.ok, false, 'sensitiveHardReject=true → 密码框硬拒');
+    assert.equal(hardSensitive.error, 'sensitive');
+    assert.equal(events.length - n5, 0, '敏感硬拒零派发');
+    const n6 = events.length;
+    const softSensitive = injected.clickByRef('omx-2', false, { token: 'tok-snap-2', ref: 'omx-2' }, true, false);
+    assert.equal(softSensitive.ok, true, 'sensitiveHardReject=false → 照常点击（回执遮罩在收尾处）');
+    assert.equal(softSensitive.clicked, '（已隐藏）', '回执仍遮罩');
+    assert.ok(softSensitive.note === '这是敏感输入框');
+    assert.equal(events.length - n6, 5, '软路径照常派发');
+  } finally {
+    globalThis.document = saved.document; globalThis.window = saved.window; globalThis.location = saved.location;
+    globalThis.MouseEvent = saved.MouseEvent; globalThis.PointerEvent = saved.PointerEvent; globalThis.__omState = saved.__omState;
+  }
+});
+
+// B04 交付项：快照 staging 登记真实元素 token（不再复用 omx-<n> 可复用字符串）+ 文档 / 快照
+// 代次在场；契约点击注入带 expect 身份载荷 + identityStrict / sensitiveHardReject 独立布尔 +
+// documentId 定点注入（与 type_text 同款）
+test('B04 交付项真 token 与代次：快照 staging 落真实随机 token + docGen/snapGen 在场；契约点击注入带 expect 载荷 + 双布尔 + documentId 定点', async () => {
+  const sw = mkHub();
+  const nav = mkNav();
+  // snapResult 自带 tokens {'omx-1':'t-1'}（快照页内登记的随机元素身份）+ __docId
+  const env = fakeChrome(sw, { snapResults: [snapResult(mkItems(2))], clickResults: [{ ok: true, clicked: '按钮1', url: TAB.url }] });
+  const r = await withChrome(env, () => drive(nav, [
+    { name: 'snapshot_interactive' },
+    { name: 'click_element', args: { ref: '#1' } },
+  ]));
+  assert.equal(r.stopReason, 'end');
+
+  // 交付项：token = 快照页内真实 token（t-1），innerN 保留页内定位编号（omx-1）；docGen 钉主帧
+  // 文档身份（documentId 同源）、snapGen 钉本批快照序次——修复前 token 是可复用字符串 omx-1、
+  // docGen/snapGen 是 null
+  const swv = sw.hub.handle({ type: NA_DELIVERY_MESSAGES.verify, params: { taskId: nav.taskId, externalRef: 1, expectedIdentity: { tabId: TAB.id }, swGen: SW_GEN } });
+  assert.ok(swv.ok !== false, 'SW 权威侧解析放行');
+  const ent = swv.entry ?? swv; // hub.verify 回 { ok, swGen, entry }；entry 才是交付项
+  assert.equal(ent.token, 't-1', '交付项 token 是快照页内真实元素身份（修复前是可复用字符串 omx-1）');
+  assert.notEqual(ent.token, `omx-${ent.innerN}`, 'token 与页内定位编号分离（身份 ≠ 可复用字符串）');
+  assert.equal(ent.innerN, 1, 'innerN 保留页内定位编号');
+  assert.equal(ent.documentId, 'doc-A', '主帧文档身份在场');
+  assert.equal(ent.docGen, 'doc-A', 'docGen = 主帧文档身份（修复前 null）');
+  assert.ok(ent.snapGen != null && typeof ent.snapGen === 'string' && ent.snapGen.length > 0, 'snapGen = 快照序次在场（修复前 null）');
+
+  // guard 侧同账（facts 与执行同源）
+  const gv = nav.delivery.resolveDeliveredRef(nav.taskId, 1, { tabId: TAB.id });
+  assert.ok(gv.ok !== false);
+  assert.equal(gv.token, 't-1');
+  assert.equal(gv.docGen, 'doc-A');
+  assert.ok(gv.snapGen != null);
+
+  // 契约点击注入：expect 身份载荷（真实 token + 页内定位编号）、双布尔、documentId 定点
+  assert.equal(env.calls.click.length, 1);
+  assert.equal(env.calls.click[0].args[0], 'omx-1', '注入 ref = 页内定位编号');
+  assert.deepEqual(env.calls.click[0].args[2], { token: 't-1', ref: 'omx-1' }, 'expect 载荷带真实元素 token（修复前第三参缺位）');
+  assert.equal(env.calls.click[0].args[3], true, 'identityStrict=true');
+  assert.equal(env.calls.click[0].args[4], false, 'sensitiveHardReject=false（点击保留遮罩回执语义）');
+  assert.deepEqual(env.calls.click[0].target, { tabId: TAB.id, documentIds: ['doc-A'] }, 'documentId 定点注入（修复前只带 tabId）');
+});

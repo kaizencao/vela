@@ -525,6 +525,7 @@ async function pageSnapshotForAgent(params = {}) {
   }
   const max = Math.min(Math.max(Number(params.maxItems) || 80, 10), 300);
   let snap = null;
+  let snapDocId = null; // r43 B04：主帧文档身份（交付项 docGen/documentId 钉住快照看到的那个文档）
   try {
     const exec = chrome.scripting.executeScript({ target: { tabId: tab.id }, args: [max], func: snapInteractive });
     const [res] = await Promise.race([
@@ -536,6 +537,7 @@ async function pageSnapshotForAgent(params = {}) {
       }, PAGE_ACT_EXEC_BUDGET_MS)),
     ]);
     snap = res?.result ?? null;
+    snapDocId = res?.documentId ?? null;
   } catch (e) {
     if (e?.code) throw e;
     const err = new Error(`无法注入页面快照（页面不允许扩展访问）：${e?.message || e}`);
@@ -559,10 +561,17 @@ async function pageSnapshotForAgent(params = {}) {
     const taskId = String(params.na.taskId);
     const batchId = naLedger.assignBatch(taskId);
     const snapshotId = naLedger.assignSnapshotId(taskId);
-    const entries = items.map((it) => ({
-      tabId: tab.id, docGen: null, documentId: null, snapGen: null,
-      innerN: Number(it?.n) || 0, token: `omx-${Number(it?.n) || 0}`,
-    }));
+    const entries = items.map((it) => {
+      const n = Number(it?.n) || 0;
+      // r43 B04：交付项 token = 快照页内登记的真实元素身份（随机 token，页内核 WeakMap 成对
+      // 校验用），不再复用可猜的 omx-<n> 字符串——页内定位编号另存 innerN。docGen 钉主帧文档
+      // 身份（documentId 同源），snapGen 钉本批快照序次
+      const tok = snap.tokens && typeof snap.tokens === 'object' ? snap.tokens[`omx-${n}`] : null;
+      return {
+        tabId: tab.id, docGen: snapDocId, documentId: snapDocId, snapGen: snapshotId,
+        innerN: n, token: String(tok ?? ''),
+      };
+    });
     const staged = naLedger.stageSnapshot(taskId, batchId, snapshotId, { tabId: tab.id, url }, entries);
     if (!staged || staged.ok === false) {
       throw navError(staged?.code || 'dup-stage', '快照登记失败（重复 stage）'); // D6：保留原码
@@ -579,11 +588,12 @@ async function pageSnapshotForAgent(params = {}) {
         naStageByToolUse.delete(first);
       }
     }
-    const tokenToExternal = new Map();
-    for (const [, e] of staged.entries) tokenToExternal.set(e.token, e.externalRef);
+    // r43 B04：外部整数映射按 innerN 建（token 已是真随机元素身份，不再当可复用键用）
+    const extByInnerN = new Map();
+    for (const [, e] of staged.entries) extByInnerN.set(e.innerN, e.externalRef);
     na = {
       taskId, batchId, snapshotId, stagingId: staged.stagingId, swGen: NA_SW_GEN,
-      entries: items.map((it) => ({ n: Number(it?.n) || 0, external: tokenToExternal.get(`omx-${Number(it?.n) || 0}`) ?? null })),
+      entries: items.map((it) => ({ n: Number(it?.n) || 0, external: extByInnerN.get(Number(it?.n) || 0) ?? null })),
     };
   }
   return {
@@ -618,7 +628,9 @@ async function pageClickMetaForAgent(params = {}) {
   let pageFactsRef = /^omx-\d+$/.test(ref) ? ref : '';
   if (params.na && params.na.taskId != null) {
     try {
-      pageFactsRef = (await naVerifyForBridge({ ...params, tabId: tab.id })).token;
+      // r43 B04：探针按页内定位编号查（omx-<innerN>）；token 是元素身份，不再当编号用
+      const nvMeta = await naVerifyForBridge({ ...params, tabId: tab.id });
+      pageFactsRef = `omx-${nvMeta.innerN}`;
     } catch (e) {
       element = { ok: false, naError: { code: String(e?.code || 'not-delivered'), reason: String(e?.reason || 'ref-unknown'), message: String(e?.message || e) } };
       pageFactsRef = '';
@@ -650,6 +662,20 @@ async function pageClickMetaForAgent(params = {}) {
     } catch { /* 反查失败不拦审批：element 保持 null，卡上注明读不到目标 */ }
   }
   return { url, title, tabId: tab.id, element };
+}
+
+// r43 B04：当前主帧文档身份探测（只读注入，click / type do 共用）——拿不到（页面无响应 /
+// 注入失败）回 null，调用方按「没探到」算：页内核身份复核兜底（新文档的隔离世界没有在册
+// 身份，硬化注入必拒 identity-changed），documentId 定点注入也照带（打不进旧文档时注入层报错）
+async function currentPageDocumentId(tabId) {
+  try {
+    const exec = chrome.scripting.executeScript({ target: { tabId }, args: [{}], func: pageFacts });
+    const [res] = await Promise.race([
+      exec,
+      new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), PAGE_ACT_EXEC_BUDGET_MS)),
+    ]);
+    return res?.documentId ?? null;
+  } catch { return null; }
 }
 
 // page.click do：核对 tabId 仍是活动标签（确认间隙用户切走宁可不点，与 r35 截图同口径）+
@@ -709,10 +735,26 @@ async function pageClickForAgent(params = {}) {
       ? navError(String(err?.code || 'not-delivered'), msg0, { k6Code: 'stale_ref', k6Reason: rsn, messageKey: 'err-identity' })
       : navError(String(err?.code || 'not-delivered'), msg0);
   }
-  ref = nv.token;
+  // r43 B04：主帧文档身份复核（文档与对象身份都在副作用发生前核）——探一次当前主帧
+  // documentId（只读注入），与交付项登记的快照文档不一致 = 页面已跳转 / 换文档，序号随旧文档
+  // 作废：确定性拒绝（真输入之前，页面零点击接触）。探针失败不拦（见 currentPageDocumentId）
+  if (nv.documentId) {
+    const curDocId = await currentPageDocumentId(tab.id);
+    if (curDocId && String(curDocId) !== String(nv.documentId)) {
+      throw navError('stale-generation', '页面已跳转或已更换文档，快照序号随旧文档失效，请重新 page_snapshot_interactive', { k6Code: 'stale_ref', k6Reason: 'doc-changed', messageKey: 'err-identity' });
+    }
+  }
+  // r43 B04：页内定位编号（omx-<innerN>）与元素身份（nv.token，快照随机 token）分离——
+  // 契约 do 注入带身份复核载荷 + identityStrict / sensitiveHardReject 独立布尔（TRD 五参拆分；
+  // 点击保留遮罩回执语义，sensitiveHardReject=false）；documentId 在场时注入定点到快照看到的
+  // 那个主帧文档。B06 后 do 必带 na（cap-missing 拦旧桥），无 legacy 分支
+  ref = `omx-${nv.innerN}`;
   naExternal = nv.externalRef;
   const before = url.split('#')[0];
   const suppressNav = params.onSameTab !== 'navigate';
+  const clickExpect = { token: String(nv.token ?? ''), ref };
+  const clickArgs = [ref, suppressNav, clickExpect, true, false];
+  const clickTarget = nv.documentId ? { tabId: tab.id, documentIds: [String(nv.documentId)] } : { tabId: tab.id };
   // 护栏必须在点击前挂上，否则 onCreated 已错过；finally 里统一摘监听并处置
   const guard = guardNewTabsBlock(tab.id);
   let clicked = '';
@@ -728,8 +770,8 @@ async function pageClickForAgent(params = {}) {
     let c = null;
     try {
       const exec = chrome.scripting.executeScript({
-        target: { tabId: tab.id },
-        args: [ref, suppressNav],
+        target: clickTarget,
+        args: clickArgs,
         func: clickByRef,
       });
       const [res] = await Promise.race([
@@ -745,10 +787,17 @@ async function pageClickForAgent(params = {}) {
     if (!c) {
       uncertain = true;
     } else if (c.ok === false) {
-      // 明确失败（ref 已过期 / 页面查找不到）：确定性错误，交桥侧转述。
-      // D6 出口映射「注入明确身份错误（真输入前）」行：stale_ref，reason 取 ref-unknown
-      //（编号不在当前页面；具体原委在 message 原样保留）
-      throw navError('click-failed', String(c.error || '点击失败'), { k6Code: 'stale_ref', k6Reason: 'ref-unknown', messageKey: 'err-identity' });
+      // 明确失败（ref-stale / identity-changed / sensitive…）：确定性错误，交桥侧转述。
+      // D6 出口映射「注入明确身份错误（真输入前）」行：stale_ref——B04 后身份类拒绝按 K6
+      // 理由细分（ref-stale → ref-unknown 编号不在当前页面；identity-changed → elem-replaced
+      // 目标元素已被页面替换），其余（sensitive / 旧文案）保留 ref-unknown 兜底；具体原委在
+      // message 原样保留
+      const code0 = String(c.error || '点击失败');
+      throw navError('click-failed', code0, {
+        k6Code: 'stale_ref',
+        k6Reason: code0 === 'identity-changed' ? 'elem-replaced' : 'ref-unknown',
+        messageKey: 'err-identity',
+      });
     } else {
       clicked = String(c.clicked || '');
       note = String(c.note || '');
@@ -877,7 +926,9 @@ async function pageTypeMetaForAgent(params = {}) {
   let pageFactsRef = /^omx-\d+$/.test(ref) ? ref : '';
   if (params.na && params.na.taskId != null) {
     try {
-      pageFactsRef = (await naVerifyForBridge({ ...params, tabId: tab.id })).token;
+      // r43 B04：探针按页内定位编号查（omx-<innerN>）；token 是元素身份，不再当编号用
+      const nvMeta = await naVerifyForBridge({ ...params, tabId: tab.id });
+      pageFactsRef = `omx-${nvMeta.innerN}`;
     } catch (e) {
       element = { ok: false, naError: { code: String(e?.code || 'not-delivered'), reason: String(e?.reason || 'ref-unknown'), message: String(e?.message || e) } };
       pageFactsRef = '';
@@ -970,11 +1021,24 @@ async function pageTypeForAgent(params = {}) {
       ? navError(String(err?.code || 'not-delivered'), msg0, { k6Code: 'stale_ref', k6Reason: rsn, messageKey: 'err-identity' })
       : navError(String(err?.code || 'not-delivered'), msg0);
   }
-  ref = nv.token;
+  // r43 B04：主帧文档身份复核（与 click do 同款）——当前主帧 ≠ 快照文档 → 确定性拒绝不写入
+  if (nv.documentId) {
+    const curDocId = await currentPageDocumentId(tab.id);
+    if (curDocId && String(curDocId) !== String(nv.documentId)) {
+      throw navError('stale-generation', '页面已跳转或已更换文档，快照序号随旧文档失效，请重新 page_snapshot_interactive', { k6Code: 'stale_ref', k6Reason: 'doc-changed', messageKey: 'err-identity' });
+    }
+  }
+  // r43 B04：页内定位编号（omx-<innerN>）与元素身份分离；契约写入改走五参硬化路径——
+  // expect 身份载荷（token=快照随机元素身份）+ identityStrict（写前复核 / 复核二段 / 敏感硬拒
+  // 全部生效，写失败回 ok:false 结构化回执，不再按旧路径 ok:true 吞掉）；documentId 在场时
+  // 注入定点到快照看到的那个主帧文档。B06 后 do 必带 na（cap-missing 拦旧桥），无 legacy 分支
+  ref = `omx-${nv.innerN}`;
   naExternal = nv.externalRef;
   const before = url.split('#')[0];
   const clearFirst = params.clearFirst !== false;
   const submit = params.submit === true;
+  const typeExpect = { token: String(nv.token ?? ''), ref };
+  const typeTarget = nv.documentId ? { tabId: tab.id, documentIds: [String(nv.documentId)] } : { tabId: tab.id };
   // 护栏必须在写入前挂上（submit 可能开出新标签页），否则 onCreated 已错过；finally 里统一摘监听并处置
   const guard = guardNewTabsBlock(tab.id);
   let typedLen = 0;
@@ -989,8 +1053,8 @@ async function pageTypeForAgent(params = {}) {
     let c = null;
     try {
       const exec = chrome.scripting.executeScript({
-        target: { tabId: tab.id },
-        args: [ref, params.text, clearFirst, submit],
+        target: typeTarget,
+        args: [ref, params.text, clearFirst, submit, typeExpect],
         func: typeByRef,
       });
       const [res] = await Promise.race([
@@ -1006,10 +1070,22 @@ async function pageTypeForAgent(params = {}) {
     if (!c) {
       uncertain = true;
     } else if (c.ok === false) {
-      // 明确失败（ref 已过期 / 不是输入框 / 页面查找不到）：确定性错误，交桥侧转述。
-      // D6 出口映射「注入明确身份错误（真输入前）」行：stale_ref，reason 取 ref-unknown
-      //（编号不在当前页面；具体原委在 message 原样保留）
-      throw navError('type-failed', String(c.error || '写入失败'), { k6Code: 'stale_ref', k6Reason: 'ref-unknown', messageKey: 'err-identity' });
+      // 明确失败（ref-stale / identity-changed / sensitive / 不是输入框…）：确定性错误，交桥侧
+      // 转述。D6 出口映射「注入明确身份错误（真输入前）」行：stale_ref——B04 后身份类拒绝按
+      // K6 理由细分（ref-stale → ref-unknown；identity-changed → elem-replaced），其余
+      //（sensitive / write-failed / 非输入框）保留 ref-unknown 兜底；具体原委在 message 原样保留
+      const code0 = String(c.error || '写入失败');
+      if (code0 === 'sensitive') {
+        // r43 B04：桥 page_type 接入硬化路径后，敏感框写入在注入层即被结构化拒绝（真输入
+        // 前、零事件派发）——对齐 LLM type_text 的冻结出口行（runtime 敏感硬拒绝：
+        // blocked_by_policy / sensitive-input / err-sensitive，文案同 TYPE_TEXT_MESSAGES.sensitive）
+        throw navError('type-failed', '这是敏感输入框，不能代填', { k6Code: 'blocked_by_policy', k6Reason: 'sensitive-input', messageKey: 'err-sensitive' });
+      }
+      throw navError('type-failed', code0, {
+        k6Code: 'stale_ref',
+        k6Reason: code0 === 'identity-changed' ? 'elem-replaced' : 'ref-unknown',
+        messageKey: 'err-identity',
+      });
     } else {
       typedLen = Number(c.typedLen) || 0;
       note = String(c.note || '');

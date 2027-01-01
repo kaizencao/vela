@@ -364,10 +364,14 @@ export function createHub() {
 
   // perm.recovery 的状态源（K5）：按「最后见过的 seq」给出发过的审批的权威状态
   //（open=卡还挂着 / settled=已收场带结果）。形状钉 PERM_RECOVERY_REQUEST_ITEM_FIELDS。
+  // B09 口径：open 的审批不受 sinceSeq 过滤——UI 侧先 replay 推进 lastSeq 再来查询，
+  // sinceSeq 可能已越过发卡帧（审批帧甚至已被环形缓冲挤出），按 seq 滤会把仍挂着、
+  // 需要补回的当前有效审批漏掉；settled 保持原口径：状态变化晚于 sinceSeq 才返回
+  //（补收场状态，已见过的收场不重发）。
   function recoveryRequests(session, turnId, sinceSeq) {
     const items = [];
     for (const rec of session.permLog.values()) {
-      if (rec.emitSeq <= sinceSeq) continue;
+      if (rec.state !== 'open' && rec.emitSeq <= sinceSeq) continue;
       if (turnId != null && rec.turnId !== turnId) continue;
       items.push({
         requestId: rec.requestId,
@@ -377,6 +381,21 @@ export function createHub() {
         expiresTs: rec.expiresTs,
         state: rec.state,
         settledOutcome: rec.settledOutcome,
+      });
+    }
+    // B09 兜底：open 登记被 PERM_LOG_LIMIT 挤出登记簿时卡还挂在 pending 里——
+    // 还挂着的就是当前有效审批，从 pending 补回（登记簿丢了不影响它有效）
+    for (const entry of session.pending.values()) {
+      if (session.permLog.has(entry.requestId)) continue;
+      if (turnId != null && entry.turnId !== turnId) continue;
+      items.push({
+        requestId: entry.requestId,
+        kind: entry.kind,
+        title: entry.title,
+        issuedTs: entry.issuedTs,
+        expiresTs: entry.expiresTs,
+        state: entry.state,
+        settledOutcome: null, // pending 里的条目必然还开着（收场即出表）
       });
     }
     return items;

@@ -31,10 +31,17 @@ export function createPermRespondTable({ verifying = () => false } = {}) {
 }
 
 // 占锁判定 + 旧卡归属守卫的组合步（chat-ui respond 用）。captured = 建卡时捕获的身份
-// {sessionId, requestId}；liveSessionId = 此刻的 agentTurn.sessionId。旧 DOM 回调持有旧
-// captured：会话已换（新 turn / 已收尾）一律 false——旧回调不能操作新 turn 的请求（验收 7f）。
-export function canSendResponse(table, captured, liveSessionId) {
-  if (!captured || captured.sessionId !== liveSessionId) return false;
+// {sessionId, requestId, at}，at 钉住建卡那轮的 agentTurn 对象（每轮新建，引用即轮身份）；
+// liveTurn = 此刻的 agentTurn。三重身份逐一核对（B09）：会话（sessionId）→ 轮次（at 引用
+// 相等——同会话换代的新轮也拒）→ 请求（captured.requestId 必须正是当前单槽挂着的卡——
+// 槽空 = 卡已收场，没有可应答的请求）。任一不符一律 false：旧 DOM 回调不能操作新轮 /
+// 已收场 / 别的请求（验收 7f）。核对全过才占锁（markSent）。
+export function canSendResponse(table, captured, liveTurn) {
+  if (!captured || !liveTurn) return false;
+  if (captured.sessionId !== liveTurn.sessionId) return false;
+  if (captured.at !== liveTurn) return false;
+  const cur = liveTurn.state?.permission;
+  if (!cur || cur.requestId !== captured.requestId) return false;
   return table.markSent(captured.requestId);
 }
 

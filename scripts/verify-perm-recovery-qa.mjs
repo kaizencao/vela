@@ -314,10 +314,12 @@ section('响应锁：状态表三态与最多发送一次');
 section('响应锁：旧 DOM 回调不能操作新会话 / 恢复核验期锁定');
 {
   const t = createPermRespondTable();
-  const oldCard = { sessionId: 's:old', requestId: 'p1' };
-  ok(!canSendResponse(t, oldCard, 's:new'), '7f：旧回调持有旧 sessionId，不能操作新会话的请求');
+  const liveTurn = { sessionId: 's:new', state: { permission: { requestId: 'p1' } } };
+  const oldCard = { sessionId: 's:old', requestId: 'p1', at: liveTurn };
+  ok(!canSendResponse(t, oldCard, liveTurn), '7f：旧回调持有旧 sessionId，不能操作新会话的请求');
   eq(t.stateOf('p1'), 'open', '被拒的占锁不落表（状态不被旧回调污染）');
-  ok(canSendResponse(t, { sessionId: 's:new', requestId: 'p1' }, 's:new') === true, '身份一致 + open → 占锁发送');
+  ok(canSendResponse(t, { sessionId: 's:new', requestId: 'p1', at: liveTurn }, liveTurn) === true,
+    '身份一致 + open → 占锁发送');
   // 恢复核验期（S12）：一律 locked
   let verifying = true;
   const tv = createPermRespondTable({ verifying: () => verifying });
@@ -331,6 +333,96 @@ section('响应锁：旧 DOM 回调不能操作新会话 / 恢复核验期锁定
   tv.markSent('p2');
   tv.clear();
   eq(tv.stateOf('p2'), 'open', 'clear 清空全表（轮收尾：旧回调不能再对任何请求占锁）');
+}
+
+// ---------- B09：审批响应与恢复核验闭环（Codex R1 评审 B09） ----------
+
+section('B09① canSendResponse 三重身份：会话 + 轮次 + 请求身份');
+{
+  const t = createPermRespondTable();
+  const turn = { sessionId: 's:1', state: { permission: { requestId: 'p1' } } };
+  const cap = { sessionId: 's:1', requestId: 'p1', at: turn }; // 建卡时钉住当轮对象
+  ok(canSendResponse(t, cap, turn) === true, '三重身份一致 → 占锁发送');
+  ok(!canSendResponse(t, cap, turn), '已 sent：二次点击拒绝（最多发送一次）');
+  t.release('p1');
+  // 请求身份：captured.requestId 不是当前挂着的请求（旧回调不能对别的请求占锁）
+  ok(!canSendResponse(t, { sessionId: 's:1', requestId: 'pX', at: turn }, turn),
+    'B09：请求身份不符（captured.requestId ≠ 当前单槽）→ 拒绝');
+  // 当前槽空（卡已收场 / 已撤）：没有可应答的请求
+  turn.state.permission = null;
+  ok(!canSendResponse(t, { sessionId: 's:1', requestId: 'p1', at: turn }, turn),
+    'B09：当前轮 permission 已收场（单槽空）→ 拒绝');
+  // 轮身份：同会话，但轮对象已换代（重发 / 收尾后再起一轮）
+  const turn2 = { sessionId: 's:1', state: { permission: { requestId: 'p1' } } };
+  ok(!canSendResponse(t, { sessionId: 's:1', requestId: 'p1', at: turn2 }, turn),
+    'B09：轮身份不符（captured.at ≠ 当轮对象）→ 拒绝');
+  // 会话身份兜底 + 缺参保守拒绝
+  ok(!canSendResponse(t, { sessionId: 's:old', requestId: 'p1', at: turn2 }, turn),
+    'B09：会话身份不符 → 拒绝');
+  ok(!canSendResponse(t, null, turn) && !canSendResponse(t, cap, null), 'B09：缺 captured / 缺当轮对象 → 保守拒绝');
+}
+
+section('B09② respond 占锁保持至权威结算（chat-ui 结构钉）');
+{
+  const src = readFileSync(join(dirname(fileURLToPath(import.meta.url)), '..', 'src', 'ui', 'chat-ui.js'), 'utf8');
+  const at = src.indexOf('const respond = (outcome)');
+  ok(at > 0, 'respond 闭包存在');
+  const end = src.indexOf('notifyHostTask', at);
+  const seg = src.slice(at, end);
+  ok(!seg.includes('permRespond.release'), 'B09：respond 发送后不即时释放——结果未知保持锁定（权威结算才释放）');
+  ok(seg.includes('canSendResponse(permRespond, captured, agentTurn)'), 'B09：占锁核对传当轮对象（三重身份）');
+  ok(src.includes('at: agentTurn'), 'B09：建卡捕获钉住当轮对象（轮身份）');
+  // 权威结算释放点 1：桥侧 settled 事件（handleAgentFrame 实时帧）
+  const live = src.indexOf("frame.event.kind === 'permission_settled'");
+  ok(live > 0, 'handleAgentFrame settled 分支存在');
+  ok(src.slice(live, live + 300).includes('permRespond.release'), 'B09：桥侧 settled（权威结算）释放响应锁');
+  // 权威结算释放点 2：补帧回放里的 settled（catchUp 循环）
+  const loop = src.indexOf('拒过期帧');
+  const loopEnd = src.indexOf('await recoverPermissions', loop);
+  const loopSeg = src.slice(loop, loopEnd);
+  ok(loopSeg.includes("kind === 'permission_settled'") && loopSeg.includes('permRespond.release'),
+    'B09：补帧 settled 同步释放响应锁');
+}
+
+section('B09③ 恢复核验失败保持禁用（recoverPermissions 三态结果 + finally 分流）');
+{
+  const src = readFileSync(join(dirname(fileURLToPath(import.meta.url)), '..', 'src', 'ui', 'chat-ui.js'), 'utf8');
+  const at = src.indexOf('async function recoverPermissions');
+  ok(at > 0, 'recoverPermissions 存在');
+  const end = src.indexOf('\n  // ---- 设置页', at);
+  const seg = src.slice(at, end);
+  ok(/return 'failed'/.test(seg), 'B09：核验失败返回 failed（不再静默吞掉）');
+  ok(/return 'ok'/.test(seg) && /return 'unsupported'/.test(seg), 'B09：ok / unsupported 与 failed 三态可分');
+  const fin = src.indexOf('permRecoveryVerifying = false');
+  const finSeg = src.slice(fin, fin + 900);
+  ok(finSeg.includes('permRespond.lock('), 'B09：核验未完成 → 显式 lock 保持禁用');
+  ok(/recoveryResult === 'ok'/.test(finSeg) || /!== 'ok'/.test(finSeg), 'B09：finally 按对账结果分流开放/禁用');
+}
+
+section('B09④ perm.recovery 覆盖当前有效审批：open 不受 sinceSeq 过滤 + 挤出兜底');
+{
+  const hub = createHub();
+  const { s, ctx } = makeTurn(hub);
+  const p1 = hub.requestPermission(s, { title: '还挂着' }, { sessionCtx: ctx });
+  const cardSeq = hub.replay(s, 0)[0].seq; // 发卡帧的 seq——UI 先 replay 推进 lastSeq 后 sinceSeq 已 ≥ 它
+  const open = hub.recoveryRequests(s, null, cardSeq);
+  eq(open.map((i) => i.state), ['open'], 'B09：open 审批不受 sinceSeq 过滤（当前有效审批必须补回）');
+  eq(open[0].requestId, [...s.pending.keys()][0], 'B09：补回的正是这张挂着卡');
+  // settled 保持原口径：状态变化不晚于 sinceSeq → 不重发；晚于 → 补收场状态
+  hub.respondPermission(s, [...s.pending.keys()][0], 'allow');
+  await p1;
+  eq(hub.recoveryRequests(s, null, cardSeq).length, 0, 'B09：settled 且变化早于 sinceSeq → 不重发（已见过的收场）');
+  eq(hub.recoveryRequests(s, null, cardSeq - 1).map((i) => i.state), ['settled'],
+    'B09：settled 且变化晚于 sinceSeq → 返回（补收场状态）');
+  // permLog 挤出兜底：open 登记被挤出登记簿时卡还挂着，从 pending 补回
+  const p2 = hub.requestPermission(s, { title: '挤出后仍有效' }, { sessionCtx: ctx });
+  const rid2 = [...s.pending.keys()][0];
+  s.permLog.delete(rid2); // 模拟 PERM_LOG_LIMIT 溢出把 open 登记挤出
+  const backstop = hub.recoveryRequests(s, null, s.seq);
+  eq(backstop.map((i) => i.state), ['open'], 'B09：permLog 被挤出的 open 审批从 pending 兜底补回');
+  eq(backstop[0].requestId, rid2, 'B09：兜底条目身份正确');
+  hub.abortAllPermissions(ctx);
+  await p2.catch(() => {});
 }
 
 // ---------- §3 桥侧 hub：迟到响应矩阵（验收 7g）+ 授权矩阵 ----------
@@ -530,7 +622,8 @@ section('hub：perm.recovery 状态源——只给发过的审批、形状逐字
   }
   const byTurn = hub.recoveryRequests(s, ctx.turnId, 0);
   ok(byTurn.length === items.length, '同轮登记按 turnId 过滤后一致');
-  ok(hub.recoveryRequests(s, null, s.seq).length === 0, 'sinceSeq 之后的登记为空（无新发卡）');
+  eq(hub.recoveryRequests(s, null, s.seq).map((i) => i.state), ['open'],
+    'B09：sinceSeq 已越过发卡 seq——settled 不重发，仍开的审批照样返回（当前有效审批）');
   hub.abortAllPermissions(ctx); // open 卡撤销 + 排队条目封闭落地
   await pOpen;
   const after = hub.recoveryRequests(s, null, 0);

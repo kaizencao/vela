@@ -20,8 +20,13 @@ import {
   NAV_DETOUR_LIMIT, RETRY_LIMIT, NAV_MESSAGES, RETURN_SCHEMA_KEYS,
   LEDGER_TERMINAL_STATES, LEDGER_TRANSITIONS, RETRY_OPEN_FAILURE_STATES, LEDGER_ACTION_KINDS,
   ASSOCIATE_WINDOW_MS, MAX_UNSETTLED_ACTIONS, MAX_CANDIDATES_PER_ACTION, deriveAttempts,
-  CANDIDATE_FIELDS, TARGET_FIELDS, TARGET_INVALID, createHoldStore,
+  CANDIDATE_FIELDS, TARGET_FIELDS, TARGET_INVALID, createHoldStore, SUBMIT_KEY_PREFIX,
 } from './nav-contracts.js';
+
+// R2-01：提交语义的代输入实例（retryKey 带 submit 前缀）与 click/nav 同样具有「产生新页」的
+// 提交语义——Enter 开出的结果页可归属回这个输入实例。普通代输入 / read / wait 不算。
+const isSubmitTypedAction = (e) =>
+  e.kind === 'type' && typeof e.retryKey === 'string' && e.retryKey.startsWith(SUBMIT_KEY_PREFIX);
 
 // URL 规范化（去 hash）：重试键与禁试集都用它比对
 export function normNavUrl(u) {
@@ -968,7 +973,9 @@ export function createNavGuard(deps = {}) {
     const detectedTs = now();
     const owners = [];
     for (const e of g.actions.values()) {
-      if (e.kind !== 'click' && e.kind !== 'nav') continue; // 能开出新候选的动作类
+      // 能开出新候选的动作类：click / nav，以及提交语义的代输入（R2-01——Enter 开出的
+      // 结果页要能归属回带 submit 前缀的 type 实例；普通代输入 / read / wait 不算）
+      if (e.kind !== 'click' && e.kind !== 'nav' && !isSubmitTypedAction(e)) continue;
       if (e.dispatchedTs == null || e.dispatchedTs > detectedTs) continue;
       // 同 opener（严格）：候选没有可靠 opener（用户手开 / 事件没带）不认领任何实例——
       // 无可靠关联证据不误冲销（验收 1h）；实例没记 tabId 同样不认
@@ -1116,6 +1123,22 @@ export function createNavGuard(deps = {}) {
         for (const aid of cand.actionIds) {
           const e = g.actions.get(aid);
           if (!e || LEDGER_TERMINAL_STATES.includes(e.status)) continue;
+          // R2-01：提交语义输入实例先核销仍在待验证的提交记录（expectSubmit 挂的）——
+          // 与原页快照验证成功同一条结算路径（noteArrival ok → recordAttempt(false) →
+          // 实例结算），核销后实例已成终态，下面的通用结算自然跳过。候选证据先到、原页
+          // 复核还没跑时（R2-01b），记录不再滞留等下一次快照；迟到场景（原页已验证失败，
+          // 记录已被 noteSnapshot 删除）走既有 pending_settle 分支。
+          if (isSubmitTypedAction(e)) {
+            let settledPending = false;
+            for (const [pk, p] of g.pendingActions) {
+              if (p.kind !== 'submit' || p.actionId !== aid || p.verified) continue;
+              g.pendingActions.delete(pk);
+              g.noteArrival(p.kind, true, { key: p.key, actionId: p.actionId, evidence: String((probe && probe.url) || ''), tabId: p.tabId });
+              settledPending = true;
+              break;
+            }
+            if (settledPending) continue;
+          }
           if (e.status === 'dispatched') g.settleAction(aid, 'settled-success', { tabId: cand.tabId });
           else if (e.status === 'pending_settle') {
             g.settleAction(aid, 'cleared', { via: 'own-verify', tabId: cand.tabId });

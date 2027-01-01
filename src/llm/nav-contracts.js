@@ -35,6 +35,10 @@ export const TERMINAL_STATES = Object.freeze(['completed', 'returned']);
 
 // ---------- type_text（F3） ----------
 
+// R2-01：提交语义输入的账本键前缀——type_text submit 的 retryKey = 前缀 + 普通 type 键。
+// 归属（noteCandidate 只认 click/nav + 这个前缀的 type）与键入端（browser-tools 拼键）共用一份。
+export const SUBMIT_KEY_PREFIX = 'submit ';
+
 export const TYPE_TEXT_MESSAGES = Object.freeze({
   sensitive: '这是敏感输入框，不能代填',
   refStale: 'ref 已过期（页面可能已重渲染或已跳转），请重新 snapshot_interactive', // 沿 typeByRef 既有文案

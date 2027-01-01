@@ -14,7 +14,7 @@ import { isPrivateAddress } from '../perm/private-address.js';
 import { siteKey } from '../perm/decide.js';
 import { getSiteState, loadSiteRules } from '../perm/site-rules.js';
 import { allowedLocalAddress, openTabTargetOf, pageOnlyBaseline, recheckStep, sameOrigin } from '../perm/runtime.js';
-import { NAV_MESSAGES, NAV_TIMEOUT_MS, NAV_QUIET_MS, RETURN_SCHEMA_KEYS, TYPE_TEXT_MESSAGES, formatNavErrorText, navError, navErrorBlock, pageRefusalK6, isKnownPageRefusal, NA_DELIVERY_MESSAGES, semanticKeyOf, HOLD_REFUSE_TEXT } from './nav-contracts.js';
+import { NAV_MESSAGES, NAV_TIMEOUT_MS, NAV_QUIET_MS, RETURN_SCHEMA_KEYS, TYPE_TEXT_MESSAGES, formatNavErrorText, navError, navErrorBlock, pageRefusalK6, isKnownPageRefusal, NA_DELIVERY_MESSAGES, semanticKeyOf, HOLD_REFUSE_TEXT, SUBMIT_KEY_PREFIX } from './nav-contracts.js';
 import { crossMainDomain, normNavUrl } from './nav-guard.js';
 import { RESULT_LIMIT } from './tool-loop.js';
 import {
@@ -1105,6 +1105,19 @@ function guardNewTabs(sourceTabId, mode, allowedLocal = '', sourceUrl = '', navC
         chrome.tabs.onCreated.removeListener(onCreated);
         chrome.tabs.onUpdated.removeListener(onUpdated);
       }
+    },
+    // R2-01：提交语义输入的后台观察生命周期。type_text submit 的 Enter 开新页由页面 JS
+    // 自己触发（window.open / 表单提交），可能晚于工具返回数秒——allow 模式的 finish()
+    // 即返即摘监听，onCreated 已错过。finishAwait() 先等宽限（新页出现的窗口），再等已
+    // 出现标签页加载落定（有界），然后走同一 finish()（allow 分支返回空串、摘监听）。
+    // 调用方（type_text 成功路径）把它挂为守卫探针：settleAsync 收尾等待覆盖、dispose 中止
+    //（abort 走 finish()，监听同步摘除；挂起的 settle 计时到点后重复 finish 幂等无害）
+    async finishAwait() {
+      await settle(NEW_TAB_GRACE_MS);
+      if (seen.some((t) => t.loaded)) {
+        await Promise.race([Promise.all(seen.map((t) => t.loaded)), settle(NEW_TAB_LOAD_MS)]);
+      }
+      return finish();
     },
   };
 }
@@ -2310,7 +2323,7 @@ export const BROWSER_TOOLS = [
       // 与 expectSubmit 登记、快照结算（noteSnapshot → noteArrival）清除的是同一身份。
       // 旧实现写失败记 plain 键、结算只清 `submit ${key}`，plain 残留到收尾误交还；
       // 非 submit 维持 plain 语义（敏感拒绝两种身份都不记，见下方 code !== 'sensitive'）
-      const ledgerKey = key && args.submit === true ? `submit ${key}` : key;
+      const ledgerKey = key && args.submit === true ? `${SUBMIT_KEY_PREFIX}${key}` : key;
       if (ledgerKey && typeof nav.checkRetry === 'function') {
         const blocked = nav.checkRetry(ledgerKey, bind.tabId);
         if (blocked) return { text: blocked.message || TYPE_TEXT_MESSAGES.writeFailed, isError: true };
@@ -2334,12 +2347,22 @@ export const BROWSER_TOOLS = [
       // executionHold 拦）；实例进独立未知态 dispatched-unknown（轮收尾终判
       // dispatched-unknown-final），hold 保持不结算，回执带 K6 五字段块
       const unknownOut = () => {
+        guardOff(); // R2-01：结果未知不挂候选观察（保守：证据治理不给未知结果登记冲销证据）
         if (typeArmed && nav && typeof nav.settleAction === 'function') nav.settleAction(typeArmed.actionId, 'dispatched-unknown');
         return {
           text: formatNavErrorText({ code: '', reason: '', message: TYPE_TEXT_MESSAGES.uncertain, deterministic: false, dispatchState: 'dispatch-unknown' }),
           isError: true,
         };
       };
+      // r43 R2-01：提交语义输入的候选观察——Enter 开出的「允许存活的自发结果页」是 PRD M1
+      // 指定正例载体，此前候选管线只接在 click_element 上（allow 的观察护栏由 onCreated/
+      // onUpdated 驱动，必须在写入注入前挂上，否则 Enter 后的 onCreated 已错过）。allow +
+      // navCtx：只观察候选（不关标签页、不读正文）；提交词基线 = 待键入文本。非提交语义、
+      // 未接守卫、守卫未启用候选管线（guardNewTabs 返 null）都是旧行为
+      const typeGuard = nav && args.submit === true
+        ? guardNewTabs(bind.tabId, 'allow', '', String(tabNow.url || ''), { nav, submitWord: text })
+        : null;
+      const guardOff = () => { if (typeGuard) { try { typeGuard.finish(); } catch { /* 摘护栏不扰动回执 */ } } };
       let r = null;
       try {
         r = bind.docId
@@ -2351,6 +2374,7 @@ export const BROWSER_TOOLS = [
           // r43 R2-10②：文案头后接错误自带的 K6 块（navError 带 navCode/reason 时原样进块；
           // 无 K6 字段的确定性错误给保留原码块——code/reason 空缺）
           holdClear(nav, holdRec);
+          guardOff(); // R2-01：未分发（未输入未提交）——候选观察摘除
           if (ledgerKey) nav.recordAttempt(ledgerKey, true, bind.tabId, typeArmed && typeArmed.actionId);
           return { text: `${TYPE_TEXT_MESSAGES.identityChanged}\n${formatNavErrorText(navErrorBlock(e))}`, isError: true };
         }
@@ -2370,6 +2394,7 @@ export const BROWSER_TOOLS = [
         // 结果已确定（未写入或写入明确失败）→ hold 解除、按普通失败记账（sensitive 不记账）
         const code = errText;
         if (code) holdClear(nav, holdRec);
+        guardOff(); // R2-01：明确未写入或写入失败——候选观察摘除
         if (code !== 'sensitive' && ledgerKey) nav.recordAttempt(ledgerKey, true, bind.tabId, typeArmed && typeArmed.actionId);
         // r43 R2-10③：结构化回执文本化——文案头 + K6 五字段块（pageRefusalK6 换算，与 SW do
         // 同源单一映射）；write-failed 不是页内身份分类，走保留原码出口（code/reason 空缺，
@@ -2406,6 +2431,18 @@ export const BROWSER_TOOLS = [
             actionId: typeArmed && typeArmed.actionId,
           });
         } catch { /* 登记失败不影响本次回执 */ }
+        // R2-01：观察护栏转入后台生命周期——本工具即将带着回执返回，Enter 开新页可能晚于
+        // 返回数秒，监听不能随返回摘除。finishAwait（宽限 → 有界等已出现标签页加载 → 摘监听）
+        // 恒定自终止；接了探针管线时挂为守卫探针：settleAsync 收尾等待覆盖其证据结算，
+        // dispose 中止（摘监听）。未接探针管线（旧接线）也能自行收敛，只是收尾不等它
+        if (typeGuard) {
+          const p = typeGuard.finishAwait().catch(() => '');
+          if (nav && typeof nav.registerProbe === 'function') {
+            try {
+              nav.registerProbe({ promise: p, abort: () => { try { typeGuard.finish(); } catch { /* 幂等 */ } } });
+            } catch { /* 探针登记失败不影响回执，护栏自行收敛 */ }
+          }
+        }
       }
       const n = Number.isFinite(Number(r.typedLen)) ? Number(r.typedLen) : text.length;
       return args.submit === true

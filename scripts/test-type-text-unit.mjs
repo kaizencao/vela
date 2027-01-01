@@ -83,6 +83,10 @@ function fakeChromeForRun({ kernel = null, tabPresent = true, tabUrl = TAB.url }
           if (!tabPresent) throw new Error(`No tab with id: ${id}`);
           return { id, url: tabUrl };
         },
+        // R2-01：submit=true 执行端挂候选观察护栏（guardNewTabs 需要事件面）——本套件不测
+        // tabs 事件链（verify-nav-ledger-qa R2-01d 盖），给哑监听让护栏挂上即可
+        onCreated: { addListener: () => {}, removeListener: () => {} },
+        onUpdated: { addListener: () => {}, removeListener: () => {} },
       },
       scripting: {
         executeScript: async (o) => {

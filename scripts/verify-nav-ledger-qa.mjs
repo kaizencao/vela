@@ -620,6 +620,240 @@ test('验收 1i-M2：生产链登录墙阻断——候选探针判出登录墙�
   assert.equal(obj.step, '任务在阻断状态下收尾', '登录墙交还文案（非「操作结果未得到确认」）');
 });
 
+// ---------- 验收 R2-01：提交路径候选链（type_text submit → Enter 开新页） ----------
+// 评审 R2-01：PRD M1 指定正例载体是「允许存活的自发结果页」（type_text submit 提交验证
+// 路径），此前增量只在 click_element 接了候选管线。三处缺口各自钉死：① 归属索引不认
+// 提交语义输入实例（账本级）；② 候选成功不结算仍在待验证的提交记录（账本级）；③ 生产
+// 链整体断链（真实 type_text → Enter → 新页 → 原页验证失败 → 新页成功 → completed）。
+// 提交语义按账本身份认（B10 的 `submit ` 前缀，SUBMIT_KEY_PREFIX 单源），归属边界
+// （普通代输入 / read / wait 不认、双 owner 仍 ambiguous）不放宽。
+
+test('验收 R2-01a：提交语义输入实例纳入候选归属——原页验证失败在前、新页候选迟到成功，完整冲销', async () => {
+  const clk = mkClock();
+  const g = mkGuard(clk);
+  const ledgerKey = 'submit type_text #1';
+  const a1 = g.armAction({ retryKey: ledgerKey, kind: 'type', tabId: 1, gen: 0 });
+  g.settleAction(a1.actionId, 'dispatched');
+  g.expectSubmit({ tabId: 1, key: ledgerKey, baseline: { submitWord: 'vela 协议', title: '搜索页', chars: 120, nodes: 30 }, actionId: a1.actionId });
+  clk.advance(50);
+  // 原页快照验证失败先行（生产链走 noteSnapshot：消费待验证记录 + 失败入账 + 实例进可恢复态）
+  g.noteSnapshot({ tabId: 1, docId: 'doc-1', verify: [{ actionId: a1.actionId, key: ledgerKey, ok: false, evidence: '原页已跳转，基线不符' }] });
+  assert.equal(inst(g, a1.actionId).status, 'pending_settle', '原页验证失败 → 窗口可恢复态');
+  assert.equal(g.pendingFor(1).length, 0, '验证失败消费了待验证提交记录');
+  const c = candidate(g, { tabId: 2, submitWord: 'vela 协议' }); // 新页迟到发现（tabs 事件）
+  assert.deepEqual(c.actionIds, [a1.actionId], '归属索引纳入提交语义输入实例（修复点①）');
+  const v = probeOk(g, c, { url: 'https://vela.test/results?q=vela%20协议', title: 'vela 协议 - 搜索', text: 'vela 协议 的搜索结果 约 1,234 条。' });
+  assert.equal(v.verdict, 'verified-success');
+  assert.equal(inst(g, a1.actionId).status, 'cleared', '迟到新页成功冲销可恢复态（M1 正例载体闭环）');
+  assert.equal(g.openFailures.size, 0, '键级失败同步解除（开放性由实例证据治理）');
+  const res = await g.settleAsync('end');
+  assert.deepEqual(res, { terminal: 'completed' }, '窗口内迟到证据：正常收尾不交还');
+});
+
+test('验收 R2-01b：候选成功先于原页复核——仍在待验证的提交记录由候选证据结算', async () => {
+  const clk = mkClock();
+  const g = mkGuard(clk);
+  const ledgerKey = 'submit type_text #1';
+  const a1 = g.armAction({ retryKey: ledgerKey, kind: 'type', tabId: 1, gen: 0 });
+  g.settleAction(a1.actionId, 'dispatched');
+  g.expectSubmit({ tabId: 1, key: ledgerKey, baseline: { submitWord: 'vela 协议' }, actionId: a1.actionId });
+  assert.equal(g.pendingFor(1).length, 1, '待验证提交记录在账（原页还没复核）');
+  clk.advance(100);
+  const c = candidate(g, { tabId: 2, submitWord: 'vela 协议' });
+  const v = probeOk(g, c, { url: 'https://vela.test/results?q=vela%20协议', title: 'vela 协议 - 搜索', text: 'vela 协议 的搜索结果 约 1,234 条。' });
+  assert.equal(v.verdict, 'verified-success');
+  assert.equal(g.pendingFor(1).length, 0, '候选成功结算待验证提交记录（修复点②：不再滞留等下一次快照）');
+  assert.equal(inst(g, a1.actionId).status, 'settled-success', 'dispatched → settled-success（唯一可冲销态）');
+  g.recordAttempt(ledgerKey, true, 1, a1.actionId); // 原页验证迟到失败（终态实例）
+  const rec = g.attempts.get(ledgerKey);
+  assert.ok(rec && rec.count === 0 && rec.lastFailed === false, '终态实例的迟到失败整体跳过（不重新记账，1k 同款）');
+  assert.equal(g.openFailures.size, 0, '键级账本不被陈旧证据改写');
+  const res = await g.settleAsync('end');
+  assert.deepEqual(res, { terminal: 'completed' });
+});
+
+test('验收 R2-01c：归属边界不放宽——普通代输入 / read / wait 不进候选归属，双 owner 仍 ambiguous 不冲销', () => {
+  const clk = mkClock();
+  const g = mkGuard(clk);
+  const plain = g.armAction({ retryKey: 'type_text #1', kind: 'type', tabId: 1, gen: 0 }); // 不带 submit 身份
+  g.settleAction(plain.actionId, 'dispatched');
+  const rd = g.armAction({ retryKey: 'read_tab id:9', kind: 'read', tabId: 1, gen: 0 });
+  g.settleAction(rd.actionId, 'dispatched');
+  const wt = g.armAction({ retryKey: 'wait_text 完成', kind: 'wait', tabId: 1, gen: 0 });
+  g.settleAction(wt.actionId, 'dispatched');
+  const c = candidate(g, { tabId: 2, submitWord: 'vela 协议' });
+  assert.deepEqual(c.actionIds, [], '非提交动作类不进归属（含不带 submit 身份的 type）');
+
+  const g2 = mkGuard(mkClock());
+  const sub = g2.armAction({ retryKey: 'submit type_text #1', kind: 'type', tabId: 1, gen: 0 });
+  g2.settleAction(sub.actionId, 'dispatched');
+  const cl = clickInst(g2, { key: 'click_element #2', tabId: 1 });
+  const c2 = candidate(g2, { tabId: 2, submitWord: 'vela 协议' });
+  assert.equal(g2.candidates.at(-1).ambiguous, true, '提交 type + click 同 opener：归属索引 ≥2 → ambiguous（冻结口径不变）');
+  probeOk(g2, c2);
+  assert.equal(inst(g2, sub.actionId).status, 'dispatched', 'ambiguous 不冲销提交实例');
+  assert.equal(inst(g2, cl.actionId).status, 'dispatched', 'ambiguous 不冲销点击实例');
+});
+
+// 提交路径假浏览器：typeByRef 注入按固定成功回执（带基线）；新标签页事件由 emitNewTab()
+// 手动触发（评审复现时序——原页验证失败先行、候选迟到），探针读新页正文
+const fakeTypeBrowser = ({ query, orderUrl, orderTitle, orderText }) => {
+  const SRC = 1, NEW = 2;
+  const SHOP = 'https://vela.test/search'; // 源页（搜索框所在页；路径与提交词都避开红线词表）
+  const SIGNALS = { password: false, otpInputs: 0, oneCharInputs: 0, cardNumber: false };
+  const listeners = { created: [], updated: [] };
+  const inj = [];
+  let origPageChanged = false; // Enter 后原页跳走 / 内容漂移：下一次 SRC 快照验证按失败回
+  let emitted = false;
+  const srcTab = { id: SRC, url: SHOP, title: '搜索页', windowId: 1, status: 'complete', active: true };
+  const newTab = { id: NEW, url: orderUrl, title: orderTitle, windowId: 1, status: 'complete', openerTabId: SRC, active: false };
+  const emitNewTab = () => {
+    if (emitted) return;
+    emitted = true;
+    for (const f of [...listeners.created]) f({ id: NEW, openerTabId: SRC, url: '', title: '' });
+    for (const f of [...listeners.updated]) f(NEW, { status: 'complete', url: orderUrl, title: orderTitle });
+  };
+  globalThis.chrome = {
+    storage: { local: { get: async () => ({}), set: async () => {}, remove: async () => {} } },
+    tabs: {
+      query: async () => [srcTab],
+      get: async (id) => {
+        const t = id === SRC ? srcTab : id === NEW ? newTab : null;
+        if (!t) throw new Error(`No tab with id: ${id}`);
+        return { ...t };
+      },
+      remove: async () => {},
+      onCreated: { addListener: (f) => listeners.created.push(f), removeListener: (f) => { listeners.created = listeners.created.filter((x) => x !== f); } },
+      onUpdated: { addListener: (f) => listeners.updated.push(f), removeListener: (f) => { listeners.updated = listeners.updated.filter((x) => x !== f); } },
+    },
+    scripting: {
+      executeScript: async ({ target, func, args = [] }) => {
+        const tid = target.tabId;
+        if (func === injected.typeByRef) {
+          inj.push({ func: 'type', tabId: tid });
+          return [{ result: { ok: true, typedLen: query.length, baseline: { title: '搜索页', chars: 120, nodes: 30 } } }];
+        }
+        if (func === injected.snapInteractive) {
+          inj.push({ func: 'snap', tabId: tid });
+          const base = tid === SRC
+            ? { url: SHOP, title: origPageChanged ? '结果页' : '搜索页', total: 1, truncated: false, items: [{ n: 1, tag: 'input', text: '', path: 'html>body>input' }], tokens: { 'omx-1': 'tok-search' } }
+            : { url: orderUrl, title: orderTitle, total: 1, truncated: false, items: [{ n: 1, tag: 'button', text: '查看订单', path: 'html>body>button' }], tokens: { 'omx-1': 'tok-ord' } };
+          const verifies = args[1];
+          if (tid === SRC && origPageChanged && Array.isArray(verifies) && verifies.length) {
+            base.verifies = verifies.map((v) => ({ actionId: v.actionId, key: v.key, ok: false, evidence: '原页已跳转，基线不符' }));
+          }
+          return [{ result: base, documentId: tid === SRC ? 'doc-1' : 'doc-2' }];
+        }
+        if (func === injected.extractArticle) {
+          inj.push({ func: 'article', tabId: tid });
+          return [{
+            result: tid === SRC
+              ? { url: SHOP, title: '搜索页', text: `在搜索框输入并提交${query}。`, stats: { iframes: 0 } }
+              : { url: orderUrl, title: orderTitle, text: orderText, stats: { iframes: 0 } },
+          }];
+        }
+        if (func === injected.overlayProbe) {
+          inj.push({ func: 'overlay', tabId: tid });
+          return [{ result: { maskCount: 0 } }];
+        }
+        if (func === injected.pageFacts) {
+          inj.push({ func: 'facts', tabId: tid });
+          return [{
+            result: {
+              ok: true, top: true, url: tid === SRC ? SHOP : orderUrl, signals: { ...SIGNALS },
+              // type_text 的探针绑定从顶层行 result.probe 取（bind = { tabId, docId, elemToken, gen, desc }，
+              // runtime probeBindOf 贯穿给执行端复核）；target 槽位对 type 装的是待输入文本线索
+              probe: tid === SRC
+                ? { ok: true, elemToken: 'tok-search', desc: '输入框 搜索' }
+                : { ok: true, elemToken: 'tok-ord', desc: '按钮 查看订单' },
+              target: tid === SRC ? query : '查看订单',
+            },
+            documentId: tid === SRC ? 'doc-1' : 'doc-2',
+          }];
+        }
+        // 文档代次探针（probeDocId 注入 `() => true`）
+        inj.push({ func: 'docProbe', tabId: tid });
+        return [{ documentId: tid === SRC ? 'doc-1' : 'doc-2' }];
+      },
+    },
+  };
+  return { SRC, NEW, SHOP, emitNewTab, inj, setOrigPageChanged: (v) => { origPageChanged = v; } };
+};
+
+// 提交路径的探针排空：等在途探针（含提交护栏生命周期——真实 700ms 宽限 timer）落定，
+// 不像 drainProbes 那样假定微任务排空即清空（提交护栏是宏任务计时）
+const drainProbesType = async (g) => {
+  for (let n = 0; n < 50; n++) await new Promise((r) => setTimeout(r, 0));
+  for (let n = 0; n < 4000 && g.probes.size > 0; n++) {
+    const ps = [...g.probes.values()].map((p) => (p.promise || Promise.resolve()).catch(() => {}));
+    await Promise.race([...ps, new Promise((r) => setTimeout(r, 5))]);
+  }
+  assert.equal(g.probes.size, 0, '探针（含护栏生命周期）在新页证据结算前排空');
+};
+
+test('验收 R2-01d：生产链全闭环——真实 type_text submit 经真实 tabs 事件登记候选（提交词基线），原页快照验证失败在前、新页候选探针成功在后完整冲销，收尾正常完成', async () => {
+  const clk = mkClock();
+  const QUERY = 'vela 协议';
+  const ORDER = 'https://vela.test/results?q=vela%20协议';
+  const fb = fakeTypeBrowser({
+    query: QUERY, orderUrl: ORDER, orderTitle: 'vela 协议 - 搜索',
+    orderText: `「${QUERY}」的搜索结果 约 1,234 条。`,
+  });
+  const g = mkGuard(clk, async (id) => {
+    try { return await globalThis.chrome.tabs.get(id); } catch { return null; }
+  });
+  const gate = async ({ tool, args, bag }) => {
+    const target = await resolveTarget(tool, args, bag && bag.navGuard);
+    if (bag) bag.target = target;
+    const gv = bag && bag.navGuard ? await bag.navGuard.gateTool({ tool, args, target }) : null;
+    if (gv) return gv;
+    const pg = createPermGate({ getMode: () => 'bypassPermissions', isAllowed: () => false, getSiteState: async () => 'none' });
+    return pg({ tool, args, target, nav: bag && bag.navGuard });
+  };
+  const tools = [byName('snapshot_interactive'), byName('type_text')];
+  let turn = 0;
+  const callModel = async () => {
+    turn += 1;
+    if (turn === 1) return { toolCalls: [{ id: 'p1', name: 'snapshot_interactive', arguments: {} }] };
+    if (turn === 2) return { toolCalls: [{ id: 'p2', name: 'type_text', arguments: { ref: 1, text: QUERY, submit: true } }] };
+    // Enter 开出的新页此刻才被 tabs 事件发现（评审复现时序：原页验证失败在前、候选在后）
+    if (turn === 3) { fb.setOrigPageChanged(true); return { toolCalls: [{ id: 'p3', name: 'snapshot_interactive', arguments: { tab_id: 1 } }] }; }
+    if (turn === 4) { fb.emitNewTab(); await drainProbesType(g); return {}; }
+    return {};
+  };
+  const r = await runToolLoop({
+    messages: [{ role: 'user', content: `搜索 ${QUERY} 并确认结果` }],
+    tools, callModel, gate, state: { navGuard: g }, maxSteps: 8,
+  });
+  assert.equal(r.stopReason, 'end');
+
+  const typeMsg = r.messages.filter((m) => m.role === 'tool' && m.name === 'type_text').at(-1);
+  assert.ok(typeMsg, 'type_text 有工具回执');
+  assert.ok(typeMsg.content.includes('按回车提交'), '回执面不变：提交语义照旧回执、Enter 不作证据');
+
+  const cand = g.candidates[0];
+  assert.ok(cand, '真实 tabs 事件登记了候选（修复点③：提交注入前挂了候选观察）');
+  assert.equal(cand.tabId, fb.NEW, '候选是 Enter 开出的新标签页');
+  assert.equal(cand.openerTabId, fb.SRC, 'opener 严格匹配源标签页');
+  assert.equal(cand.source, 'tabs-event', '登记来源是真实 tabs 事件');
+  assert.equal(cand.permissionState, 'granted', '探针权限检查通过后置 granted');
+  assert.equal(cand.baseline.submitWord, QUERY, '基线带提交词（键入文本）');
+  assert.equal(cand.baseline.documentId, 'doc-2', '基线绑定登记时的文档代次');
+  assert.equal(cand.actionIds.length, 1, '归属唯一（单 opener 单实例）');
+  const typeAct = g.actions.get(cand.actionIds[0]);
+  assert.equal(typeAct.kind, 'type', '归属到输入实例');
+  assert.ok(String(typeAct.retryKey).startsWith('submit '), '提交语义按账本身份（B10 前缀）');
+  assert.ok(cand.probes.some((p) => p.verdict === 'verified-success'), '绑定探针验证成功');
+  assert.equal(typeAct.status, 'cleared', 'M1：原页验证失败进可恢复态后被候选探针迟到冲销');
+  assert.equal(g.pendingFor(1).length, 0, '待验证提交记录已消费（原页验证失败路径）');
+  assert.ok(g.detour.attempts.some((a) => a.outcome === 'submit-verify-failed'), '原页验证失败的绕路明细保留（记账不丢）');
+  assert.equal(g.openFailures.size, 0, '键级失败同步解除');
+  assert.deepEqual(g.deriveLedger().openFailures, new Set(), '派生视图：未解除失败实例集合为空');
+
+  const fin = await finishNavTurn(g, 'end');
+  assert.deepEqual(fin, { terminal: 'completed' }, '提交候选链闭环后正常收尾，不交还');
+});
+
 test('max_steps 时序与生命周期矩阵：pause（先于收尾、账本保留、窗口不终判）→ resume（原窗口）→ settleAsync 幂等 → dispose 隔离', async () => {
   const clk = mkClock();
   const g = mkGuard(clk);

@@ -122,6 +122,15 @@ export const TARGET_FIELDS = Object.freeze(['taskId', 'tabId', 'targetGen', 'pro
 export const TARGET_INVALID = Object.freeze({ error: 'target-invalid' });
 
 // ---------- K3：快照交付集 ----------
+// 【C 前置验证①回填（结论）】桥链 tool_use_id→staging 关联通道：
+//   handler 第二参数直取 tool_use_id 不成立（sdk.d.ts:5366 extra:unknown；MCP RequestHandlerExtra
+//   仅 signal/authInfo/sessionId/_meta/requestId(JSON-RPC 传输层)/taskId，无 CLI tool_use id）。
+//   改走 SDK 文档化两通道（桥内直连）：PreToolUse hook 回调第二参数 toolUseID（sdk.d.ts:969，
+//   bypass 档 hook 在场）与 canUseTool options.toolUseID（sdk.d.ts:283 必填，default/acceptEdits 档
+//   canUseTool 在场）——桥在 handler 执行前把 toolUseID 写桥内 session 态，page-act/page-type
+//   handler 读取并随 staging 关联。deliveryToken 顺序窗口法保留为兜底：窗口内 >1 个未决 staging
+//   （并行交错）→ 证据不足 → 拒绝授权（TRD：证据不足一律拒绝授权）。
+//   commit 触发点现成：claude.js 'user' 分支 block.tool_use_id + block.is_error（claude.js:419-434）。
 
 // 四接口返回值形状（TRD §3.0 K3；实现为 nav-guard 的交付协调器）
 //   stageSnapshot(taskId, batchId, snapshotId, snapshotIdentity, entries) → { stagingId }
@@ -137,6 +146,10 @@ export const DELIVERY_FAILURE_CODES = Object.freeze(['dup-stage', 'no-staging', 
 export const DELIVERED_REF_FIELDS = Object.freeze(['tabId', 'docGen', 'documentId', 'snapGen', 'innerN', 'token']);
 
 // ---------- K4：SW 权威登记（na.* 四消息 + 就绪握手） ----------
+// 【C 前置验证②回填（结论）】可行：service-worker.js 现有消息全部 om: 前缀，na.* 命名域零冲突；
+//   onMessage 异步 sendResponse（return true）模式现成（om:page-snapshot 等同款）；
+//   chrome.storage.session 现成（pendingTask 在用）——swGen 由 SW 顶层生成（每次实例启动新值）
+//   写 storage.session，hello 请求-响应对返回 {swGen, ready:true}，均为既有模式加法。
 
 // 消息名冻结（service-worker.js 单独注册的 na.* 命名域；不搭 fp.* 截图通道）
 export const NA_DELIVERY_MESSAGES = Object.freeze({

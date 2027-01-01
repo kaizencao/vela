@@ -31,19 +31,19 @@ const resultText = (r) => (r?.content?.[0]?.text ?? '');
 // ---- caps 协商（加法字段，两侧共用一份拼写）----
 
 test('helloCaps：pageActV1 加法协商（既有两个 cap 不动，新增字段）', () => {
-  // r41：pageTypeV1 再加一项，pageActV1 原样
-  assert.deepEqual(helloCaps(), { pageReadV1: true, pageShotV1: true, pageActV1: true, pageTypeV1: true });
+  // r41：pageTypeV1 再加一项，pageActV1 原样；r43 C：refContractV1 再加一项（K4 交付契约能力位）
+  assert.deepEqual(helloCaps(), { pageReadV1: true, pageShotV1: true, pageActV1: true, pageTypeV1: true, refContractV1: true });
   assert.equal(PAGE_ACT_CAP, 'pageActV1');
   assert.equal(PAGE_ACT_CAP, BRIDGE_ACT_CAP, '扩展与桥的 act cap 拼写一致');
 });
 
 test('parseCaps：act 位三态（真 / 缺位 / 类型不对），既有位不回退', () => {
-  // r41：parseCaps 增 type 位，既有三位不回退
+  // r41：parseCaps 增 type 位，既有三位不回退；r43 C：增 refContract 位
   assert.deepEqual(parseCaps({ pageReadV1: true, pageShotV1: true, pageActV1: true }),
-    { pageRead: true, shot: true, act: true, type: false });
-  assert.deepEqual(parseCaps({ pageReadV1: true }), { pageRead: true, shot: false, act: false, type: false }, '旧扩展（1.18.0）无 act 位');
-  assert.deepEqual(parseCaps(undefined), { pageRead: false, shot: false, act: false, type: false }, '更旧扩展无 caps');
-  assert.deepEqual(parseCaps({ pageActV1: 'yes' }), { pageRead: false, shot: false, act: false, type: false }, '只认 === true');
+    { pageRead: true, shot: true, act: true, type: false, refContract: false });
+  assert.deepEqual(parseCaps({ pageReadV1: true }), { pageRead: true, shot: false, act: false, type: false, refContract: false }, '旧扩展（1.18.0）无 act 位');
+  assert.deepEqual(parseCaps(undefined), { pageRead: false, shot: false, act: false, type: false, refContract: false }, '更旧扩展无 caps');
+  assert.deepEqual(parseCaps({ pageActV1: 'yes' }), { pageRead: false, shot: false, act: false, type: false, refContract: false }, '只认 === true');
 });
 
 // ---- 桥侧常量钉值 ----

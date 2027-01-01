@@ -12,13 +12,37 @@
 // 全部是函数体内取值，模块求值期不解引用，安全。
 
 import { buildDisplayArgs } from './browser-tools.js';
+import { NA_DELIVERY_MESSAGES } from './nav-contracts.js';
 
-const RESULT_LIMIT = 24000; // 回填给模型的单个工具结果上限（字符）
+export const RESULT_LIMIT = 24000; // 回填给模型的单个工具结果上限（字符）；snapshot_interactive 的截断边界按它整行预截（r43 C，两边共用同一常量）
 const DISPLAY_LIMIT = 2000; // 步骤卡片里展示的结果上限
 
 function truncate(s, n) {
   s = String(s ?? '');
   return s.length > n ? `${s.slice(0, n)}\n…（已截断，原长 ${s.length} 字符）` : s;
+}
+
+// r43 C（K4）：SW 权威登记提交镜像（chrome 只在函数体内取，Node 单测无 chrome 时静默跳过——
+// 本地提交照常，权威侧由执行前 verify 的 fail-closed 兜底）。stale-generation 不重试：
+// SW 已换代 = 权威侧没有这批 staging，本地已提交的编号会执行前被 verify 拒（fail-closed）
+async function naCommitMirror(navGuard, m) {
+  if (typeof chrome === 'undefined' || !chrome.runtime || typeof chrome.runtime.sendMessage !== 'function') return;
+  let swGen = navGuard.swGen || '';
+  if (!swGen) {
+    try {
+      const h = await chrome.runtime.sendMessage({ type: NA_DELIVERY_MESSAGES.hello });
+      if (h && h.ok === true && typeof h.swGen === 'string' && h.swGen) { swGen = h.swGen; navGuard.swGen = swGen; }
+    } catch { return; }
+  }
+  try {
+    await chrome.runtime.sendMessage({
+      type: NA_DELIVERY_MESSAGES.commit,
+      taskId: navGuard.taskId,
+      batchId: m.batchId,
+      deliveredEntryIds: m.entryIds,
+      swGen,
+    });
+  } catch { /* 传输失败同上：verify 兜底 */ }
 }
 
 // 轨迹修复（纯函数）：assistant.toolCalls 里没有等到 tool 结果消息的调用，就地补一条
@@ -127,6 +151,15 @@ export async function runToolLoop({ messages, tools, callModel, approve, gate, o
   const emit = (e) => { try { onEvent?.(e); } catch { /* 渲染异常不打断循环 */ } };
   let wroteText = false;
   const end = (stopReason, error = '') => {
+    // r43 C：非 'end' 收尾 = 模型没看到（或不会引用）最后一批工具结果——未提交的交付候选
+    // 全部作废（staging 从此解析不到，引用即 'not-delivered'）。'end' 不 discard：提交已在
+    // 每次模型返回后完成
+    if (stopReason !== 'end') {
+      try {
+        const gd = state && state.navGuard;
+        if (gd && gd.delivery && gd.taskId && typeof gd.delivery.discardPending === 'function') gd.delivery.discardPending(gd.taskId);
+      } catch { /* 收尾清理不抛 */ }
+    }
     // 协议完整性收尾：assistant.toolCalls 的每个 id 都必须有对应的 tool 消息（OpenAI /
     // Anthropic 都硬性要求）。停止 / 出错可能落在某个工具中途，剩余调用没有回填——这样的
     // 轨迹一旦落库，本会话之后的每次请求都会被服务端 400 拒掉。就地补「未执行」结果
@@ -174,6 +207,18 @@ export async function runToolLoop({ messages, tools, callModel, approve, gate, o
       if (text) history.push({ role: 'assistant', content: text });
       return end('error', r.error);
     }
+    // r43 C（K3 提交时点）：模型已收到本轮工具结果 → 把「实际发送」的交付候选提交进交付集，
+    // 并向 SW 权威登记镜像（fire-and-forget：镜像失败不回滚本地提交，执行前 verify 兜底）。
+    // 提交后才开始处理工具调用——编号在模型引用它之前已可解析；最终回答轮（无工具调用）
+    // 也走到这里，通常没有 staged 批次，开销为零
+    try {
+      const gd = state && state.navGuard;
+      const ledger = gd && gd.delivery;
+      if (ledger && gd.taskId && typeof ledger.commitPending === 'function') {
+        const res = ledger.commitPending(gd.taskId);
+        for (const m of res.mirrored || []) naCommitMirror(gd, m);
+      }
+    } catch { /* 提交异常不拦模型循环：没提交上的编号执行前 verify 会拒（fail-closed） */ }
     const calls = r?.toolCalls ?? [];
     if (!calls.length) {
       // 收尾正文同样入轨：不带工具调用的最终回答只存在于这里，不落轨迹下一轮就看不到

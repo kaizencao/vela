@@ -14,8 +14,9 @@ import { isPrivateAddress } from '../perm/private-address.js';
 import { siteKey } from '../perm/decide.js';
 import { loadSiteRules } from '../perm/site-rules.js';
 import { allowedLocalAddress, openTabTargetOf, pageOnlyBaseline, recheckStep, sameOrigin } from '../perm/runtime.js';
-import { NAV_MESSAGES, NAV_TIMEOUT_MS, NAV_QUIET_MS, RETURN_SCHEMA_KEYS, TYPE_TEXT_MESSAGES, formatNavErrorText } from './nav-contracts.js';
+import { NAV_MESSAGES, NAV_TIMEOUT_MS, NAV_QUIET_MS, RETURN_SCHEMA_KEYS, TYPE_TEXT_MESSAGES, formatNavErrorText, NA_DELIVERY_MESSAGES } from './nav-contracts.js';
 import { crossMainDomain, normNavUrl } from './nav-guard.js';
+import { RESULT_LIMIT } from './tool-loop.js';
 import {
   SHOT_HINT_TEXT, buildShotAttachment, buildShotResultText, checkBinding, checkShotBudget,
   hostOfUrl, needsShotHint, validBind, validatePurpose,
@@ -443,7 +444,26 @@ const clickFacts = async (spec, ctx = {}) => {
   // 别的标签页 → refForeignTab；不在最近账（重编号后旧 ref 失效）→ refStale——两种都早退，
   // 不向页面注入任何东西（含探针）。没接守卫 / 没有最近快照（兼容路径）或配方式采集
   //（spec.ref 空，extract_click_collect 不按 ref 点）照旧注入
-  const last = spec.ref ? lastSnapRef(ctx?.nav, spec.ref) : null;
+  // r43 C：na 模式（守卫带交付账本）下模型引用的是任务内外部整数——先经交付集解析换出真实
+  // 页内 token 再走既有归属预检；na 激活（账本有条目 / 镜像降级）时解析失败按原因映射
+  // probeError 早退，不向页面注入任何东西；未激活（旧世界）回落 omxRef 走既有预检。
+  // 旧接线（无账本）维持 omxRef 原样
+  let refTok = null;
+  let naOk = false;
+  if (spec.ref) {
+    const na = naRefOf(ctx?.nav, spec.ref, tab.id);
+    if (na && na.ok === false) {
+      // na 激活：结构化分类早退，页面零接触；未激活（旧世界）回落 omxRef 走既有归属预检
+      if (naActive(ctx?.nav)) return { ...noFacts(), url, probeError: naProbeErrorOf(na) };
+      refTok = omxRef(spec.ref);
+    } else if (na) {
+      refTok = String(na.token); // 解析成功：na 归属判定已含 tabId 复核，下方旧锚预检跳过
+      naOk = true;
+    } else {
+      refTok = omxRef(spec.ref);
+    }
+  }
+  const last = !naOk && refTok ? lastSnapRef(ctx?.nav, refTok) : null;
   if (last) {
     if (!last.has) return { ...noFacts(), url, probeError: 'refStale' };
     if (last.tabId !== tab.id) return { ...noFacts(), url, probeError: 'refForeignTab' };
@@ -466,10 +486,31 @@ async function typeFacts(a, ctx = {}) {
   try { tab = await factsTabOf(ctx); } catch { return noFacts(); }
   const url = String(tab.url || '');
   const nav = ctx?.nav;
-  const ref = omxRef(a.ref);
   const text = typeof a.text === 'string' && a.text ? a.text : '';
   const cueTarget = text ? { kind: 'element', ok: false, cues: [text] } : undefined;
   const out = { ...noFacts(), url, ...(cueTarget ? { target: cueTarget } : {}) };
+  // r43 C：na 模式下先把模型引用的任务内外部整数换出页内 token——na 激活（账本有条目 /
+  // 镜像降级）时解析失败映射 probeError 早退、不注入探针；未激活（旧世界）回落 omxRef 走
+  // 既有机械。之后的归属预检 / 探针 / 绑定全部按 token 走既有机械
+  let ref;
+  let naOk = false;
+  if (a.ref == null) {
+    ref = omxRef(a.ref);
+  } else {
+    const na = naRefOf(nav, a.ref, tab.id);
+    if (na && na.ok === false) {
+      if (naActive(nav)) {
+        out.probeError = naProbeErrorOf(na);
+        return out;
+      }
+      ref = omxRef(a.ref); // 旧世界：回落 omxRef，归属预检照旧
+    } else if (na) {
+      ref = String(na.token); // 解析成功：na 归属判定已含 tabId 复核，下方旧锚预检跳过
+      naOk = true;
+    } else {
+      ref = omxRef(a.ref);
+    }
+  }
   let snap = null;
   try { snap = typeof nav?.snapshotOf === 'function' ? nav.snapshotOf(tab.id) : null; } catch { snap = null; }
   // ref 最近快照归属（Codex R1 B1，与 click 同款语义）：序号每轮重编号，ref 有效性只以
@@ -477,8 +518,8 @@ async function typeFacts(a, ctx = {}) {
   // 不在最近账 = 重编号后失效（refStale）；在最近账但最近快照在别的标签页 = refForeignTab；
   // 对上 = 走原探针流程（此时目标页就是最近快照页，snap 即最近账）。无锚（没接过快照 run /
   // 单测直种账本）维持现状：目标页账里有才注入，归属在别的页判跨页，其余 refStale
-  const last = lastSnapRef(nav, ref);
-  const inMap = !!(snap && snap.refIdentity instanceof Map && snap.refIdentity.has(ref));
+  const last = naOk ? null : lastSnapRef(nav, ref);
+  const inMap = !naOk && !!(snap && snap.refIdentity instanceof Map && snap.refIdentity.has(ref));
   if (last) {
     if (!last.has) {
       out.probeError = 'refStale';
@@ -488,7 +529,7 @@ async function typeFacts(a, ctx = {}) {
       out.probeError = 'refForeignTab';
       return out;
     }
-  } else if (!inMap) {
+  } else if (!inMap && !naOk) {
     // ref 在别的标签页的快照账里（P0-1 兼容路径）：跨页引用单独分类，执行端按跨页报错指路
     // 重快照；其余（没快照过这个 tab / 没接守卫 / 真过期）维持 refStale
     out.probeError = refOwnerTabId(nav, ref) != null ? 'refForeignTab' : 'refStale';
@@ -574,6 +615,98 @@ function refOwnerTabId(nav, ref) {
     if (st && st.refIdentity instanceof Map && st.refIdentity.has(ref)) return tabId;
   }
   return null;
+}
+
+// ---------- r43 C（K3/K4）：任务内编号（外部整数）与 SW 权威登记 ----------
+// na 模式判定：守卫带交付账本（createNavGuard 出厂的都有）= 模型见到的快照编号是任务内
+// 外部整数，引用前必须经交付集解析换出真实页内 token（页内 omx-<n> 不暴露给模型）。
+// 账本不在 = 旧接线（含没接守卫的旧测试）：omxRef 直通，行为不变
+const naLedgerOf = (nav) => (nav && nav.taskId && nav.delivery && typeof nav.delivery.resolveDeliveredRef === 'function' ? nav.delivery : null);
+
+// na 链是否处于「激活」状态：账本里已有条目（stage/commit 过）或镜像曾失败降级。激活时
+// 引用解析失败按结构化拒绝收口（猜号 / 猜没交付的编号无路可走）；都不是 = 旧世界（单测直种
+// 快照账、任务从未快照过）：解析失败回落旧接线 omxRef 既有机械——r42 的三样拒绝文案
+//（指路先快照 / 已过期 / 跨页）在无账本场景仍是权威口径，不被 na 抢
+const naActive = (nav) => {
+  const ledger = naLedgerOf(nav);
+  if (!ledger) return false;
+  if (nav.naDegraded === true) return true;
+  try { return typeof ledger.taskEntryCount === 'function' && ledger.taskEntryCount(nav.taskId) > 0; } catch { return true; }
+};
+
+// 模型引用 → 交付集解析。null = 非 na 模式（调用方走 omxRef 旧路径）；
+// { ok:false, code, reason, message } = 结构化拒绝；其余 = 解析记录（token 换出成功）
+function naRefOf(nav, raw, tabId) {
+  const ledger = naLedgerOf(nav);
+  if (!ledger) return null;
+  const shown = String(raw ?? '').replace(/^#?(omx-)?/, '').trim();
+  if (!/^\d+$/.test(shown) || Number(shown) <= 0) {
+    return { ok: false, code: 'not-delivered', reason: 'ref-unknown', message: `编号要用 snapshot_interactive 返回的序号数字（收到「${String(raw ?? '')}」）` };
+  }
+  return ledger.resolveDeliveredRef(nav.taskId, Number(shown), tabId != null ? { tabId } : null);
+}
+
+// facts 早退分类：解析失败映射进既有 probeError 词汇（judge / 执行端都认这两个值）——
+// 目标在别的标签页给 refForeignTab，其余（没交付 / 页面已跳转 / 元素被替换）给 refStale
+const naProbeErrorOf = (r) => (r && r.reason === 'tab-changed' ? 'refForeignTab' : 'refStale');
+
+// 结构化拒绝的模型面文案：编号无效必须给出「怎么办」（重新快照），不给内部 token
+const NA_RE_SNAP = '请先对目标标签页 snapshot_interactive，再引用其返回的最新编号';
+function naRefuseText(r) {
+  if (r && r.transport) return '执行前身份复核没有完成（后台登记服务未应答），这次不执行。请重新 snapshot_interactive 后重试；仍失败请稍后再试。';
+  const reason = r && r.reason;
+  if (reason === 'tab-changed') return `编号无效：${(r && r.message) || '目标已切换到其他标签页'}。${REF_FOREIGN_TAB}`;
+  if (reason === 'doc-changed') return `编号无效：${(r && r.message) || '页面已跳转'}。请重新 snapshot_interactive 后引用新编号`;
+  if (reason === 'elem-replaced') return `编号无效：${(r && r.message) || '目标元素已被页面替换'}。请重新 snapshot_interactive 后引用新编号`;
+  return `编号无效：${(r && r.message) || '编号不在当前页面或未交付'}。${NA_RE_SNAP}`;
+}
+
+// SW 消息通道（函数体内取 chrome，Node 无 chrome 跳过）：返回响应对象或 null（失败不抛）
+async function naMessage(op, payload) {
+  if (typeof chrome === 'undefined' || !chrome.runtime || typeof chrome.runtime.sendMessage !== 'function') return null;
+  try {
+    const resp = await chrome.runtime.sendMessage({ type: op, ...payload });
+    return resp && typeof resp === 'object' ? resp : null;
+  } catch { return null; }
+}
+
+// swGen 惰性捕获（K4 就绪握手）：守卫上缓存（任务跨轮继承同一实例与缓存）；捕获不到返回 ''
+async function naHello(nav) {
+  if (!nav) return '';
+  if (nav.swGen) return nav.swGen;
+  const resp = await naMessage(NA_DELIVERY_MESSAGES.hello, {});
+  if (resp && resp.ok === true && typeof resp.swGen === 'string' && resp.swGen) nav.swGen = resp.swGen;
+  return nav.swGen || '';
+}
+
+// stale-generation 重试封装（仅 stage 用）：SW 已换代 → 清缓存重 hello 重发一次。
+// verify 永不重试——执行前判定必须按当时代次严格收口。
+// 非 browser 环境（Node 单测无 chrome）：镜像通道不存在，按「镜像确认（仅本地）」收口——
+// 账本链端到端走 guard 侧实例（stage/commit/resolve 全本地，verify 跳过），编号语义不变；
+// 浏览器环境一定有 chrome.runtime，镜像失败才走整批作废（fail-closed）
+async function naStageMirror(nav, payload) {
+  if (typeof chrome === 'undefined' || !chrome.runtime || typeof chrome.runtime.sendMessage !== 'function') return { ok: true, localOnly: true };
+  let swGen = await naHello(nav);
+  let resp = await naMessage(NA_DELIVERY_MESSAGES.stage, { ...payload, swGen });
+  if (resp && resp.ok === false && resp.code === 'stale-generation') {
+    nav.swGen = '';
+    swGen = await naHello(nav);
+    if (swGen) resp = await naMessage(NA_DELIVERY_MESSAGES.stage, { ...payload, swGen });
+  }
+  return resp && resp.ok === true ? resp : null;
+}
+
+// 执行前权威复核（K4，TRD：verify 以 SW 为权威）：transport:true = 后台未应答（调用方按
+// naRefuseText 的 transport 分支给固定文案）；其余失败带 code/reason/message。
+// 非 browser 环境（Node 单测无 chrome）：没有权威侧可问，按跳过收口（guard 侧账本已解析过
+// 同一编号，两处实例共享编号域；浏览器环境不存在这个分支）
+async function naVerifyDelivered(nav, taskId, externalRef, expectedIdentity) {
+  if (typeof chrome === 'undefined' || !chrome.runtime || typeof chrome.runtime.sendMessage !== 'function') return { ok: true, skipped: true };
+  const swGen = await naHello(nav);
+  const resp = await naMessage(NA_DELIVERY_MESSAGES.verify, { taskId, externalRef, expectedIdentity, swGen });
+  if (!resp) return { ok: false, transport: true };
+  if (resp.ok === true && resp.entry && typeof resp.entry === 'object') return { ok: true, entry: resp.entry };
+  return { ok: false, code: resp.code, reason: resp.reason, message: resp.message };
 }
 // click_element 审批卡 / 红线卡标题：approvalText 与 approvalDetail 共用，两处文案保证一致
 const clickTitle = (a) => `点击页面元素 ${a.ref}${a.wait_text ? `，等「${a.wait_text}」出现` : ''}`;
@@ -1466,7 +1599,7 @@ export const BROWSER_TOOLS = [
   },
   {
     name: 'snapshot_interactive',
-    description: '给当前网页的可交互元素（按钮 / 链接 / 列表项 / 输入框等）编号快照，返回序号、元素类型、可见文本和 CSS 路径。要点击页面元素（展开列表项、翻页、操作弹层）或分析页面结构时先调用它；点击用返回的 #序号。',
+    description: '给当前网页的可交互元素（按钮 / 链接 / 列表项 / 输入框等）编号快照，返回序号、元素类型、可见文本和 CSS 路径。要点击页面元素（展开列表项、翻页、操作弹层）或分析页面结构时先调用它；点击用返回的 #序号。编号在本任务内有效且永不复用；页面刷新或跳转后旧编号作废，操作前用最新一次快照的编号。',
     parameters: {
       type: 'object',
       properties: {
@@ -1517,12 +1650,87 @@ export const BROWSER_TOOLS = [
         // 序号每轮重编号，两页账里会有同号 ref，没有这个锚就分不清该查哪一账
         nav.__lastSnapTabId = tab.id;
       } catch { /* 账本故障不影响快照输出 */ }
+      // ---------- r43 C（K3/K4）：交付登记与任务内编号 ----------
+      // 守卫带交付账本 = na 模式：本页新快照先失效该标签页旧交付（r42 语义：序号每轮重编号，
+      // 旧编号一律拒绝）→ 协调器分配 batch / snapshot → 本地 stage（协调器分配任务内永不复用
+      // 的外部整数）→ SW 权威登记镜像（条目带预分配 entryId/externalRef，SW 沿用同一编号域）。
+      // 镜像没确认就整批作废并回退旧编号显示（fail-closed：没登记上的编号执行前 verify 会拦，
+      // 干脆不让模型见到可引用的号）；文本行换外部整数，模型只见 #<外部号>
+      const ledger = naLedgerOf(nav);
+      let extByN = null; // innerN → 外部整数（镜像确认才建；null = 回退旧编号 it.n）
+      let stagedEntries = null;
+      let stagedBatchId = null;
+      if (ledger) {
+        try {
+          const taskId = nav.taskId;
+          const identity = { tabId: tab.id, url: String(r.url || tab.url || '') };
+          // 新快照先失效本 tab 旧交付（guard 侧本地 + SW 权威侧镜像，都 best-effort）
+          try { ledger.invalidateDelivery(taskId, 'tab', { tabId: tab.id }); } catch { /* 清不掉按没有算 */ }
+          await naMessage(NA_DELIVERY_MESSAGES.invalidate, { taskId, scope: 'tab', generation: { tabId: tab.id }, swGen: await naHello(nav) });
+          const batchId = ledger.assignBatch(taskId);
+          const snapshotId = ledger.assignSnapshotId(taskId);
+          const items = Array.isArray(r.items) ? r.items : [];
+          const staged = ledger.stageSnapshot(taskId, batchId, snapshotId, identity, items.map((it) => {
+            const n = Number(it?.n) || 0;
+            return { tabId: tab.id, docGen: null, documentId: documentId ?? null, snapGen: null, innerN: n, token: `omx-${n}` };
+          }));
+          if (staged && staged.ok !== false && staged.entries instanceof Map && staged.entries.size) {
+            const mirror = [...staged.entries.values()].map((e) => ({
+              entryId: e.entryId, externalRef: e.externalRef, tabId: e.tabId, docGen: e.docGen,
+              documentId: e.documentId, snapGen: e.snapGen, innerN: e.innerN, token: e.token,
+            }));
+            const ok = await naStageMirror(nav, { taskId, batchId, snapshotId, identity, entries: mirror });
+            if (ok) {
+              nav.naDegraded = false; // 镜像恢复：降级标记撤销（naActive 回归账本条目判定）
+              stagedBatchId = batchId;
+              stagedEntries = staged.entries;
+              extByN = new Map([...staged.entries.values()].map((e) => [e.innerN, e.externalRef]));
+            } else {
+              nav.naDegraded = true; // 镜像失败降级：后续引用解析失败按 na 硬拒绝（回落会放行未复核编号）
+              try { ledger.discardStaging(taskId, batchId); } catch { /* 本地候选一并作废 */ }
+            }
+          } else if (staged && staged.ok !== false) {
+            try { ledger.discardStaging(taskId, batchId); } catch { /* 空批不留槽 */ }
+          }
+        } catch { /* 登记故障按旧编号显示收口：模型见不到新编号，就没有可被猜的号 */ }
+      }
       // 敏感输入框（密码 / 验证码 / 卡号这一类）：值是「（已隐藏）」，行内标注「这是敏感输入框」（PS-3）
-      const lines = (r.items || []).map((it) => `#${it.n} <${it.tag}${it.role ? ` role=${it.role}` : ''}> ${it.text || it.aria || it.value || '（无文本）'}${it.note ? `（${it.note}）` : ''} | ${it.path}`);
+      const labelOf = (it) => {
+        const n = Number(it?.n) || 0;
+        const ext = extByN ? extByN.get(n) : null;
+        return `#${ext != null ? ext : n}`;
+      };
+      const lines = (r.items || []).map((it) => `${labelOf(it)} <${it.tag}${it.role ? ` role=${it.role}` : ''}> ${it.text || it.aria || it.value || '（无文本）'}${it.note ? `（${it.note}）` : ''} | ${it.path}`);
+      const header = `页面：${r.title || '（无标题）'}（${r.url}）`;
       const tail = r.truncated
         ? `\n（可交互元素共 ${r.total} 个，只列出前 ${r.items.length} 个；更靠后的元素没有编号，可调大 max_items）`
         : `（可交互元素共 ${r.total} 个）`;
-      return `页面：${r.title || '（无标题）'}（${r.url}）\n${lines.join('\n') || '（页面没有可见的可交互元素）'}${tail}`;
+      // RESULT_LIMIT 截断边界（TRD）：整行保留、行边界预截——超界条目不进 markBatchSent，
+      // commitPending 永不提交（模型没见过的编号不许进交付集，同批猜号无路可走）。工具循环的
+      // truncate 是裸 slice，这里先按整行截到边界内，保证模型见到的编号集合与提交集合一致
+      let body = `${header}\n${lines.join('\n') || '（页面没有可见的可交互元素）'}${tail}`;
+      if (extByN && body.length > RESULT_LIMIT && lines.length) {
+        let keepCount = 0;
+        let acc = header.length + 1;
+        for (; keepCount < lines.length; keepCount++) {
+          if (acc + lines[keepCount].length + 1 > RESULT_LIMIT - 80) break; // 80 字符余量给截断说明与编号提示行
+          acc += lines[keepCount].length + 1;
+        }
+        const shownNs = new Set((r.items || []).slice(0, keepCount).map((it) => Number(it?.n) || 0));
+        body = `${header}\n${lines.slice(0, keepCount).join('\n')}\n…（可交互元素过多，只完整列出上方 ${keepCount} 行；其余元素没有编号也不可引用）${tail}`;
+        if (stagedEntries) {
+          try {
+            ledger.markBatchSent(nav.taskId, stagedBatchId, [...stagedEntries.values()].filter((e) => shownNs.has(e.innerN)).map((e) => e.entryId));
+          } catch { /* 记账失败：commitPending 按未标记收口（一条不提交），方向安全 */ }
+        }
+      } else if (stagedEntries) {
+        try { ledger.markBatchSent(nav.taskId, stagedBatchId, [...stagedEntries.values()].map((e) => e.entryId)); } catch { /* 同上 */ }
+      }
+      const naHint = extByN ? '\n（编号在本任务内有效且永不复用；页面刷新或跳转后旧编号作废，要操作先重新 snapshot_interactive）' : '';
+      const mirrorWarn = (ledger && !extByN && (r.items || []).length)
+        ? '\n（编号登记服务暂不可用，本次快照的编号不能用于点击 / 输入；请稍后重新 snapshot_interactive）'
+        : '';
+      return `${body}${naHint}${mirrorWarn}`;
     },
   },
   {
@@ -1545,7 +1753,7 @@ export const BROWSER_TOOLS = [
     approvalText: (a) => clickTitle(a),
     approvalEffect: () => 'AI 会点击这个元素，页面可能跳转或提交内容',
     // 权限闸门用：当前页的页面信号 + 点击目标的文字线索，一次注入同时拿（见 injected.pageFacts）
-    facts: (a, ctx) => clickFacts({ signals: true, ref: omxRef(a.ref) }, ctx),
+    facts: (a, ctx) => clickFacts({ signals: true, ref: a.ref }, ctx), // r43 C：ref 原样传，clickFacts 内部按 na 模式换算（omxRef 归一在旧路径里做）
     // 卡上「目标」一栏：反查目标元素的实际文本——#3 是什么用户判断不了，翻成「<button>「删除全部」」才行。
     // 优先用闸门刚读到的（known），不再多跑一趟注入；只读不点。预检已判跨页 / 过期
     //（Codex R1 B3：decision.probeError 来自 clickFacts 早退）时说明原委，不再反查注入
@@ -1573,18 +1781,33 @@ export const BROWSER_TOOLS = [
       const nav = ctx?.state?.navGuard;
       const tab = await targetTabOf(ctx, () => implicitTabOf(ctx));
       if (!tab) return { text: NAV_MESSAGES.tabChanged, isError: true }; // 目标已关：拒绝不回退（B04）
-      const ref = omxRef(args.ref);
+      // r43 C：na 模式先经交付集解析换出真实页内 token——na 激活（账本有条目 / 镜像降级）时
+      // 解析失败给结构化拒绝（猜号 / 引用未交付编号无路可走），页面零接触；未激活（旧世界）
+      // 回落 omxRef 走既有机械。解析成功则 na 归属判定已含 tabId 复核，下方旧锚硬检查跳过
+      const naRes = naRefOf(nav, args.ref, tab.id);
+      if (naRes && naRes.ok === false && naActive(nav)) return { text: naRefuseText(naRes), isError: true };
+      const citedRef = String(args.ref ?? '').replace(/^#?(omx-)?/, '').trim();
+      const naOk = !!naRes && naRes.ok !== false;
+      const ref = naOk ? String(naRes.token) : omxRef(args.ref);
       if (!/^omx-\d+$/.test(ref)) throw new Error('ref 要用 snapshot_interactive 返回的序号，如 "#3"');
       // ref 最近快照归属（Codex R1 B1/B2）：快照序号每轮重新编号，ref 有效性只以最近一次
       // 快照所在标签页为准。守卫在场时硬检查：从未快照过 → 指路先快照；ref 不在最近账 →
       // 已过期（重编号后旧 ref 一律失效）；在最近账但最近快照在别的标签页 → 跨页拒绝。
       // 三种拒绝都发生在任何注入（含浮层探针）之前，页面零接触；守卫不在场 = 旧接线照旧放行
       //（格式校验与页内身份复核照旧兜底）
-      if (nav) {
+      if (nav && !naOk) {
         const last = lastSnapRef(nav, ref);
         if (!last) return { text: CLICK_NEED_SNAPSHOT, isError: true };
         if (!last.has) return { text: TYPE_TEXT_MESSAGES.refStale, isError: true };
         if (last.tabId !== tab.id) return { text: REF_FOREIGN_TAB, isError: true };
+      }
+      // r43 C（K4）执行前权威复核：na 模式下注入前经 SW na.delivery.verify 复核交付集——
+      // SW 已换代 / 编号不在权威集 / 编号属于别的标签页 → 拒绝注入（fail-closed）。放在一切
+      // 账本副作用（浮层基线、护栏、动作实例）之前：复核拒绝不留下任何待结算实例。
+      // verify 以 SW 为权威、stale-generation 不重试；镜像失败没登记上的编号在这里拦住
+      if (naOk && naRes.externalRef != null) {
+        const v = await naVerifyDelivered(nav, nav.taskId, naRes.externalRef, { tabId: tab.id });
+        if (!v.ok) return { text: naRefuseText(v), isError: true };
       }
       // F4 浮层基线（B11②）：点击注入前先探一次遮罩数量，>0 才登记浮层验证——点击后模型
       // 重新 snapshot_interactive 时由快照探针结算（遮罩归零=验证通过）。基线 0 的普通点击
@@ -1637,7 +1860,7 @@ export const BROWSER_TOOLS = [
         const c = await runIn(tab.id, injected.clickByRef, [ref, args.on_same_tab !== 'navigate']);
         if (!c) throw new Error('页面没有返回内容');
         if (!c.ok) throw new Error(c.error || '点击失败');
-        note = `已点击 ${c.clicked || ref}`;
+        note = `已点击 ${c.clicked || (naRes ? `#${citedRef}` : ref)}`; // na 模式回显模型引用的编号，不回显页内 token
         if (c.note) note += `（${c.note}）`; // 点的是敏感输入框：返回文本没有原值，行内标注（PS-3）
         if (c.heldNav) {
           note += '（已拦截同页跳转，当前页保持不动）';
@@ -1751,7 +1974,12 @@ export const BROWSER_TOOLS = [
     run: async (args, ctx = {}) => {
       const nav = ctx?.state?.navGuard;
       const decision = ctx?.decision && typeof ctx.decision === 'object' ? ctx.decision : {};
-      const ref = omxRef(args.ref);
+      // r43 C：na 模式先经交付集解析换出真实页内 token——na 激活（账本有条目 / 镜像降级）时
+      // 解析失败给结构化拒绝；未激活（旧世界）回落 omxRef 走既有机械
+      const naRes = naRefOf(nav, args.ref, decision.target?.tabId ?? null);
+      if (naRes && naRes.ok === false && naActive(nav)) return { text: naRefuseText(naRes), isError: true };
+      const naOk = !!naRes && naRes.ok !== false;
+      const ref = naOk ? String(naRes.token) : omxRef(args.ref);
       const text = String(args.text ?? '');
       // 复核 1：探针绑定（facts 探针没读到 / 分类失败时没有绑定，按分类给固定文案）
       const bind = decision.target && typeof decision.target === 'object'
@@ -1774,6 +2002,13 @@ export const BROWSER_TOOLS = [
       if (!snap || snap.gen !== bind.gen || snap.docId !== bind.docId
         || !(snap.refIdentity instanceof Map) || snap.refIdentity.get(ref) !== bind.elemToken) {
         return { text: TYPE_TEXT_MESSAGES.refStale, isError: true };
+      }
+      // r43 C（K4）执行前权威复核：na 模式下写入注入前经 SW na.delivery.verify 复核交付集
+      //（SW 已换代 / 编号不在权威集 / 编号属于别的标签页 → 拒绝，fail-closed）。放在动作实例
+      // 入账与重试键记账之前：复核拒绝不留下任何待结算实例。verify 以 SW 为权威、不重试
+      if (naOk && naRes.externalRef != null) {
+        const v = await naVerifyDelivered(nav, nav.taskId, naRes.externalRef, { tabId: bind.tabId });
+        if (!v.ok) return { text: naRefuseText(v), isError: true };
       }
       // 重试账本预检（同键失败 ≥2 → guard 已入终态，返回五字段 JSON）
       const key = typeof nav?.typeTextKey === 'function' ? nav.typeTextKey({ desc: bind.desc, text }) : null;

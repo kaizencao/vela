@@ -32,16 +32,18 @@ const resultText = (r) => (r?.content?.[0]?.text ?? '');
 // ---- caps 协商（加法字段，两侧共用一份拼写）----
 
 test('helloCaps：pageTypeV1 加法协商（既有三个 cap 不动，新增字段）', () => {
-  assert.deepEqual(helloCaps(), { pageReadV1: true, pageShotV1: true, pageActV1: true, pageTypeV1: true });
+  // r43 C：refContractV1 再加一项（K4 交付契约能力位）
+  assert.deepEqual(helloCaps(), { pageReadV1: true, pageShotV1: true, pageActV1: true, pageTypeV1: true, refContractV1: true });
   assert.equal(PAGE_TYPE_CAP, 'pageTypeV1');
   assert.equal(PAGE_TYPE_CAP, BRIDGE_TYPE_CAP, '扩展与桥的 type cap 拼写一致');
 });
 
 test('parseCaps：type 位进桥侧归一（缺位按不支持，既有位不回退）', () => {
+  // r43 C：parseCaps 增 refContract 位
   assert.deepEqual(parseCaps({ pageReadV1: true, pageShotV1: true, pageActV1: true, pageTypeV1: true }),
-    { pageRead: true, shot: true, act: true, type: true });
-  assert.deepEqual(parseCaps({ pageActV1: true }), { pageRead: false, shot: false, act: true, type: false }, 'r40 扩展无 type 位');
-  assert.deepEqual(parseCaps({ pageTypeV1: 'yes' }), { pageRead: false, shot: false, act: false, type: false }, '只认 === true');
+    { pageRead: true, shot: true, act: true, type: true, refContract: false });
+  assert.deepEqual(parseCaps({ pageActV1: true }), { pageRead: false, shot: false, act: true, type: false, refContract: false }, 'r40 扩展无 type 位');
+  assert.deepEqual(parseCaps({ pageTypeV1: 'yes' }), { pageRead: false, shot: false, act: false, type: false, refContract: false }, '只认 === true');
 });
 
 // ---- 桥侧常量钉值 ----
@@ -72,7 +74,8 @@ test('page-type.js 单向依赖：import page-act 复用 omxRefOf，不回头引
 // ---- handler 全路径（假依赖，与 test-page-act-unit.mjs 的 makeDeps 同形）----
 
 function makeDeps({
-  caps = { pageRead: true, type: true },
+  // r43 C：默认 caps 带 refContract（新桥+新扩展是测试世界的默认态）；缺位场景由各测试显式传入
+  caps = { pageRead: true, type: true, refContract: true },
   meta = { url: 'https://vela.test/form', title: '表单页', tabId: 42, element: null },
   metaErr = null, doErr = null, outcome = 'allow',
   do: doResult = { url: 'https://vela.test/form', before: 'https://vela.test/form', typedLen: 5, note: '', submit: undefined, wait: null, uncertain: undefined, navChanged: false, newTabs: { closed: [], extra: 0 } },
@@ -473,7 +476,8 @@ test('S1 行为级掩码回归：真 startTurn→turnStateToMeta，持久化步�
   const SECRET = 'VelaS1Secret机密九九九';
   // 第一段：真 handler 产出敏感结果（meta 判敏 + do 回执 note 合并 + 地址 origin-only）
   const handlerDeps = {
-    caps: { pageRead: true, type: true },
+    // r43 C：caps 带 refContract（新桥+新扩展默认态；缺位场景走 cap-missing 拒绝，有专项测试）
+    caps: { pageRead: true, type: true, refContract: true },
     requestExt: async (op, params) => (params?.mode === 'meta'
       ? { url: 'https://vela.test/pay', title: '登录页', tabId: 7, element: { tag: 'input', role: '', text: '', aria: '', value: '（已隐藏）', note: '这是敏感输入框', href: '', link: null, disabled: false } }
       : { url: `https://vela.test/typed?code=${SECRET}`, typedLen: SECRET.length, note: '这是敏感输入框', submit: true, navChanged: true, navTo: `https://vela.test/typed?code=${SECRET}&t=2`, newTabs: { closed: [], extra: 0 } }),

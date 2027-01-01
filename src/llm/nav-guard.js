@@ -102,6 +102,12 @@ export function createNavGuard(deps = {}) {
     target: null, // 当前生效 Target（TARGET_FIELDS 形状）
     targetGen: 0,
     lifecycle: { mode: 'normal', settled: false, settlePromise: null, disposed: false, pausedAt: null },
+    // ---------- r43 C 包：ref 交付集（K3） ----------
+    // taskId = 编号域绑定（创建点=任务首-turn guard 初始化；续轮继承同一实例与编号域；
+    // 新任务新 guard=新编号域，历史裸编号不入新任务映射——TRD §3.2 D3）
+    taskId: `task-${now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
+    delivery: createDeliveryLedger({ now }), // guard 侧交付协调器（SW 权威登记经 na.* 镜像，verify 以 SW 为权威）
+    swGen: '', // r43 C：SW 生成代次缓存（na.delivery.hello 惰性捕获；'' = 未捕获。stale-generation 清空重 hello，仅 stage 重试一次）
   };
 
   // ---------- 内部小工具 ----------
@@ -1096,4 +1102,213 @@ export async function finishNavTurn(guard, stopReason) {
     return null;
   }
   return typeof guard.settleAsync === 'function' ? guard.settleAsync(stopReason) : guard.settle(stopReason);
+}
+
+// ---------- r43 C 包：ref 交付集契约（K3，TRD §3.2 冻结） ----------
+// 交付协调器：任务级编号域 + 四接口 + resolveDeliveredRef 唯一解析入口（D3）。
+// 纯逻辑、零浏览器依赖，Node 单测直接 import；SW 权威登记（na.delivery.*）与本工厂共用同一份
+// 语义——guard 侧实例（LLM 链快速路径，任务内跨轮保留）与 SW 侧实例（权威判定）双持有，
+// stage/commit/invalidate 经 na.* 消息镜像，verify 以 SW 为权威。
+//
+// 冻结口径（nav-contracts.js K3 段）：
+//   EntryId = `<taskId>:<batchId>:<snapSeq>:<n>`；snapshotId = `<taskId>:<snapCounter>`
+//   （同 snapshotId 重复 stage 幂等拒绝 'dup-stage'）；batchId = 任务内单调递增交付序号
+//   （协调器分配，独立于 tool-loop step；续轮不重置）；externalRef = 任务内永不复用整数
+//   （页内 omx-<innerN> 不暴露给模型——模型只见外部整数）；commit 只收「已实际发送」条目，
+//   未提交的 staging（模型回.error / 轮次异常）discard 作废——同批猜号无路可走。
+export function createDeliveryLedger(deps = {}) {
+  const now = typeof deps.now === 'function' ? deps.now : () => Date.now();
+  const tasks = new Map(); // taskId → { externalSeq, batchSeq, snapSeq, delivered: Map, staging: Map, snapIds: Set, entryById: Map }
+
+  const taskOf = (taskId) => {
+    const k = String(taskId ?? '');
+    let t = tasks.get(k);
+    if (!t) {
+      t = { externalSeq: 0, batchSeq: 0, snapSeq: 0, delivered: new Map(), staging: new Map(), snapIds: new Set(), entryById: new Map() };
+      tasks.set(k, t);
+    }
+    return t;
+  };
+
+  // 交付协调器分配（TRD：batchId 由交付协调器分配，独立于 tool-loop step；续轮不重置）
+  const assignBatch = (taskId) => {
+    const t = taskOf(taskId);
+    t.batchSeq += 1;
+    return t.batchSeq;
+  };
+  const assignSnapshotId = (taskId) => {
+    const t = taskOf(taskId);
+    t.snapSeq += 1;
+    return `${String(taskId)}:${t.snapSeq}`;
+  };
+
+  // stageSnapshot：登记一批未交付条目并分配外部整数。entries = [{tabId, docGen, documentId,
+  // snapGen, innerN, token}]（DELIVERED_REF_FIELDS）；返回 {stagingId} 或
+  // {ok:false, code:'dup-stage', ...}（同 snapshotId 重复 stage）。
+  const stageSnapshot = (taskId, batchId, snapshotId, identity, entries) => {
+    const t = taskOf(taskId);
+    const sid = String(snapshotId ?? '');
+    if (!sid || t.snapIds.has(sid)) return { ok: false, code: 'dup-stage', stagingId: null, message: '同 snapshotId 重复 stage' };
+    const list = Array.isArray(entries) ? entries : [];
+    const b = Number(batchId);
+    const stored = new Map(); // entryId → entry（含 externalRef / entryId / stagedTs）
+    for (const e of list) {
+      if (!e || typeof e !== 'object') continue;
+      // 编号域：调用方带 externalRef/entryId（guard 侧协调器已分配，SW 镜像登记）就沿用——
+      // 两边实例共享同一编号域；不带（SW 桥链自 stage）由本实例分配（任务内永不复用）
+      t.externalSeq += 1;
+      const externalRef = Number.isInteger(e.externalRef) && e.externalRef > 0 ? e.externalRef : t.externalSeq;
+      if (externalRef > t.externalSeq) t.externalSeq = externalRef;
+      const snapSeq = Number(String(sid).split(':').pop()) || t.snapSeq;
+      const entryId = typeof e.entryId === 'string' && e.entryId ? e.entryId : `${String(taskId)}:${b}:${snapSeq}:${e.innerN}`;
+      const entry = {
+        entryId, externalRef,
+        tabId: e.tabId ?? null, docGen: e.docGen ?? null, documentId: e.documentId ?? null,
+        snapGen: e.snapGen ?? null, innerN: e.innerN ?? null, token: String(e.token ?? ''),
+        stagedTs: now(),
+      };
+      stored.set(entryId, entry);
+    }
+    const stagingId = `${sid}#${b}`;
+    t.snapIds.add(sid);
+    // sentIds：实际发送给模型的条目子集（RESULT_LIMIT 截断边界，snapshot 工具经 markBatchSent
+    // 记账）；null = 未标记——commitPending 对未标记批次一条不提交（没发过的号不许进交付集）
+    t.staging.set(b, { stagingId, snapshotId: sid, identity: identity && typeof identity === 'object' ? { ...identity } : null, entries: stored, sentIds: null, stagedTs: now() });
+    // entries 一并带回（加法）：调用方（SW 桥链）需要 entryId 清单与 token→externalRef 映射
+    return { stagingId, entries: stored };
+  };
+
+  // commitDelivery：把「已实际发送」条目从 staging 提交进权威交付集。generation = 提交时调用方
+  // 所见的代次（{documentId?}——条目 documentId 已不符 → rejected，防跨文档提交）。
+  const commitDelivery = (taskId, batchId, deliveredEntryIds, generation) => {
+    const t = taskOf(taskId);
+    const b = Number(batchId);
+    const st = t.staging.get(b);
+    if (!st) return { ok: false, code: 'no-staging', committed: 0, rejected: [] };
+    const want = deliveredEntryIds instanceof Set ? deliveredEntryIds : new Set(Array.isArray(deliveredEntryIds) ? deliveredEntryIds : []);
+    const gen = generation && typeof generation === 'object' ? generation : null;
+    const committedIds = [];
+    const rejected = [];
+    for (const [entryId, e] of st.entries) {
+      if (!want.has(entryId)) { rejected.push(entryId); continue; }
+      if (gen && gen.documentId != null && e.documentId != null && gen.documentId !== e.documentId) { rejected.push(entryId); continue; }
+      t.delivered.set(e.externalRef, e);
+      t.entryById.set(entryId, e);
+      committedIds.push(entryId);
+    }
+    t.staging.delete(b);
+    t.snapIds.delete(st.snapshotId); // 该快照的交付已定，同 snapshotId 重新 stage 不再算重复（换快照可复用计数）
+    return { committed: committedIds.length, rejected, committedEntryIds: committedIds };
+  };
+
+  // discardStaging：staging 作废（未提交的编号从此 resolve 不到——'not-delivered'）
+  const discardStaging = (taskId, batchId) => {
+    const t = taskOf(taskId);
+    const b = Number(batchId);
+    const st = t.staging.get(b);
+    if (!st) return { discarded: 0 };
+    t.staging.delete(b);
+    t.snapIds.delete(st.snapshotId);
+    return { discarded: st.entries.size };
+  };
+
+  // markBatchSent：快照工具在 RESULT_LIMIT 截断边界处记账「实际发送给模型」的条目 id 子集
+  // （r43 C：编号只在模型见过的文本里可引用——没发过的条目永远不进交付集，同批猜号无路可走）。
+  // 只收本批存在的 entryId；重复调用整体覆盖（最后一次发送状态为准）
+  const markBatchSent = (taskId, batchId, sentIds) => {
+    const t = taskOf(taskId);
+    const b = Number(batchId);
+    const st = t.staging.get(b);
+    if (!st) return { marked: 0 };
+    const want = sentIds instanceof Set ? sentIds : new Set(Array.isArray(sentIds) ? sentIds : []);
+    const kept = new Set([...want].filter((id) => st.entries.has(id)));
+    st.sentIds = kept;
+    return { marked: kept.size };
+  };
+
+  // commitPending / discardPending：工具循环提交点与轮次异常清理（LLM 链，TRD 提交时点口径）。
+  // commitPending 只提交各批 markBatchSent 标记过的子集（未标记批次一条不提交、槽位照常消费）；
+  // mirrored 带回每批新提交的 entryIds，供工具循环向 SW 权威登记镜像（na.delivery.commit）
+  const commitPending = (taskId) => {
+    const t = taskOf(taskId);
+    let committed = 0;
+    const mirrored = [];
+    for (const b of [...t.staging.keys()]) {
+      const st = t.staging.get(b);
+      const ids = st.sentIds ? [...st.sentIds] : [];
+      const r = commitDelivery(taskId, b, ids, null);
+      committed += r.committed || 0;
+      if (r.committedEntryIds?.length) mirrored.push({ batchId: b, entryIds: r.committedEntryIds });
+    }
+    return { committed, mirrored };
+  };
+  const discardPending = (taskId) => {
+    const t = taskOf(taskId);
+    let discarded = 0;
+    for (const b of [...t.staging.keys()]) discarded += discardStaging(taskId, b).discarded;
+    return { discarded };
+  };
+
+  // taskEntryCount：任务条目计数（staging + delivered；加法助手，不在 K3 冻结四接口内）——
+  // browser-tools 的 naActive 判「na 链是否激活」用：账本零条目 = 旧世界（单测直种快照账 /
+  // 任务从未快照过），引用解析失败回落旧接线 omxRef 既有机械，不抢旧拒绝文案
+  const taskEntryCount = (taskId) => {
+    const t = tasks.get(String(taskId ?? ''));
+    return t ? t.delivered.size + t.staging.size : 0;
+  };
+
+  // invalidateDelivery：换代/取消失效。scope 'task' 清整个任务；'tab' 按 generation.tabId；
+  // 'batch' 按 generation.batchId（staging 一并清）。幂等：重复 invalidate 同范围返回 0。
+  const invalidateDelivery = (taskId, scope, generation) => {
+    const t = taskOf(taskId);
+    const gen = generation && typeof generation === 'object' ? generation : {};
+    let invalidated = 0;
+    if (scope === 'task') {
+      invalidated = t.delivered.size;
+      t.delivered.clear();
+      for (const b of [...t.staging.keys()]) invalidated += discardStaging(taskId, b).discarded;
+    } else if (scope === 'tab') {
+      for (const [ref, e] of [...t.delivered]) {
+        if (gen.tabId != null && e.tabId === gen.tabId) { t.delivered.delete(ref); invalidated += 1; }
+      }
+      for (const [b, st] of [...t.staging]) {
+        if (gen.tabId != null && st.identity && st.identity.tabId === gen.tabId) invalidated += discardStaging(taskId, b).discarded;
+      }
+    } else if (scope === 'batch') {
+      invalidated = discardStaging(taskId, gen.batchId).discarded;
+    }
+    return { invalidated };
+  };
+
+  // resolveDeliveredRef（D3 唯一解析入口）：facts / 审批预览 / meta / do 全消费本函数结果。
+  // expectedIdentity {tabId?, documentId?, token?} 逐项复核；失败返回结构化
+  // {ok:false, code, reason, message}（reason ∈ NAV_ERROR_REASONS 键）。
+  const resolveDeliveredRef = (taskId, externalRef, expectedIdentity) => {
+    const t = taskOf(taskId);
+    const ref = Number(externalRef);
+    const e = Number.isInteger(ref) && ref > 0 ? t.delivered.get(ref) : null;
+    if (!e) return { ok: false, code: 'not-delivered', reason: 'ref-unknown', message: '编号不在当前页面或未交付' };
+    const exp = expectedIdentity && typeof expectedIdentity === 'object' ? expectedIdentity : null;
+    if (exp) {
+      if (exp.tabId != null && e.tabId !== exp.tabId) {
+        return { ok: false, code: 'stale-generation', reason: 'tab-changed', message: '目标已切换到其他标签页' };
+      }
+      if (exp.documentId != null && e.documentId != null && e.documentId !== exp.documentId) {
+        return { ok: false, code: 'stale-generation', reason: 'doc-changed', message: '页面已跳转，请重新读取' };
+      }
+      if (exp.token != null && String(exp.token) !== e.token) {
+        return { ok: false, code: 'stale-generation', reason: 'elem-replaced', message: '目标元素已被页面替换' };
+      }
+    }
+    return { entryId: e.entryId, externalRef: e.externalRef, tabId: e.tabId, docGen: e.docGen, documentId: e.documentId, snapGen: e.snapGen, innerN: e.innerN, token: e.token };
+  };
+
+  return {
+    assignBatch, assignSnapshotId, stageSnapshot, commitDelivery, discardStaging,
+    markBatchSent, commitPending, discardPending, invalidateDelivery, resolveDeliveredRef,
+    taskEntryCount,
+    // 诊断/测试面
+    deliveredCount: (taskId) => taskOf(taskId).delivered.size,
+    stagingCount: (taskId) => taskOf(taskId).staging.size,
+  };
 }

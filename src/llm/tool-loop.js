@@ -12,7 +12,7 @@
 // 全部是函数体内取值，模块求值期不解引用，安全。
 
 import { buildDisplayArgs } from './browser-tools.js';
-import { NA_DELIVERY_MESSAGES } from './nav-contracts.js';
+import { NA_DELIVERY_MESSAGES, formatNavErrorText, navErrorBlock } from './nav-contracts.js';
 
 export const RESULT_LIMIT = 24000; // 回填给模型的单个工具结果上限（字符）；snapshot_interactive 的截断边界按它整行预截（r43 C，两边共用同一常量）
 const DISPLAY_LIMIT = 2000; // 步骤卡片里展示的结果上限
@@ -281,7 +281,10 @@ export async function runToolLoop({ messages, tools, callModel, approve, gate, o
             finish('failed', verdict.message || verdict.note || '任务已交还用户。', true);
             return end('returned');
           }
-          finish('failed', verdict.message || '用户不允许执行这个操作。', true); continue;
+          // D6：闸门 block 结论带 K6 块（runtime 四出口附加字段）→ 失败文本后追加单行错误块
+          //（LLM 链文本化模板）；不带块的其他 block 结论文本字节不变
+          const blockMsg = verdict.message || '用户不允许执行这个操作。';
+          finish('failed', verdict.navError ? `${blockMsg}\n${formatNavErrorText(verdict.navError)}` : blockMsg, true); continue;
         }
       }
       if (act !== 'run' && (tool.needsApproval || act === 'ask' || act === 'redline')) {
@@ -333,7 +336,9 @@ export async function runToolLoop({ messages, tools, callModel, approve, gate, o
         if (guardReturned()) return end('returned'); // B12：终态后不再请求模型
       } catch (e) {
         if (signal?.aborted) { finish('cancelled', '用户已停止'); return end('cancelled'); }
-        finish('failed', `执行失败：${e?.message || e}`, true);
+        // D6 文本化模板（LLM 链入口）：结构化错误（deterministic===true，真输入前明确回执）
+        // 换单行 K6 错误块；其余保持旧文本字节不变（已发未观察不冒充确定）
+        finish('failed', e?.deterministic === true ? formatNavErrorText(navErrorBlock(e)) : `执行失败：${e?.message || e}`, true);
         if (guardReturned()) return end('returned'); // B12：终态后不再请求模型
       }
     }

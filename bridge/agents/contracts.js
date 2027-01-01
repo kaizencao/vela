@@ -145,5 +145,48 @@ export function formatNavErrorText(err) {
     `deterministic=${v('deterministic')}`, `dispatchState=${v('dispatchState')}`].join(' ');
 }
 
+// ---- D6 镜像（与 src/llm/nav-contracts.js 同名函数逐行为镜像；镜像一致性由
+// test-nav-contracts-unit.mjs 双 import 行为面断言）----
+
+export const NAV_ERROR_CODE_VALUES = Object.freeze(Object.values(NAV_ERROR_CODES));
+
+export function navError(code, message, opts = {}) {
+  const e = new Error(String(message));
+  e.code = String(code || 'ext-error'); // 旧码原样保留
+  if (opts.k6Code) e.navCode = String(opts.k6Code);            // K6 四码（NAV_ERROR_CODES 值；不覆写 e.code）
+  if (opts.k6Reason) e.reason = String(opts.k6Reason);         // K6 reason（NAV_ERROR_REASONS 键）
+  if (opts.messageKey) e.messageKey = String(opts.messageKey); // 出口映射 messageKey（诊断 / 测试锚点）
+  e.deterministic = true; // 出口证明：结构化明确回执（真输入前拒绝）
+  e.dispatchState = DISPATCH_STATES.includes(opts.dispatchState) ? opts.dispatchState : 'not-dispatched';
+  return e;
+}
+
+export function navErrorBlock(e) {
+  const message = String((e && e.message) || e || '');
+  if (e && e.deterministic === true) {
+    const navCode = e.navCode != null ? String(e.navCode) : '';
+    return {
+      code: NAV_ERROR_CODE_VALUES.includes(navCode) ? navCode : '',
+      reason: e.reason != null ? String(e.reason) : '',
+      message,
+      deterministic: true,
+      dispatchState: DISPATCH_STATES.includes(e.dispatchState) ? e.dispatchState : 'not-dispatched',
+    };
+  }
+  return { code: '', reason: '', message, deterministic: false, dispatchState: 'dispatch-unknown' };
+}
+
+export function navErrorPayload(e, fallbackCode = 'ext-error') {
+  const b = navErrorBlock(e);
+  const payload = { code: (e && e.code != null && String(e.code)) || fallbackCode, message: b.message };
+  if (b.deterministic === true) {
+    payload.reason = b.reason;
+    payload.deterministic = true;
+    payload.dispatchState = b.dispatchState;
+    if (b.code) payload.navCode = b.code;
+  }
+  return payload;
+}
+
 export const HOLD_RECORD_FIELDS = Object.freeze(['holdId', 'semanticKey', 'expectedTarget', 'sinceTs', 'source']);
 export const HOLD_SOURCES = Object.freeze(['llm', 'bridge']);

@@ -12,7 +12,7 @@ import { getAdapter, listAgents } from './agents/registry.js';
 import { expandTilde, resolveWorkspaceRoot, removeWorkspaceRoot, sanitizeRelPath, createUploadManager, snapshotWorkspaceRoot, restoreWorkspaceFromSnapshot } from './workspace.js';
 import { knownExtensionIds } from './known-extensions.js';
 import { parseCaps, PAGE_READ_TIMEOUT_MS } from './agents/page-tool.js';
-import { REF_CONTRACT_CAP } from './agents/contracts.js';
+import { REF_CONTRACT_CAP, navErrorPayload } from './agents/contracts.js';
 
 // 协议版本：握手时扩展带 v（缺失按 1 = 老扩展），显式 <1 或 >2 拒。
 // 2 = PS-6 收紧后的协议（来源白名单 / token 纪律 / 事件按会话投递 / fs root 约束）；
@@ -139,6 +139,15 @@ export function startServer({ port, token, hub, bridgeVersion, onShutdown }) {
           else {
             const e = new Error(msg.error?.message || '扩展处理页面读取失败');
             e.code = msg.error?.code || 'ext-error';
+            // D6 错误协议入口（桥→SDK）：K6 字段加法挂上 Error——page-act / page-type 的
+            // catch 据 e.deterministic === true 判「扩展结构化明确回执」（废除 e?.code
+            // 存在性判断）；旧扩展不带这些字段，行为与旧接线一致
+            if (msg.error?.deterministic === true) {
+              e.reason = msg.error.reason;
+              e.deterministic = true;
+              e.dispatchState = msg.error.dispatchState;
+              if (msg.error.navCode) e.navCode = msg.error.navCode;
+            }
             pending.reject(e);
           }
         }
@@ -151,7 +160,9 @@ export function startServer({ port, token, hub, bridgeVersion, onShutdown }) {
         send(ws, {
           id: msg.id,
           ok: false,
-          error: { code: err.code || 'internal', message: err.message || String(err) },
+          // D6（扩展→桥方向的错误回执）：桥侧本地错误（超时 / 断开）无 K6 字段——payload
+          // 与旧形状一致（code 兜底 'internal'），扩展侧消费方按 dispatch-unknown 收口
+          error: navErrorPayload(err, 'internal'),
         });
       }
     });

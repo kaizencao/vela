@@ -243,6 +243,62 @@ export function formatNavErrorText(err) {
     `deterministic=${v('deterministic')}`, `dispatchState=${v('dispatchState')}`].join(' ');
 }
 
+// ---------- D6：七层出口映射实施（错误工厂 / 出口块 / 传输载荷） ----------
+
+// K6 四码值表（navErrorBlock 只认这四个值进 code 槽；出口映射里「保留原码」行不入四码体系）
+export const NAV_ERROR_CODE_VALUES = Object.freeze(Object.values(NAV_ERROR_CODES));
+
+// navError：错误产生点（第 1 层出口，TRD §3.4 七层映射）抛出时钉好 K6 字段。e.code 保留
+// 旧值（既有按 code 分流的消费面与申报表外测试不动），K6 字段全部加法。工厂只给出入口能
+// 证明「结构化明确回执」的错误用——拒绝发生在真输入之前（身份 / 协议拒绝，页面零接触）；
+// 证明不了的出口（注入超时 / 桥断连 / 已发未观察）不经过工厂，catch 层按保守收口。
+export function navError(code, message, opts = {}) {
+  const e = new Error(String(message));
+  e.code = String(code || 'ext-error'); // 旧码原样保留
+  if (opts.k6Code) e.navCode = String(opts.k6Code);            // K6 四码（NAV_ERROR_CODES 值；不覆写 e.code）
+  if (opts.k6Reason) e.reason = String(opts.k6Reason);         // K6 reason（NAV_ERROR_REASONS 键）
+  if (opts.messageKey) e.messageKey = String(opts.messageKey); // 出口映射 messageKey（诊断 / 测试锚点）
+  e.deterministic = true; // 出口证明：结构化明确回执（真输入前拒绝）
+  e.dispatchState = DISPATCH_STATES.includes(opts.dispatchState) ? opts.dispatchState : 'not-dispatched';
+  return e;
+}
+
+// navErrorBlock：错误传递入口（第 2~6 层）把 Error 归一成五字段出口块（键序=NAV_ERROR_FIELDS，
+// 成功回执之外才有本块）。D6 deterministic 贯通：仅 e.deterministic === true 判结构化确定
+//（废除旧接线「e?.code 存在即明确报错」的 fallback——注入超时 / 桥断连这类已发未观察错误
+// 带着旧码会被误判确定）；否则一律保守：deterministic:false + dispatch-unknown，code/reason
+// 不外泄（message 原样保留）。code 槽只装 K6 四码；「保留原码」出口（restricted-page 等）
+// 四码体系之外，code/reason 空缺（formatNavErrorText 空值原样空缺）。
+export function navErrorBlock(e) {
+  const message = String((e && e.message) || e || '');
+  if (e && e.deterministic === true) {
+    const navCode = e.navCode != null ? String(e.navCode) : '';
+    return {
+      code: NAV_ERROR_CODE_VALUES.includes(navCode) ? navCode : '',
+      reason: e.reason != null ? String(e.reason) : '',
+      message,
+      deterministic: true,
+      dispatchState: DISPATCH_STATES.includes(e.dispatchState) ? e.dispatchState : 'not-dispatched',
+    };
+  }
+  return { code: '', reason: '', message, deterministic: false, dispatchState: 'dispatch-unknown' };
+}
+
+// 传输帧加法载荷（SW / client 入口用）：旧 code/message 字段原样保留（无码错误 fallbackCode
+// 兜底，形状与旧接线一致），结构化错误追加 K6 字段——下游据 deterministic 判定，传输兼容面
+// 零破坏。K6 四码装 navCode（code 槽留旧码）；「保留原码」出口只有 deterministic/dispatchState。
+export function navErrorPayload(e, fallbackCode = 'ext-error') {
+  const b = navErrorBlock(e);
+  const payload = { code: (e && e.code != null && String(e.code)) || fallbackCode, message: b.message };
+  if (b.deterministic === true) {
+    payload.reason = b.reason;
+    payload.deterministic = true;
+    payload.dispatchState = b.dispatchState;
+    if (b.code) payload.navCode = b.code;
+  }
+  return payload;
+}
+
 // ---------- executionHold（K6/E 包：未知结果的执行限制） ----------
 
 // HoldRecord={holdId, semanticKey, expectedTarget, sinceTs, source}；任务下多记录集合，多条 unknown 不互覆盖

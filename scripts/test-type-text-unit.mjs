@@ -532,7 +532,12 @@ test('tool-loop §9C：敏感硬拒绝进真循环——工具不执行、审批
   });
   assert.equal(r.stopReason, 'end');
   const toolRow = r.messages.find((m) => m.role === 'tool');
-  assert.equal(toolRow.content, TYPE_TEXT_MESSAGES.sensitive);
+  assert.ok(toolRow.content.startsWith(TYPE_TEXT_MESSAGES.sensitive), '敏感文案本体不变（recovery 交还用户，文案冻结）');
+  assert.equal(
+    toolRow.content,
+    `${TYPE_TEXT_MESSAGES.sensitive}\nVELA_NAV_ERROR code=blocked_by_policy reason=sensitive-input message=${TYPE_TEXT_MESSAGES.sensitive} deterministic=true dispatchState=not-dispatched`,
+    'D6：LLM 结果文本化——拒绝文案后接 K6 五字段错误块行（键序冻结）',
+  );
   const call = events.find((e) => e.kind === 'tool_call' && e.id === 'c1');
   assert.equal(call.title, 'type_text: 输入 #3', '步骤标题只有序号（字符数在 detail）');
   assert.ok(call.detail.includes('textLen'), 'display 走 buildDisplayArgs 单点');

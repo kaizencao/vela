@@ -510,10 +510,13 @@ test('PS-4：本机 / 内网的网站存了「总是允许」也照问（判定�
     assert.deepEqual(
       judge({ tool: click, args, siteState: 'allow', page: page({ url, target }) }),
       { action: 'ask', target, site, sitePrivate: true }, note);
-    // 禁止照常生效：更严的规则不放松（四种结论里 block 不带 sitePrivate）
+    // 禁止照常生效：更严的规则不放松（四种结论里 block 不带 sitePrivate）；D6 加法：block 结论带 K6 五字段块
     assert.deepEqual(
       judge({ tool: click, args, siteState: 'block', page: page({ url, target }) }),
-      { action: 'block', reason: 'site-blocked', note: BLOCK_NOTE, message: BLOCK_MESSAGE, site }, note);
+      {
+        action: 'block', reason: 'site-blocked', note: BLOCK_NOTE, message: BLOCK_MESSAGE, site,
+        navError: { code: 'blocked_by_policy', reason: 'site-rule', message: BLOCK_MESSAGE, deterministic: true, dispatchState: 'not-dispatched' },
+      }, note);
     // 只读照常直接做（判定次序不变：只读排在网站规则前面）
     assert.deepEqual(
       judge({ tool: byName('snapshot_interactive'), args: {}, siteState: 'allow', page: page({ url }) }),
@@ -811,13 +814,19 @@ test('网站被禁止：什么档位都不执行；不按网站算的工具不�
   assert.equal(BLOCK_MESSAGE, '用户禁止在这个网站使用 Vela，请换用其他方式或直接告诉用户。');
   for (const mode of MODES) {
     const v = judge({ tool: click, args: { ref: '#1' }, mode, siteState: 'block', page: page({ target: el(['立即支付']) }) });
-    assert.deepEqual(v, { action: 'block', reason: 'site-blocked', note: BLOCK_NOTE, message: BLOCK_MESSAGE, site: 'shop.example.com' }, mode);
+    assert.deepEqual(v, {
+      action: 'block', reason: 'site-blocked', note: BLOCK_NOTE, message: BLOCK_MESSAGE, site: 'shop.example.com',
+      navError: { code: 'blocked_by_policy', reason: 'site-rule', message: BLOCK_MESSAGE, deterministic: true, dispatchState: 'not-dispatched' },
+    }, mode);
   }
   // 按参数里的地址算的工具：地址那个网站被禁止
   assert.equal(judge({ tool: byName('open_tab'), args: { url: 'https://blocked.example/x' }, mode: 'bypassPermissions', siteState: 'block' }).action, 'block');
   // 只读工具在禁止的网站上也不执行
   const v = judge({ tool: byName('read_tab'), args: { tab_id: 3 }, siteState: 'block', page: page({ url: 'https://blocked.example/x' }) });
-  assert.deepEqual(v, { action: 'block', reason: 'site-blocked', note: BLOCK_NOTE, message: BLOCK_MESSAGE, site: 'blocked.example' });
+  assert.deepEqual(v, {
+    action: 'block', reason: 'site-blocked', note: BLOCK_NOTE, message: BLOCK_MESSAGE, site: 'blocked.example',
+    navError: { code: 'blocked_by_policy', reason: 'site-rule', message: BLOCK_MESSAGE, deterministic: true, dispatchState: 'not-dispatched' },
+  });
   // 写文件、下载不按网站算：传进来网站规则也不算
   for (const [tool, args] of [[byName('download_file'), WRITE_ARGS], [fsTools().find((t) => t.name === 'write_file'), FILE_ARGS]]) {
     assert.equal(judge({ tool, args, siteState: 'block' }).action, 'ask', tool.name);
@@ -833,6 +842,7 @@ test('四种结论都带 site（这次操作落在的网站）：界面据此画
   // block
   assert.deepEqual(judge({ tool: click, args: { ref: '#1' }, siteState: 'block', page: page() }), {
     action: 'block', reason: 'site-blocked', note: BLOCK_NOTE, message: BLOCK_MESSAGE, site: 'shop.example.com',
+    navError: { code: 'blocked_by_policy', reason: 'site-rule', message: BLOCK_MESSAGE, deterministic: true, dispatchState: 'not-dispatched' },
   });
   // redline
   const red = judge({ tool: click, args: { ref: '#1' }, page: page({ target: el(['立即支付']) }) });
@@ -1017,7 +1027,10 @@ test('createPermGate 接真实的网站规则：存储里预置的规则生效�
   try {
     globalThis.chrome = { storage: store({ 'shop.example.com': { mode: 'block', updatedAt: 1 } }) };
     const v = await createPermGate(hooks)({ tool, args: { ref: '#1' } });
-    assert.deepEqual(v, { action: 'block', reason: 'site-blocked', note: BLOCK_NOTE, message: BLOCK_MESSAGE, site: 'shop.example.com' });
+    assert.deepEqual(v, {
+      action: 'block', reason: 'site-blocked', note: BLOCK_NOTE, message: BLOCK_MESSAGE, site: 'shop.example.com',
+      navError: { code: 'blocked_by_policy', reason: 'site-rule', message: BLOCK_MESSAGE, deterministic: true, dispatchState: 'not-dispatched' },
+    });
     globalThis.chrome = { storage: store({ 'shop.example.com': { mode: 'allow', updatedAt: 1 } }) };
     // 自动放行排在网站规则前面：换回每步审批才看得出是网站规则放行的
     assert.equal((await createPermGate({ ...hooks, getMode: () => 'default' })({ tool, args: { ref: '#1' } })).reason, 'site-allowed');
@@ -1043,10 +1056,16 @@ test('createPermGate 的 userSite：用户亲手发起的这一轮，只读工�
   assert.deepEqual(v, { action: 'run', reason: 'read-only', note: '', site: 'shop.example.com' });
   // 同一轮里，有副作用的操作照常拦（豁免只给「读」）
   const w = await createPermGate(hooks('shop.example.com'))({ tool: clickTool2, args: { ref: '#1' } });
-  assert.deepEqual(w, { action: 'block', reason: 'site-blocked', note: BLOCK_NOTE, message: BLOCK_MESSAGE, site: 'shop.example.com' });
+  assert.deepEqual(w, {
+    action: 'block', reason: 'site-blocked', note: BLOCK_NOTE, message: BLOCK_MESSAGE, site: 'shop.example.com',
+    navError: { code: 'blocked_by_policy', reason: 'site-rule', message: BLOCK_MESSAGE, deterministic: true, dispatchState: 'not-dispatched' },
+  });
   // 联网读取是有副作用的：地址就算落在同一个网站也拦
   const f = await createPermGate(hooks('example.com'))({ tool: byName('fetch_url'), args: { url: 'https://example.com/page' } });
-  assert.deepEqual(f, { action: 'block', reason: 'site-blocked', note: BLOCK_NOTE, message: BLOCK_MESSAGE, site: 'example.com' });
+  assert.deepEqual(f, {
+    action: 'block', reason: 'site-blocked', note: BLOCK_NOTE, message: BLOCK_MESSAGE, site: 'example.com',
+    navError: { code: 'blocked_by_policy', reason: 'site-rule', message: BLOCK_MESSAGE, deterministic: true, dispatchState: 'not-dispatched' },
+  });
   // 别的禁止网站不放行（只豁免用户所在的那个网站）
   const x = await createPermGate(hooks('other.example'))({ tool: readTool, args: {} });
   assert.equal(x.action, 'block');

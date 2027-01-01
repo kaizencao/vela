@@ -39,6 +39,7 @@ import { tool } from '@anthropic-ai/claude-agent-sdk';
 // omxRefOf 沿 page-act.js 复用（同文件单向 import 不成环）；server 名留同值副本 + 单测钉相等。
 // r43 B 包：执行授权票据失效文案同源复用（page_type 与 click 同一授权通道）
 import { omxRefOf, PAGE_ACT_SERVER_NAME, PAGE_ACT_GRANT_STALE_TEXT } from './page-act.js';
+import { formatNavErrorText, navErrorBlock } from './contracts.js';
 
 // 与 page-tool.js 的 PAGE_SERVER_NAME 同值（import page-tool 会成环，留同值副本 + 单测钉相等）
 export const PAGE_TYPE_SERVER_NAME = 'vela-page';
@@ -291,7 +292,13 @@ export async function pageTypeHandler(deps = {}, input = {}) {
       waitText, waitSelector, waitMs, gone, ...naParam,
     }, PAGE_TYPE_DO_TIMEOUT_MS, PAGE_TYPE_UNCERTAIN_TEXT);
   } catch (e) {
-    if (e?.code) return textResult(`输入执行失败：${e?.message || e}`); // 扩展明确报错：输入结果已知
+    // D6 deterministic 贯通（TRD §3.4，与 page_click 同款）：仅 e.deterministic === true 判
+    // 「扩展结构化明确回执」（真输入前拒绝，结果已知）——旧文案后追加单行 K6 错误块；其余
+    //（桥侧超时 / 断开 / 注入超时等已发未观察）保持不确定措辞原样——不再按 e?.code 存在
+    // 与否分流，注入超时携带的旧码不再误判成明确失败，也不得降格成 stale_ref
+    if (e?.deterministic === true) {
+      return textResult(`输入执行失败：${e?.message || e}\n${formatNavErrorText(navErrorBlock(e))}`);
+    }
     return textResult(String(e?.message || e)); // 桥侧超时 / 断开：不确定措辞已含叮嘱
   }
   return { content: [{ type: 'text', text: formatPageTypeResult({ ...r, ref, element: meta?.element ?? null }) }] };

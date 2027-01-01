@@ -56,6 +56,7 @@ export const SUITES = [
   ['r43 B 包审批与执行授权 QA：验收 7a-h 调度器 / 响应锁 / hub 迟到矩阵 / 恢复链与契约两端一致（离线）', ['scripts/verify-perm-recovery-qa.mjs'], { offline: true }],
   ['r43 C 包 ref 交付契约 QA：编号域与换算 / 截断边界不授权 / token 不出页 / 多入口一致 / 新快照旧编号拒绝 / 审批等待期失效（离线）', ['scripts/verify-ref-contract-qa.mjs'], { offline: true }],
   ['r43 C 包 SW 生命周期 QA：六类状态表 / 四态交叉表 / 就绪握手 / na.delivery 四消息幂等失败码 / 两注入入口（离线）', ['scripts/verify-sw-lifecycle-qa.mjs'], { offline: true }],
+  ['r43 D 包错误契约 QA：真 SW 原始出口起步的四码端到端 / 五字段无第六字段 / 注入超时不降格 stale_ref / 降级线两阶段 / cap-missing 交叉表④ / 方案 A 两引擎差异 / 哨兵不进 K6 错误面（离线）', ['scripts/verify-error-contract-qa.mjs'], { offline: true }],
   ['审批卡按网站放开：网站行 / 做了会怎样 / 总是允许落定 单元', ['scripts/test-perm-card-unit.mjs'], { offline: true }],
   ['自动放行：生效档位 / session 键名 / 确认框与提示文案 / 设置归一 单元', ['scripts/test-perm-mode-unit.mjs'], { offline: true }],
   ['敏感输入框脱敏：识别规则 / 遮罩视图 / 五个取值出口嵌入一致性 单元', ['scripts/test-sensitive-input.mjs'], { offline: true }],

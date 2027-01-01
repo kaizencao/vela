@@ -218,23 +218,38 @@ test('输入 handler：拒绝返回明确中文错误且不 do，仍然恰一次
   assert.equal(calls.asked, 1);
 });
 
-test('输入 handler：meta 失败 → 页面输入失败：前缀；do 明确报错（带 code）→ 输入执行失败：前缀；桥侧超时（无 code）→ 不确定措辞', async () => {
+test('输入 handler：meta 失败 → 页面输入失败：前缀；结构化明确回执（deterministic）→ 输入执行失败：前缀+K6 错误块；已发未观察 → 不确定措辞', async () => {
+  // r43 D6 七层映射反转（TRD §3.4，与 page_click 同款）：仅 e.deterministic === true 判
+  // 「扩展结构化明确回执」——旧接线按 e?.code 存在与否分流已废除（注入超时携带旧码不得
+  // 误判成明确失败，也不降格 stale_ref）
   const metaErr = Object.assign(new Error('页面不允许扩展访问：https://vela.test/pay'), { code: 'restricted-page' });
   const a = await pageTypeHandler(makeDeps({ metaErr }).deps, { ref: '#1', text: 'x' });
   assert.ok(a.isError && resultText(a).startsWith('页面输入失败：'), resultText(a));
-  const stale = Object.assign(new Error('ref 已过期（页面可能已重渲染或已跳转），请重新 snapshot_interactive'), { code: 'type-failed' });
+  const stale = Object.assign(new Error('ref 已过期（页面可能已重渲染或已跳转），请重新 snapshot_interactive'), {
+    code: 'type-failed', navCode: 'stale_ref', reason: 'ref-unknown', deterministic: true, dispatchState: 'not-dispatched',
+  });
   const b = await pageTypeHandler(makeDeps({ doErr: stale }).deps, { ref: '#1', text: 'x' });
   assert.ok(b.isError && resultText(b).startsWith('输入执行失败：'), resultText(b));
   assert.ok(resultText(b).includes('ref 已过期'));
+  assert.ok(resultText(b).includes('VELA_NAV_ERROR code=stale_ref reason=ref-unknown'), resultText(b));
+  assert.ok(resultText(b).includes('deterministic=true dispatchState=not-dispatched'), resultText(b));
+  // 旧码在但不确定（注入超时 / SW 侧未走 navError 的错误）：原样转述，不冒充明确失败
+  const timedOut = Object.assign(new Error(PAGE_TYPE_UNCERTAIN_TEXT), { code: 'exec-timeout' });
+  const c2 = await pageTypeHandler(makeDeps({ doErr: timedOut }).deps, { ref: '#1', text: 'x' });
+  assert.equal(resultText(c2), PAGE_TYPE_UNCERTAIN_TEXT, '带旧码但无 deterministic → 原样转述（e?.code 分流已废除）');
   const c = await pageTypeHandler(makeDeps({ doErr: new Error(PAGE_TYPE_UNCERTAIN_TEXT) }).deps, { ref: '#1', text: 'x' });
   assert.equal(resultText(c), PAGE_TYPE_UNCERTAIN_TEXT, '无 code → 原样转述不确定措辞（不写「输入执行失败」）');
   assert.ok(PAGE_TYPE_UNCERTAIN_TEXT.includes('不要假定输入已发生或提交已发生'), '不确定措辞带叮嘱');
 });
 
 test('输入 handler：not-editable（页面报非输入框）走明确失败前缀，错误原文透传', async () => {
-  const notEditable = Object.assign(new Error('该元素不是文本输入框（page_type 只支持 input 与 textarea）'), { code: 'type-failed' });
+  // SW 侧 typeByRef 明确失败经 navError 到达（stale_ref/ref-unknown，真输入前）
+  const notEditable = Object.assign(new Error('该元素不是文本输入框（page_type 只支持 input 与 textarea）'), {
+    code: 'type-failed', navCode: 'stale_ref', reason: 'ref-unknown', deterministic: true, dispatchState: 'not-dispatched',
+  });
   const r = await pageTypeHandler(makeDeps({ doErr: notEditable }).deps, { ref: '#2', text: 'x' });
   assert.ok(r.isError && resultText(r).includes('page_type 只支持 input 与 textarea'), resultText(r));
+  assert.ok(resultText(r).includes('VELA_NAV_ERROR code=stale_ref'), resultText(r));
 });
 
 // ---- 格式化纯函数（给模型看的文本形态）----
@@ -322,15 +337,16 @@ test('接线结构钉：SW om:page-type 处理端（meta/do 同形复用 / typeB
   assert.ok(src.includes('pageTypeMetaForAgent'));
   assert.ok(src.includes("args: [ref, params.text, clearFirst, submit]"), 'typeByRef 按位注入（ref/text/clearFirst/submit）');
   assert.ok(src.includes('func: typeByRef'));
-  assert.ok(src.includes("e.code = 'type-failed'"));
+  // r43 D6 七层映射反转：SW 侧 type-failed / click-failed 改走 navError（K6 stale_ref/ref-unknown）
+  assert.ok(src.includes("navError('type-failed'"), 'type do 明确失败改走 navError');
   assert.ok(src.includes('为免写错页放弃本次输入'), 'do 前核对仍是活动标签的文案');
   assert.ok(src.includes('guardNewTabsBlock(tab.id)'), '写入前挂新标签页护栏');
   assert.ok(src.includes('const PAGE_ACT_EXEC_BUDGET_MS = 8000'), '写入注入预算复用 click 的 8s 常量');
   assert.ok(src.includes('Math.min(Math.max(Number(params.waitMs) || 8000, 200), 30000)'), '等待信号钳制 200~30000');
-  // r40 的处理端原样（frozen 面：只加不改）
+  // r40 的处理端原样（frozen 面：只加不改）；r43 D6：click-failed 同走 navError
   assert.ok(src.includes("msg?.type === 'om:page-click'"));
   assert.ok(src.includes("args: [ref, suppressNav]"));
-  assert.ok(src.includes("e.code = 'click-failed'"));
+  assert.ok(src.includes("navError('click-failed'"), 'click do 明确失败改走 navError');
   assert.ok(src.includes('snapInteractive, clickByRef, typeByRef, waitSignal, pageFacts'), 'typeByRef 加入 injected.js 复用清单');
 });
 

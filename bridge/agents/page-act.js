@@ -35,6 +35,7 @@
 // 本文件刻意不 createSdkMcpServer：server 仍由 page-tool.js 组装（三个工具同属一个
 // server），这里只借 SDK 的 tool() 定义工具
 import { tool } from '@anthropic-ai/claude-agent-sdk';
+import { formatNavErrorText, navErrorBlock } from './contracts.js';
 
 // 与 page-tool.js 的 PAGE_SERVER_NAME 同值（import 会成环，留同值副本 + 单测钉相等）
 export const PAGE_ACT_SERVER_NAME = 'vela-page';
@@ -358,7 +359,13 @@ export async function pageClickHandler(deps = {}, input = {}) {
       waitText, waitSelector, waitMs, gone, onSameTab, ...naParam,
     }, PAGE_CLICK_TIMEOUT_MS, PAGE_CLICK_UNCERTAIN_TEXT);
   } catch (e) {
-    if (e?.code) return textResult(`点击执行失败：${e?.message || e}`); // 扩展明确报错：点击结果已知
+    // D6 deterministic 贯通（TRD §3.4）：仅 e.deterministic === true 判「扩展结构化明确回执」
+    //（真输入前拒绝，结果已知）——旧文案后追加单行 K6 错误块；其余（桥侧超时 / 断开 /
+    // 注入超时等已发未观察）保持不确定措辞原样——不再按 e?.code 存在与否分流，注入超时
+    // 携带的旧码不再误判成明确失败，也不得降格成 stale_ref
+    if (e?.deterministic === true) {
+      return textResult(`点击执行失败：${e?.message || e}\n${formatNavErrorText(navErrorBlock(e))}`);
+    }
     return textResult(String(e?.message || e)); // 桥侧超时 / 断开：不确定措辞已含叮嘱
   }
   return { content: [{ type: 'text', text: formatPageClickResult({ ...r, ref }) }] };

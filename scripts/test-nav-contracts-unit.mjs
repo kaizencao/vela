@@ -382,6 +382,7 @@ test('r43 镜像一致性：bridge/agents/contracts.js 与扩展权威源逐导�
     'PERM_RECOVERY_REQUEST_ITEM_FIELDS', 'PERM_RECOVERY_UNSUPPORTED',
     'NAV_ERROR_CODES', 'NAV_ERROR_REASONS', 'DISPATCH_STATES', 'NAV_ERROR_EXIT_MAP',
     'NAV_ERROR_FIELDS', 'NAV_ERROR_JSON_FIELDS', 'NAV_ERROR_TEXT_FIELDS', 'NAV_ERROR_TEXT_PREFIX',
+    'NAV_ERROR_CODE_VALUES',
     'HOLD_RECORD_FIELDS', 'HOLD_SOURCES',
   ];
   for (const name of MIRROR_EXPORTS) {
@@ -393,6 +394,8 @@ test('r43 镜像一致性：bridge/agents/contracts.js 与扩展权威源逐导�
   const FUNCS = {
     deriveAttempts: [[], undefined, [{ actionId: 'a', retryKey: 'k', status: 'settled-failed' }], [{ actionId: 'a', retryKey: 'k', status: 'cleared' }, { actionId: 'b', retryKey: 'k', status: 'pending_settle' }]],
     formatNavErrorText: [undefined, {}, { code: 'stale_ref', reason: 'ref-unknown', message: 'm', deterministic: true, dispatchState: 'not-dispatched' }],
+    navErrorBlock: [undefined, {}, Object.assign(new Error('桥已断开'), { code: 'exec-timeout' }), Object.assign(new Error('拒绝'), { deterministic: true, navCode: 'stale_ref', reason: 'ref-unknown', dispatchState: 'not-dispatched' })],
+    navErrorPayload: [undefined, Object.assign(new Error('超时'), { code: 'exec-timeout' }), Object.assign(new Error('拒绝'), { code: 'click-failed', deterministic: true, navCode: 'stale_ref', reason: 'ref-unknown', dispatchState: 'not-dispatched' })],
   };
   for (const [name, inputs] of Object.entries(FUNCS)) {
     assert.ok(name in bridgeContracts && name in extContracts, `镜像缺纯函数 ${name}`);
@@ -591,6 +594,90 @@ test('r43 K6 独立期望值：四码 / 26 reasons 逐字 / dispatch 三态 / �
   // executionHold 记录形状
   assert.deepEqual(HOLD_RECORD_FIELDS, ['holdId', 'semanticKey', 'expectedTarget', 'sinceTs', 'source']);
   assert.deepEqual(HOLD_SOURCES, ['llm', 'bridge']);
+});
+
+// ==========================================================================
+// r43 D6：七层出口映射实施的行为面。工厂 / 块 / 载荷三函数的行为钉值：
+// 旧码保留 + K6 槽位加法、块键序=NAV_ERROR_FIELDS、四码白名单 code 槽、
+// 非结构化保守收口（deterministic:false + dispatch-unknown、不外泄旧码）、
+// 传输载荷旧形状兼容、文本化模板空值空缺、桥镜像行为面同输入同输出。
+// ==========================================================================
+
+test('r43 D6 行为面：navError 工厂旧码保留 + K6 槽位 / navErrorBlock 五字段键序与白名单 / navErrorPayload 传输加法 / 非结构化保守收口', () => {
+  // 工厂：旧码原样保留在 e.code（既有按 code 分流的消费面不动），K6 四码装 navCode 槽，五字段全部加法
+  const e1 = extContracts.navError('click-failed', '点击目标已不在页面上', { k6Code: 'stale_ref', k6Reason: 'ref-unknown', messageKey: 'err-identity' });
+  assert.equal(e1.code, 'click-failed', '旧码保留');
+  assert.equal(e1.navCode, 'stale_ref', 'K6 四码不覆写 e.code，装 navCode 槽');
+  assert.equal(e1.reason, 'ref-unknown');
+  assert.equal(e1.messageKey, 'err-identity');
+  assert.equal(e1.deterministic, true, '工厂只给出入口能证明「结构化明确回执」的错误用');
+  assert.equal(e1.dispatchState, 'not-dispatched');
+  // 保留原码出口（restricted-page 等）：不带 K6 参数——navCode / reason 不存在
+  const e2 = extContracts.navError('restricted-page', '当前页不支持截图');
+  assert.equal(e2.navCode, undefined);
+  assert.equal(e2.reason, undefined);
+  assert.equal(e2.deterministic, true);
+  assert.equal(e2.dispatchState, 'not-dispatched');
+  // dispatchState 非法值回落 not-dispatched（工厂在真输入前拒绝，不可能已分发）
+  assert.equal(extContracts.navError('x', 'm', { dispatchState: 'bogus' }).dispatchState, 'not-dispatched');
+
+  // 块：键序=NAV_ERROR_FIELDS（恰好五键）；code 槽只装四码白名单
+  const b1 = extContracts.navErrorBlock(e1);
+  assert.deepEqual(Object.keys(b1), NAV_ERROR_FIELDS, '出口块键序冻结');
+  assert.deepEqual(b1, { code: 'stale_ref', reason: 'ref-unknown', message: '点击目标已不在页面上', deterministic: true, dispatchState: 'not-dispatched' });
+  // 保留原码出口：四码体系之外，code / reason 空缺（文本化空值原样空缺）
+  const b2 = extContracts.navErrorBlock(e2);
+  assert.deepEqual(b2, { code: '', reason: '', message: '当前页不支持截图', deterministic: true, dispatchState: 'not-dispatched' });
+  // 白名单外 navCode 不进 code 槽
+  assert.equal(extContracts.navErrorBlock({ ...e1, navCode: 'not-a-k6-code' }).code, '');
+  // 非结构化（deterministic !== true）：保守收口——旧码不外泄（exec-timeout 不降格 stale_ref），一律 dispatch-unknown
+  assert.deepEqual(
+    extContracts.navErrorBlock(Object.assign(new Error('桥已断开'), { code: 'exec-timeout' })),
+    { code: '', reason: '', message: '桥已断开', deterministic: false, dispatchState: 'dispatch-unknown' },
+    '废除 e?.code 存在性 fallback',
+  );
+  assert.deepEqual(
+    extContracts.navErrorBlock(undefined),
+    { code: '', reason: '', message: '', deterministic: false, dispatchState: 'dispatch-unknown' },
+  );
+
+  // 传输载荷：旧形状 code / message 原样保留（形状与旧接线一致），结构化错误追加 K6 字段
+  assert.deepEqual(extContracts.navErrorPayload(e1), {
+    code: 'click-failed', message: '点击目标已不在页面上',
+    reason: 'ref-unknown', deterministic: true, dispatchState: 'not-dispatched', navCode: 'stale_ref',
+  });
+  // 保留原码出口：reason 空串照写（deterministic/dispatchState 在场），navCode 缺席（code 槽空）
+  assert.deepEqual(extContracts.navErrorPayload(e2, 'ext-error'), {
+    code: 'restricted-page', message: '当前页不支持截图', reason: '', deterministic: true, dispatchState: 'not-dispatched',
+  });
+  // 无码错误：fallbackCode 兜底（server.js 分发 catch 形状），非结构化不追加
+  assert.deepEqual(extContracts.navErrorPayload(new Error('分发失败'), 'internal'), { code: 'internal', message: '分发失败' });
+  assert.deepEqual(extContracts.navErrorPayload(Object.assign(new Error('超时'), { code: 'exec-timeout' })), { code: 'exec-timeout', message: '超时' });
+
+  // 文本化：LLM 结果文本化与桥 do 链共用同一模板——字段序钉死、空值空缺
+  assert.equal(
+    extContracts.formatNavErrorText(b1),
+    'VELA_NAV_ERROR code=stale_ref reason=ref-unknown message=点击目标已不在页面上 deterministic=true dispatchState=not-dispatched',
+  );
+  assert.equal(
+    extContracts.formatNavErrorText(b2),
+    'VELA_NAV_ERROR code= reason= message=当前页不支持截图 deterministic=true dispatchState=not-dispatched',
+  );
+
+  // 桥镜像行为面：工厂产物喂块与载荷，双 import 同输入同输出
+  const CASES = [
+    () => extContracts.navError('click-failed', 'm1', { k6Code: 'stale_ref', k6Reason: 'ref-unknown', messageKey: 'err-identity' }),
+    () => extContracts.navError('restricted-page', 'm2'),
+    () => Object.assign(new Error('m3'), { code: 'exec-timeout' }),
+    () => undefined,
+  ];
+  for (const mk of CASES) {
+    const a = mk();
+    const b = mk();
+    const ja = JSON.stringify([extContracts.navErrorBlock(a), extContracts.navErrorPayload(a, 'internal')]);
+    const jb = JSON.stringify([bridgeContracts.navErrorBlock(b), bridgeContracts.navErrorPayload(b, 'internal')]);
+    assert.equal(ja, jb, '桥镜像行为面漂移');
+  }
 });
 
 // ==========================================================================

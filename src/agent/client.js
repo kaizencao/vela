@@ -10,7 +10,7 @@ const CONNECT_TIMEOUT_MS = 10000;
 import { loadSettings, saveSettings } from '../llm/store.js';
 import { isCtxInvalid } from '../util/ctx-guard.js';
 import { EXT_PROTOCOL_VERSION, protocolMismatch, helloCaps } from './protocol.js';
-import { PERM_RECOVERY_OP, PERM_RECOVERY_UNSUPPORTED } from '../llm/nav-contracts.js';
+import { PERM_RECOVERY_OP, PERM_RECOVERY_UNSUPPORTED, navErrorPayload } from '../llm/nav-contracts.js';
 import { compressShot, fileToBase64Data } from '../ui/screenshot-qa.js';
 
 let singleton = null;
@@ -183,7 +183,18 @@ function createClient() {
       clearTimeout(pending.timer);
       client._pending.delete(m.id);
       if (m.ok) pending.resolve(m.result);
-      else pending.reject(Object.assign(new Error(m.error?.message || 'bridge 错误'), { code: m.error?.code }));
+      else {
+        // D6 错误协议（桥→扩展入口）：旧 code/message 语义不动，K6 字段加法挂上——消费方
+        // 据 e.deterministic === true 判结构化确定（废除按 code 存在性判断的依据）
+        const err = Object.assign(new Error(m.error?.message || 'bridge 错误'), { code: m.error?.code });
+        if (m.error?.deterministic === true) {
+          err.reason = m.error.reason;
+          err.deterministic = true;
+          err.dispatchState = m.error.dispatchState;
+          if (m.error.navCode) err.navCode = m.error.navCode;
+        }
+        pending.reject(err);
+      }
     },
 
     // 桥→扩展反向请求的应答：page.read（读页）转发给 SW（executeScript 读活动标签页在
@@ -253,7 +264,9 @@ function createClient() {
         }
       } catch (e) {
         ok = false;
-        error = { code: e?.code || 'ext-error', message: e?.message || String(e) };
+        // D6 错误协议入口（扩展内）：SW 结构化错误保留 K6 字段加法上抛（navErrorPayload——
+        // 旧 code/message 形状不动）；本地错误（无 deterministic）保持旧形状
+        error = navErrorPayload(e);
       }
       // 连接绑定（K4）：回写前核对未换连接——请求期间断开重连（_ws 换新对象）→ 本回执丢弃，
       // 不写上新连接（未决请求由恢复 op / 桥侧超时兜底）

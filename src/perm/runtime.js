@@ -234,14 +234,22 @@ export function judge(o) {
   // 截图外发（r37）：没有可截的目标（活动标签不可读 / 已关、独立聊天页没有前台网页）时不弹确认卡，
   // 直接给模型一句可读错误——卡弹了也没法执行
   if (policy.forceConfirm === true && page.noTarget === true) {
-    return { action: 'block', reason: 'no-target', note: '没有可截图的目标页面', message: '当前页不可用：请切到目标页面后重试' };
+    return {
+      action: 'block', reason: 'no-target', note: '没有可截图的目标页面', message: '当前页不可用：请切到目标页面后重试',
+      // D6 出口映射「runtime no-target」行：K6 五字段块（加法；tool-loop 据此在失败文本后附错误块）
+      navError: { code: 'stale_ref', reason: 'no-target', message: '当前页不可用：请切到目标页面后重试', deterministic: true, dispatchState: 'not-dispatched' },
+    };
   }
 
   // r42 type_text：探针判出敏感输入框（isSensitiveInput 全规则命中，或 inputType 是
   // password / email / tel 这类）——前置硬拒绝（在红线之前）：审批卡都不出、内容零回显。
   // 分类在 facts 侧做好（sensitiveHit 一个布尔），这里只认结论不给原因细节
   if (page.sensitiveHit === true) {
-    return { action: 'block', reason: 'type-sensitive', note: '已按敏感输入规则拦截，未弹确认卡', message: TYPE_TEXT_MESSAGES.sensitive };
+    return {
+      action: 'block', reason: 'type-sensitive', note: '已按敏感输入规则拦截，未弹确认卡', message: TYPE_TEXT_MESSAGES.sensitive,
+      // D6 出口映射「runtime LLM 敏感硬拒绝」行（文案不变，K6 块加法）
+      navError: { code: 'blocked_by_policy', reason: 'sensitive-input', message: TYPE_TEXT_MESSAGES.sensitive, deterministic: true, dispatchState: 'not-dispatched' },
+    };
   }
 
   // 1. 作用在哪个网站：按参数里的地址，或者按工具作用的那个网页。地址要带协议头，siteKey 才认得出
@@ -371,14 +379,24 @@ export function judge(o) {
     // 导航目标撞红线（r42 force-nav）：不出导航确认卡、执行端直接拒绝——独立文案，与截图
     // redline-hard 同构（审批不能覆盖硬拒绝）、独立 reason 互不串扰
     if (verdict.reason === 'redline-nav') {
-      return { action: 'block', reason: 'redline-nav', note: NAV_REDLINE_MESSAGE, message: NAV_REDLINE_MESSAGE, ...(site ? { site } : {}) };
+      return {
+        action: 'block', reason: 'redline-nav', note: NAV_REDLINE_MESSAGE, message: NAV_REDLINE_MESSAGE,
+        // D6 出口映射「runtime 导航硬红线」行（K6 块加法）
+        navError: { code: 'blocked_by_policy', reason: 'nav-redline', message: NAV_REDLINE_MESSAGE, deterministic: true, dispatchState: 'not-dispatched' },
+        ...(site ? { site } : {}),
+      };
     }
     // 截图外发撞上红线（r37）：不出确认卡、执行端直接拒绝——审批不能覆盖硬拒绝
     if (verdict.reason === 'redline-hard') {
       return { action: 'block', reason: 'redline-hard', note: SHOT_BLOCK_NOTE, message: SHOT_REJECT_MESSAGE, ...(site ? { site } : {}) };
     }
     // 其余 block 只会因网站规则（decide 的第一个判断），一定带网站
-    return { action: 'block', reason: 'site-blocked', note: BLOCK_NOTE, message: BLOCK_MESSAGE, ...(site ? { site } : {}) };
+    return {
+      action: 'block', reason: 'site-blocked', note: BLOCK_NOTE, message: BLOCK_MESSAGE,
+      // D6 出口映射「runtime 用户网站禁止」行（site-blocked 原串保留 UI 层，K6 块加法）
+      navError: { code: 'blocked_by_policy', reason: 'site-rule', message: BLOCK_MESSAGE, deterministic: true, dispatchState: 'not-dispatched' },
+      ...(site ? { site } : {}),
+    };
   }
   if (verdict.action === 'redline') {
     return withBase({

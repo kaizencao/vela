@@ -244,13 +244,24 @@ test('点击 handler：无 act caps 自报升级提示；拒绝路径不 do', as
   assert.equal(calls[PAGE_CLICK_OP].length, 1, '只有 meta 无 do');
 });
 
-test('点击 handler：扩展明确报错（带 code）→ 确定性失败文案；桥侧超时（无 code）→ 不确定措辞', async () => {
-  const refExpired = Object.assign(new Error('ref 已过期（页面可能已重渲染或已跳转），请重新 snapshot_interactive'), { code: 'click-failed' });
+test('点击 handler：结构化明确回执（deterministic）→ 失败文案+K6 错误块；已发未观察（带旧码但不确定）→ 原样转述；桥侧超时 → 不确定措辞', async () => {
+  // r43 D6 七层映射反转（TRD §3.4）：仅 e.deterministic === true 判「扩展结构化明确回执」——
+  // 旧接线按 e?.code 存在与否分流已废除（注入超时携带旧码不得误判成明确失败，也不降格 stale_ref）
+  const refExpired = Object.assign(new Error('ref 已过期（页面可能已重渲染或已跳转），请重新 snapshot_interactive'), {
+    code: 'click-failed', navCode: 'stale_ref', reason: 'ref-unknown', deterministic: true, dispatchState: 'not-dispatched',
+  });
   const a = await pageClickHandler(makeDeps({ doErr: refExpired }).deps, { ref: '#1' });
   assert.ok(a.isError && resultText(a).startsWith('点击执行失败：'), resultText(a));
   assert.ok(resultText(a).includes('ref 已过期'));
-  const b = await pageClickHandler(makeDeps({ doErr: new Error(PAGE_CLICK_UNCERTAIN_TEXT) }).deps, { ref: '#1' });
-  assert.equal(resultText(b), PAGE_CLICK_UNCERTAIN_TEXT, '无 code → 原样转述不确定措辞（不写「点击执行失败」）');
+  assert.ok(resultText(a).includes('VELA_NAV_ERROR code=stale_ref reason=ref-unknown'), resultText(a));
+  assert.ok(resultText(a).includes('deterministic=true dispatchState=not-dispatched'), resultText(a));
+  // 旧码在但不确定（注入超时 / SW 侧未走 navError 的错误）：按已发未观察收口——原样转述，
+  // 不加「点击执行失败：」前缀、不冒充明确失败
+  const timedOut = Object.assign(new Error(PAGE_CLICK_UNCERTAIN_TEXT), { code: 'exec-timeout' });
+  const b = await pageClickHandler(makeDeps({ doErr: timedOut }).deps, { ref: '#1' });
+  assert.equal(resultText(b), PAGE_CLICK_UNCERTAIN_TEXT, '带旧码但无 deterministic → 原样转述（e?.code 分流已废除）');
+  const plain = await pageClickHandler(makeDeps({ doErr: new Error(PAGE_CLICK_UNCERTAIN_TEXT) }).deps, { ref: '#1' });
+  assert.equal(resultText(plain), PAGE_CLICK_UNCERTAIN_TEXT, '无 code → 原样转述不确定措辞（不写「点击执行失败」）');
   const metaErr = Object.assign(new Error('页面不允许扩展访问：https://vela.test/pay'), { code: 'restricted-page' });
   const c = await pageClickHandler(makeDeps({ metaErr }).deps, { ref: '#1' });
   assert.ok(c.isError && resultText(c).startsWith('页面点击失败：'), resultText(c));
@@ -336,7 +347,7 @@ test('接线结构钉：claude.js canUseTool 对两个新工具完整名逐个�
   assert.ok(src.includes('toolName === PAGE_TOOL_FULL_NAME'), '既有读页放行保留');
 });
 
-test('接线结构钉：client.js page.snapshot / page.click 反向请求分支（转发 SW，错误码透传）', () => {
+test('接线结构钉：client.js page.snapshot / page.click 反向请求分支（转发 SW，D6 错误协议入口）', () => {
   const src = read('src/agent/client.js');
   assert.ok(src.includes("m.op === 'page.snapshot' || m.op === 'page.click'"));
   assert.ok(src.includes("type: m.op === 'page.snapshot' ? 'om:page-snapshot' : 'om:page-click'"));
@@ -344,7 +355,8 @@ test('接线结构钉：client.js page.snapshot / page.click 反向请求分支�
   // 既有分支原样（page-read 单测钉住的串逐字保留）
   assert.ok(src.includes("m.op !== 'page.read'"));
   assert.ok(src.includes("type: 'om:read-active-page'"));
-  assert.ok(src.includes("code: e?.code || 'ext-error'"));
+  // r43 D6：错误回执走 navErrorPayload（旧 code/message 形状不动，K6 字段加法；e?.code 存在性 fallback 废除）
+  assert.ok(src.includes('navErrorPayload(e)'));
 });
 
 test('接线结构钉：SW om:page-snapshot / om:page-click 处理端（页内核复用 / 预算 / 护栏）', () => {
@@ -357,11 +369,14 @@ test('接线结构钉：SW om:page-snapshot / om:page-click 处理端（页内�
   assert.ok(src.includes('snapInteractive, clickByRef, waitSignal, pageFacts') || src.includes('snapInteractive, clickByRef, typeByRef, waitSignal, pageFacts'), '页内核从 injected.js 复用（r41 起 import 清单加法加 typeByRef）');
   assert.ok(src.includes("args: [ref, suppressNav]"), 'clickByRef 带拦截模式注入');
   assert.ok(src.includes("tab.active !== true || !tab.windowId"), 'do 前核对仍是活动标签');
-  assert.ok(src.includes("e.code = 'tab-inactive'"));
-  assert.ok(src.includes("e.code = 'restricted-page'"));
+  // r43 D6 七层映射反转：click/type 路径的旧 e.code 赋值改走 navError（K6 字段加法钉死）；
+  // read/shot 两条读类路径不在 D 包范围，旧形状保留（tab-inactive=shot、restricted-page=read）
+  assert.ok(src.includes("e.code = 'tab-inactive'"), 'shot 路径保留旧形状（不在 D 包七层映射范围）');
+  assert.ok(src.includes("e.code = 'restricted-page'"), 'read 路径保留旧形状（不在 D 包七层映射范围）');
   assert.ok(src.includes('const PAGE_ACT_EXEC_BUDGET_MS = 8000'));
   assert.ok(src.includes('const PAGE_ACT_NAV_GRACE_MS = 600'));
-  assert.ok(src.includes("e.code = 'click-failed'"));
+  assert.ok(src.includes("navError('click-failed'"), 'click do 明确失败改走 navError（K6 stale_ref/ref-unknown）');
+  assert.ok(src.includes("navError('tab-gone', '目标标签页已关闭或不存在'"), 'do tab-gone 改走 navError');
 });
 
 test('接线结构钉：server.js requestExt 的 failText 加法可选参数（缺省保既有文案逐字节）', () => {

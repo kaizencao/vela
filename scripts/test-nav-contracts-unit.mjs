@@ -422,6 +422,26 @@ test('r43 镜像一致性：bridge/agents/contracts.js 与扩展权威源逐导�
       assert.equal(a, b, `纯函数镜像输出漂移：${name}`);
     }
   }
+  // navError 工厂双端同输出（Error 不能 JSON 比对——字段投影逐个比；三参签名不走 FUNCS 单参循环）
+  for (const args of [[], ['stale_ref', '拒绝', { k6Code: 'stale_ref', k6Reason: 'ref-unknown', messageKey: 'mx', dispatchState: 'dispatch-unknown' }], ['', '', {}]]) {
+    const a = extContracts.navError(...args);
+    const b = bridgeContracts.navError(...args);
+    for (const k of ['code', 'navCode', 'reason', 'messageKey', 'deterministic', 'dispatchState', 'message']) {
+      assert.equal(a[k], b[k], `navError 镜像输出漂移：${k}`);
+    }
+  }
+  // S02：导出集合差集——任一端出现清单外的新导出就红（防「加了契约常量没登记 / 没镜像」漏同步）。
+  // MIRROR_EXPORTS = 双端共享契约数据（上面逐个深等）；FUNCS_NAME + navError = 双端共享纯函数
+  //（按行为面比对）；EXT_ONLY / BRIDGE_ONLY = 单端独有（运行时文案上限 / 桥链 helper，无共享
+  // 常量面，各自列明——新独有导出必须登记进对应清单才许过闸）
+  const FUNCS_NAMES = ['createHoldStore', 'deriveAttempts', 'formatNavErrorText', 'navError', 'navErrorBlock', 'navErrorPayload', 'semanticKeyOf', 'semanticNormText', 'semanticNormUrl', 'semanticTextHash'];
+  const EXT_ONLY = ['NAV_DETOUR_LIMIT', 'NAV_MESSAGES', 'NAV_QUIET_MS', 'NAV_REDLINE_MESSAGE', 'NAV_TIMEOUT_MS', 'RETRY_LIMIT', 'RETURN_SCHEMA_KEYS', 'TERMINAL_STATES', 'TYPE_TEXT_MESSAGES'];
+  const BRIDGE_ONLY = ['APPROVAL_OUTCOME_EXITS', 'approvalRefusalText', 'createDeliverySlot', 'navApprovalBlock'];
+  const sortedNames = (a) => [...a].sort();
+  assert.deepEqual(Object.keys(extContracts).sort(), sortedNames([...MIRROR_EXPORTS, ...FUNCS_NAMES, ...EXT_ONLY]),
+    '扩展权威源导出集合漂移：新契约数据加进 MIRROR_EXPORTS、纯函数加进 FUNCS、运行时独有加进 EXT_ONLY');
+  assert.deepEqual(Object.keys(bridgeContracts).sort(), sortedNames([...MIRROR_EXPORTS, ...FUNCS_NAMES, ...BRIDGE_ONLY]),
+    '桥镜像导出集合漂移：新共享契约数据必须两侧同步并登记 MIRROR_EXPORTS；桥侧独有 helper 登记进 BRIDGE_ONLY');
   // 桥是独立 npm 项目：镜像文件不得 import 扩展源码（跨项目打包会断；注释提及权威源不算）
   const bridgeSrc = read('../bridge/agents/contracts.js');
   assert.ok(!/from\s+['"][^'"]*src\//.test(bridgeSrc) && !/import\(\s*['"][^'"]*src\//.test(bridgeSrc), '桥镜像不 import 扩展源码');
@@ -902,11 +922,13 @@ test('r43 E semanticKeyOf：稳定身份规则——URL 键去查询串/hash 主
   assert.match(fp, /^page_type\|input\|textbox\|[0-9a-f]{8}$/, `指纹键形状：${fp}`);
   assert.ok(!fp.includes('收件人') && !fp.includes('地址'), '写入目标文本原文不进键面（零回显）');
   assert.equal(fp, semanticKeyOf({ kind: 'page_type', tag: 'input', role: 'textbox', text: '收件人 地址' }), '空白形状不同同键（规范化哈希）');
-  // 换编号换 token：expectedTarget / snapshotId 不是键输入——同目标不同 ref 同键（负例②的前提）
+  // 换编号换 token：ref / token / snapshotId 等本次性字段不是键输入——同一目标两次引用（编号、
+  // 快照、token 全不同）键不变（负例②「换编号换 token 命中原限制」的前提；S02：两个输入必须
+  // 真不同，同输入比自己是恒真断言，什么都钉不住）
   assert.equal(
-    semanticKeyOf({ kind: 'page_click', url: 'https://sample.test/n' }),
-    semanticKeyOf({ kind: 'page_click', url: 'https://sample.test/n' }),
-    '键只由稳定特征决定，与本次 ref/快照无关',
+    semanticKeyOf({ kind: 'page_click', url: 'https://sample.test/n', ref: '#7', omxRef: 'omx-3', snapshotId: 'conv:1:2', token: 'tok-aaa', externalRef: 9, batchId: 4 }),
+    semanticKeyOf({ kind: 'page_click', url: 'https://sample.test/n', ref: '#12', omxRef: 'omx-8', snapshotId: 'conv:1:7', token: 'tok-zzz', externalRef: 15, batchId: 9 }),
+    '键只由稳定特征决定：本次 ref / token / snapshotId / 外部号全不同，键不变',
   );
   // URL 解析失败回退指纹；kind 缺失或无 URL 且无特征 → ''（空键=整任务保守限制）
   assert.equal(semanticKeyOf({ kind: 'page_click', url: 'not-a-url', tag: 'a', role: '', text: 'x' }), 'page_click|a||' + semanticKeyOf({ kind: 'page_click', text: 'x', tag: 'a' }).split('|')[3], 'URL 解析失败回退元素指纹');

@@ -15,7 +15,9 @@ import { createNavGuard, normNavUrl, pathPrefixMatch, crossMainDomain } from '..
 import { NAV_DETOUR_LIMIT, NAV_MESSAGES, RETURN_SCHEMA_KEYS } from '../src/llm/nav-contracts.js';
 
 let tick = 0;
-const mk = (deps = {}) => createNavGuard({ now: () => 1000 + tick++, ...deps });
+// setTimer 同步到点（r43 B02：settleAsync 终判等待经 deps.setTimer 注入；单测假时钟不走真等待，
+// 等待语义本身的钉在 verify-nav-ledger-qa 的 B02 三时序）
+const mk = (deps = {}) => createNavGuard({ now: () => 1000 + tick++, setTimer: (fn) => { fn(); return 0; }, ...deps });
 // 信号 A 的标准触发：请求与落地跨主域
 const SIGA = (over = {}) => ({
   requestedUrl: 'https://vela.test/go?x=1',

@@ -796,27 +796,34 @@ export function createNavGuard(deps = {}) {
 
   /**
    * 收尾结算（异步版，chat-ui 收尾统一入口）。收尾轮次内幂等（首次持锁执行+缓存 Promise）：
-   * 先等在途候选探针落定（预算=剩余关联窗口——候选探针服从剩余窗口预算），再把窗口内全部
-   * 实例终判（含首败零候选：settled-failed / pending_settle→returned；armed→cancelled；
+   * 终判以关联窗口收敛为条件（r43 B02）——窗口开着且仍有探针证据可翻转的实例
+   * （pending_settle / dispatched）就等满剩余关联窗口，与调用时有无在途探针无关（首败零候选
+   * 也等满窗口：迟到证据才有机会冲销；探针提前落定不提前终判；等待期间经 registerProbe
+   * 新登记的探针在同一份预算内照常覆盖）。无失败未开窗 / 窗口已到期 / 只剩证据不可翻转的
+   * 实例（armed / settled-failed / dispatched-unknown）预算为 0 立即终判。等待过后把窗口内
+   * 全部实例终判（settled-failed / pending_settle→returned；armed→cancelled；
    * dispatched→cancelled（守卫无副作用证据，保守）；dispatched-unknown→dispatched-unknown-final），
    * 最后复用 settle() 的任务级判定。实例级 returned/cancelled 不自动置 guard.state——任务终态
-   * 只由这里 settle() 的结果驱动（D1 任务终态分离）。返回值形状同 settle()
+   * 只由这里 settle() 的结果驱动（D1 任务终态分离）。计时器经 deps.setTimer 注入（生产
+   * setTimeout，QA 假时钟虚拟到点），dispose 仍可经 disposeWaiters 提前唤醒（只提前终判时点，
+   * 不改变判定口径）。返回值形状同 settle()
    */
   g.settleAsync = (stopReason) => {
     if (g.lifecycle.settlePromise) return g.lifecycle.settlePromise;
     g.lifecycle.settled = true;
     g.lifecycle.disposeWaiters = g.lifecycle.disposeWaiters || [];
+    const setTimer = typeof deps.setTimer === 'function' ? deps.setTimer : (fn, ms) => setTimeout(fn, ms);
     g.lifecycle.settlePromise = (async () => {
       const deadline = g.windowDeadlineTs;
       const budget = deadline != null ? Math.max(0, deadline - now()) : 0;
-      const inflight = [...g.probes.values()].map((p) => p.promise).filter((p) => p && typeof p.then === 'function');
-      if (inflight.length) {
-        let timer = null;
+      const flippable = [...g.actions.values()].some((e) => e.status === 'pending_settle' || e.status === 'dispatched');
+      if (budget > 0 && flippable) {
         const waited = new Promise((res) => {
-          timer = setTimeout(res, Math.max(0, budget));
+          const timer = setTimer(res, budget);
+          if (timer && typeof timer.unref === 'function') timer.unref(); // 收尾等待不吊住进程（Node 下）
           g.lifecycle.disposeWaiters.push(res);
         });
-        try { await Promise.race([Promise.allSettled(inflight), waited]); } finally { if (timer) clearTimeout(timer); }
+        await waited;
       }
       // 实例终判（settleAction 终态幂等，重复调用无害）
       for (const e of g.actions.values()) {
@@ -1107,8 +1114,9 @@ export function createNavGuard(deps = {}) {
  * 生产收尾组合函数（r43 A；chat-ui 收尾与 verify-nav-ledger-qa 共用，TRD §六「可注入共用」）。
  * 按 stopReason 决定守卫收尾形态：max_steps → pause（账本与额度保留、窗口不终判，「继续」
  * resume 接回）并返回 null——调用方在这之后才保存正文（D1 时序：pause 先于保存正文）；
- * 其余（end / returned / error / cancelled）→ settleAsync 优先（先等在途候选探针 → 窗口内
- * 实例终判 → 任务级判定），旧守卫没有 settleAsync 时退 settle（r42 兼容）。无守卫返回 null。
+ * 其余（end / returned / error / cancelled）→ settleAsync 优先（窗口收敛驱动：窗口开着且有
+ * 可翻转实例时等满剩余关联窗口 → 窗口内实例终判 → 任务级判定），旧守卫没有 settleAsync 时
+ * 退 settle（r42 兼容）。无守卫返回 null。
  * 返回 settle 结果 { terminal, message? } 或 null（error / cancelled 结算为 null，不产生交还文本）。
  */
 export async function finishNavTurn(guard, stopReason) {

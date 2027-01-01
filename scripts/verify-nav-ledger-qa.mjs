@@ -27,7 +27,26 @@ const mkClock = (start = 10_000) => {
   let t = start;
   return { now: () => t, advance: (ms) => { t += ms; }, value: () => t };
 };
-const mkGuard = (clk, getTab = null) => createNavGuard({ now: clk.now, getTab });
+const mkGuard = (clk, getTab = null) => {
+  const waits = []; // 收尾等待计时记录（ms 值）——钉「终判等待 = 剩余关联窗口」
+  const g = createNavGuard({
+    now: clk.now,
+    getTab,
+    // B02：settleAsync 终判等待经 deps.setTimer 注入（生产默认 setTimeout）。QA 虚拟时钟：
+    // 到点即放行（等价时间瞬间推进到窗口收敛时刻，不真等）；__onWaitFire 模拟「窗口收敛
+    // 时刻仍在窗口内」的迟到事件（探针早落定、证据后到达的时序钉）
+    setTimer: (fn, ms) => {
+      waits.push(ms);
+      return setTimeout(() => {
+        if (typeof g.__onWaitFire === 'function') g.__onWaitFire();
+        fn();
+      }, 0);
+    },
+  });
+  g.__waits = waits;
+  g.__onWaitFire = null;
+  return g;
+};
 const inst = (g, id) => g.actions.get(id);
 
 // 点击实例标准事件序列：arm → dispatch（已发扩展）→（调用方决定成败回写）
@@ -660,13 +679,15 @@ test('验收 1m：生产收尾入口——模型结束早于窗口收敛，窗�
     });
     assert.equal(loop.stopReason, 'end');
     const settling = finishNavTurn(g, loop.stopReason); // chat-ui 同款收尾；不立即 await
-    await new Promise((r) => setTimeout(r, 0)); // 收尾进入探针有界等待
-
-    clk.advance(500); // 窗口内
-    const c = candidate(g, { tabId: 2 });
-    assert.equal(probeOk(g, c).verdict, 'verified-success', '可靠成功证据迟到到达');
-    assert.equal(inst(g, a1.actionId).status, 'cleared');
-    resolveProbe();
+    // r43 B02：收尾等待 = 剩余关联窗口（QA 计时器到点 = 窗口收敛时刻）。迟到证据挂在计时器
+    // 回调里——早于终判、晚于探针注册，确定性地落在「收尾等待覆盖内」
+    g.__onWaitFire = () => {
+      clk.advance(500); // 窗口内
+      const c = candidate(g, { tabId: 2 });
+      assert.equal(probeOk(g, c).verdict, 'verified-success', '可靠成功证据迟到到达');
+      assert.equal(inst(g, a1.actionId).status, 'cleared');
+      resolveProbe();
+    };
 
     const res = await settling;
     assert.deepEqual(res, { terminal: 'completed' }, '窗口内随后获得可靠成功证据 → 仍应正常收尾');
@@ -697,6 +718,70 @@ test('验收 1m：生产收尾入口——模型结束早于窗口收敛，窗�
     assert.ok(Date.now() - t0 < 2000, `不无限等待探针（实际耗时 ${Date.now() - t0}ms）`);
     assert.equal(res.terminal, 'returned', '窗口结束仍无可靠证据 → 保守记账');
   }
+});
+
+// ---------- r43 B02：settleAsync 终判以关联窗口收敛为条件（评审 B02 三时序） ----------
+
+test('r43 B02-A：首败零候选立刻收尾不提前终判——终判等待覆盖完整剩余窗口，窗口内迟到证据仍冲销（评审 B02 复现时序）', async () => {
+  const clk = mkClock();
+  const g = mkGuard(clk);
+  const a1 = clickInst(g, { key: 'click_element #B02a', tabId: 1 });
+  g.recordAttempt('click_element #B02a', true, 1, a1.actionId); // pending_settle；此刻零候选零探针
+  const W = g.windowDeadlineTs;
+
+  const settling = g.settleAsync('end'); // 首败后立刻收尾（不 await）——评审复现：此刻无探针
+  // 收尾等待期间（真实浏览器：候选管线在窗口内完成登记与探针）迟到证据到达
+  const c = candidate(g, { tabId: 2 });
+  assert.deepEqual(c.actionIds, [a1.actionId], '窗口内迟到候选按 opener 归属失败实例');
+  assert.equal(probeOk(g, c).verdict, 'verified-success');
+  assert.equal(inst(g, a1.actionId).status, 'cleared', '终判等待内迟到证据冲销（修复前：零探针收尾同步即时终判 returned，证据无路可回）');
+  const res = await settling;
+  assert.deepEqual(res, { terminal: 'completed' }, '终判按冲销后的账本判定，不交还');
+  assert.deepEqual(g.__waits, [W - clk.value()], '终判等待预算 = 完整剩余关联窗口（窗口收敛驱动，与探针有无无关）');
+});
+
+test('r43 B02-B：收尾等待期间经 registerProbe 新登记的探针同样被覆盖——落定生效、自动摘除（修复前探针集合只在调用时取一次）', async () => {
+  const clk = mkClock();
+  const g = mkGuard(clk);
+  const a1 = clickInst(g, { key: 'click_element #B02b', tabId: 1 });
+  g.recordAttempt('click_element #B02b', true, 1, a1.actionId);
+
+  const settling = g.settleAsync('end'); // 进入窗口收敛等待
+  // 等待期间候选管线真实次序：登记候选 → registerProbe 在途 → 证据回填 → 探针落定
+  const c = candidate(g, { tabId: 2 });
+  let fireProbe;
+  const probePromise = new Promise((res) => { fireProbe = res; });
+  g.registerProbe({ promise: probePromise, abort: () => {} });
+  assert.equal(g.probes.size, 1, '等待期间新登记的探针进在途集');
+  fireProbe(probeOk(g, c)); // 探针落定：证据生效
+  assert.equal(inst(g, a1.actionId).status, 'cleared', '等待中注册的探针证据生效（修复前探针集合只取一次，这条路径不被收尾等待覆盖）');
+  const res = await settling;
+  assert.deepEqual(res, { terminal: 'completed' });
+  assert.equal(g.probes.size, 0, '落定探针自动摘除');
+});
+
+test('r43 B02-C：探针提前落定不提前终判——收尾等待仍覆盖完整窗口，窗口内随后到达的证据照常生效（修复前 race 被探针赢走即提前终判）', async () => {
+  const clk = mkClock();
+  const g = mkGuard(clk);
+  const a1 = clickInst(g, { key: 'click_element #B02c', tabId: 1 });
+  g.recordAttempt('click_element #B02c', true, 1, a1.actionId);
+  const W = g.windowDeadlineTs;
+
+  // 探针先于收尾注册（旧 1m 的形态），收尾开始后立即落定——早于窗口收敛
+  let resolveProbe;
+  const probePromise = new Promise((res) => { resolveProbe = res; });
+  g.registerProbe({ promise: probePromise, abort: () => {} });
+  const settling = g.settleAsync('end');
+  resolveProbe(); // 探针提前落定（微任务）；窗口此刻未收敛
+  // 「探针落定之后、窗口收敛之内」的迟到证据：挂在收尾计时器回调（QA 虚拟计时器到点=窗口收敛时刻）
+  g.__onWaitFire = () => {
+    const c = candidate(g, { tabId: 2 });
+    assert.equal(probeOk(g, c).verdict, 'verified-success', '探针早落定后、窗口内到达的证据仍在收尾等待覆盖内');
+  };
+  const res = await settling;
+  assert.equal(inst(g, a1.actionId).status, 'cleared', '不因探针提前落定提前终判（修复前 allSettled 探针先赢，窗口内迟到证据无效）');
+  assert.deepEqual(res, { terminal: 'completed' });
+  assert.deepEqual(g.__waits, [W - clk.value()], '收尾等待按完整剩余窗口计时，不按探针落定截断');
 });
 
 test('quota 上限与 K6 出口：MAX_UNSETTLED_ACTIONS 拒绝不淘汰旧实例；单行错误文本契约；接线结构钉', async () => {

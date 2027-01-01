@@ -315,7 +315,7 @@ export async function pageSnapshotHandler(deps = {}, input = {}) {
 }
 
 export async function pageClickHandler(deps = {}, input = {}) {
-  const { caps, requestExt, onPermissionWithGrant, consumeGrant, naTaskId, deliveryCtx, holds } = deps;
+  const { caps, requestExt, onPermissionWithGrant, consumeGrant, naTaskId, deliveryCtx, deliverySwGen, holds } = deps;
   if (!caps?.act) return textResult(PAGE_ACT_UNSUPPORTED_TEXT);
   if (typeof onPermissionWithGrant !== 'function') return textResult(PAGE_CLICK_DENIED_TEXT);
   const ref = omxRefOf(input?.ref);
@@ -329,10 +329,12 @@ export async function pageClickHandler(deps = {}, input = {}) {
   const gone = input?.gone === true;
   const onSameTab = input?.on_same_tab === 'navigate' ? 'navigate' : 'fetch';
   // r43 C 包：refContractV1 生效 → meta/do 都带 na，扩展侧先经 SW 权威登记解析外部整数
-  //（meta 反查预览、do 执行前复核），解析失败结构化报错不注入
+  //（meta 反查预览、do 执行前复核），解析失败结构化报错不注入。
+  // B07③：na 携带 swGen（桥侧当前代次 = 最近一次快照回执带回的）——SW do 前权威判定核换代，
+  // SW 重建后外部编号重新分配，旧请求解析不到新代次编号（fail-closed）
   const toolUseId = typeof deliveryCtx === 'function' ? String(deliveryCtx() || '') : '';
   const naOn = caps?.refContract === true && !!naTaskId && !!toolUseId;
-  const naParam = naOn ? { na: { taskId: naTaskId, toolUseId } } : {};
+  const naParam = naOn ? { na: { taskId: naTaskId, toolUseId, swGen: String(deliverySwGen?.() ?? '') } } : {};
   let meta;
   try {
     meta = await requestExt(PAGE_CLICK_OP, { mode: 'meta', ref, ...naParam }, PAGE_CLICK_TIMEOUT_MS);

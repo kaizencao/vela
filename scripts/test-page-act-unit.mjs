@@ -23,6 +23,7 @@ import {
   PAGE_CLICK_UNCERTAIN_TEXT, PAGE_ACT_GRANT_STALE_TEXT, omxRefOf, formatPageSnapshotResult, formatPageClickResult,
   clickDetail, pageSnapshotHandler, pageClickHandler, createPageActTools,
 } from '../bridge/agents/page-act.js';
+import { createDeliverySlot } from '../bridge/agents/contracts.js';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const read = (p) => readFileSync(`${root}${p}`, 'utf8');
@@ -242,6 +243,48 @@ test('点击 handler：无 act caps 自报升级提示；拒绝路径不 do', as
   const r = await pageClickHandler(deps, { ref: '#1' });
   assert.ok(r.isError && resultText(r) === PAGE_CLICK_DENIED_TEXT);
   assert.equal(calls[PAGE_CLICK_OP].length, 1, '只有 meta 无 do');
+});
+
+// ---- B07③ 桥链 na 携带代次：meta 与 do 的 params.na 带桥侧当前代次（快照回执绑定） ----
+
+test('B07 点击 handler：refContract 生效时 meta 与 do 的 na 都携带 swGen（deliverySwGen 桥侧当前代次）', async () => {
+  const base = makeDeps();
+  const { calls } = base;
+  const deps = Object.assign(base.deps, {
+    caps: { pageRead: true, act: true, refContract: true },
+    naTaskId: 'b-test',
+    deliveryCtx: () => 'tu-sw1',
+    deliveryRecord: { record: () => {}, take: () => null },
+    deliverySwGen: () => 'sw-gen-1',
+  });
+  const r = await pageClickHandler(deps, { ref: '#1' });
+  assert.ok(!r.isError, resultText(r));
+  const ops = calls[PAGE_CLICK_OP];
+  assert.ok(ops.some((c) => c.params?.mode === 'meta') && ops.some((c) => c.params?.mode !== 'meta'), 'meta 与 do 各至少一次');
+  for (const c of ops) {
+    assert.deepEqual(c.params?.na, { taskId: 'b-test', toolUseId: 'tu-sw1', swGen: 'sw-gen-1' }, `na 三元组（${c.params?.mode || 'do'}）`);
+  }
+});
+
+// ---- B07① 交付槽：多未决关联拒绝兜底（冻结注释「多未决关联时拒绝」的落点） ----
+
+test('B07 交付槽：先后关联正常换槽；未消费又 arm 不同关联 → 冲突黏住读出为空（fail-closed），reset 才恢复', () => {
+  const slot = createDeliverySlot();
+  slot.arm('tu-1');
+  assert.equal(slot.read(), 'tu-1', '首次关联可读出');
+  slot.arm('tu-2');
+  assert.equal(slot.read(), 'tu-2', '串行工具换槽：新关联顶掉旧关联（旧关联已被消费语义）');
+  slot.arm('tu-3');
+  slot.arm('tu-4');
+  assert.equal(slot.read(), '', '未消费又 arm 不同关联 → 冲突：读出空串（调用方 naOn=false 走结构化拒绝）');
+  slot.arm('tu-4');
+  assert.equal(slot.read(), '', '冲突黏住：同 id 重 arm 也不自己恢复（直到本轮 reset）');
+  slot.reset();
+  assert.equal(slot.read(), '', 'reset 后为空');
+  slot.arm('tu-5');
+  assert.equal(slot.read(), 'tu-5', 'reset 后可重新关联');
+  slot.arm('');
+  assert.equal(slot.read(), 'tu-5', '空 id 不算关联');
 });
 
 test('点击 handler：结构化明确回执（deterministic）→ 失败文案+K6 错误块；已发未观察（带旧码但不确定）→ 原样转述；桥侧超时 → 不确定措辞', async () => {

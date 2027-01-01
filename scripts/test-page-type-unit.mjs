@@ -245,6 +245,26 @@ test('输入 handler：meta 失败 → 页面输入失败：前缀；结构化�
   assert.ok(PAGE_TYPE_UNCERTAIN_TEXT.includes('不要假定输入已发生或提交已发生'), '不确定措辞带叮嘱');
 });
 
+// ---- B07③ 桥链 na 携带代次：meta 与 do 的 params.na 带桥侧当前代次（快照回执绑定） ----
+
+test('B07 输入 handler：refContract 生效时 meta 与 do 的 na 都携带 swGen（deliverySwGen 桥侧当前代次）', async () => {
+  const base = makeDeps();
+  const { calls } = base;
+  const deps = Object.assign(base.deps, {
+    naTaskId: 'b-test',
+    deliveryCtx: () => 'tu-sw1',
+    deliveryRecord: { record: () => {}, take: () => null },
+    deliverySwGen: () => 'sw-gen-1',
+  });
+  const r = await pageTypeHandler(deps, { ref: '#1', text: 'hello' });
+  assert.ok(!r.isError, resultText(r));
+  const ops = calls[PAGE_TYPE_OP];
+  assert.ok(ops.some((c) => c.params?.mode === 'meta') && ops.some((c) => c.params?.mode !== 'meta'), 'meta 与 do 各至少一次');
+  for (const c of ops) {
+    assert.deepEqual(c.params?.na, { taskId: 'b-test', toolUseId: 'tu-sw1', swGen: 'sw-gen-1' }, `na 三元组（${c.params?.mode || 'do'}）`);
+  }
+});
+
 test('输入 handler：not-editable（页面报非输入框）走明确失败前缀，错误原文透传', async () => {
   // SW 侧 typeByRef 明确失败经 navError 到达（stale_ref/ref-unknown，真输入前）
   const notEditable = Object.assign(new Error('该元素不是文本输入框（page_type 只支持 input 与 textarea）'), {

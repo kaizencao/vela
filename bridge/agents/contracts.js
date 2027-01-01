@@ -319,3 +319,33 @@ export const HOLD_REFUSE_TEXT = '上一次对相似目标的操作结果未知�
 // HOLD_CARD_LINE：桥链审批卡 detail 加行——卡上「允许」即用户明示重新执行（解除路径②），
 // 只解除本次动作匹配到的具体记录；普通自动允许路径不经过卡面，不解除
 export const HOLD_CARD_LINE = '注意：上一次对相似目标的操作结果未知，可能已经生效过。允许本次执行即明示重新执行，将解除该条未知记录（仅这一条）。';
+
+// B07①：tool_use_id 交付槽——本轮当前 tool_use_id 的单槽（TRD §3.2 关联通道的兜底）。
+// 串行工具下新 tool_use arm 顶掉旧值；「未消费又 arm 不同关联」= 多未决关联交错
+// （Task 子智能体并行等）——冲突黏住、read 一律回空串，调用方 naOn=false 走结构化拒绝
+// （fail-closed：证明不了「这次操作属于哪个 tool_use」就不给关联），直到本轮 reset 才恢复。
+// 替换 claude.js 里共享可变单值 naToolUseCur（交错覆写不设防），冻结注释「多未决关联时拒绝」由此落地
+export function createDeliverySlot() {
+  let cur = ''; // 槽内当前关联
+  let pending = false; // 已 arm 但还没被读走（未决关联）
+  let conflicted = false;
+  return {
+    arm(id) {
+      const next = String(id ?? '');
+      if (!next) return; // 空 id 不算关联（通道缺席不制造冲突）
+      if (pending && cur !== next) conflicted = true; // 上一关联还没读走又 arm 不同关联 = 多未决交错
+      cur = next;
+      pending = true;
+    },
+    read() {
+      if (conflicted) return ''; // 冲突黏住，直到本轮 reset（调用方 naOn=false 走结构化拒绝）
+      pending = false; // 读取即捕获关联（读算消费）：串行工具随后 arm 新关联是正常换槽
+      return cur;
+    },
+    reset() {
+      cur = '';
+      pending = false;
+      conflicted = false;
+    },
+  };
+}

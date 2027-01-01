@@ -14,6 +14,7 @@ import { extractPrivateAddresses, REDLINE_REASON } from '../private-address.js';
 import { PAGE_SERVER_NAME, PAGE_TOOL_FULL_NAME, createPageReadMcpServer } from './page-tool.js';
 import { PAGE_SNAPSHOT_TOOL_FULL_NAME, PAGE_CLICK_TOOL_FULL_NAME } from './page-act.js';
 import { PAGE_TYPE_TOOL_FULL_NAME } from './page-type.js';
+import { createDeliverySlot } from './contracts.js';
 
 // 测试缝：真实 query() 会拉起 CLI 子进程；测试用 setQueryForTests 换成假实现，
 // 喂归一化 SDK 消息流走同一个 startTurn（生产路径零感知）。
@@ -292,18 +293,26 @@ export const claudeAdapter = {
 
     // r43 C 包（refContractV1 桥链关联，TRD §3.2）：本轮交付任务域 + tool_use_id 关联通道。
     // 关联双通道（C 前置验证①回填）：default/acceptEdits 档 canUseTool 的 options.toolUseID、
-    // bypass 档 PreToolUse 钩子第二参——都在 handler 执行前写入 naToolUseCur；页面 handler
-    // 经 deliveryCtx 读取（读取即捕获，读不改），经 deliveryRecord 建立 tool_use_id → staging
+    // bypass 档 PreToolUse 钩子第二参——都在 handler 执行前 arm 进交付槽；页面 handler
+    // 经 deliveryCtx 读取（读取即捕获关联；读算消费），经 deliveryRecord 建立 tool_use_id → staging
     // 关联；SDK tool_result（is_error=false）到达后经反向 op na.delivery.commit 关联提交。
     // 证据不足（关联缺失 / 提交超时 / is_error=true）→ SW staging 丢弃 = 拒绝授权（fail-closed）
+    // B07①：关联写进交付槽（createDeliverySlot）——「未读走又 arm 不同关联」冲突黏住、读出
+    // 空串（冻结注释「多未决关联时拒绝」的兜底），不再是无设防的可变单值覆写；读算消费，
+    // 串行工具随后 arm 新关联是正常换槽
     const naTaskId = `b-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
-    let naToolUseCur = '';
+    const naSlot = createDeliverySlot();
+    let naSwGenCur = ''; // B07③：快照回执带回的 SW 代次（deliveryRecord.record 时捕获，meta/do 的 na 携带）
     const naStaging = new Map(); // tool_use_id → {taskId, batchId, snapshotId, stagingId, swGen}
     const deliveryDeps = {
       naTaskId,
-      deliveryCtx: () => naToolUseCur,
+      deliveryCtx: () => naSlot.read(),
+      deliverySwGen: () => naSwGenCur,
       deliveryRecord: {
-        record(id, rec) { if (id && rec && rec.taskId != null) naStaging.set(String(id), rec); },
+        record(id, rec) {
+          if (id && rec && rec.taskId != null) naStaging.set(String(id), rec);
+          if (rec && rec.swGen != null && String(rec.swGen)) naSwGenCur = String(rec.swGen); // 快照回执绑定本代次
+        },
         take(id) { const k = String(id ?? ''); const rec = naStaging.get(k) || null; naStaging.delete(k); return rec; },
       },
       // r43 E（D7）：executionHold（server.runTurn 注入 {store, taskId: session.id, source:'bridge'}）
@@ -317,9 +326,8 @@ export const claudeAdapter = {
       canUseTool: async (toolName, input, options) => {
         // r43 C 包：canUseTool 的 options.toolUseID（sdk.d.ts 必填字段）是关联通道之一——
         // 先记本轮当前 tool_use_id 再走放行 / 审批，页面 handler 经 deliveryCtx 读取。
-        // 工具串行执行，下一个 canUseTool 会在本 handler 完成后才覆写（Task 子智能体并行
-        // 交错的兜底由 SW 侧证据不足拒绝授权收口，不在这里猜）
-        naToolUseCur = String(options?.toolUseID ?? '');
+        // B07①：写进交付槽——串行工具下正常换槽；交错的多未决关联冲突黏住、读出空串
+        naSlot.arm(String(options?.toolUseID ?? ''));
         // r33 读页：read_current_page 的确认在工具 handler 内置管线里做（审批卡要展示
         // 目标标签页地址，得先 page.read meta 取到；canUseTool 时机上拿不到地址）。这里对
         // 该工具名直接放行防双重询问——default / acceptEdits 档 CLI 会调 canUseTool，
@@ -342,7 +350,7 @@ export const claudeAdapter = {
       // 本轮的中止信号：停止按钮 / session.cancel 时钩子按拒绝收场、等待中的卡片由桥撤下。
       // onToolUse：bypass 档的 tool_use_id 关联通道（canUseTool 不在场，钩子第二参顶上）
       ...(wantsPrivateAddressHook(session)
-        ? bypassHookOptions({ onPermission, turnSignal: signal, onToolUse: (id) => { naToolUseCur = id; } })
+        ? bypassHookOptions({ onPermission, turnSignal: signal, onToolUse: (id) => { naSlot.arm(id); } })
         : {}),
       // r33 读页：扩展 hello 上报 pageReadV1 能力才挂 SDK 进程内 MCP 读页工具（旧扩展
       // 不挂载——工具不存在，模型自然不会调）；r40 起该 server（vela-page 1.1.0）同时
@@ -515,7 +523,8 @@ export const claudeAdapter = {
     } finally {
       // r43 C 包：清本轮残留关联——未提交的 staging 随之失效（下轮新任务域，旧关联不跨轮）
       naStaging.clear();
-      naToolUseCur = '';
+      naSlot.reset();
+      naSwGenCur = '';
       clearTimeout(graceTimer);
       signal.removeEventListener('abort', onAbort);
     }

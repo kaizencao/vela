@@ -33,12 +33,17 @@ export function createNaDeliveryHub({ ledger, gen, stageByToolUse } = {}) {
       const p = msg?.params || {};
       if (!naGenOk(p)) return { ok: false, code: 'stale-generation' };
       if (p.toolUseId != null) {
-        // 桥链提交（反向 op 转发）：tool_use_id → staging 关联。ok=false = 工具结果写入失败
-        // → staging 丢弃（证据不足一律拒绝授权）；ok=true → 提交该 staging 全部条目
+        // 桥链提交（反向 op 转发）：tool_use_id → staging 关联。B07②：显式核对任务与成功回执——
+        // 只有 p.ok === true 且请求 taskId 与 staging 关联一致才提交；ok 缺失 / ok=false / 任务不符
+        // 一律丢弃 staging（证据不足一律拒绝授权），关联记录消费（重复提交按未知关联幂等收口）
         const rec = byToolUse.get(String(p.toolUseId));
         if (!rec) return { ok: true, swGen, committed: 0 }; // 未知关联（已超限淘汰/重复提交）按幂等收口
         byToolUse.delete(String(p.toolUseId));
-        return p.ok === false
+        if (String(p.taskId ?? '') !== String(rec.taskId ?? '')) {
+          // 任务不符：提交方对「这是哪个任务的交付」与快照时不一致——关联不可信，staging 丢弃
+          return { ok: true, swGen, committed: 0, discarded: ledger.discardStaging(rec.taskId, rec.batchId).discarded };
+        }
+        return p.ok !== true
           ? { ok: true, swGen, committed: 0, discarded: ledger.discardStaging(rec.taskId, rec.batchId).discarded }
           : { ...ledger.commitDelivery(rec.taskId, rec.batchId, rec.entryIds, null), swGen };
       }
@@ -78,8 +83,10 @@ export function createNaDeliveryHub({ ledger, gen, stageByToolUse } = {}) {
     const external = /^\d+$/.test(ref) ? Number(ref) : NaN;
     const expected = { tabId: Number(params?.tabId) };
     // 桥链 do params 的 na 镜像快照回执的 na（含 swGen）——代次核对读 na.swGen（params 顶层
-    // 只有 ref / tabId / na；na.* 消息的 params 顶层 swGen 是另一条入口，hub.handle 已核）
-    if (na && na.swGen != null && String(na.swGen) !== swGen) {
+    // 只有 ref / tabId / na；na.* 消息的 params 顶层 swGen 是另一条入口，hub.handle 已核）。
+    // B07③：swGen 必带必符——缺失 / 空串 / 不符都拒绝。SW 重建后外部编号重新从 1 分配，
+    // 缺 swGen 就证明不了请求出自本代快照链，旧审批不得解析到新代次重新分配的编号（fail-closed）
+    if (na && (na.swGen == null || String(na.swGen) === '' || String(na.swGen) !== swGen)) {
       const e = new Error('SW 已换代，请重新 page_snapshot_interactive');
       e.code = 'stale-generation';
       e.reason = 'sw-generation';

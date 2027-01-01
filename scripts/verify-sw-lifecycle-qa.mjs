@@ -139,6 +139,7 @@ const mkBridge = ({ refContract = true } = {}) => {
     naTaskId: 'b-lc-test',
     deliveryCtx: () => 'tu-lc-1',
     deliveryRecord: { record: (id, rec) => recorded.push({ id, rec }), take: () => null },
+    deliverySwGen: () => GEN_B,
     requestExt: async (op, params) => {
       ops.push({ op, params });
       if (op === PAGE_SNAPSHOT_OP) {
@@ -357,20 +358,20 @@ test('四消息幂等与失败码：dup-stage / no-staging / stale-generation / 
   const cmOld = hub.handle({ type: NA_DELIVERY_MESSAGES.commit, params: { taskId: T, batchId: 1, deliveredEntryIds: [], swGen: 'sw-other' } });
   assert.equal(cmOld.code, 'stale-generation');
 
-  // commit（桥链分支）：未知关联幂等 committed:0；成功提交（成功约定不带 ok 字段）；
-  // 重复关联幂等；ok:false 丢弃整批
-  const unk = hub.handle({ type: NA_DELIVERY_MESSAGES.commit, params: { toolUseId: 'tu-none', ok: true } });
+  // commit（桥链分支，请求形状与生产发送方一致——taskId + ok 都带，B07② 起显式核对）：
+  // 未知关联幂等 committed:0；成功提交；重复关联幂等；ok:false 丢弃整批
+  const unk = hub.handle({ type: NA_DELIVERY_MESSAGES.commit, params: { toolUseId: 'tu-none', taskId: T, ok: true } });
   assert.deepEqual({ ok: unk.ok, committed: unk.committed }, { ok: true, committed: 0 }, '未知关联幂等');
   // 本测 stage 的 entryId 是自动生成的 `${taskId}:${batch}:${snapSeq}:${innerN}`——关联记录按同形 id 提交
   stageByToolUse.set('tu-1', { taskId: T, batchId: 1, entryIds: entries.map((e) => `${T}:1:1:${e.innerN}`), stagedTs: 1 });
-  const c1 = hub.handle({ type: NA_DELIVERY_MESSAGES.commit, params: { toolUseId: 'tu-1', ok: true } });
+  const c1 = hub.handle({ type: NA_DELIVERY_MESSAGES.commit, params: { toolUseId: 'tu-1', taskId: T, ok: true } });
   assert.deepEqual({ committed: c1.committed, rejected: c1.rejected }, { committed: 2, rejected: [] }, '交付成功 → 全条目提交');
   assert.notEqual(c1.ok, false, '成功响应不带失败标记');
-  const c2 = hub.handle({ type: NA_DELIVERY_MESSAGES.commit, params: { toolUseId: 'tu-1', ok: true } });
+  const c2 = hub.handle({ type: NA_DELIVERY_MESSAGES.commit, params: { toolUseId: 'tu-1', taskId: T, ok: true } });
   assert.deepEqual({ ok: c2.ok, committed: c2.committed }, { ok: true, committed: 0 }, '重复关联按未知关联幂等');
   hub.handle({ type: NA_DELIVERY_MESSAGES.stage, params: { taskId: T, batchId: 2, snapshotId: `${T}:3`, identity: { tabId: TAB.id }, entries: [{ tabId: TAB.id, docGen: null, documentId: 'doc-A', snapGen: null, innerN: 9, token: 'omx-9' }] } });
   stageByToolUse.set('tu-2', { taskId: T, batchId: 2, entryIds: ['task-codes:2:3:9'], stagedTs: 1 }); // sid `${T}:3` → snapSeq 3
-  const c3 = hub.handle({ type: NA_DELIVERY_MESSAGES.commit, params: { toolUseId: 'tu-2', ok: false } });
+  const c3 = hub.handle({ type: NA_DELIVERY_MESSAGES.commit, params: { toolUseId: 'tu-2', taskId: T, ok: false } });
   assert.deepEqual({ ok: c3.ok, committed: c3.committed, discarded: c3.discarded }, { ok: true, committed: 0, discarded: 1 }, '交付失败 → staging 丢弃');
 
   // invalidate：幂等（重复同 scope → 0）；旧代次拒绝
@@ -396,6 +397,34 @@ test('四消息幂等与失败码：dup-stage / no-staging / stale-generation / 
   assert.deepEqual([...NA_FAILURE_CODES], ['dup-stage', 'no-staging', 'stale-generation', 'ref-unknown', 'cap-missing']);
   assert.deepEqual(NA_FAILURE_CODES, NA_CODES_BRIDGE, 'NA_FAILURE_CODES 两端镜像一致');
   assert.deepEqual(DELIVERY_FAILURE_CODES, DFC_BRIDGE, 'DELIVERY_FAILURE_CODES 两端镜像一致');
+});
+
+// ---------- B07② 桥链 commit 收紧：显式核对任务与成功回执 ----------
+
+test('B07 桥链 commit 收紧：ok 缺失 ≠ 成功（staging 丢弃）；taskId 与 staging 关联不符 → 丢弃不提交；显式 ok:true 才提交', () => {
+  const { stageByToolUse, hub } = mkHub(GEN_A);
+  const T = 'task-b07';
+  const entries = [{ tabId: TAB.id, docGen: null, documentId: 'doc-A', snapGen: null, innerN: 1, token: 'omx-1' }];
+
+  // (a) ok 字段缺失：现状按成功提交（bug）→ 收紧后「不是显式成功回执」一律丢弃
+  hub.handle({ type: NA_DELIVERY_MESSAGES.stage, params: { taskId: T, batchId: 1, snapshotId: `${T}:1`, identity: { tabId: TAB.id }, entries } });
+  stageByToolUse.set('tu-b1', { taskId: T, batchId: 1, entryIds: entries.map((e) => `${T}:1:1:${e.innerN}`), stagedTs: 1 });
+  const cMiss = hub.handle({ type: NA_DELIVERY_MESSAGES.commit, params: { toolUseId: 'tu-b1', taskId: T } });
+  assert.deepEqual({ ok: cMiss.ok, committed: cMiss.committed, discarded: cMiss.discarded }, { ok: true, committed: 0, discarded: 1 }, 'ok 缺失 ≠ 成功：staging 丢弃不提交（证据不足一律拒绝授权）');
+  const cMiss2 = hub.handle({ type: NA_DELIVERY_MESSAGES.commit, params: { toolUseId: 'tu-b1', taskId: T, ok: true } });
+  assert.deepEqual({ ok: cMiss2.ok, committed: cMiss2.committed }, { ok: true, committed: 0 }, '丢弃后重复关联按未知关联幂等');
+
+  // (b) taskId 与 staging 关联不符：现按 rec.taskId 提交（bug）→ 收紧后核对请求 taskId，不符丢弃
+  hub.handle({ type: NA_DELIVERY_MESSAGES.stage, params: { taskId: T, batchId: 2, snapshotId: `${T}:2`, identity: { tabId: TAB.id }, entries } });
+  stageByToolUse.set('tu-b2', { taskId: T, batchId: 2, entryIds: entries.map((e) => `${T}:2:2:${e.innerN}`), stagedTs: 1 });
+  const cMis = hub.handle({ type: NA_DELIVERY_MESSAGES.commit, params: { toolUseId: 'tu-b2', taskId: 'task-other', ok: true } });
+  assert.deepEqual({ ok: cMis.ok, committed: cMis.committed, discarded: cMis.discarded }, { ok: true, committed: 0, discarded: 1 }, 'taskId 与 staging 关联不符 → 丢弃不提交');
+  const cAfter = hub.handle({ type: NA_DELIVERY_MESSAGES.commit, params: { toolUseId: 'tu-b2', taskId: T, ok: true } });
+  assert.deepEqual({ ok: cAfter.ok, committed: cAfter.committed }, { ok: true, committed: 0 }, '不符关联已消费：再提交按未知关联幂等');
+
+  // (c) 两笔都未提交 → 编号不可解析（旧审批不得借道新关联）
+  const v = hub.handle({ type: NA_DELIVERY_MESSAGES.verify, params: { taskId: T, externalRef: 1, expectedIdentity: { tabId: TAB.id }, swGen: GEN_A } });
+  assert.deepEqual({ ok: v.ok, code: v.code }, { ok: false, code: 'not-delivered' }, '未提交的 staging 编号不可解析');
 });
 
 // ---------- 四态交叉表逐行（桥链 caps 协商；真 page-act handler + 假 deps） ----------
@@ -433,7 +462,7 @@ test('四态交叉表① 新桥+新扩展：refContractV1 生效——快照反�
   const clickRes = await pageClickHandler(deps, { ref: '#5' });
   assert.ok(!clickRes.isError, '点击成功');
   const clickDo = ops.find((o) => o.op === PAGE_CLICK_OP && o.params.mode === 'do');
-  assert.deepEqual(clickDo.params.na, { taskId: 'b-lc-test', toolUseId: 'tu-lc-1' }, 'do 带 na');
+  assert.deepEqual(clickDo.params.na, { taskId: 'b-lc-test', toolUseId: 'tu-lc-1', swGen: GEN_B }, 'do 带 na（含桥侧当前代次——do 前权威判定用它核换代）');
   assert.equal(clickDo.params.ref, 'omx-5', '桥侧归一 omx 序号照旧');
   assert.ok(clickRes.content[0].text.startsWith('已点击 #5'), `回执 #外部号；实际：${clickRes.content[0].text.slice(0, 40)}`);
 });

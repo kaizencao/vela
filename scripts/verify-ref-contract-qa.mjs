@@ -332,31 +332,36 @@ test('桥链交付：SDK tool_result 失败 → staging 丢弃（证据不足拒
   };
 
   // (1) SDK tool_result 失败（is_error=true）→ 桥侧反向 op commit(ok:false) → staging 整批丢弃
+  //（请求形状与生产发送方一致——taskId + ok 都带，B07② 起显式核对）
   stageViaHub(1, `${T}:0`, 'tu-1');
-  const c1 = hub.handle({ type: NA_DELIVERY_MESSAGES.commit, params: { toolUseId: 'tu-1', ok: false } });
+  const c1 = hub.handle({ type: NA_DELIVERY_MESSAGES.commit, params: { toolUseId: 'tu-1', taskId: T, ok: false } });
   assert.deepEqual({ ok: c1.ok, committed: c1.committed, discarded: c1.discarded }, { ok: true, committed: 0, discarded: 2 }, '交付失败 → 丢弃整批');
   assert.equal(ledger.resolveDeliveredRef(T, 1, null).ok, false, '丢弃后编号不可解析（证据不足一律拒绝授权）');
   assert.equal(ledger.stagingCount(T), 0, 'staging 消费完毕');
 
   // (2) SDK tool_result 成功 → 关联提交全条目；关联记录消费（重复提交 = 未知关联幂等 committed:0）
   stageViaHub(2, `${T}:1`, 'tu-2');
-  const c2 = hub.handle({ type: NA_DELIVERY_MESSAGES.commit, params: { toolUseId: 'tu-2', ok: true } });
+  const c2 = hub.handle({ type: NA_DELIVERY_MESSAGES.commit, params: { toolUseId: 'tu-2', taskId: T, ok: true } });
   assert.deepEqual({ committed: c2.committed, rejected: c2.rejected }, { committed: 2, rejected: [] }, '交付成功 → 全条目提交（ok 字段按成功约定不带，失败才带 ok:false）');
   assert.notEqual(c2.ok, false, '成功响应不带失败标记');
   const hit = ledger.resolveDeliveredRef(T, 3, null);
   assert.notEqual(hit.ok, false, '提交后新批首号（跨批连续：第二批自 3 起）可解析');
   assert.equal(hit.token, 'omx-1', '解析记录带回真实页内 token');
   assert.equal(hit.tabId, 5);
-  const again = hub.handle({ type: NA_DELIVERY_MESSAGES.commit, params: { toolUseId: 'tu-2', ok: true } });
+  const again = hub.handle({ type: NA_DELIVERY_MESSAGES.commit, params: { toolUseId: 'tu-2', taskId: T, ok: true } });
   assert.deepEqual({ ok: again.ok, committed: again.committed }, { ok: true, committed: 0 }, '重复关联按未知关联幂等收口');
 
   // (3) verifyForBridge（桥链 do 前权威判定）：前缀归一 / 代次不符 / 身份不符 / 未交付
   const okV = hub.verifyForBridge({ na: { taskId: T, swGen: c2.swGen }, ref: '#3', tabId: 5 });
   assert.equal(okV.token, 'omx-1', '外部整数解析出页内 token（桥链注入用它）');
-  assert.equal(hub.verifyForBridge({ na: { taskId: T }, ref: 'omx-3', tabId: 5 }).externalRef, 3, 'omx- 前缀归一');
-  assert.throws(() => hub.verifyForBridge({ na: { taskId: T }, ref: '#3', tabId: 9 }), (e) => e.code === 'stale-generation' && e.reason === 'tab-changed', 'tabId 不符 → 结构化拒绝');
-  assert.throws(() => hub.verifyForBridge({ na: { taskId: T }, ref: '#404', tabId: 5 }), (e) => e.code === 'not-delivered' && e.reason === 'ref-unknown', '未交付编号 → 拒绝');
+  assert.equal(hub.verifyForBridge({ na: { taskId: T, swGen: c2.swGen }, ref: 'omx-3', tabId: 5 }).externalRef, 3, 'omx- 前缀归一');
+  assert.throws(() => hub.verifyForBridge({ na: { taskId: T, swGen: c2.swGen }, ref: '#3', tabId: 9 }), (e) => e.code === 'stale-generation' && e.reason === 'tab-changed', 'tabId 不符 → 结构化拒绝');
+  assert.throws(() => hub.verifyForBridge({ na: { taskId: T, swGen: c2.swGen }, ref: '#404', tabId: 5 }), (e) => e.code === 'not-delivered' && e.reason === 'ref-unknown', '未交付编号 → 拒绝');
   assert.throws(() => hub.verifyForBridge({ na: { taskId: T, swGen: 'sw-old' }, ref: '#1', tabId: 5 }), (e) => e.code === 'stale-generation' && e.reason === 'sw-generation', 'SW 换代 → 旧代次请求拒绝');
+  // B07③：缺 swGen 的桥链请求一律拒绝（SW 重建后外部编号重新分配，旧请求不得解析到新代次编号）——
+  // 不带 swGen 就无法证明请求出自本代快照链，宁可拒绝
+  assert.throws(() => hub.verifyForBridge({ na: { taskId: T }, ref: '#3', tabId: 5 }), (e) => e.code === 'stale-generation' && e.reason === 'sw-generation', '缺 swGen → 拒绝（fail-closed）');
+  assert.throws(() => hub.verifyForBridge({ na: { taskId: T, swGen: '' }, ref: '#3', tabId: 5 }), (e) => e.code === 'stale-generation' && e.reason === 'sw-generation', 'swGen 空串 → 拒绝（fail-closed）');
 });
 
 // ---------- TRD：resolveDeliveredRef 多入口一致性（facts 与执行解析同一元素） ----------

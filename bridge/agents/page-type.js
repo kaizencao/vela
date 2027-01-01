@@ -249,7 +249,7 @@ const PAGE_TYPE_INPUT_SCHEMA = typeToolSchema();
 // allow 后 consumeGrant(grantTicket, expected) 同步核销——票据失效 / 身份不符 / 任务已取消
 // → 这次输入不发生。每次调用恰好一次确认（红线）
 export async function pageTypeHandler(deps = {}, input = {}) {
-  const { caps, requestExt, onPermissionWithGrant, consumeGrant, naTaskId, deliveryCtx, holds } = deps;
+  const { caps, requestExt, onPermissionWithGrant, consumeGrant, naTaskId, deliveryCtx, deliverySwGen, holds } = deps;
   if (!caps?.type) return textResult(PAGE_TYPE_UNSUPPORTED_TEXT);
   if (typeof onPermissionWithGrant !== 'function') return textResult(PAGE_TYPE_DENIED_TEXT);
   const ref = omxRefOf(input?.ref);
@@ -268,10 +268,11 @@ export async function pageTypeHandler(deps = {}, input = {}) {
   const waitMs = input?.wait_ms;
   const gone = input?.gone === true;
   // r43 C 包：refContractV1 生效 → meta/do 都带 na，扩展侧先经 SW 权威登记解析外部整数
-  //（meta 反查预览、do 执行前复核），解析失败结构化报错不注入
+  //（meta 反查预览、do 执行前复核），解析失败结构化报错不注入。
+  // B07③：na 携带 swGen（同 page_click——快照回执绑定的桥侧当前代次，SW do 前核换代）
   const toolUseId = typeof deliveryCtx === 'function' ? String(deliveryCtx() || '') : '';
   const naOn = caps?.refContract === true && !!naTaskId && !!toolUseId;
-  const naParam = naOn ? { na: { taskId: naTaskId, toolUseId } } : {};
+  const naParam = naOn ? { na: { taskId: naTaskId, toolUseId, swGen: String(deliverySwGen?.() ?? '') } } : {};
   let meta;
   try {
     meta = await requestExt(PAGE_TYPE_OP, { mode: 'meta', ref, ...naParam }, PAGE_TYPE_META_TIMEOUT_MS, PAGE_TYPE_META_TIMEOUT_TEXT);

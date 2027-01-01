@@ -223,7 +223,8 @@ const mkClickDeps = ({ meta = { url: 'https://vela.test/list', title: '列表页
   const calls = { [PAGE_CLICK_OP]: [], asked: 0, consumed: 0, grantReq: null };
   const deps = {
     caps: { act: true, refContract },
-    ...(naTaskId != null ? { naTaskId, deliveryCtx: () => 'tu-qa-1' } : {}),
+    // B07③：桥链 na 携带桥侧当前代次（快照回执绑定），SW do 前权威判定核换代
+    ...(naTaskId != null ? { naTaskId, deliveryCtx: () => 'tu-qa-1', deliverySwGen: () => 'sw-qa-1' } : {}),
     ...(holds ? { holds } : {}),
     deliveryRecord: { record: () => {}, take: () => null },
     requestExt: async (op, params) => {
@@ -241,7 +242,8 @@ const mkTypeDeps = ({ meta = { url: 'https://vela.test/list', title: '列表页'
   const calls = { [PAGE_TYPE_OP]: [], asked: 0, grantReq: null };
   const deps = {
     caps: { type: true, refContract },
-    ...(naTaskId != null ? { naTaskId, deliveryCtx: () => 'tu-qa-1' } : {}),
+    // B07③：同 mkClickDeps——na 携带桥侧当前代次
+    ...(naTaskId != null ? { naTaskId, deliveryCtx: () => 'tu-qa-1', deliverySwGen: () => 'sw-qa-1' } : {}),
     ...(holds ? { holds } : {}),
     deliveryRecord: { record: () => {}, take: () => null },
     requestExt: async (op, params) => {
@@ -421,15 +423,16 @@ test('验收 6·SW 原始出口⑤（桥链成功链路端到端）：snapshot f
   assert.equal(entries.length, 2);
   const ext1 = entries.find((e) => e.n === 1).external;
   assert.ok(Number.isInteger(ext1) && ext1 >= 1, '外部整数是任务内编号');
-  // 关联提交（桥链反向 op 同名消息）：staging 全条目进权威交付集（toolUseId 路径响应无 ok 字段）
-  const cm = await swMsg(NA_DELIVERY_MESSAGES.commit, { toolUseId: 'tu-s1', ok: true });
+  // 关联提交（桥链反向 op 同名消息，请求形状与生产发送方一致——taskId + ok + swGen，B07②）：
+  // staging 全条目进权威交付集（toolUseId 路径响应无 ok 字段）
+  const cm = await swMsg(NA_DELIVERY_MESSAGES.commit, { toolUseId: 'tu-s1', taskId: 'e2t', ok: true, swGen: snap.result.na.swGen });
   assert.equal(cm.ok === false, false, '提交不按失败收口');
   assert.equal(cm.committed, 2);
 
   // click do：模型引用外部编号 → SW 权威解析换真实页内 token 注入（真实注入且 token 不出页）
   const before = SWENV.execLog.length;
   SWENV.clickResult = { ok: true, clicked: 'omx-1', note: '', url: '' };
-  const pending = swMsg('om:page-click', { mode: 'do', ref: `omx-${ext1}`, tabId: TAB_ID, na: { taskId: 'e2t', toolUseId: 'tu-c1' } });
+  const pending = swMsg('om:page-click', { mode: 'do', ref: `omx-${ext1}`, tabId: TAB_ID, na: { taskId: 'e2t', toolUseId: 'tu-c1', swGen: snap.result.na.swGen } });
   await tick();
   await flushTimers(15000); // 推进注入预算与 600ms 导航宽限（回执在宽限之后）
   const click = await pending;
@@ -444,8 +447,11 @@ test('验收 6·SW 原始出口⑤（桥链成功链路端到端）：snapshot f
 
 test('验收 6·SW 原始出口⑥（桥链拒绝）：click do na 引用未交付编号——结构化 not-delivered/ref-unknown→stale_ref 不注入；条目内容零回显', async () => {
   swTab({ id: TAB_ID });
+  // 先走一遍真实快照拿到本代 swGen（B07③：桥链 na 必带代次，缺了连交付判定都到不了）
+  const snap = await swMsg('om:page-snapshot', { mode: 'full', na: { taskId: 'e2t', toolUseId: 'tu-x' } });
+  assert.equal(snap.ok, true);
   const before = SWENV.execLog.length;
-  const click = await swMsg('om:page-click', { mode: 'do', ref: 'omx-999', tabId: TAB_ID, na: { taskId: 'e2t', toolUseId: 'tu-x' } });
+  const click = await swMsg('om:page-click', { mode: 'do', ref: 'omx-999', tabId: TAB_ID, na: { taskId: 'e2t', toolUseId: 'tu-x', swGen: snap.result.na.swGen } });
   assert.equal(click.ok, false);
   assert.equal(click.error.code, 'not-delivered');
   assert.equal(click.error.reason, 'ref-unknown');
@@ -688,7 +694,7 @@ test('验收 10·方案 A 对照（桥接写入审批后可写）：同目标 re
   assert.equal(calls[PAGE_TYPE_OP].length, 2, 'meta + do 两跳');
   const doCall = calls[PAGE_TYPE_OP][1];
   assert.equal(doCall.params.mode, 'do');
-  assert.deepEqual(doCall.params.na, { taskId: 't-qa', toolUseId: 'tu-qa-1' }, 'do 带 na（执行前 SW 权威复核）');
+  assert.deepEqual(doCall.params.na, { taskId: 't-qa', toolUseId: 'tu-qa-1', swGen: 'sw-qa-1' }, 'do 带 na（执行前 SW 权威复核；swGen = 桥侧当前代次）');
   assert.equal(doCall.params.text, '机密内容', 'do 参数本就是要写入的内容（红线在展示面掩码，不在协议面）');
 });
 
@@ -724,7 +730,7 @@ test('验收 10·S13 四类输入：缺 caps / 畸形 caps → 工具自报不�
   const r4 = await pageClickHandler(c4.deps, { ref: '#1' });
   assert.ok(!r4.isError);
   const do4 = c4.calls[PAGE_CLICK_OP][1].params;
-  assert.deepEqual(do4.na, { taskId: 't-qa', toolUseId: 'tu-qa-1' }, '正常新协议：do 带 na');
+  assert.deepEqual(do4.na, { taskId: 't-qa', toolUseId: 'tu-qa-1', swGen: 'sw-qa-1' }, '正常新协议：do 带 na（含代次）');
   assert.ok(resultText(r4).startsWith('已点击 #5'), '回执用外部整数换算文本行（页内 token 不出页）');
 });
 

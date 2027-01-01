@@ -1004,6 +1004,11 @@ function guardNewTabs(sourceTabId, mode, allowedLocal = '', sourceUrl = '', navC
   const byId = new Map();
   let extra = 0;
   const settle = (ms) => new Promise((r) => setTimeout(r, ms));
+  // R2-02：网站规则现读（与 kickCandidate 登记检查同一决策源）。存储读不出来不算禁止——
+  // 权限层口径：规则读不出，只读操作照常
+  const siteBlockedNow = async (url) => {
+    try { return (await getSiteState(url)) === 'block'; } catch { return false; }
+  };
   // 候选登记与绑定探针（D2①/②）：权限检查（红线 open / 网站禁止）→ probeDocId 取登记时
   // 文档代次作基线 → noteCandidate → granted → 探针（原始读 + 二次 probeDocId → noteProbe，
   // 基线换代由 noteProbe 拒收）。任何一步失败按没有候选算（保守：实例保持原状，不误冲销）
@@ -1021,18 +1026,28 @@ function guardNewTabs(sourceTabId, mode, allowedLocal = '', sourceUrl = '', navC
       if (typeof nav.noteCandidatePermission === 'function') nav.noteCandidatePermission(reg.candidateId, true);
       const p = (async () => {
         try {
-          const a = await runIn(tabId, injected.extractArticle);
-          const doc2 = await probeDocId(tabId, 4000);
+          // R2-02：读取定点到登记时绑定的文档（documentIds 注入）——权限检查通过后文档换了，
+          // 注入落不进新文档（Chrome 对失配的 documentId 直接报错），读取不会发生在没被检查
+          // 过的文档上（TRD §3.1 D2③ 绑定文档读取）
+          const ra = await runInDoc(tabId, injected.extractArticle, [], 4000, [baseDoc]);
+          const a = ra && ra.result;
+          // 同一次注入回包带出的 documentId 就是读取实际发生的文档身份；带不出（个别框架）
+          // 按身份无法证明算——documentId 缺省传 null，noteProbe 拒收（R2-02 三态拒收口径：
+          // 缺失 / 变化 / 无法证明都不收）
+          const doc2 = ra && ra.documentId ? String(ra.documentId) : null;
           // r43 R2-03（S03）：提交词命中位置真实采集——不再恒 false。正文 / 标题命中若全部
           // 来自导航链接文本（页面菜单恰好列着提交词），classifyContentEvidence 的 navBlocked
           // 口径据此不算结果页证据。探针读不到 / 没有提交词按 false 算（维持既有保守接受口径）
           let navLink = null;
           const word = String(navCtx.submitWord || '').trim();
           if (word) {
-            try { navLink = await runIn(tabId, injected.navLinkProbe, [word], 4000); } catch { navLink = null; }
+            try {
+              const rl = await runInDoc(tabId, injected.navLinkProbe, [word], 4000, [baseDoc]);
+              navLink = rl && rl.result;
+            } catch { navLink = null; }
           }
-          nav.noteProbe({ candidateId: reg.candidateId, documentId: doc2 || null, probe: { url: String(a && a.url || ''), title: String(a && a.title || ''), text: String(a && a.text || ''), hitIsNavLink: !!(navLink && navLink.hit === true && navLink.navOnly === true) } });
-        } catch { /* 探针失败：候选无 verified-success 证据，propose 不会选中它 */ }
+          nav.noteProbe({ candidateId: reg.candidateId, documentId: doc2, probe: { url: String(a && a.url || ''), title: String(a && a.title || ''), text: String(a && a.text || ''), hitIsNavLink: !!(navLink && navLink.hit === true && navLink.navOnly === true) } });
+        } catch { /* 探针失败（含读取定点失配：文档已换代）：候选无 verified-success 证据，propose 不会选中它 */ }
       })();
       if (typeof nav.registerProbe === 'function') nav.registerProbe({ promise: p, abort: () => {} });
     } catch { /* 候选登记失败不扰动点击主流程 */ }
@@ -1093,6 +1108,11 @@ function guardNewTabs(sourceTabId, mode, allowedLocal = '', sourceUrl = '', navC
             const finalUrl = await tabUrlNow(t.id, t.url);
             if (finalUrl && detectRedLine({ kind: 'open', url: finalUrl }) && finalUrl !== allowedLocal && !sameOrigin(finalUrl, sourceUrl)) {
               notes.push(`点开的新标签页落到了本机 / 内网地址，没有读取，已关闭：${finalUrl}`);
+            } else if (finalUrl && (await siteBlockedNow(finalUrl))) {
+              // R2-02：网站被禁止——与候选登记（kickCandidate 内部同款检查）统一决策，读取
+              // 与登记都不发生。此前只有 kickCandidate 查，外层独立的 readTab 照读，禁站页面
+              // 照样收到 extractArticle 注入、正文进了工具结果
+              notes.push('点开的新标签页所在网站已被禁止，没有读取，已关闭');
             } else {
               if (candidateEnabled) kickCandidate(t.id); // 读取正文之前登记候选（页面还活着；探针与读取并发）
               try {

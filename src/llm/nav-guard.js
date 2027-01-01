@@ -1132,6 +1132,13 @@ export function createNavGuard(deps = {}) {
     const cand = g.candidates.find((c) => c.candidateId === candidateId);
     if (!cand) return { ok: false, error: 'candidate-unknown' };
     const baseDoc = cand.baseline && cand.baseline.documentId;
+    // R2-02：文档身份三态拒收——变了（≠ 基线）与无法证明（回执带不出 documentId）都拒收。
+    // 旧口径只在两边都非空时比较，复核探测失败返回空值时证据照收，可能误判 verified-success
+    // 冲销失败实例。基线本身没绑文档（baseDoc == null）才没有可比身份，维持放行
+    if (baseDoc != null && (documentId == null || documentId === '')) {
+      cand.probes.push({ ts: now(), verdict: 'doc-changed', evidence: null });
+      return { ok: false, error: 'doc-changed' };
+    }
     if (baseDoc != null && documentId != null && baseDoc !== documentId) {
       cand.probes.push({ ts: now(), verdict: 'doc-changed', evidence: null });
       return { ok: false, error: 'doc-changed' };

@@ -498,6 +498,31 @@ test('nav-guard 重试账本（R2-S01）：recordAttempt 副作用以转移成�
   assert.equal(g3.openFailures.has('kk'), false, '迟到失败不记未闭环失败');
 });
 
+// R2-02：候选探针的文档身份三态拒收——回执带不出 documentId（复核探测失败）时证据不收。
+// 旧口径只在两边都非空时比较，空值跳过比较误判 verified-success 冲销失败实例
+test('nav-guard 候选探针（R2-02）：文档身份缺失 / 无法证明拒收——不判 verified-success 不冲销', () => {
+  const g = mk();
+  const a1 = g.armAction({ retryKey: 'kk', kind: 'click', tabId: 1 });
+  g.settleAction(a1.actionId, 'dispatched');
+  g.recordAttempt('kk', true, 1, a1.actionId); // pending_settle
+  const c = g.noteCandidate({ tabId: 2, openerTabId: 1, source: 'tabs-event', baseline: { submitWord: '提交订单', documentId: 42 } });
+  const v = g.noteProbe({ candidateId: c.candidateId, documentId: null, probe: { url: 'https://vela.test/order', title: '订单详情', text: '您的提交订单请求已成功处理。' } });
+  assert.deepEqual(v, { ok: false, error: 'doc-changed' }, '身份无法证明 → 拒收（旧世界空值跳过比较误判成功）');
+  assert.equal(g.candidates.find((x) => x.candidateId === c.candidateId).probes.at(-1).verdict, 'doc-changed');
+  assert.equal(g.actions.get(a1.actionId).status, 'pending_settle', '证据拒收不冲销失败实例');
+  const v2 = g.noteProbe({ candidateId: c.candidateId, documentId: '', probe: { url: 'https://vela.test/order', title: '订单详情', text: '您的提交订单请求已成功处理。' } });
+  assert.deepEqual(v2, { ok: false, error: 'doc-changed' }, '空串同按无法证明拒收');
+  // 基线没绑文档的候选（存量形态）没有可比身份，维持放行
+  const g2 = mk();
+  const a2 = g2.armAction({ retryKey: 'kk2', kind: 'click', tabId: 1 });
+  g2.settleAction(a2.actionId, 'dispatched');
+  g2.recordAttempt('kk2', true, 1, a2.actionId);
+  const c2 = g2.noteCandidate({ tabId: 2, openerTabId: 1, source: 'tabs-event', baseline: { submitWord: '提交订单' } });
+  const v3 = g2.noteProbe({ candidateId: c2.candidateId, documentId: null, probe: { url: 'https://vela.test/order', title: '订单详情', text: '您的提交订单请求已成功处理。' } });
+  assert.equal(v3.verdict, 'verified-success', '无文档基线：没有可比身份，证据照收');
+  assert.equal(g2.actions.get(a2.actionId).status, 'cleared', '无基线候选的成功照常冲销');
+});
+
 test('nav-guard 转移表：type_text 重试键——等值文本同键、等长不同文本异键、键不含原文（等值标识不出扩展）', () => {
   const g = mk();
   const k1 = g.typeTextKey({ desc: '输入框「名称」', text: '秘密值Abc' });

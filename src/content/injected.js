@@ -234,7 +234,8 @@ export function collectAnchors() {
 
 // 可交互元素快照：编号 + 打 data-om-ref。只列可见元素，本扩展自己的浮层跳过
 // 第 2 参 verifies（r42 B11①）：扩展侧从 nav.pendingFor 带进来的待验证探针
-// [{ key, kind: 'submit'|'overlay', baseline }]——在页内就地对照后置条件，结果随回执带回：
+// [{ actionId?, key, kind: 'submit'|'overlay', baseline }]——在页内就地对照后置条件，结果随回执带回：
+// [{ actionId, key, ok, evidence? }]（r43 D2：快照验证按 actionId 回填；key 兜底旧口径）
 //   submit  结构变化 + 内容增长 + 无错误页线索 = 提交生效（修复轮 2 B03；旧基线无 sig ≈ 旧行为）
 //   overlay 遮罩清零 + 目标落点成立 + 目标中心点不被遮罩盖住 = 点击生效（修复轮 2 B04；
 //           旧基线无 target ≈ 只看计数）
@@ -435,7 +436,10 @@ export function snapInteractive(maxItems, verifies) {
     const nowMask = maskCount();
     verifyOut = [];
     for (const v of verifies) {
-      if (!v || typeof v !== 'object' || typeof v.key !== 'string') continue;
+      if (!v || typeof v !== 'object') continue;
+      // r43 D2：身份按 actionId（实例账本）；旧口径仅 key 也收（扩展侧按键匹配兜底）
+      if (typeof v.actionId !== 'string' && typeof v.key !== 'string') continue;
+      const vid = typeof v.actionId === 'string' ? v.actionId : null;
       const b = v.baseline && typeof v.baseline === 'object' ? v.baseline : {};
       if (v.kind === 'submit' && typeof b.chars === 'number') {
         const struct = nowNodes !== b.nodes || bodySig() !== b.sig;
@@ -446,7 +450,7 @@ export function snapInteractive(maxItems, verifies) {
           }
           return false;
         })();
-        verifyOut.push({ key: v.key, ok: struct && grew && !errClue });
+        verifyOut.push({ ...(vid ? { actionId: vid } : {}), key: v.key, ok: struct && grew && !errClue });
       } else if (v.kind === 'overlay' && typeof b.maskCount === 'number') {
         const t = b.target && typeof b.target === 'object' && b.target.sel ? document.querySelector(b.target.sel) : null;
         let targetOk;
@@ -468,7 +472,7 @@ export function snapInteractive(maxItems, verifies) {
           if (!p || typeof p.closest !== 'function') return false;
           try { return !!p.closest(MASK_SEL); } catch { return false; }
         })();
-        verifyOut.push({ key: v.key, ok: nowMask === 0 && targetOk && !hitMask });
+        verifyOut.push({ ...(vid ? { actionId: vid } : {}), key: v.key, ok: nowMask === 0 && targetOk && !hitMask });
       }
     }
   }

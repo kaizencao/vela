@@ -92,6 +92,19 @@ test('click 账本（修复轮 4 ④）：等待子步骤超时记 wait_for 身�
   assert.ok(nav.openFailures.has(waitKey), '等待失败仍未闭环 → 收尾照实交还');
   assert.equal(nav.settle('end').terminal, 'returned', '子步骤失败无证据时收尾按交还（不是完成）');
 
+  // r43 A 申报反转（:85-155）：同一序列的实例账本层——等待子步骤实例 settled-failed、
+  // 点击主实例 settled-success；无等待的重试成功只解除主实例，等待失败实例原样保留
+  //（键级 openFailures 是实例层的投影，D1 守卫：别的实例仍开放时键不许摘）
+  const insts = [...nav.actions.values()];
+  const waitInst = insts.find((e) => e.kind === 'wait');
+  const clickInsts = insts.filter((e) => e.kind === 'click');
+  assert.equal(waitInst.status, 'pending_settle', '等待超时实例失败入账并进可恢复态（K1 失败入账 + D1①）');
+  assert.equal(waitInst.retryKey, waitKey, '实例键与 wait_for 工具同键');
+  assert.ok(clickInsts.every((e) => e.status === 'settled-success'), '两次点击本身都成功 → 主实例结算成功');
+  const led1 = nav.deriveLedger();
+  assert.deepEqual([...led1.openFailures], [waitInst.actionId], '派生 openFailures 是实例集合：只剩等待实例');
+  assert.equal(led1.attempts.get(waitKey).count, 1, '实例计数=计数控实例数（settled-failed）');
+
   // 真实观测到信号（wait_for 成功）→ 同键闭合。settle('end') 终态一次性（returned 即钉死），
   // 闭合后的完成收尾在新守卫上重演同一序列验证
   const nav2 = seedSnap(mkNav());
@@ -106,6 +119,16 @@ test('click 账本（修复轮 4 ④）：等待子步骤超时记 wait_for 身�
   assert.deepEqual(nav2.attempts.get(waitKey), { count: 0, lastFailed: false }, 'wait_for 成功按同键闭合');
   assert.ok(!nav2.openFailures.has(waitKey), '未闭环失败收口');
   assert.equal(nav2.settle('end').terminal, 'completed', '证据到手后收尾按完成');
+  // r43 A 实例层：wait_for 重试实例（retryOf 指回等待失败实例）成功 → clearByRetryChain 解除被重试者
+  const waitInsts = [...nav2.actions.values()].filter((e) => e.kind === 'wait');
+  assert.equal(waitInsts.length, 2, '等待失败实例 + wait_for 重试实例');
+  const [wFail, wRetry] = waitInsts;
+  assert.equal(wRetry.retryOfActionId, wFail.actionId, '重试实例指回最早的开放失败实例');
+  assert.equal(wRetry.status, 'settled-success', '重试实例成功结算');
+  assert.equal(wFail.status, 'cleared', '被重试实例经重试链解除（D1②）');
+  const led2 = nav2.deriveLedger();
+  assert.equal(led2.openFailures.size, 0, '派生 openFailures 实例集合空');
+  assert.ok(!led2.attempts.has(waitKey), '计数实例清零后键不再出现在派生 attempts');
 });
 
 test('click 账本（修复轮 4 ④）：带同样等待的点击成功闭合等待键——观测点就地收口，不留到收尾', async () => {
@@ -127,6 +150,14 @@ test('click 账本（修复轮 4 ④）：带同样等待的点击成功闭合�
   assert.deepEqual(nav.attempts.get(waitKey), { count: 0, lastFailed: false }, '带同样等待的点击成功闭合同键');
   assert.ok(!nav.openFailures.has(waitKey), '未闭环失败收口');
   assert.equal(nav.settle('end').terminal, 'completed', '正常完成路径不留残留键');
+  // r43 A 实例层：带同样等待的点击 = 等待子步骤的重试路径——失败实例 cleared、重试实例成功
+  const waitInsts = [...nav.actions.values()].filter((e) => e.kind === 'wait');
+  assert.equal(waitInsts.length, 2, '两轮同款等待 = 两个等待实例');
+  const [wFail, wRetry] = waitInsts;
+  assert.equal(wRetry.retryOfActionId, wFail.actionId, '重试链成立（同键最早开放失败）');
+  assert.equal(wFail.status, 'cleared', '被重试实例解除');
+  assert.equal(wRetry.status, 'settled-success', '重试实例成功');
+  assert.equal(nav.deriveLedger().openFailures.size, 0, '实例集合派生空——观测点就地收口在实例层同款成立');
 });
 
 test('click 账本（修复轮 4 ④）：同页链接就地读取失败记 fetch_url 身份键——主键只记点击成败', async () => {
@@ -143,6 +174,11 @@ test('click 账本（修复轮 4 ④）：同页链接就地读取失败记 fetc
   assert.deepEqual(nav.attempts.get(fetchKey), { count: 1, lastFailed: true }, '读取失败记 fetch_url 身份键（与 fetch_url 工具同键）');
   assert.ok(nav.openFailures.has(fetchKey), '未闭环读取失败在账上');
   assert.equal(nav.settle('end').terminal, 'returned', '收尾按交还');
+  // r43 A 实例层：就地读取失败实例 settled-failed，键与 fetch_url 工具同键
+  const readInst = [...nav.actions.values()].find((e) => e.kind === 'read');
+  assert.equal(readInst.status, 'pending_settle', '读取失败实例失败入账进可恢复态');
+  assert.equal(readInst.retryKey, fetchKey, '实例键 = fetch_url 身份键');
+  assert.equal(readInst.kind, 'read', '实例 kind=read');
 });
 
 test('click 账本（修复轮 4 ④）：点击本身失败只记主键——成功路径无子步骤键残留', async () => {
@@ -153,4 +189,7 @@ test('click 账本（修复轮 4 ④）：点击本身失败只记主键——�
   assert.deepEqual(nav.attempts.get('click_element omx-3'), { count: 1, lastFailed: true }, '点击失败记主键');
   assert.equal(nav.openFailures.size, 1, '只有主键一个未闭环失败');
   assert.equal(nav.settle('end').terminal, 'returned', '收尾按交还');
+  // r43 A 实例层：点击失败实例 settled-failed；无子步骤（无等待 / 无就地读取）→ 单实例入账
+  const insts = [...nav.actions.values()];
+  assert.deepEqual(insts.map((e) => [e.kind, e.status]), [['click', 'pending_settle']], '只有点击主实例一个失败实例');
 });

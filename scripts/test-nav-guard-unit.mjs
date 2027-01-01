@@ -328,6 +328,25 @@ test('nav-guard 转移表：快照回写判定——verify ok 按键结算（B11
   g.noteSnapshot({ tabId: 7, docId: 'd3', refIdentity: new Map() });
   assert.equal(g.pendingFor(7).length, 1, '没带验证结果的 pending 保留');
   assert.equal(g.snapshotOf(7).gen, 3, '代次每快照 +1');
+
+  // r43 A 申报反转（:304-353）：verify 结算同时走实例账本——armed→dispatched 实例经带
+  // actionId 的 verify 结算 settled-success，重试链解除被重试实例（deriveLedger 派生实例集合）
+  const gi = mk();
+  const f1 = gi.armAction({ retryKey: 'v-key', kind: 'submit', tabId: 7 });
+  gi.settleAction(f1.actionId, 'dispatched');
+  gi.recordAttempt('v-key', true, 7, f1.actionId); // 首败：实例 settled-failed + 关联窗口开窗
+  assert.equal(gi.actions.get(f1.actionId).status, 'pending_settle', '首败实例入账并进可恢复态（D1① 窗口开放即可）');
+  assert.ok(gi.windowDeadlineTs != null, '首个失败实例冻结窗口截止');
+  const r1 = gi.armAction({ retryKey: 'v-key', kind: 'submit', tabId: 7 });
+  assert.equal(r1.retryOfActionId, f1.actionId, '重试实例指回最早的开放失败实例');
+  gi.settleAction(r1.actionId, 'dispatched');
+  gi.expectSubmit({ tabId: 7, baseline: {}, key: 'v-key', actionId: r1.actionId });
+  gi.noteSnapshot({ tabId: 7, docId: 'd9', refIdentity: new Map(), verify: [{ actionId: r1.actionId, key: 'v-key', kind: 'submit', ok: true, evidence: 'https://vela.test/after' }] });
+  assert.equal(gi.actions.get(r1.actionId).status, 'settled-success', 'verify ok 实例结算成功');
+  assert.equal(gi.actions.get(f1.actionId).status, 'cleared', '重试成功解除被重试实例（D1② 重试链）');
+  const led = gi.deriveLedger();
+  assert.equal(led.openFailures.size, 0, '派生 openFailures（实例集合）空');
+  assert.ok(!led.attempts.has('v-key'), '计数实例清零后键不进派生 attempts');
 });
 
 test('nav-guard 转移表：重试账本——1 次失败不终局、第 2 次失败即终局 markReturned、checkRetry 出 terminal、成功按键清零', async () => {
@@ -352,6 +371,28 @@ test('nav-guard 转移表：重试账本——1 次失败不终局、第 2 次�
   assert.equal(g2.checkRetry('k'), null);
   assert.ok(!g2.openFailures.has('k'), '同键成功清自己的失败');
   assert.ok(g2.openFailures.has('other'), '别的键的失败保留');
+  // r43 A 申报反转（:333）：实例层 D1 反例闭环——同键两次独立失败并存，重试成功只解除
+  // 被重试的那一个；第三个实例（独立失败者）保留，键级开放性由实例层守卫
+  const gi = mk();
+  const a1 = gi.armAction({ retryKey: 'kk', kind: 'click', tabId: 1 });
+  gi.settleAction(a1.actionId, 'dispatched');
+  gi.recordAttempt('kk', true, 1, a1.actionId);
+  const a3 = gi.armAction({ retryKey: 'kk', kind: 'click', tabId: 1 });
+  assert.equal(a3.retryOfActionId, a1.actionId, '同键第二个实例 retryOf 仍指最早开放失败');
+  gi.settleAction(a3.actionId, 'dispatched');
+  gi.recordAttempt('kk', true, 1, a3.actionId); // A3 独立失败
+  const ledD1 = gi.deriveLedger();
+  assert.deepEqual([...ledD1.openFailures].sort(), [a1.actionId, a3.actionId].sort(), '两个开放失败实例并存');
+  assert.equal(ledD1.attempts.get('kk').count, 2, '实例计数 = 计数控实例数');
+  assert.equal(ledD1.attempts.get('kk').lastFailed, a3.actionId, 'lastFailed = 登记序最后的失败实例');
+  const a2 = gi.armAction({ retryKey: 'kk', kind: 'click', tabId: 1 });
+  assert.equal(a2.retryOfActionId, a1.actionId, '重试指回最早开放失败（登记序）');
+  gi.settleAction(a2.actionId, 'dispatched');
+  gi.recordAttempt('kk', false, 1, a2.actionId); // A2 重试 A1 成功
+  assert.equal(gi.actions.get(a1.actionId).status, 'cleared', '只 A1 解除（重试链）');
+  assert.equal(gi.actions.get(a3.actionId).status, 'pending_settle', 'A3 独立失败保留（不被洗，可恢复态）');
+  assert.ok(gi.openFailures.has('kk'), 'A3 仍开放 → 键保持开放（D1 守卫：实例层不许键级洗白）');
+  assert.equal(gi.settle('end').terminal, 'returned', '独立失败留存 → 收尾照实交还');
   // URL 工具在 gate 的重试预检：同地址（hash 归一同键）超限 → terminal
   const g3 = mk();
   const urlKey = `open_tab ${normNavUrl('https://vela.test/same')}`;
@@ -434,6 +475,29 @@ test('nav-guard 终局：settle——暂停类不结算（guard 随实例消亡�
   const g2 = mk();
   g2.markReturned({ kind: 'retry' });
   assert.deepEqual({ terminal: g2.settle('end').terminal }, { terminal: 'returned' }, '已终态原样');
+});
+
+test('nav-guard 终局（r43 A）：settleAsync 实例终判矩阵——失败类 returned、armed/dispatched 保守 cancelled、unknown→final，收尾轮内幂等且任务终态分离', async () => {
+  const g = mk();
+  const f = g.armAction({ retryKey: 'm1', kind: 'submit', tabId: 2 });
+  g.settleAction(f.actionId, 'dispatched');
+  g.recordAttempt('m1', true, 2, f.actionId); // settled-failed + 开窗
+  const inFlight = g.armAction({ retryKey: 'm2', kind: 'click', tabId: 3 });
+  g.settleAction(inFlight.actionId, 'dispatched'); // dispatched 在途（守卫无副作用证据）
+  assert.ok(g.windowDeadlineTs != null, '失败开窗');
+  const s = await g.settleAsync('end');
+  assert.equal(g.actions.get(f.actionId).status, 'returned', '失败实例窗口终判 returned');
+  assert.equal(g.actions.get(inFlight.actionId).status, 'cancelled', '在途实例保守 cancelled');
+  assert.equal(s.terminal, 'returned', '任务终态只由 settle() 判定（键级开放失败 → 交还）');
+  const again = await g.settleAsync('end');
+  assert.equal(again.terminal, s.terminal, 'settleAsync 收尾轮内幂等（缓存同一 Promise 结果）');
+  // armed（未分发）实例 → cancelled；实例终态不自动置 guard.state（任务终态分离）
+  const g2 = mk();
+  const armed = g2.armAction({ retryKey: 'w', kind: 'wait', tabId: 1 });
+  const s2 = await g2.settleAsync('end');
+  assert.equal(g2.actions.get(armed.actionId).status, 'cancelled', 'armed → cancelled');
+  assert.deepEqual(s2, { terminal: 'completed' }, 'cancelled 实例不触发任务交还——干净收尾');
+  assert.equal(g2.state, 'normal', '实例终态不写任务终态');
 });
 
 test('nav-guard 终局：未验证 pending / 未闭环失败 / 待确认导航 → 正常收尾也交还', () => {
@@ -598,6 +662,21 @@ test('nav-guard 二轮 B12：成功统一 recordAttempt(false)——noteArrival 
   g2.noteNavigation({ requestedUrl: 'https://vela.test/p1', landedUrl: 'https://vela.test/p1', tabId: 3, navStatus: 'completed', reachedOutside: false });
   assert.ok(!g2.openFailures.has('open_tab https://vela.test/p1'), '同键收口');
   assert.deepEqual([g2.attempts.get('open_tab https://vela.test/p1').count, g2.attempts.get('open_tab https://vela.test/p1').lastFailed], [0, false], '账本计数一并清零');
+  // r43 A 申报反转（:576-640）：实例层首写定局——失败实例不被迟到的成功回写翻转（转移表
+  // 冻结 settled-failed→settled-success 非法；迟到证据只能走候选探针 K2），键级开放性由
+  // 实例层守卫（实例仍开放 → closeFailure 不摘键）；别的实例不受影响
+  const gi = mk();
+  const a1 = gi.armAction({ retryKey: 'nav-key', kind: 'nav', tabId: 3 });
+  gi.settleAction(a1.actionId, 'dispatched');
+  gi.recordAttempt('nav-key', true, 3, a1.actionId);
+  const b1 = gi.armAction({ retryKey: 'other-key', kind: 'nav', tabId: 4 });
+  gi.settleAction(b1.actionId, 'dispatched');
+  gi.recordAttempt('other-key', true, 4, b1.actionId);
+  gi.noteArrival('nav', true, { key: 'nav-key', evidence: 'https://vela.test/p1', tabId: 3, actionId: a1.actionId });
+  assert.equal(gi.actions.get(a1.actionId).status, 'pending_settle', '失败实例进可恢复态；不被迟到成功翻转（转移表无 pending_settle→settled-success）');
+  assert.equal(gi.actions.get(b1.actionId).status, 'pending_settle', '别的实例不动');
+  assert.ok(gi.openFailures.has('nav-key'), '实例仍开放 → 键不被迟到成功洗白（D1 守卫）');
+  assert.ok(gi.openFailures.has('other-key'), '无关键失败保留');
 });
 
 test('nav-guard 二轮 B14：失败账本兜底 returned 归属——current_url 不再退回空串', async () => {

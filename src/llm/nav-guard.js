@@ -16,7 +16,12 @@
 //   blockedEvents[].tabIds / urls 是该次阻断的范围；成功换路 → 事件 closed，范围不再拦截；
 //   未成功换路的观察更新只增广未闭合事件；跨 tab 阻断=多事件并存（并集拦截）。
 
-import { NAV_DETOUR_LIMIT, RETRY_LIMIT, NAV_MESSAGES, RETURN_SCHEMA_KEYS } from './nav-contracts.js';
+import {
+  NAV_DETOUR_LIMIT, RETRY_LIMIT, NAV_MESSAGES, RETURN_SCHEMA_KEYS,
+  LEDGER_TERMINAL_STATES, LEDGER_TRANSITIONS, RETRY_OPEN_FAILURE_STATES, LEDGER_ACTION_KINDS,
+  ASSOCIATE_WINDOW_MS, MAX_UNSETTLED_ACTIONS, MAX_CANDIDATES_PER_ACTION, deriveAttempts,
+  CANDIDATE_FIELDS, TARGET_FIELDS, TARGET_INVALID,
+} from './nav-contracts.js';
 
 // URL 规范化（去 hash）：重试键与禁试集都用它比对
 export function normNavUrl(u) {
@@ -85,6 +90,18 @@ export function createNavGuard(deps = {}) {
     candidate: null, // 阻断态换路候选（未计数；commitDetour 时落账）
     returnedInfo: null, // markReturned 的触发描述（五字段生成输入）
     textIds: new Map(), // type_text 文本等值标识：文本 → 内部 ID（键不落盘不出扩展，等长不同文本不同键）
+    // ---------- r43 A 包：动作实例账本与候选（K1/K2，冻结契约见 nav-contracts.js） ----------
+    actions: new Map(), // actionId → LedgerEntry（转移表 LEDGER_TRANSITIONS；终态幂等不改）
+    actionSeq: 0, // act-<递增>（任务内单调）
+    windowDeadlineTs: null, // 关联窗口截止（首个 settled-failed/pending_settle 开窗；resume 不重开）
+    candidates: [], // K2 Candidate 账（归属索引 actionIds 保留至实例窗口收敛）
+    candidatesTruncated: false, // 超 MAX_CANDIDATES_PER_ACTION：第 5+ 候选不登记，不降级 ambiguous
+    candidateSeq: 0,
+    probes: new Map(), // probeId → { promise, abort? }（在途候选探针；dispose abort、settleAsync 有界等待）
+    probeSeq: 0,
+    target: null, // 当前生效 Target（TARGET_FIELDS 形状）
+    targetGen: 0,
+    lifecycle: { mode: 'normal', settled: false, settlePromise: null, disposed: false, pausedAt: null },
   };
 
   // ---------- 内部小工具 ----------
@@ -111,7 +128,121 @@ export function createNavGuard(deps = {}) {
       for (const e of unclosedEvents()) if (e.tabIds.has(tabId)) e.keys.add(k);
     }
   };
-  const closeFailure = (key) => { if (key) g.openFailures.delete(String(key)); };
+  const closeFailure = (key) => {
+    if (!key) return;
+    const k = String(key);
+    // D1：有实例背书的开放失败（同键存在 settled-failed / pending_settle 实例）时，
+    // 无归属的键级闭合不得洗掉它——键级集合是派生视图，闭合只认实例证据
+    if (anyOpenFailureInstance(k)) return;
+    g.openFailures.delete(k);
+  };
+
+  // ---------- 动作实例账本（r43 A：LedgerEntry / armAction / settleAction） ----------
+  // 语义冻结在 TRD §3.1 与 nav-contracts.js 的 LEDGER_TRANSITIONS。键级 attempts 账本保留
+  // （重试上限语义不变），实例账本是它下面的因果层：同键独立失败互不洗（D1 反例闭环
+  // A1 失败 → A3 同键独立失败 → A2 重试 A1 成功 → 只 A1 cleared、A3 保留）。
+
+  const anyOpenFailureInstance = (key) => {
+    const k = String(key ?? '');
+    for (const e of g.actions.values()) {
+      if (e.retryKey === k && RETRY_OPEN_FAILURE_STATES.includes(e.status)) return true;
+    }
+    return false;
+  };
+
+  // 键级开放性重算：实例失败全部解除时摘掉键（cleared / 实例成功后调）。开放性由实例
+  // 证据治理（D1③：openFailures=未解除失败实例集合的派生视图）——候选探针 / 重试链把
+  // 失败实例全部冲销即解除，不要求键级 lastFailed 先被 recordAttempt(false) 重置
+  //（验收 1a「关联结果页后成功 → 正常收尾」的机制；returned 是失败终局，不走这里，键保持开放）
+  const refreshKeyOpenness = (key) => {
+    const k = String(key ?? '');
+    if (!k || !g.openFailures.has(k)) return;
+    if (!anyOpenFailureInstance(k)) g.openFailures.delete(k);
+  };
+
+  // 解除被重试实例：settled-failed | pending_settle → cleared（D1②：历史失败转移，走转移表）
+  const clearByRetryChain = (byActionId) => {
+    const e = g.actions.get(byActionId);
+    if (!e || !e.retryOfActionId) return;
+    const t = g.actions.get(e.retryOfActionId);
+    if (t && RETRY_OPEN_FAILURE_STATES.includes(t.status)) {
+      g.settleAction(t.actionId, 'cleared', { via: 'retry-chain', by: byActionId });
+      refreshKeyOpenness(t.retryKey);
+    }
+  };
+
+  // 登记 provisional 实例（分发前调用）。quota 满（未决实例 ≥ MAX_UNSETTLED_ACTIONS）拒绝
+  //（{error:'quota'}，不淘汰旧实例），调用方把拒绝按 K6 错误协议文本化交回模型。
+  // retryOf = 同键最早的开放失败实例（登记序即时间序；含 settled-failed / pending_settle）
+  g.armAction = ({ retryKey, kind, tabId, gen, baseline } = {}) => {
+    if (g.lifecycle.disposed) return { error: 'disposed' };
+    let unsettled = 0;
+    for (const e of g.actions.values()) if (!LEDGER_TERMINAL_STATES.includes(e.status)) unsettled += 1;
+    if (unsettled >= MAX_UNSETTLED_ACTIONS) return { error: 'quota' };
+    const key = String(retryKey ?? '');
+    let retryOf = null;
+    for (const e of g.actions.values()) {
+      if (e.retryKey === key && RETRY_OPEN_FAILURE_STATES.includes(e.status)) { retryOf = e.actionId; break; }
+    }
+    const id = `act-${++g.actionSeq}`;
+    g.actions.set(id, {
+      actionId: id,
+      retryKey: key,
+      retryOfActionId: retryOf,
+      tabId: tabId ?? null,
+      gen: gen ?? null,
+      kind: LEDGER_ACTION_KINDS.includes(kind) ? kind : String(kind || ''),
+      status: 'armed',
+      baseline: baseline || null, // { documentId?, submitWord?, chars?, nodes?, maskCount? }
+      candidates: [],
+      candidatesTruncated: false,
+      windowDeadlineTs: null,
+      dispatchedTs: null,
+      settledTs: null,
+    });
+    return { actionId: id, retryOfActionId: retryOf };
+  };
+
+  // 按冻结转移表结算一次（终态幂等不改；非法转移拒绝不动账）。效果段只管实例域：
+  // 开窗 / 重试链解除 / 键级开放性重算。重试计数与 noteFailure 仍由 recordAttempt 统一收口
+  //（调用方走 recordAttempt(key, failed, tabId, actionId)），这里不重复记账
+  g.settleAction = (actionId, status, info = {}) => {
+    const e = g.actions.get(actionId);
+    if (!e) return { ok: false, reason: 'unknown-action' };
+    if (LEDGER_TERMINAL_STATES.includes(e.status)) return { ok: false, reason: 'terminal', status: e.status };
+    const allowed = LEDGER_TRANSITIONS[e.status] || [];
+    if (!allowed.includes(status)) return { ok: false, reason: 'illegal-transition', from: e.status, to: status };
+    const prev = e.status;
+    e.status = status;
+    if (status === 'dispatched') e.dispatchedTs = info.ts ?? now();
+    if (status === 'settled-failed' || status === 'pending_settle') {
+      // 关联窗口开窗：首个失败实例定截止（后续失败不推迟——窗口冻结在首个失败时刻）
+      if (g.windowDeadlineTs == null) g.windowDeadlineTs = now() + ASSOCIATE_WINDOW_MS;
+      e.windowDeadlineTs = g.windowDeadlineTs;
+      // D1①：窗口内失败即进可恢复态 pending_settle（进入条件=窗口开放即可，候选数可为零，
+      // 候选后续到达继续关联）——迟到成功证据经 pending_settle→cleared 冲销（验收 1a/1b 的
+      // 机制）。窗口已到期才失败的实例停在 settled-failed（终判 returned 走 settleAsync / dispose）
+      if (status === 'settled-failed' && now() < g.windowDeadlineTs) {
+        return g.settleAction(actionId, 'pending_settle', info);
+      }
+    }
+    if (status === 'settled-success') {
+      e.settledTs = now();
+      if (e.retryOfActionId) clearByRetryChain(actionId); // D1②：重试链解除被重试实例
+      refreshKeyOpenness(e.retryKey);
+    }
+    if (status === 'cleared') { e.settledTs = now(); refreshKeyOpenness(e.retryKey); }
+    // returned / cancelled / dispatched-unknown：不动键级开放性（returned 是失败终局，
+    // cancelled 未记过失败；实例级终态不触任务终态——D1 任务终态分离）
+    if (status === 'returned' || status === 'cancelled' || status === 'dispatched-unknown' || status === 'dispatched-unknown-final') {
+      e.settledTs = now();
+    }
+    if (typeof info.onSettled === 'function') info.onSettled({ entry: e, prev });
+    return { ok: true, from: prev, to: status, entry: e };
+  };
+
+  // K1 派生视图（契约纯函数的直接消费口）：attempts 按实例计数，openFailures 是实例集合
+  g.deriveLedger = () => deriveAttempts([...g.actions.values()]);
 
   // 最近观察的读取（url / 时间序）
   const obsUrl = (tabId) => {
@@ -431,10 +562,10 @@ export function createNavGuard(deps = {}) {
   // 候选 / 落地地址恰好出现在别的事件 urls 里不代表那件事是它关的）；其余未闭合事件保持
   // 阻断——跨 tab 多事件并存=并集拦截，一个 tab 的绕路成功不放行别的 tab 的读取。
   // 闭合只由 kind==='nav' 的到达触发：submit / overlay 的验证成功不动阻断事件
-  g.noteArrival = (kind, postcondOk, { key, evidence, tabId } = {}) => {
+  g.noteArrival = (kind, postcondOk, { key, evidence, tabId, actionId } = {}) => {
     const ok = postcondOk === true;
     if (ok) {
-      g.recordAttempt(key, false, tabId);
+      g.recordAttempt(key, false, tabId, actionId);
       if (kind === 'nav' && g.state === 'blocked') {
         let closedAny = false;
         for (const e of unclosedEvents()) {
@@ -457,6 +588,7 @@ export function createNavGuard(deps = {}) {
       }
     } else {
       noteFailure(key, tabId);
+      if (actionId) g.settleAction(actionId, 'settled-failed', { tabId }); // r43 A：实例入账（不加重试计数，保持旧口径）
       g.detour.attempts.push({ url: String(evidence || g.candidate || ''), count: g.detour.count, outcome: 'postcond-failed' });
     }
   };
@@ -471,18 +603,38 @@ export function createNavGuard(deps = {}) {
     }
     return null;
   };
-  g.recordAttempt = (key, failed, tabId) => {
+  // 重试账本统一收口（r43 A：第 4 参 actionId 进实例结算）。failed=true：键级计数 + 未闭环
+  // 失败 + 实例 settled-failed（D1：实例入账，同键其他实例不受影响）；failed=false：键级清零 +
+  // 实例 settled-success（重试链解除被重试实例）。无 actionId 的调用保持旧键级路径
+  //（open_tab 到达等纯键收口），closeFailure 里的实例守卫保证它们洗不掉实例背书的失败
+  g.recordAttempt = (key, failed, tabId, actionId) => {
+    // 实例已终态：迟到 / 重复的回写不再记账（验收 1k「不重新记账」）——实例层已有结论，
+    // 键级账本也不可被陈旧证据改写（成功后的迟到失败、returned 后的迟到成功都跳过）
+    if (actionId) {
+      const done = g.actions.get(actionId);
+      if (done && LEDGER_TERMINAL_STATES.includes(done.status)) return;
+    }
     const rec = g.attempts.get(key) || { count: 0, lastFailed: false };
     if (failed) {
       rec.count += 1;
       rec.lastFailed = true;
       noteFailure(key, tabId); // 按键记未闭环失败：只有同键的成功才解除（tabId 进归属账，B14）
-      if (rec.count >= RETRY_LIMIT + 1) {
+      // 实例背书的失败（带 actionId）：关联窗口内失败自动推进 pending_settle（settleAction
+      // D1①，含首败自己开窗的情形），属「等待关联证据」而非终局——不提前触发重试超限
+      // markReturned（验收 1j：原页先失败入账、关联页后成功可完整恢复）；超限终局只由窗口
+      // 到期后的新失败（此时实例停在 settled-failed）或收尾终判（settleAsync / dispose 把
+      // pending_settle → returned）驱动。无 actionId 的纯键路径保持旧口径
+      const windowOpen = g.windowDeadlineTs == null || now() < g.windowDeadlineTs;
+      if (rec.count >= RETRY_LIMIT + 1 && (!actionId || !windowOpen)) {
         g.markReturned({ kind: 'retry', tabId, step: '同一操作已重试超限', suggestedAction: '请检查地址或手动操作' });
       }
+      if (actionId) g.settleAction(actionId, 'settled-failed', { tabId });
     } else {
       rec.count = 0;
       rec.lastFailed = false;
+      if (actionId) {
+        g.settleAction(actionId, 'settled-success', { tabId }); // 实例语义闭合（重试链解除在效果段）
+      }
       closeFailure(key);
     }
     g.attempts.set(key, rec);
@@ -496,15 +648,15 @@ export function createNavGuard(deps = {}) {
   // click_element 用：注入前遮罩基线 >0 才登记（普通点击基线=0 不登记）。
   // 键带 kind（B05）：同一 tab 同一代次上的「遮罩验证」与「提交验证」是两条并行待验证
   //（先点掉弹层再提交表单是同一步里的常见次序），键不带 kind 会互相覆盖丢账
-  g.expectOverlay = ({ tabId, baseline, key }) => {
+  g.expectOverlay = ({ tabId, baseline, key, actionId }) => {
     if (!baseline || !(baseline.maskCount > 0)) return;
     const gen = g.genOf(tabId);
-    g.pendingActions.set(`${tabId}:${gen}:overlay`, { kind: 'overlay', tabId, gen, baseline, key, verified: false });
+    g.pendingActions.set(`${tabId}:${gen}:overlay`, { kind: 'overlay', tabId, gen, baseline, key, actionId: actionId ?? null, verified: false });
   };
-  // type_text submit=true 用：提交前基线 { title, chars, nodes }
-  g.expectSubmit = ({ tabId, baseline, key }) => {
+  // type_text submit=true 用：提交前基线 { title, chars, nodes, submitWord? }（r43 D2②：基线扩提交词文本字段）
+  g.expectSubmit = ({ tabId, baseline, key, actionId }) => {
     const gen = g.genOf(tabId);
-    g.pendingActions.set(`${tabId}:${gen}:submit`, { kind: 'submit', tabId, gen, baseline, key, verified: false });
+    g.pendingActions.set(`${tabId}:${gen}:submit`, { kind: 'submit', tabId, gen, baseline: baseline || null, key, actionId: actionId ?? null, verified: false });
   };
   g.pendingFor = (tabId) => [...g.pendingActions.values()].filter((p) => p.tabId === tabId && !p.verified);
   g.clearPendingFor = (tabId) => {
@@ -519,25 +671,30 @@ export function createNavGuard(deps = {}) {
   g.snapshotOf = (tabId) => g.snapshotState.get(tabId) || null;
 
   // snapshot 成功回写：先后置条件、后清 pending；snapshotState 更新（gen+1+refIdentity 重建）
-  // verify = 待验证动作的探针结果数组 [{ key, kind, ok, evidence? }]
+  // verify = 待验证动作的探针结果数组 [{ actionId, ok, evidence? }]（r43 D2：快照验证按
+  // actionId 回填——旧口径 [{key,...}] 仍兼容（无 actionId 的 pending 退化按键匹配））
   g.noteSnapshot = ({ tabId, docId, refIdentity, verify }) => {
     const prev = g.snapshotState.get(tabId);
     const gen = (prev ? prev.gen : 0) + 1;
     g.snapshotState.set(tabId, { docId, gen, refIdentity: refIdentity instanceof Map ? refIdentity : new Map() });
+    // 目标 tab 主帧换代 → targetGen 递增（D2④：候选主帧 documentId 换代）
+    if (g.target && g.target.tabId === tabId && prev && prev.docId != null && docId != null && prev.docId !== docId) {
+      g.bumpTargetGen('doc-changed');
+    }
     // 后置条件判定（按 tab 匹配的未解除 pending）
     const pend = g.pendingFor(tabId);
     for (const p of pend) {
-      const v = (verify || []).find((x) => x && x.key === p.key);
+      const v = (verify || []).find((x) => x && (p.actionId ? x.actionId === p.actionId : x.key === p.key));
       if (v && v.ok === true) {
         p.verified = true;
         g.pendingActions.delete(`${p.tabId}:${p.gen}:${p.kind}`);
         // 提交验证成功：结算 pending 的未闭环失败（同键解除——提交类成功在此收口；
         // noteArrival ok 统一走 recordAttempt(false)，这里不再重复记，B12）
-        g.noteArrival(p.kind, true, { key: p.key, evidence: v.evidence || '', tabId: p.tabId });
+        g.noteArrival(p.kind, true, { key: p.key, actionId: p.actionId, evidence: v.evidence || '', tabId: p.tabId });
       } else if (v) {
         // 提交验证失败写重试账本 + 尝试明细进 tried_paths（B13③）
         g.pendingActions.delete(`${p.tabId}:${p.gen}:${p.kind}`);
-        if (p.key) g.recordAttempt(p.key, true, p.tabId);
+        if (p.key) g.recordAttempt(p.key, true, p.tabId, p.actionId);
         g.detour.attempts.push({ url: outUrl(obsUrl(tabId)), count: g.detour.count, outcome: `${p.kind}-verify-failed` });
       }
       // 没带 verify 结果的 pending 保留（等下一次快照）
@@ -601,7 +758,7 @@ export function createNavGuard(deps = {}) {
     const hasPending = [...g.pendingActions.values()].some((p) => !p.verified);
     if (hasPending) {
       // pending 结算为未验证失败
-      for (const p of g.pendingActions.values()) if (p.key) g.recordAttempt(p.key, true, p.tabId);
+      for (const p of g.pendingActions.values()) if (p.key) g.recordAttempt(p.key, true, p.tabId, p.actionId);
       g.markReturned({ kind: 'nav-block', step: '操作结果未得到确认', tabId: inferReturnedTab() });
       return { terminal: 'returned', message: g.returnMessage() };
     }
@@ -612,5 +769,331 @@ export function createNavGuard(deps = {}) {
     return { terminal: 'completed' };
   };
 
+  // ---------- r43 A：延迟终判生命周期（TRD 表冻结） ----------
+
+  // 在途候选探针登记：dispose 统一 abort、settleAsync 有界等待（预算=剩余关联窗口）
+  g.registerProbe = (probe) => {
+    const id = `probe-${++g.probeSeq}`;
+    g.probes.set(id, probe || {});
+    const pr = probe && probe.promise;
+    if (pr && typeof pr.then === 'function') {
+      const drop = () => { if (g.probes.get(id) === probe) g.probes.delete(id); };
+      pr.then(drop, drop);
+    }
+    return id;
+  };
+
+  /**
+   * 收尾结算（异步版，chat-ui 收尾统一入口）。收尾轮次内幂等（首次持锁执行+缓存 Promise）：
+   * 先等在途候选探针落定（预算=剩余关联窗口——候选探针服从剩余窗口预算），再把窗口内全部
+   * 实例终判（含首败零候选：settled-failed / pending_settle→returned；armed→cancelled；
+   * dispatched→cancelled（守卫无副作用证据，保守）；dispatched-unknown→dispatched-unknown-final），
+   * 最后复用 settle() 的任务级判定。实例级 returned/cancelled 不自动置 guard.state——任务终态
+   * 只由这里 settle() 的结果驱动（D1 任务终态分离）。返回值形状同 settle()
+   */
+  g.settleAsync = (stopReason) => {
+    if (g.lifecycle.settlePromise) return g.lifecycle.settlePromise;
+    g.lifecycle.settled = true;
+    g.lifecycle.disposeWaiters = g.lifecycle.disposeWaiters || [];
+    g.lifecycle.settlePromise = (async () => {
+      const deadline = g.windowDeadlineTs;
+      const budget = deadline != null ? Math.max(0, deadline - now()) : 0;
+      const inflight = [...g.probes.values()].map((p) => p.promise).filter((p) => p && typeof p.then === 'function');
+      if (inflight.length) {
+        let timer = null;
+        const waited = new Promise((res) => {
+          timer = setTimeout(res, Math.max(0, budget));
+          g.lifecycle.disposeWaiters.push(res);
+        });
+        try { await Promise.race([Promise.allSettled(inflight), waited]); } finally { if (timer) clearTimeout(timer); }
+      }
+      // 实例终判（settleAction 终态幂等，重复调用无害）
+      for (const e of g.actions.values()) {
+        if (LEDGER_TERMINAL_STATES.includes(e.status)) continue;
+        if (e.status === 'settled-failed' || e.status === 'pending_settle') g.settleAction(e.actionId, 'returned');
+        else if (e.status === 'dispatched') g.settleAction(e.actionId, 'cancelled');
+        else if (e.status === 'dispatched-unknown') g.settleAction(e.actionId, 'dispatched-unknown-final');
+        else if (e.status === 'armed') g.settleAction(e.actionId, 'cancelled');
+      }
+      const result = g.settle(stopReason);
+      g.lifecycle.settleResult = result;
+      return result;
+    })();
+    return g.lifecycle.settlePromise;
+  };
+
+  // pause：保留任务账本与额度，不 dispose（max_steps 时序 D1：先 pause → 保存正文 → 续轮 resume）
+  g.pause = () => {
+    if (g.lifecycle.disposed) return { mode: 'disposed' };
+    if (g.lifecycle.mode !== 'paused') { g.lifecycle.mode = 'paused'; g.lifecycle.pausedAt = now(); }
+    return { mode: 'paused', windowDeadlineTs: g.windowDeadlineTs };
+  };
+
+  // resume：按原 windowDeadlineTs（不重开窗口），重建收尾上下文
+  g.resume = () => {
+    if (g.lifecycle.disposed) return { mode: 'disposed' };
+    g.lifecycle.mode = 'normal';
+    return { mode: 'normal', windowDeadlineTs: g.windowDeadlineTs };
+  };
+
+  // dispose：最终释放（幂等）。abort 在途探针；窗口内全部实例终判（pending_settle /
+  // settled-failed→returned；在途 dispatched→cancelled——守卫无副作用证据时保守；armed→cancelled）；
+  // 唤醒全部 await（保守 verdict 不悬挂）；旧回调隔离——disposed 后 note*/arm* 一律拒绝
+  g.dispose = () => {
+    if (g.lifecycle.disposed) return;
+    g.lifecycle.disposed = true;
+    for (const p of g.probes.values()) { try { if (typeof p.abort === 'function') p.abort('disposed'); } catch { /* 探针自清理失败不阻断释放 */ } }
+    g.probes.clear();
+    for (const e of g.actions.values()) {
+      if (LEDGER_TERMINAL_STATES.includes(e.status)) continue;
+      if (e.status === 'pending_settle' || e.status === 'settled-failed') g.settleAction(e.actionId, 'returned');
+      else if (e.status === 'dispatched') g.settleAction(e.actionId, 'cancelled');
+      else if (e.status === 'dispatched-unknown') g.settleAction(e.actionId, 'dispatched-unknown-final');
+      else if (e.status === 'armed') g.settleAction(e.actionId, 'cancelled');
+    }
+    for (const res of (g.lifecycle.disposeWaiters || []).splice(0)) { try { res(); } catch { /* 唤醒失败不阻断 */ } }
+    g.lifecycle.mode = 'disposed';
+  };
+
+  // ---------- r43 A：K2 候选 / 内容证据 / 任务目标 ----------
+
+  // 候选归属索引（D2①）：登记时以「创建时刻 + opener」计算全部可能归属实例（含已
+  // settled-failed / pending_settle 者——迟到关联证据仍可见），存 candidate.actionIds
+  // 直至该实例窗口收敛；ambiguous = 归属索引 ≥2（不冲销任何一方）。同 tab 重复登记 →
+  // 归属索引并入不新建。超 MAX_CANDIDATES_PER_ACTION：第 5+ 候选不登记，标 candidates-truncated
+  g.noteCandidate = ({ tabId, openerTabId, source, baseline } = {}) => {
+    if (g.lifecycle.disposed) return { error: 'disposed' };
+    const detectedTs = now();
+    const owners = [];
+    for (const e of g.actions.values()) {
+      if (e.kind !== 'click' && e.kind !== 'nav') continue; // 能开出新候选的动作类
+      if (e.dispatchedTs == null || e.dispatchedTs > detectedTs) continue;
+      // 同 opener（严格）：候选没有可靠 opener（用户手开 / 事件没带）不认领任何实例——
+      // 无可靠关联证据不误冲销（验收 1h）；实例没记 tabId 同样不认
+      if (openerTabId == null || e.tabId == null || e.tabId !== openerTabId) continue;
+      if (detectedTs - e.dispatchedTs > ASSOCIATE_WINDOW_MS) continue; // 窗口重叠
+      owners.push(e.actionId);
+    }
+    const existing = g.candidates.find((c) => c.tabId === tabId);
+    if (existing) {
+      for (const a of owners) if (!existing.actionIds.includes(a)) existing.actionIds.push(a);
+      existing.ambiguous = existing.actionIds.length >= 2;
+      return { candidateId: existing.candidateId, merged: true, actionIds: [...existing.actionIds] };
+    }
+    if (g.candidates.length >= MAX_CANDIDATES_PER_ACTION) {
+      g.candidatesTruncated = true;
+      return { candidateId: null, truncated: true };
+    }
+    const cand = {
+      candidateId: `cand-${++g.candidateSeq}`,
+      actionIds: owners,
+      tabId: tabId ?? null,
+      openerTabId: openerTabId ?? null,
+      detectedTs,
+      baseline: baseline || null, // { documentId?, submitWord?, chars?, nodes? }
+      probes: [],
+      permissionState: 'unknown', // 'unknown' | 'granted'（接线层探针前权限检查通过后置 granted）
+      source: source === 'tabs-event' ? 'tabs-event' : 'probe',
+      ambiguous: owners.length >= 2,
+      superseded: false,
+    };
+    g.candidates.push(cand);
+    return { candidateId: cand.candidateId, merged: false, actionIds: [...owners] };
+  };
+
+  // ---------- 内容证据三条件（D2② 冻结，纯函数可测） ----------
+  // ① 正向：提交词在候选页标题 / URL 路径 / 正文前 HEAD 字符出现且非导航链接，∨ URL 查询
+  //   参数值含提交词；② 负面：无登录 / 验证码 / 错误提示特征；③ 排除：广告域名特征不入候选
+  //   （按域名形状关键词判，不写站点清单）。结构增长单独不充分（无提交词基线一律 insufficient）；
+  //   提交词匹配优先于结构签名（多成功选取按 detectedTs，证据等价时最早验证成功者胜）；
+  //   证据不足 → 保守保留失败
+  const EVIDENCE_HEAD_CHARS = 400;
+  const NEGATIVE_SIGNS = ['登录', '登陆', '请先登录', 'sign in', 'log in', 'sign-in', 'log-in',
+    '验证码', 'captcha', '404', 'not found', '页面不存在', '页面已删除', '出错了', '出错了，', '访问出错'];
+  const AD_HOST_HINTS = ['adservice', 'adserver', 'adsystem', 'adclick', 'pagead', 'syndication'];
+
+  g.classifyContentEvidence = ({ candidate, probe } = {}) => {
+    const p = probe || {};
+    const url = String(p.url || '');
+    const title = String(p.title || '');
+    const text = String(p.text || '');
+    const head = text.slice(0, EVIDENCE_HEAD_CHARS);
+    const sw = candidate && candidate.baseline && candidate.baseline.submitWord != null
+      ? String(candidate.baseline.submitWord).toLowerCase() : '';
+    const hay = `${title}\n${head}`.toLowerCase();
+    // ② 负面排除（登录 / 验证码 / 错误提示特征——命中即整体证据不足，登录类另起阻断）
+    const negative = NEGATIVE_SIGNS.some((s) => hay.includes(s));
+    const loginWall = /登录|登陆|sign\s?in|log\s?in|验证码|captcha/i.test(`${title}\n${head.slice(0, 200)}`);
+    const captchaWall = /验证码|captcha/i.test(`${title}\n${head.slice(0, 200)}`);
+    // ③ 广告形状排除（主机名形状关键词；不带点裸主机按前缀判）
+    let adHost = false;
+    try {
+      const h = new URL(url).hostname.toLowerCase();
+      adHost = AD_HOST_HINTS.some((k) => h.includes(k)) || (h.includes('.') ? false : h.startsWith('ads'));
+    } catch { adHost = false; }
+    // ① 正向特征
+    let positive = false;
+    let paramHit = false;
+    let titleHit = false;
+    let bodyHit = false;
+    if (sw) {
+      const needle = sw;
+      try {
+        const u = new URL(url);
+        for (const v of u.searchParams.values()) if (String(v).toLowerCase().includes(needle)) { paramHit = true; break; }
+        titleHit = decodeURIComponent(u.pathname || '').toLowerCase().includes(needle) || title.toLowerCase().includes(needle);
+      } catch {
+        paramHit = /[?&][^=]+=[^&]*$/i.test(url) && url.toLowerCase().includes(needle);
+        titleHit = title.toLowerCase().includes(needle);
+      }
+      bodyHit = head.toLowerCase().includes(needle);
+      // 非导航链接：正文 / 标题命中必须不是纯导航链接文本（probe 报告 hitIsNavLink）
+      const navBlocked = p.hitIsNavLink === true && !paramHit;
+      positive = paramHit || (titleHit && !navBlocked) || (bodyHit && !navBlocked);
+    }
+    return {
+      ok: positive && !negative && !adHost,
+      positive, paramHit, titleHit, bodyHit, negative, adHost, loginWall, captchaWall,
+      matched: positive,
+      structuralOnly: !sw, // 无提交词基线：结构增长单独不充分
+    };
+  };
+
+  // 候选探针回填：documentId 绑定复核（基线主帧换代 → 拒绝 'doc-changed'，零内容入账）→
+  // 内容证据分类 → 登录墙立即登记有范围阻断事件（优先级高于普通成功）→ 实例结算
+  g.noteProbe = ({ candidateId, documentId, probe } = {}) => {
+    if (g.lifecycle.disposed) return { ok: false, error: 'disposed' };
+    const cand = g.candidates.find((c) => c.candidateId === candidateId);
+    if (!cand) return { ok: false, error: 'candidate-unknown' };
+    const baseDoc = cand.baseline && cand.baseline.documentId;
+    if (baseDoc != null && documentId != null && baseDoc !== documentId) {
+      cand.probes.push({ ts: now(), verdict: 'doc-changed', evidence: null });
+      return { ok: false, error: 'doc-changed' };
+    }
+    const ev = g.classifyContentEvidence({ candidate: cand, probe: probe || {} });
+    if (ev.loginWall || ev.captchaWall) {
+      // 登录墙 / 验证码：立即登记有范围阻断事件（按候选 tabId + 当时 URL 记账；gateTool
+      // 拦截范围=该 tab；优先级高于普通成功——先到 verified-success 也照样登记）
+      cand.probes.push({ ts: now(), verdict: ev.captchaWall ? 'captcha-wall' : 'login-wall', evidence: ev });
+      g.noteLoginWall({ tabId: cand.tabId, url: (probe && probe.url) || '' });
+      return { ok: true, verdict: ev.captchaWall ? 'captcha-wall' : 'login-wall', evidence: ev };
+    }
+    if (ev.ok) {
+      cand.probes.push({ ts: now(), verdict: 'verified-success', evidence: ev });
+      // 实例结算只属于「归属唯一」的候选（D2① 冻结：≥2 可能归属→ambiguous，不冲销任何一方
+      // ——两个动作共用同一 opener 时证据指认不了哪一个，冲销会掩盖真失败，保守留账交还）。
+      // dispatched → settled-success（重试链解除走效果段）；pending_settle → cleared（本实例
+      // 验证成功冲销——含 D1① 失败即进可恢复态后的迟到证据，验收 1a/1b 的机制）；
+      // settled-failed（窗口已到期才失败的实例）迟到证据不转移（冻结表无此出边，保守留失败）
+      if (!cand.ambiguous) {
+        for (const aid of cand.actionIds) {
+          const e = g.actions.get(aid);
+          if (!e || LEDGER_TERMINAL_STATES.includes(e.status)) continue;
+          if (e.status === 'dispatched') g.settleAction(aid, 'settled-success', { tabId: cand.tabId });
+          else if (e.status === 'pending_settle') {
+            g.settleAction(aid, 'cleared', { via: 'own-verify', tabId: cand.tabId });
+            clearByRetryChain(aid); // D1②：本实例验证成功（迟到证据）同样解除它的 retryOf 目标（验收 1j 关联页后成功的完整闭环）
+          }
+        }
+      }
+      resolveCandidateWinner();
+      return { ok: true, verdict: 'verified-success', evidence: ev, ambiguous: cand.ambiguous === true };
+    }
+    cand.probes.push({ ts: now(), verdict: 'insufficient', evidence: ev });
+    return { ok: true, verdict: 'insufficient', evidence: ev }; // 证据不足 → 保守保留失败（实例不动）
+  };
+
+  // 登录墙有范围阻断登记（origin='probe'；needs_user 只走工具错误协议，这里只记阻断）
+  g.noteLoginWall = ({ tabId, url } = {}) => {
+    if (g.lifecycle.disposed || tabId == null) return false;
+    g.blockedEvents.push({
+      tabIds: new Set([tabId]),
+      urls: new Set([normNavUrl(String(url || ''))]),
+      keys: new Set(),
+      origin: 'probe',
+      ts: now(),
+      closed: false,
+    });
+    // 新阻断事件命中目标 tab → targetGen 递增（D2④）
+    if (g.target && g.target.tabId === tabId) g.bumpTargetGen('blocked-on-target');
+    if (g.state === 'normal') g.state = 'blocked';
+    return true;
+  };
+
+  // 多成功候选选取（D2④）：最早验证成功者胜（detectedTs 最小且证据等价），其余 superseded
+  //（诊断保留，不删账）
+  const resolveCandidateWinner = () => {
+    const winners = g.candidates
+      .filter((c) => !c.superseded && c.probes.some((pr) => pr.verdict === 'verified-success'))
+      .sort((a, b) => a.detectedTs - b.detectedTs);
+    if (winners.length < 2) return winners[0] || null;
+    const w = winners[0];
+    for (const c of winners.slice(1)) { c.superseded = true; }
+    return w;
+  };
+
+  // targetGen 递增（调用点：noteSnapshot 主帧换代 / noteLoginWall 阻断命中目标 tab；
+  // 目标 tab 变更由 proposeCandidateTarget 新提案时自然携带新代次）
+  g.bumpTargetGen = (reason) => {
+    g.targetGen += 1;
+    if (g.target) g.target.targetGen = g.targetGen;
+    return { targetGen: g.targetGen, reason: String(reason || '') };
+  };
+
+  // 目标提案（D2④ 条件冻结）：候选合法 + tab 存活 + verified-success + 无优先阻断 + 权限已过。
+  // 触发点冻结在 nextToolGate 与 resolveTarget 同点串行（接线在 browser-tools / tool-loop）
+  g.proposeCandidateTarget = async ({ taskId, actionId } = {}) => {
+    const ok = (c) => !c.superseded && !c.ambiguous
+      && c.permissionState === 'granted'
+      && c.probes.some((pr) => pr.verdict === 'verified-success');
+    const pool = g.candidates.filter(ok);
+    let cand = null;
+    if (actionId) cand = pool.find((c) => c.actionIds.includes(actionId)) || null;
+    if (!cand) cand = pool.sort((a, b) => a.detectedTs - b.detectedTs)[0] || null;
+    if (!cand || cand.tabId == null) return { ...TARGET_INVALID };
+    // 无优先阻断：目标 tab 有未闭合阻断事件 → 不提案
+    if (unclosedEvents().some((e) => e.tabIds.has(cand.tabId))) return { ...TARGET_INVALID };
+    // tab 存活（deps.getTab 在场才复核；不在场按候选账本存活口径）
+    if (getTab) {
+      const tab = await getTab(cand.tabId);
+      if (!tab || (tab.status && tab.status !== 'complete')) return { ...TARGET_INVALID };
+    }
+    const t = {
+      taskId: String(taskId || ''),
+      tabId: cand.tabId,
+      targetGen: g.targetGen + 1,
+      proposedByActionId: actionId || (cand.actionIds[0] || null),
+      validUntilTs: g.windowDeadlineTs != null ? g.windowDeadlineTs : now() + ASSOCIATE_WINDOW_MS,
+    };
+    g.target = t;
+    g.targetGen = t.targetGen;
+    return { ...t };
+  };
+
+  // 执行前二次解析（D2⑤ 审批期间再校验）：targetGen 不符 → 拒绝本次调用（不改向当前页）
+  g.resolveTarget = ({ taskId, targetGen } = {}) => {
+    if (!g.target) return { ...TARGET_INVALID };
+    if (taskId && g.target.taskId !== taskId) return { ...TARGET_INVALID };
+    if (targetGen != null && g.target.targetGen !== targetGen) return { ...TARGET_INVALID };
+    return { ...g.target };
+  };
+
   return g;
+}
+
+/**
+ * 生产收尾组合函数（r43 A；chat-ui 收尾与 verify-nav-ledger-qa 共用，TRD §六「可注入共用」）。
+ * 按 stopReason 决定守卫收尾形态：max_steps → pause（账本与额度保留、窗口不终判，「继续」
+ * resume 接回）并返回 null——调用方在这之后才保存正文（D1 时序：pause 先于保存正文）；
+ * 其余（end / returned / error / cancelled）→ settleAsync 优先（先等在途候选探针 → 窗口内
+ * 实例终判 → 任务级判定），旧守卫没有 settleAsync 时退 settle（r42 兼容）。无守卫返回 null。
+ * 返回 settle 结果 { terminal, message? } 或 null（error / cancelled 结算为 null，不产生交还文本）。
+ */
+export async function finishNavTurn(guard, stopReason) {
+  if (!guard) return null;
+  if (stopReason === 'max_steps') {
+    if (typeof guard.pause === 'function') guard.pause();
+    return null;
+  }
+  return typeof guard.settleAsync === 'function' ? guard.settleAsync(stopReason) : guard.settle(stopReason);
 }

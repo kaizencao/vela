@@ -14,7 +14,7 @@ import { isPrivateAddress } from '../perm/private-address.js';
 import { siteKey } from '../perm/decide.js';
 import { loadSiteRules } from '../perm/site-rules.js';
 import { allowedLocalAddress, openTabTargetOf, pageOnlyBaseline, recheckStep, sameOrigin } from '../perm/runtime.js';
-import { NAV_MESSAGES, NAV_TIMEOUT_MS, NAV_QUIET_MS, RETURN_SCHEMA_KEYS, TYPE_TEXT_MESSAGES } from './nav-contracts.js';
+import { NAV_MESSAGES, NAV_TIMEOUT_MS, NAV_QUIET_MS, RETURN_SCHEMA_KEYS, TYPE_TEXT_MESSAGES, formatNavErrorText } from './nav-contracts.js';
 import { crossMainDomain, normNavUrl } from './nav-guard.js';
 import {
   SHOT_HINT_TEXT, buildShotAttachment, buildShotResultText, checkBinding, checkShotBudget,
@@ -914,6 +914,24 @@ const clampWaitMs = (v, def) => Math.min(Math.max(Number(v) || def, 200), 30000)
 const waitCondKey = (a) => `wait_for ${a && a.gone ? 'gone' : 'wait'} ${a && a.selector ? `sel ${String(a.selector)}` : `text ${String(a && a.text || '')}`}`;
 const fetchUrlKey = (u) => `fetch_url ${normNavUrl(u)}`;
 
+// ---------- r43 A：动作实例统一收口 ----------
+// arm 建 provisional 实例（未决满 MAX_UNSETTLED_ACTIONS → {error:'quota'}，调用方文本化拒绝），
+// dispatch 紧随其后（本轮请求已发出）；outcome 由各工具既有 recordAttempt 点带 actionId 一次
+// 结算（键级计数 + 实例转移表同点收口，nav-guard.recordAttempt 第 4 参）。主动作 quota 拒绝走
+// K6 错误协议文本；辅助实例（overlay / 子步骤等待 / 就地读取）quota 拒绝按没实例算，不拦主动作
+const QUOTA_ERROR_TEXT = formatNavErrorText({
+  code: 'needs_user', reason: 'quota',
+  message: '任务内未结算动作已达上限，请等待已有操作收敛或结束本轮',
+  deterministic: true, dispatchState: 'not-dispatched',
+});
+const armLedger = (nav, { key, kind, tabId, gen, baseline } = {}) => {
+  if (!nav || typeof nav.armAction !== 'function' || !key) return null;
+  const armed = nav.armAction({ retryKey: key, kind, tabId, gen, baseline });
+  if (armed && armed.error === 'quota') return armed;
+  if (armed && armed.actionId && typeof nav.settleAction === 'function') nav.settleAction(armed.actionId, 'dispatched');
+  return armed;
+};
+
 // 校验配方，返回错误说明（空串 = 合法）。错误文案直接给模型看，要能指到改哪里
 export function validateExtractRecipe(r) {
   if (!r || typeof r !== 'object' || Array.isArray(r)) return '配方必须是 JSON 对象';
@@ -1121,17 +1139,19 @@ export const BROWSER_TOOLS = [
       const key = nav && typeof nav.recordAttempt === 'function'
         ? (tab ? `get_current_page ${normNavUrl(tab.url)}` : 'get_current_page')
         : null;
+      const armed = armLedger(nav, { key, kind: 'read', tabId: tab ? tab.id : null });
+      if (armed && armed.error === 'quota') return { text: QUOTA_ERROR_TEXT, isError: true };
       if (!tab) {
-        if (key) nav.recordAttempt(key, true, null);
+        if (key) nav.recordAttempt(key, true, null, armed && armed.actionId);
         return { text: NAV_MESSAGES.tabChanged, isError: true }; // 目标已关：拒绝不回退（B04）
       }
       try {
         const out = await readTab(tab, args.max_chars);
-        if (key) nav.recordAttempt(key, false, tab.id);
+        if (key) nav.recordAttempt(key, false, tab.id, armed && armed.actionId);
         await noteObsBounded(nav, { tabId: tab.id, url: String(tab.url || '') });
         return out;
       } catch (e) {
-        if (key) nav.recordAttempt(key, true, tab.id);
+        if (key) nav.recordAttempt(key, true, tab.id, armed && armed.actionId);
         throw e;
       }
     },
@@ -1149,8 +1169,10 @@ export const BROWSER_TOOLS = [
       const key = nav && typeof nav.recordAttempt === 'function'
         ? (tab ? `get_selection ${normNavUrl(tab.url)}` : 'get_selection')
         : null;
+      const armed = armLedger(nav, { key, kind: 'read', tabId: tab ? tab.id : null });
+      if (armed && armed.error === 'quota') return { text: QUOTA_ERROR_TEXT, isError: true };
       if (!tab) {
-        if (key) nav.recordAttempt(key, true, null);
+        if (key) nav.recordAttempt(key, true, null, armed && armed.actionId);
         return { text: NAV_MESSAGES.tabChanged, isError: true }; // 目标已关：拒绝不回退（B04）
       }
       try {
@@ -1159,11 +1181,11 @@ export const BROWSER_TOOLS = [
         // 选中落在敏感输入框里：值已换成「（已隐藏）」，行内标注（PS-3）
         const noteLine = r?.note ? `\n（${r.note}）` : '';
         const out = text ? `网页：${r.title}（${r.url}）\n选中内容：\n${cut(text, MAX_CHARS)}${noteLine}` : '当前网页没有选中任何文字';
-        if (key) nav.recordAttempt(key, false, tab.id);
+        if (key) nav.recordAttempt(key, false, tab.id, armed && armed.actionId);
         await noteObsBounded(nav, { tabId: tab.id, url: String(tab.url || '') });
         return out;
       } catch (e) {
-        if (key) nav.recordAttempt(key, true, tab.id);
+        if (key) nav.recordAttempt(key, true, tab.id, armed && armed.actionId);
         throw e;
       }
     },
@@ -1220,17 +1242,20 @@ export const BROWSER_TOOLS = [
       // 规范化页面地址记键——注入失败 / 正文读取失败也进账，不再只有 click/wait 记
       let tab;
       try { tab = await explicitTabTargetOf(args, ctx); } catch {
-        if (nav && typeof nav.recordAttempt === 'function') nav.recordAttempt(`read_tab id:${args.tab_id}`, true, null);
+        const armedId = armLedger(nav, { key: `read_tab id:${args.tab_id}`, kind: 'read', tabId: null });
+        if (nav && typeof nav.recordAttempt === 'function') nav.recordAttempt(`read_tab id:${args.tab_id}`, true, null, armedId && armedId.actionId);
         throw new Error(`找不到 tab_id=${args.tab_id} 的标签页`);
       }
       const key = nav && typeof nav.recordAttempt === 'function' ? `read_tab ${normNavUrl(tab.url)}` : null;
+      const armed = armLedger(nav, { key, kind: 'read', tabId: tab.id });
+      if (armed && armed.error === 'quota') return { text: QUOTA_ERROR_TEXT, isError: true };
       try {
         const out = await readTab(tab, args.max_chars);
-        if (key) nav.recordAttempt(key, false, tab.id);
+        if (key) nav.recordAttempt(key, false, tab.id, armed && armed.actionId);
         await noteObsBounded(nav, { tabId: tab.id, url: String(tab.url || '') });
         return out;
       } catch (e) {
-        if (key) nav.recordAttempt(key, true, tab.id);
+        if (key) nav.recordAttempt(key, true, tab.id, armed && armed.actionId);
         throw e;
       }
     },
@@ -1255,12 +1280,14 @@ export const BROWSER_TOOLS = [
       // 两次同键失败守卫入终态交还（键与 open_tab 同构，normNavUrl 归一）
       const guard = ctx?.state?.navGuard;
       const key = guard && typeof guard.recordAttempt === 'function' ? fetchUrlKey(args.url) : null;
+      const armed = armLedger(guard, { key, kind: 'read' });
+      if (armed && armed.error === 'quota') return { text: QUOTA_ERROR_TEXT, isError: true };
       try {
         const out = await fetchUrlText(args.url, { signal: ctx.signal, maxChars: args.max_chars });
-        if (key) guard.recordAttempt(key, false);
+        if (key) guard.recordAttempt(key, false, undefined, armed && armed.actionId);
         return out;
       } catch (e) {
-        if (key) guard.recordAttempt(key, true);
+        if (key) guard.recordAttempt(key, true, undefined, armed && armed.actionId);
         throw e;
       }
     },
@@ -1364,6 +1391,9 @@ export const BROWSER_TOOLS = [
         if (rej) return { text: rej.message || NAV_MESSAGES.blockedScope, isError: true };
       }
       if (signal?.aborted) return { text: '用户已停止本轮，导航未发起。', isError: true };
+      // r43 A：动作实例（kind nav）——分发即导航请求发起；quota 拒绝按 K6 文本回
+      const armed = armLedger(guard, { key: `open_tab ${normNavUrl(requestedUrl)}`, kind: 'nav', tabId: bind ? bind.tabId : null });
+      if (armed && armed.error === 'quota') return { text: QUOTA_ERROR_TEXT, isError: true };
       // 4-9) 导航管线（监听预挂 / 开始证据 / 静默窗 / timeout 待确认 / 计数提交 / 信号 A / 回写 / 重试账本）
       const r = await runNavigation({
         tabId: bind ? bind.tabId : null,
@@ -1393,7 +1423,7 @@ export const BROWSER_TOOLS = [
       //    到达态后置条件不符（重定向改路径）也算本事件失败——浏览器接受了请求不等于落到了
       //    想去的地方；不并进 failed 位的话，这里的成功回写会洗掉回写刚记的未闭环失败，
       //    「有未闭环失败 → 收尾交还」的保守口径对重定向永不触发
-      if (guard) guard.recordAttempt(`open_tab ${normNavUrl(requestedUrl)}`, r.navStatus !== 'completed' || postcondOk === false, r.tabId); // tabId 进归属账（修复轮 2 B14）
+      if (guard) guard.recordAttempt(`open_tab ${normNavUrl(requestedUrl)}`, r.navStatus !== 'completed' || postcondOk === false, r.tabId, armed && armed.actionId); // tabId 进归属账（修复轮 2 B14）；r43 A：实例同点结算
       // 任务目标页（r42 最小修复 P0-2）：导航确认完成后把落点标签页记为「任务目标页」——
       // 后续感知 / 操作类工具没显式指页时优先解析到它（open_tab 新开的页面不再是活动标签页
       // 也不漂移）。timeout / failed 不记（导航没有确认完成）
@@ -1467,7 +1497,8 @@ export const BROWSER_TOOLS = [
       let verifies = null;
       try {
         const pend = nav && typeof nav.pendingFor === 'function' ? nav.pendingFor(tab.id) : [];
-        if (pend.length) verifies = pend.map((p) => ({ key: p.key, kind: p.kind, baseline: p.baseline }));
+        // r43 D2：验证载荷带 actionId（快照验证按实例回填）；key 兜底旧口径
+        if (pend.length) verifies = pend.map((p) => ({ actionId: p.actionId, key: p.key, kind: p.kind, baseline: p.baseline }));
       } catch { verifies = null; }
       // r42：documentId 一并带回（守卫的快照代次要钉住「看到的那个文档」，type_text 三重复核用）
       const { result: r, documentId } = await runInDoc(tab.id, injected.snapInteractive, [max, verifies]);
@@ -1565,10 +1596,13 @@ export const BROWSER_TOOLS = [
           const base = await runIn(tab.id, injected.overlayProbe, [ref], 4000);
           const maskCount = base && Number.isFinite(Number(base.maskCount)) ? Number(base.maskCount) : 0;
           if (maskCount > 0) {
+            // r43 A：遮罩验证独立实例（kind overlay）——快照验证按 actionId 回填结算
+            const overlayArmed = armLedger(nav, { key: `overlay ${ref}`, kind: 'overlay', tabId: tab.id });
             nav.expectOverlay({
               tabId: tab.id,
               baseline: { maskCount, ...(base && base.target && typeof base.target === 'object' ? { target: base.target } : {}) },
               key: `overlay ${ref}`,
+              actionId: overlayArmed && overlayArmed.actionId,
             });
           }
         }
@@ -1586,6 +1620,15 @@ export const BROWSER_TOOLS = [
       //（与 wait_for / fetch_url 共键），不再折进 `click_element ${ref}` 主键——主键只记点击本身
       let waitFailKey = null;
       let readFailKey = null;
+      // r43 A：主实例（kind click）与子步骤实例（wait / read）——各自独立入账、独立结算
+      let waitArmed = null;
+      let readArmed = null;
+      const clickArmed = armLedger(nav, { key: `click_element ${ref}`, kind: 'click', tabId: tab.id, gen: nav && typeof nav.genOf === 'function' ? nav.genOf(tab.id) : null });
+      if (clickArmed && clickArmed.error === 'quota') {
+        const g = await guard?.finish(); // 护栏已挂，摘掉再回
+        if (g) note += `\n${g}`;
+        return { text: QUOTA_ERROR_TEXT, isError: true };
+      }
       let now = ''; // 点击后现读的地址（B13③：观察回写用它，tab.url 是点击前的陈旧值）
       try {
         // 同页链接默认拦截跳转（fetch）：原页面保持不动、链接内容就地读取——聊天卡里的
@@ -1602,9 +1645,10 @@ export const BROWSER_TOOLS = [
             note += '；页内锚点，无内容要读';
           } else {
             try {
+              readArmed = armLedger(nav, { key: fetchUrlKey(c.heldNav), kind: 'read', tabId: tab.id }); // r43 A：就地读取独立实例
               note += `\n链接目标页内容：\n${await fetchUrlText(c.heldNav, { signal, maxChars: DEFAULT_CHARS })}`;
               // 读取成功 = 同址信号真实观测到：收口 fetch_url 身份的既有失败（修复轮 4 ④）
-              if (nav && typeof nav.recordAttempt === 'function') nav.recordAttempt(fetchUrlKey(c.heldNav), false, tab.id);
+              if (nav && typeof nav.recordAttempt === 'function') nav.recordAttempt(fetchUrlKey(c.heldNav), false, tab.id, readArmed && readArmed.actionId);
             } catch (e) {
               readFailKey = fetchUrlKey(c.heldNav); // 就地读取失败也进账（修复轮 2 B09）——键独立（修复轮 4 ④）
               note += `\n链接内容直接读取失败（${e.message}）——可用 fetch_url 读 ${c.heldNav}`;
@@ -1612,6 +1656,8 @@ export const BROWSER_TOOLS = [
           }
         } else if (args.wait_text || args.wait_selector || args.wait_ms != null) {
           const waitBudget = clampWaitMs(args.wait_ms, 8000) + INJECT_HEADROOM_MS;
+          const waitKey = waitCondKey({ gone: args.gone, text: args.wait_text, selector: args.wait_selector });
+          waitArmed = armLedger(nav, { key: waitKey, kind: 'wait', tabId: tab.id }); // r43 A：等待子步骤独立实例
           let w = null;
           try {
             w = await runIn(tab.id, injected.waitSignal, [String(args.wait_text || ''), String(args.wait_selector || ''), clampWaitMs(args.wait_ms, 8000), !!args.gone], waitBudget);
@@ -1620,9 +1666,9 @@ export const BROWSER_TOOLS = [
           // 信号真实观测到：收口同条件 wait_for 身份的既有失败（修复轮 4 ④）
           //（click 的等待参数名是 wait_text / wait_selector，映射成 wait_for 的 text / selector——
           // 两处构造必须产出同一把键，闭合才对得上）
-          if (w && w.ok === true && nav && typeof nav.recordAttempt === 'function') nav.recordAttempt(waitCondKey({ gone: args.gone, text: args.wait_text, selector: args.wait_selector }), false, tab.id);
+          if (w && w.ok === true && nav && typeof nav.recordAttempt === 'function') nav.recordAttempt(waitKey, false, tab.id, waitArmed && waitArmed.actionId);
           // 等待信号没满足也进账（修复轮 2 B09）：注入失败 / 超时同样是这次点击没走完；键独立（修复轮 4 ④）
-          if (!w || w.ok !== true) waitFailKey = waitCondKey({ gone: args.gone, text: args.wait_text, selector: args.wait_selector });
+          if (!w || w.ok !== true) waitFailKey = waitKey;
         } else {
           note += `（页面：${c.url}）`;
         }
@@ -1648,9 +1694,9 @@ export const BROWSER_TOOLS = [
         // 点击本身失败时不补记子步骤键（因果已断，多记只会污染重试上限的口径）。
         // 观察回写给守卫（信号 B 定位与 current_url 用），有界等待不悬空
         if (nav && typeof nav.recordAttempt === 'function') {
-          nav.recordAttempt(`click_element ${ref}`, !!clickErr, tab.id);
-          if (!clickErr && waitFailKey) nav.recordAttempt(waitFailKey, true, tab.id);
-          if (!clickErr && readFailKey) nav.recordAttempt(readFailKey, true, tab.id);
+          nav.recordAttempt(`click_element ${ref}`, !!clickErr, tab.id, clickArmed && clickArmed.actionId);
+          if (!clickErr && waitFailKey) nav.recordAttempt(waitFailKey, true, tab.id, waitArmed && waitArmed.actionId);
+          if (!clickErr && readFailKey) nav.recordAttempt(readFailKey, true, tab.id, readArmed && readArmed.actionId);
         }
         if (!clickErr) await noteObsBounded(nav, { tabId: tab.id, url: now || String(tab.url || '') });
         const g = await guard?.finish();
@@ -1740,6 +1786,10 @@ export const BROWSER_TOOLS = [
         const blocked = nav.checkRetry(ledgerKey, bind.tabId);
         if (blocked) return { text: blocked.message || TYPE_TEXT_MESSAGES.writeFailed, isError: true };
       }
+      // r43 A：type 实例——submit=true 时实例结算推迟到快照验证（与键级口径一致：Enter 回执不作
+      // 证据）；非提交路径注入成功即结算
+      const typeArmed = armLedger(nav, { key: ledgerKey, kind: 'type', tabId: bind.tabId, gen: bind.gen });
+      if (typeArmed && typeArmed.error === 'quota') return { text: QUOTA_ERROR_TEXT, isError: true };
       // 写入注入：经 documentIds 定点到快照时的那个文档（B02① / TRD §3.6——注入只落「看到的
       // 那个文档」，同 tab 重渲染出的新文档不接写）；docId 个别框架带不出时退回 tabId 注入，
       // 文档身份仍由 expect 在页面里复核（不一致按 identity-changed 拒）。注入失败 = 拒绝
@@ -1751,12 +1801,12 @@ export const BROWSER_TOOLS = [
           ? (await runInDoc(bind.tabId, injected.typeByRef, writeArgs, 8000, [bind.docId])).result
           : await runIn(bind.tabId, injected.typeByRef, writeArgs);
       } catch {
-        if (ledgerKey) nav.recordAttempt(ledgerKey, true, bind.tabId);
+        if (ledgerKey) nav.recordAttempt(ledgerKey, true, bind.tabId, typeArmed && typeArmed.actionId);
         return { text: TYPE_TEXT_MESSAGES.identityChanged, isError: true };
       }
       if (!r || r.ok !== true) {
         const code = r && typeof r.error === 'string' ? r.error : 'write-failed';
-        if (code !== 'sensitive' && ledgerKey) nav.recordAttempt(ledgerKey, true, bind.tabId);
+        if (code !== 'sensitive' && ledgerKey) nav.recordAttempt(ledgerKey, true, bind.tabId, typeArmed && typeArmed.actionId);
         const msg = code === 'ref-stale' ? TYPE_TEXT_MESSAGES.refStale
           : code === 'identity-changed' ? TYPE_TEXT_MESSAGES.identityChanged
             : code === 'sensitive' ? TYPE_TEXT_MESSAGES.sensitive
@@ -1766,15 +1816,21 @@ export const BROWSER_TOOLS = [
       // 成功：非提交路径即时清重试键；提交路径推迟到快照验证结算时再清（B11④）——
       // Enter 回执不作证据，此刻就记成功会把该键的历史失败洗掉，提交没生效时重试上限永不触发。
       // 最近观察回写；回执只回字符数（URL 不回执，§3.6 零回显）
-      if (ledgerKey && args.submit !== true) nav.recordAttempt(ledgerKey, false, bind.tabId);
+      if (ledgerKey && args.submit !== true) nav.recordAttempt(ledgerKey, false, bind.tabId, typeArmed && typeArmed.actionId);
       await noteObsBounded(nav, { tabId: bind.tabId, url: String(tabNow.url || '') });
-      // submit=true：登记待验证 expect（提交前基线由内核回执带回）；Enter 回执不作证据（§3.8）。
+      // submit=true：登记待验证 expect（提交前基线由内核回执带回，r43 D2②：基线补提交词文本
+      // 字段 submitWord 供候选内容证据比对）；Enter 回执不作证据（§3.8）。
       // 账本键加 submit 前缀（修复轮 2 B10）：提交验证与普通代输入是两条账——不分开的话，
       // 非提交成功会解除同键提交失败的历史，重试上限永不触发。登记身份与本函数失败记录点
       // 一致（修复轮 4 ②：都走 ledgerKey，不再各自拼）
       if (args.submit === true && typeof nav?.expectSubmit === 'function') {
         try {
-          nav.expectSubmit({ tabId: bind.tabId, key: ledgerKey, baseline: r.baseline && typeof r.baseline === 'object' ? r.baseline : {} });
+          nav.expectSubmit({
+            tabId: bind.tabId,
+            key: ledgerKey,
+            baseline: r.baseline && typeof r.baseline === 'object' ? { submitWord: text, ...r.baseline } : { submitWord: text },
+            actionId: typeArmed && typeArmed.actionId,
+          });
         } catch { /* 登记失败不影响本次回执 */ }
       }
       const n = Number.isFinite(Number(r.typedLen)) ? Number(r.typedLen) : text.length;
@@ -1837,16 +1893,18 @@ export const BROWSER_TOOLS = [
       // 键带模式（修复轮 2 B09）：等出现与等消失是两个相反的条件，同键会互相冲账；
       // 键也区分 text / selector 来源
       const key = nav && typeof nav.recordAttempt === 'function' ? waitCondKey(args) : null;
+      const armed = armLedger(nav, { key, kind: 'wait', tabId: tab.id });
+      if (armed && armed.error === 'quota') return { text: QUOTA_ERROR_TEXT, isError: true };
       try {
         const w = await runIn(tab.id, injected.waitSignal, [String(args.text || ''), String(args.selector || ''), clampWaitMs(args.timeout_ms, 8000), !!args.gone], clampWaitMs(args.timeout_ms, 8000) + INJECT_HEADROOM_MS);
         const ok = !!(w && w.ok);
-        if (key) nav.recordAttempt(key, !ok, tab.id);
+        if (key) nav.recordAttempt(key, !ok, tab.id, armed && armed.actionId);
         await noteObsBounded(nav, { tabId: tab.id, url: String(tab.url || '') });
         return ok
           ? `信号已${args.gone ? '消失' : '出现'}（等了 ${w.ms}ms）`
           : `超时（${w?.ms ?? '?'}ms）——条件在时限内没有${args.gone ? '满足（内容仍在）' : '出现'}`;
       } catch (e) {
-        if (key) nav.recordAttempt(key, true, tab.id);
+        if (key) nav.recordAttempt(key, true, tab.id, armed && armed.actionId);
         throw e;
       }
     },

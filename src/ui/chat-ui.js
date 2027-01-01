@@ -25,7 +25,7 @@ import { createTurnState, applyEvent, markRendered, turnStateToMeta, stateFromMe
 import { runToolLoop, repairToolTrail } from '../llm/tool-loop.js';
 import { BROWSER_TOOLS, TOOLS_SYSTEM_PROMPT, buildDisplayArgs, resolveTarget, setNavHostProvider } from '../llm/browser-tools.js';
 import { createPermGate } from '../perm/runtime.js';
-import { createNavGuard } from '../llm/nav-guard.js';
+import { createNavGuard, finishNavTurn } from '../llm/nav-guard.js';
 import { NAV_MESSAGES } from '../llm/nav-contracts.js';
 import {
   BYPASS_PREFIX, bypassKey, isBypassKey, effectivePermMode, normalizeDefaultMode, normalizeBypassEngine, engineKind,
@@ -1905,8 +1905,11 @@ export async function createChatView() {
       // 不继承上一任务的禁试 URL / 失败计数 / 新标签页额度 / 待验证动作。判定不了按新任务算
       const pausedGuard = navGuards.get(conv.id);
       const isContinuation = pausedGuard?.paused && isContinuationText(userItem?.content);
+      // r43 A：放弃续轮 / 新任务 → dispose 旧守卫（释放探针、窗口内实例终判，不悬挂）
+      if (pausedGuard?.guard && !isContinuation && typeof pausedGuard.guard.dispose === 'function') pausedGuard.guard.dispose();
       const navGuard = isContinuation ? pausedGuard.guard : createNavGuard({ getTab: guardGetTab });
       navGuards.delete(conv.id);
+      if (isContinuation && typeof navGuard.resume === 'function') navGuard.resume(); // r43 A：续轮 resume（按原 windowDeadlineTs，不重开窗口）
       turnState = { shotUsed: 0, navGuard };
       const prov = settings.providers.find((p) => p.id === sel.providerId);
       turnReceiver = `${sel.model}${prov?.name ? `（${prov.name}）` : ''}`;
@@ -2150,16 +2153,23 @@ export async function createChatView() {
             ? `图片未能被模型可靠识别（${result.error}）。已执行的操作与已取得的文本结果保留在上方，可直接继续提问。`
             : result.error;
         } else if (result.stopReason === 'max_steps') {
+          // r43 A max_steps 时序（D1）：先 pause（账本与额度原样保留，在途探针不打断）——
+          // 「保存正文」在这之后；不 settleAsync（窗口不终判），「继续」resume 接回。
+          // 组合逻辑在 finishNavTurn（nav-guard.js 导出，verify-nav-ledger-qa 同源共用）
+          await finishNavTurn(turnState?.navGuard, 'max_steps');
           localContent += `${localContent ? '\n\n' : ''}> 已达到单轮最多 ${toolMaxSteps} 步工具调用，任务暂停。回复「继续」可从中断处接着做，或在设置页调大步数上限（已开的聊天窗即时生效）。`;
           // 「继续」=同一任务延续（owner 2026-12-28 裁决③）：守卫三本账跨轮保留，下一轮接回
           navGuards.set(conv.id, { guard: turnState?.navGuard, paused: true });
         }
-        // r42 导航守卫收尾结算（TRD §3.8）：'end' 收尾但守卫状态不干净（阻断态 / 未解除的
-        // 待验证动作 / 未闭环失败 / 待确认导航）→ 机器交还结果在此渲染并持久化；
-        // stopReason 'returned'（守卫 terminal block / B12 终态停轮）也在此结算——五字段 JSON
-        // 的唯一正文通道就是这里（B13①：进正文并持久化，不靠步骤详情；finish 写进工具结果的
-        // 同一份 JSON 只落在步骤行 / 轨迹里，两者同源不矛盾）
-        const navSettled = turnState?.navGuard?.settle(result.stopReason);
+        // r42 导航守卫收尾结算（TRD §3.8；r43 A 改走 settleAsync，D1 时序）：'end' 收尾但
+        // 守卫状态不干净（阻断态 / 未解除的待验证动作 / 未闭环失败 / 待确认导航）→ 机器交还
+        // 结果在此渲染并持久化；stopReason 'returned'（守卫 terminal block / B12 终态停轮）也在
+        // 此结算——五字段 JSON 的唯一正文通道就是这里（B13①：进正文并持久化，不靠步骤详情；
+        // finish 写进工具结果的同一份 JSON 只落在步骤行 / 轨迹里，两者同源不矛盾）。
+        // settleAsync 幂等：先等在途候选探针（剩余窗口预算内）→ 窗口内全部实例终判 → 任务级
+        // 判定；实例级 returned/cancelled 不触任务终态，任务终态只由这里的返回值驱动（D1 分离）。
+        // 收尾组合（max_steps → pause 不结算、其余 → settleAsync）在 finishNavTurn 一处收口
+        const navSettled = await finishNavTurn(turnState?.navGuard, result.stopReason);
         if (navSettled && navSettled.terminal === 'returned' && navSettled.message) {
           localContent += `${localContent ? '\n\n' : ''}${navSettled.message}`;
         }

@@ -161,7 +161,7 @@ test('type_text 执行链：写入成功——回执只回字符数（零回显�
   const pend = nav.pendingFor(7);
   assert.equal(pend.length, 1, 'submit=true 登记「提交待验证」');
   assert.equal(pend[0].kind, 'submit');
-  assert.deepEqual(pend[0].baseline, { title: '结算', chars: 40, nodes: 120 }, '提交前基线来自内核回执');
+  assert.deepEqual(pend[0].baseline, { submitWord: '张三的收货备注', title: '结算', chars: 40, nodes: 120 }, '提交前基线来自内核回执（r43 D2②：扩提交词文本字段，供候选内容证据比对）');
   const key = nav.typeTextKey({ desc: '<input「收件人」>', text: '张三的收货备注' });
   assert.equal(nav.attempts.get(key), undefined, 'B11④：submit=true 不即时清重试键——等快照验证结算再清（Enter 回执不算证据）');
 
@@ -203,7 +203,13 @@ test('type_text 执行链：同动作原样重试 ≤1——两次失败后第�
   const { nav, ctx } = setup();
   await withChrome(env, () => TYPE_TOOL.run({ ref: 3, text: '张三' }, ctx));
   await withChrome(env, () => TYPE_TOOL.run({ ref: 3, text: '张三' }, ctx));
-  assert.equal(nav.state, 'returned', '第二次失败即终态交还');
+  // r43 A（D1 任务终态分离 / 验收 1j「不提前进入重试超限终态」）：实例背书的失败在关联
+  // 窗口内各入可恢复实例（pending_settle），任务级终局不在此刻触发——重试纪律改由第三次
+  // 原样重试的预检 enforce（下方断言：五字段 JSON + 零注入），用户可见的「重试 ≤1」不变
+  assert.equal(nav.state, 'normal', '窗口内第二次失败不提前终局（1j）');
+  const key = nav.typeTextKey({ desc: '<input「收件人」>', text: '张三' });
+  const insts = [...nav.actions.values()].filter((e) => e.retryKey === key);
+  assert.ok(insts.length >= 2 && insts.every((e) => e.status === 'pending_settle'), '两次失败各入可恢复实例（D1①）');
   const env3 = fakeChromeForRun({ kernel: { ok: false, error: 'write-failed' } });
   const third = await withChrome(env3, () => TYPE_TOOL.run({ ref: 3, text: '张三' }, ctx));
   assert.equal(third.isError, true);
@@ -242,8 +248,12 @@ test('type_text 执行链（修复轮 4 ② B10）：submit=true 的失败记录
   assert.ok(out3.includes('并按回车提交'), '提交回执');
   assert.equal(s3.nav.pendingFor(7).length, 1, '登记待验证');
   assert.equal(s3.nav.pendingFor(7)[0].key, sk3, '登记身份=失败记录身份（同一把键）');
-  s3.nav.noteSnapshot({ tabId: 7, docId: 'doc-A', refIdentity: new Map([['omx-3', 'tok-1']]), verify: [{ key: sk3, kind: 'submit', ok: true, evidence: 'https://vela.test/after' }] });
-  assert.ok(!s3.nav.openFailures.has(sk3), '结算收口 submit 身份（连带先前失败）');
+  // r43 A（申报 :225-247 反转）：快照验证按 actionId 回填（实例账本语义）——登记时挂的
+  // type 实例经 noteSnapshot → noteArrival → recordAttempt 一次结算成功
+  const pendActionId = s3.nav.pendingFor(7)[0].actionId;
+  assert.equal(typeof pendActionId, 'string', '待验证带 actionId（实例账本）');
+  s3.nav.noteSnapshot({ tabId: 7, docId: 'doc-A', refIdentity: new Map([['omx-3', 'tok-1']]), verify: [{ actionId: pendActionId, key: sk3, kind: 'submit', ok: true, evidence: 'https://vela.test/after' }] });
+  assert.ok(!s3.nav.openFailures.has(sk3), '结算收口 submit 身份（连带先前失败；实例结算 + 键级收口同点）');
   assert.equal(s3.nav.settle('end').terminal, 'completed', '提交结算后收尾不交还');
 });
 

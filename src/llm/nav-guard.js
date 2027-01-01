@@ -1283,18 +1283,20 @@ export function createDeliveryLedger(deps = {}) {
       committedIds.push(entryId);
     }
     t.staging.delete(b);
-    t.snapIds.delete(st.snapshotId); // 该快照的交付已定，同 snapshotId 重新 stage 不再算重复（换快照可复用计数）
+    // snapshotId 一次性（S01 与冻结口径一致）：commit / discard 都不归还 snapIds——同 snapshotId
+    // 重新 stage 恒按 dup-stage 拒绝（重放 / 调用方 bug 不给二次登记；正常链路 assignSnapshotId
+    // 每次分配新号，不受影响）
     return { committed: committedIds.length, rejected, committedEntryIds: committedIds };
   };
 
-  // discardStaging：staging 作废（未提交的编号从此 resolve 不到——'not-delivered'）
+  // discardStaging：staging 作废（未提交的编号从此 resolve 不到——'not-delivered'）。
+  // snapshotId 不归还（S01）：同 snapshotId 重新 stage 恒 dup-stage，作废的批不许借同号重来
   const discardStaging = (taskId, batchId) => {
     const t = taskOf(taskId);
     const b = Number(batchId);
     const st = t.staging.get(b);
     if (!st) return { discarded: 0 };
     t.staging.delete(b);
-    t.snapIds.delete(st.snapshotId);
     return { discarded: st.entries.size };
   };
 

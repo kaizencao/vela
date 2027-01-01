@@ -734,8 +734,8 @@ test('r43 K3 行为转移：主链 stage→mark→commitPending→resolve 成功
   // 清掉后引用旧编号：not-delivered / ref-unknown（契约任务里 browser-tools 据此结构化拒绝——B05）
   const miss = ledger.resolveDeliveredRef(T, 1, { tabId: 7 });
   assert.deepEqual({ ok: miss.ok, code: miss.code, reason: miss.reason }, { ok: false, code: 'not-delivered', reason: 'ref-unknown' });
-  // 同 snapshotId 复用重新 stage；markBatchSent 只标记子集 → commitPending 只提交子集
-  const staged2 = ledger.stageSnapshot(T, 2, 'conv:c1:1', { tabId: 7 }, [mk(1, 'tok-1'), mk(2, 'tok-2')]);
+  // 重新 stage（S01：换新 snapshotId——同号已被一次性消费，不再复用）；markBatchSent 只标记子集 → commitPending 只提交子集
+  const staged2 = ledger.stageSnapshot(T, 2, 'conv:c1:2', { tabId: 7 }, [mk(1, 'tok-1'), mk(2, 'tok-2')]);
   const ids = [...staged2.entries.keys()];
   assert.equal(ledger.markBatchSent(T, 2, ids).marked, 2, '全标记');
   assert.equal(ledger.markBatchSent(T, 2, ['不存在']).marked, 0, '批外 id 过滤掉（此时整体覆盖为空集——覆盖语义）');
@@ -817,7 +817,7 @@ test('r43 K3 行为转移：resolveDeliveredRef 四类拒绝逐类钉（ref-unkn
   assert.equal(ledger.resolveDeliveredRef(T, 1).token, 'tok-1');
 });
 
-test('r43 K3 行为转移：dup-stage 拒绝与 snapshotId 复用；commitDelivery generation 跨文档拒绝；invalidateDelivery 三 scope + 幂等', () => {
+test('r43 K3 行为转移：dup-stage 拒绝与 snapshotId 一次性；commitDelivery generation 跨文档拒绝；invalidateDelivery 三 scope + 幂等', () => {
   const ledger = createDeliveryLedger();
   const T = 'conv:c4';
   const mk = (innerN, token, docId) => ({ tabId: 7, docGen: 1, documentId: docId ?? 'doc-a', snapGen: 1, innerN, token });
@@ -830,10 +830,17 @@ test('r43 K3 行为转移：dup-stage 拒绝与 snapshotId 复用；commitDelive
   assert.deepEqual(rej, { committed: 0, rejected: [...s1.entries.keys()], committedEntryIds: [] });
   assert.equal(ledger.deliveredCount(T), 0);
   assert.equal(ledger.stagingCount(T), 0, '拒绝批槽位照常消费');
-  // 匹配的 generation 照常提交；同 snapshotId（已消费）可复用重新 stage
-  const s1b = ledger.stageSnapshot(T, 2, `${T}:1`, null, [mk(1, 'a2')]);
-  assert.ok(s1b.ok !== false, 'commit 后同 snapshotId 重新 stage 不算重复');
+  // 匹配的 generation 照常提交
+  const s1b = ledger.stageSnapshot(T, 2, `${T}:2`, null, [mk(1, 'a2')]);
   assert.equal(ledger.commitDelivery(T, 2, [...s1b.entries.keys()], { documentId: 'doc-a' }).committed, 1);
+  // S01：snapshotId 一次性——commit / discard 后同 snapshotId 重新 stage 仍按 dup-stage 幂等拒绝
+  //（重放 / 调用方 bug 不给二次登记；正常链路下一次快照经 assignSnapshotId 分配新号，不受影响）
+  const reCommit = ledger.stageSnapshot(T, 6, `${T}:2`, null, [mk(1, 'a3')]);
+  assert.deepEqual({ ok: reCommit.ok, code: reCommit.code }, { ok: false, code: 'dup-stage' }, 'commit 后同 snapshotId 重新 stage = dup-stage（S01）');
+  const sDis = ledger.stageSnapshot(T, 7, `${T}:7`, null, []);
+  ledger.discardStaging(T, 7);
+  const reDiscard = ledger.stageSnapshot(T, 8, `${T}:7`, null, []);
+  assert.deepEqual({ ok: reDiscard.ok, code: reDiscard.code }, { ok: false, code: 'dup-stage' }, 'discard 后同 snapshotId 重新 stage = dup-stage（S01）');
   // scope 'batch'：只清该批 staging，delivered 不动
   ledger.stageSnapshot(T, 3, `${T}:3`, null, [mk(1, 'b')]);
   assert.deepEqual(ledger.invalidateDelivery(T, 'batch', { batchId: 3 }), { invalidated: 1 });

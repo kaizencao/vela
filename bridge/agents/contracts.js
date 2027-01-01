@@ -188,6 +188,31 @@ export function navErrorPayload(e, fallbackCode = 'ext-error') {
   return payload;
 }
 
+// ---------- B11（D6 行 17-19）：审批拒绝 / 超时 / 中止出口（桥链专用） ----------
+// grant 失败回执 { ok:false, outcome } 的 outcome ∈ 'deny'|'timeout'|'aborted'（turn.js
+// settleEntry 三值）；行 17-19 code=null = 不进四码体系（code 槽空缺），三者 deterministic 均
+// true（审批发生在任何分发之前，操作确定没发生）。outcome 缺失 / 不认得按 deny（manual-confirm）
+// 保守收口。timeout / aborted 追加差异化澄清行——此前 handler 把三种结果折叠成一句「用户拒绝」，
+// 审批超时被冒充成用户主动拒绝。
+export const APPROVAL_OUTCOME_EXITS = Object.freeze({
+  deny: Object.freeze({ reason: 'manual-confirm', message: '用户在审批卡上拒绝了这次操作' }),
+  timeout: Object.freeze({ reason: 'approval-timeout', message: '审批超时未确认，操作没有发生' }),
+  aborted: Object.freeze({ reason: 'aborted', message: '任务已取消，操作中止' }),
+});
+export function navApprovalBlock(outcome) {
+  const exit = APPROVAL_OUTCOME_EXITS[outcome] || APPROVAL_OUTCOME_EXITS.deny;
+  return { code: '', reason: exit.reason, message: exit.message, deterministic: true, dispatchState: 'not-dispatched' };
+}
+const APPROVAL_OUTCOME_NOTES = Object.freeze({
+  timeout: '\n（这次是审批超时未确认，不是用户主动拒绝）',
+  aborted: '\n（这次是任务取消中止，不是用户主动拒绝）',
+});
+export function approvalRefusalText(baseText, grant) {
+  const outcome = grant && typeof grant.outcome === 'string' ? grant.outcome : 'deny';
+  const note = APPROVAL_OUTCOME_NOTES[outcome] || '';
+  return `${baseText}${note}\n${formatNavErrorText(navApprovalBlock(outcome))}`;
+}
+
 export const HOLD_RECORD_FIELDS = Object.freeze(['holdId', 'semanticKey', 'expectedTarget', 'sinceTs', 'source']);
 export const HOLD_SOURCES = Object.freeze(['llm', 'bridge']);
 

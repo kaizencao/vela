@@ -39,7 +39,7 @@ import { tool } from '@anthropic-ai/claude-agent-sdk';
 // omxRefOf 沿 page-act.js 复用（同文件单向 import 不成环）；server 名留同值副本 + 单测钉相等。
 // r43 B 包：执行授权票据失效文案同源复用（page_type 与 click 同一授权通道）
 import { omxRefOf, PAGE_ACT_SERVER_NAME, PAGE_ACT_GRANT_STALE_TEXT } from './page-act.js';
-import { formatNavErrorText, navErrorBlock, semanticKeyOf, HOLD_CARD_LINE } from './contracts.js';
+import { formatNavErrorText, navErrorBlock, approvalRefusalText, semanticKeyOf, HOLD_CARD_LINE } from './contracts.js';
 
 // 与 page-tool.js 的 PAGE_SERVER_NAME 同值（import page-tool 会成环，留同值副本 + 单测钉相等）
 export const PAGE_TYPE_SERVER_NAME = 'vela-page';
@@ -286,7 +286,10 @@ export async function pageTypeHandler(deps = {}, input = {}) {
   try {
     meta = await requestExt(PAGE_TYPE_OP, { mode: 'meta', ref, ...naParam }, PAGE_TYPE_META_TIMEOUT_MS, PAGE_TYPE_META_TIMEOUT_TEXT);
   } catch (e) {
-    return textResult(`页面输入失败：${e?.message || e}`);
+    // B11：deterministic 错误（扩展结构化明确回执）保五字段块，不再只留 message；桥侧超时 /
+    // 断开（非 deterministic）维持旧文案（与 do 阶段 catch 同款分流）
+    const head = `页面输入失败：${e?.message || e}`;
+    return textResult(e?.deterministic === true ? `${head}\n${formatNavErrorText(navErrorBlock(e))}` : head);
   }
   // 恰好一次确认：detail=反查到的目标输入框 + 要写入什么（敏感框只给字符数，零回显——红线；
   // 反查失败不拦审批——执行时同款查找会明确失败，不会误写别的元素）。actionRef=ref、
@@ -312,7 +315,8 @@ export async function pageTypeHandler(deps = {}, input = {}) {
     detail: typeDetail({ ref, element: meta?.element ?? null, text, clearFirst, submit })
       + (holdHits.length ? `\n${HOLD_CARD_LINE}` : ''),
   }, { actionRef, tabId });
-  if (!grant?.ok) return textResult(PAGE_TYPE_DENIED_TEXT);
+  // B11（D6 行 17-19）：拒绝 / 超时 / 中止按 outcome 差异化 + 五字段块
+  if (!grant?.ok) return textResult(approvalRefusalText(PAGE_TYPE_DENIED_TEXT, grant));
   if (!consumeGrant?.(grant.grantTicket, { actionRef, tabId })) return textResult(PAGE_ACT_GRANT_STALE_TEXT);
   // 用户明示重新执行：只解除绑定到这次审批的那一条（其他记录不动）
   if (holdTask && holdBound) holdTask.store.release(holdTask.taskId, holdBound.holdId);

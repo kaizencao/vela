@@ -713,15 +713,42 @@ function naRefOf(nav, raw, tabId) {
 // 目标在别的标签页给 refForeignTab，其余（没交付 / 页面已跳转 / 元素被替换）给 refStale
 const naProbeErrorOf = (r) => (r && r.reason === 'tab-changed' ? 'refForeignTab' : 'refStale');
 
-// 结构化拒绝的模型面文案：编号无效必须给出「怎么办」（重新快照），不给内部 token
+// 结构化拒绝的模型面文案：编号无效必须给出「怎么办」（重新快照），不给内部 token。
+// B11（D6 行 8/9/22）：中文文案后追加单行 K6 五字段块——身份类拒绝按复核回执 reason 原样
+//（stale_ref / elem-replaced·doc-changed·tab-changed，行 9）、其余按行 8（stale_ref /
+// ref-unknown）、复核通道未应答（transport）按不确定出口保守收口（行 22：deterministic:false /
+// dispatch-unknown，code/reason 空缺）。只进 na 模式出口（本函数仅 naActive 路径调用），
+// 旧世界账本拒绝文案不动
 const NA_RE_SNAP = '请先对目标标签页 snapshot_interactive，再引用其返回的最新编号';
-function naRefuseText(r) {
-  if (r && r.transport) return '执行前身份复核没有完成（后台登记服务未应答），这次不执行。请重新 snapshot_interactive 后重试；仍失败请稍后再试。';
+const NA_REFUSE_FALLBACK_MSG = {
+  'ref-unknown': '编号不在当前页面或未交付',
+  'tab-changed': '目标已切换到其他标签页',
+  'doc-changed': '页面已跳转，请重新读取',
+  'elem-replaced': '目标元素已被页面替换',
+};
+function naRefuseBlock(r) {
+  if (r && r.transport) {
+    return { code: '', reason: '', message: '执行前身份复核没有完成（后台登记服务未应答），结果未知', deterministic: false, dispatchState: 'dispatch-unknown' };
+  }
   const reason = r && r.reason;
-  if (reason === 'tab-changed') return `编号无效：${(r && r.message) || '目标已切换到其他标签页'}。${REF_FOREIGN_TAB}`;
-  if (reason === 'doc-changed') return `编号无效：${(r && r.message) || '页面已跳转'}。请重新 snapshot_interactive 后引用新编号`;
-  if (reason === 'elem-replaced') return `编号无效：${(r && r.message) || '目标元素已被页面替换'}。请重新 snapshot_interactive 后引用新编号`;
-  return `编号无效：${(r && r.message) || '编号不在当前页面或未交付'}。${NA_RE_SNAP}`;
+  const known = NA_REFUSE_FALLBACK_MSG[reason] ? reason : 'ref-unknown';
+  return {
+    code: 'stale_ref', reason: known,
+    message: String((r && r.message) || NA_REFUSE_FALLBACK_MSG[known]),
+    deterministic: true, dispatchState: 'not-dispatched',
+  };
+}
+function naRefuseText(r) {
+  const head = r && r.transport
+    ? '执行前身份复核没有完成（后台登记服务未应答），这次不执行。请重新 snapshot_interactive 后重试；仍失败请稍后再试。'
+    : (() => {
+      const reason = r && r.reason;
+      if (reason === 'tab-changed') return `编号无效：${(r && r.message) || NA_REFUSE_FALLBACK_MSG['tab-changed']}。${REF_FOREIGN_TAB}`;
+      if (reason === 'doc-changed') return `编号无效：${(r && r.message) || NA_REFUSE_FALLBACK_MSG['doc-changed']}。请重新 snapshot_interactive 后引用新编号`;
+      if (reason === 'elem-replaced') return `编号无效：${(r && r.message) || NA_REFUSE_FALLBACK_MSG['elem-replaced']}。请重新 snapshot_interactive 后引用新编号`;
+      return `编号无效：${(r && r.message) || NA_REFUSE_FALLBACK_MSG['ref-unknown']}。${NA_RE_SNAP}`;
+    })();
+  return `${head}\n${formatNavErrorText(naRefuseBlock(r))}`;
 }
 
 // SW 消息通道（函数体内取 chrome，Node 无 chrome 跳过）：返回响应对象或 null（失败不抛）。

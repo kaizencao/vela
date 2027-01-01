@@ -39,7 +39,7 @@ import {
 } from '../src/llm/nav-contracts.js';
 import { createNavGuard } from '../src/llm/nav-guard.js';
 import {
-  PAGE_CLICK_OP, PAGE_CLICK_UNCERTAIN_TEXT, pageClickHandler,
+  PAGE_CLICK_OP, PAGE_CLICK_UNCERTAIN_TEXT, pageClickHandler, pageSnapshotHandler,
 } from '../bridge/agents/page-act.js';
 import {
   PAGE_TYPE_OP, PAGE_TYPE_UNCERTAIN_TEXT, PAGE_TYPE_UNSUPPORTED_TEXT,
@@ -1350,6 +1350,346 @@ test('r43 E·哨兵矩阵⑤（uncertain → 统一保守脱敏，D8 端到端�
   }
 });
 
+
+// ==========================================================================
+// §B11 D6 出口闭环（Codex R1 B11）：gateTool 三出口五字段真实行为断言——
+// verdict 带五字段 navError（最终调用者=模型收到的工具结果文本带 VELA_NAV_ERROR 行，
+// 逐字段钉 code / reason / message / deterministic / dispatchState）
+// ==========================================================================
+
+// VELA_NAV_ERROR 单行错误块 → 五字段对象（message 允许含空格，其余字段无空格）
+const parseNavErrorLine = (text) => {
+  const line = String(text).split('\n').find((l) => l.startsWith(NAV_ERROR_TEXT_PREFIX));
+  if (!line) return null;
+  const rest = line.slice(NAV_ERROR_TEXT_PREFIX.length).trim();
+  const iMsg = rest.indexOf('message=');
+  const head = rest.slice(0, iMsg).trim().split(' ');
+  const tailParts = rest.slice(iMsg + 'message='.length).split(' ');
+  const f = {};
+  for (const part of head) {
+    const i = part.indexOf('=');
+    f[part.slice(0, i)] = part.slice(i + 1);
+  }
+  f.message = tailParts[0];
+  for (const part of tailParts.slice(1)) {
+    const i = part.indexOf('=');
+    if (i > 0) f[part.slice(0, i)] = part.slice(i + 1);
+    else f.message += ` ${part}`;
+  }
+  return f;
+};
+
+test('r43 B11① gateTool 永久禁试出口（blockedUrls）：verdict 五字段 + 模型工具结果 VELA_NAV_ERROR 行', async () => {
+  const nav = createNavGuard();
+  nav.blockedUrls.add('https://vela.test/forbidden');
+  const v = await nav.gateTool({ tool: { name: 'open_tab' }, args: { url: 'https://vela.test/forbidden' } });
+  assert.equal(v.action, 'block', '永久禁试拦截');
+  assert.ok(v.navError, 'B11：verdict 带五字段 navError（修复前只有旧文案 note/message）');
+  assert.equal(v.navError.code, 'blocked_by_policy');
+  assert.equal(v.navError.reason, 'permanent-block');
+  assert.ok(typeof v.navError.message === 'string' && v.navError.message.length > 0, 'message 是非空中文文案');
+  assert.equal(v.navError.deterministic, true);
+  assert.equal(v.navError.dispatchState, 'not-dispatched');
+  // 模型面真实链：runToolLoop 对带 navError 的 block 结论追加单行错误块
+  let calls = 0;
+  const r = await runToolLoop({
+    messages: [],
+    tools: [{ name: 'open_tab', run: async () => 'should not run' }],
+    callModel: async () => {
+      calls += 1;
+      return calls === 1
+        ? { toolCalls: [{ id: 'b11-1', name: 'open_tab', arguments: { url: 'https://vela.test/forbidden' } }] }
+        : { toolCalls: [] };
+    },
+    gate: async (ctx) => nav.gateTool({ tool: ctx.tool, args: ctx.args }),
+    approve: async () => true,
+    onEvent: () => {},
+    maxSteps: 2,
+  });
+  const row = r.messages.find((m) => m.role === 'tool' && m.name === 'open_tab');
+  assert.ok(row, '工具结果落库');
+  const f = parseNavErrorLine(row.content);
+  assert.ok(f, 'B11：模型工具结果带 VELA_NAV_ERROR 行（修复前只有中文旧文案，无五字段块）');
+  assert.equal(f.code, 'blocked_by_policy');
+  assert.equal(f.reason, 'permanent-block');
+  assert.ok(f.message && f.message.length > 0);
+  assert.equal(f.deterministic, 'true');
+  assert.equal(f.dispatchState, 'not-dispatched');
+});
+
+test('r43 B11② gateTool navigating 出口：verdict 五字段 stale_ref / navigating', async () => {
+  const nav = createNavGuard();
+  nav.pendingNavConfirms.push({ requestedUrl: 'https://vela.test/x', preNavUrl: '', tabId: 7, gen: 1, ts: 0 });
+  // 导航落地复核定案不在本测（nav ledger QA 已钉真实路径）：替身返回「页面正在跳转」的
+  // 未落定结论——被测出口是 gateTool 对未落定结论的 K6 格式化
+  nav.confirmPendingNav = async () => ({ ok: false, reason: '页面正在跳转，请稍后重试' });
+  const v = await nav.gateTool({ tool: { name: 'click_element' }, args: { ref: '#1' }, target: { tabId: 7 } });
+  assert.equal(v.action, 'block', '导航未落定拦截');
+  assert.ok(v.navError, 'B11：verdict 带五字段 navError');
+  assert.equal(v.navError.code, 'stale_ref');
+  assert.equal(v.navError.reason, 'navigating');
+  assert.ok(typeof v.navError.message === 'string' && v.navError.message.length > 0);
+  assert.equal(v.navError.deterministic, true);
+  assert.equal(v.navError.dispatchState, 'not-dispatched');
+});
+
+test('r43 B11③ gateTool resnapshot-first 出口：verdict 五字段 stale_ref / resnapshot-first', async () => {
+  const nav = createNavGuard();
+  nav.pendingActions.set('7:1:submit', { kind: 'submit', tabId: 7, verified: false, baseline: null, key: 'k' });
+  const v = await nav.gateTool({ tool: { name: 'click_element' }, args: { ref: '#1' }, target: { tabId: 7 } });
+  assert.equal(v.action, 'block', '提交未确认先拒重试');
+  assert.ok(v.navError, 'B11：verdict 带五字段 navError');
+  assert.equal(v.navError.code, 'stale_ref');
+  assert.equal(v.navError.reason, 'resnapshot-first');
+  assert.ok(typeof v.navError.message === 'string' && v.navError.message.length > 0);
+  assert.equal(v.navError.deterministic, true);
+  assert.equal(v.navError.dispatchState, 'not-dispatched');
+});
+
+// ==========================================================================
+// §B11④-⑧ D6 真实出口补线（Codex R1 B11 剩余行）：未交付 ref / 执行前复核失败 /
+// 探针登录墙·验证码 / 桥链审批拒绝·超时·中止 / 桥链 meta·full 错误 catch——
+// 逐出口断言最终调用者收到的 code / reason / message / deterministic / dispatchState
+// ==========================================================================
+
+test('r43 B11④ 未交付 ref 出口（行 8）：模型工具结果带五字段块 stale_ref / ref-unknown（修复前只有中文旧文案）', async () => {
+  const nav = createNavGuard();
+  swTab({ id: TAB_ID });
+  SWENV.snapItems = [{ n: 1, tag: 'a', text: '普通链接', aria: '', path: 'body > a' }];
+  naMirrorOn();
+  let stepI = 0;
+  const steps = [{ name: 'snapshot_interactive', args: {} }, { name: 'click_element', args: { ref: '#99' } }];
+  const p = runToolLoop({
+    messages: [], tools: [SNAP_TOOL, CLICK_TOOL],
+    callModel: async () => {
+      if (stepI >= steps.length) return { toolCalls: [] };
+      const s = steps[stepI++];
+      return { toolCalls: [{ id: `b11-4-${stepI}`, name: s.name, arguments: s.args }] };
+    },
+    gate: async () => ({ action: 'run' }),
+    approve: async () => true,
+    maxSteps: 8,
+    state: { navGuard: nav },
+  });
+  try {
+    await drain();
+    const r = await p;
+    const row = r.messages.find((m) => m.role === 'tool' && m.name === 'click_element');
+    assert.ok(row, '点击结果落库');
+    assert.ok(row.content.includes('编号无效'), `结构化拒绝文案仍在；实际：${row.content.slice(0, 120)}`);
+    const f = parseNavErrorLine(row.content);
+    assert.ok(f, 'B11：模型工具结果带 VELA_NAV_ERROR 行（修复前只有中文旧文案，无五字段块）');
+    assert.equal(f.code, 'stale_ref', 'code=stale_ref（行 8）');
+    assert.equal(f.reason, 'ref-unknown', 'reason=ref-unknown');
+    assert.ok(f.message && f.message.length > 0, 'message 非空');
+    assert.equal(f.deterministic, 'true', '未交付发生在任何注入之前：deterministic=true');
+    assert.equal(f.dispatchState, 'not-dispatched');
+  } finally {
+    naMirrorOff();
+    await drain();
+  }
+});
+
+test('r43 B11⑤ 执行前权威复核失败（行 9）与复核 transport 失败（行 22）：身份拒绝带 stale_ref / doc-changed，复核未应答按不确定出口保守收口', async () => {
+  const nav = createNavGuard();
+  swTab({ id: TAB_ID });
+  SWENV.snapItems = [{ n: 1, tag: 'button', text: '保存', aria: '', path: 'body > button' }];
+  naMirrorOn();
+  const realMirror = SWENV.sendMessage;
+  // 点击编号按外参取：交付账本的外部整数任务内永不复用——第二趟快照会把第一趟的 #1 作废、
+  // 顶到 #2（可引用编号只以最近一趟快照为准，r42 语义），两趟各引各的号
+  const loopOnce = async (label, clickRef) => {
+    let stepI = 0;
+    const steps = [{ name: 'snapshot_interactive', args: {} }, { name: 'click_element', args: { ref: clickRef } }];
+    const p = runToolLoop({
+      messages: [], tools: [SNAP_TOOL, CLICK_TOOL],
+      callModel: async () => {
+        if (stepI >= steps.length) return { toolCalls: [] };
+        const s = steps[stepI++];
+        return { toolCalls: [{ id: `b11-5-${label}-${stepI}`, name: s.name, arguments: s.args }] };
+      },
+      gate: async () => ({ action: 'run' }),
+      approve: async () => true,
+      maxSteps: 8,
+      state: { navGuard: nav },
+    });
+    await drain();
+    return p;
+  };
+  try {
+    // ① SW 权威复核明确回「文档已换代」：身份拒绝（deterministic，未分发）
+    SWENV.sendMessage = (msg) => (String(msg?.type || '') === 'na.delivery.verify'
+      ? Promise.resolve({ ok: false, code: 'stale-generation', reason: 'doc-changed', message: '页面已跳转，请重新读取' })
+      : realMirror(msg));
+    const r1 = await loopOnce('a', '#1');
+    const row1 = r1.messages.find((m) => m.role === 'tool' && m.name === 'click_element');
+    assert.ok(row1, '复核拒绝结果落库');
+    const f1 = parseNavErrorLine(row1.content);
+    assert.ok(f1, 'B11：执行前复核失败的模型结果带 VELA_NAV_ERROR 行（修复前只有中文旧文案）');
+    assert.equal(f1.code, 'stale_ref', 'code=stale_ref（行 9）');
+    assert.equal(f1.reason, 'doc-changed', 'reason=doc-changed（复核回执原样）');
+    assert.ok(f1.message && f1.message.length > 0);
+    assert.equal(f1.deterministic, 'true');
+    assert.equal(f1.dispatchState, 'not-dispatched');
+    // ② 复核通道无应答（登记服务未应答 = 结果未知面）：保守块 deterministic=false / dispatch-unknown
+    SWENV.sendMessage = (msg) => (String(msg?.type || '') === 'na.delivery.verify'
+      ? Promise.resolve(undefined)
+      : realMirror(msg));
+    const r2 = await loopOnce('b', '#2');
+    const row2 = r2.messages.find((m) => m.role === 'tool' && m.name === 'click_element');
+    assert.ok(row2, '复核未应答结果落库');
+    // 编号推进自证：第二趟快照显示的外部号是 #2（第一趟的 #1 已被 invalidate 作废）——
+    // 点击引的正是这一趟快照交付的新号，拒绝只能来自 verify 通道本身
+    const snapRow2 = r2.messages.find((m) => m.role === 'tool' && m.name === 'snapshot_interactive');
+    assert.ok(snapRow2 && /#2 </.test(String(snapRow2.content)), '第二趟快照显示 #2（外部号永不复用）');
+    const f2 = parseNavErrorLine(row2.content);
+    assert.ok(f2, 'B11：复核未应答也带五字段块（保守形状）');
+    assert.equal(f2.code, '', '不确定出口 code 空缺');
+    assert.equal(f2.reason, '', '不确定出口 reason 空缺');
+    assert.equal(f2.deterministic, 'false');
+    assert.equal(f2.dispatchState, 'dispatch-unknown');
+  } finally {
+    naMirrorOff();
+    await drain();
+  }
+});
+
+test('r43 B11⑥ 探针登录墙 / 验证码（行 13-14）：阻断范围命中 verdict 带 needs_user 五字段（wall 分类；signal-b 命中维持旧结论不带块）', async () => {
+  // 探针验证码墙：noteLoginWall 带 wall 分类 → gateTool 命中该 tab
+  const nav = createNavGuard();
+  nav.noteLoginWall({ tabId: 9, url: 'https://vela.test/members', wall: 'captcha' });
+  const v1 = await nav.gateTool({ tool: { name: 'click_element' }, args: { ref: '#1' }, target: { tabId: 9 } });
+  assert.equal(v1.action, 'block', '探针阻断范围命中拦截');
+  assert.ok(v1.navError, 'B11：verdict 带五字段 navError（修复前只有旧文案）');
+  assert.equal(v1.navError.code, 'needs_user', 'code=needs_user（行 14）');
+  assert.equal(v1.navError.reason, 'captcha', 'reason=captcha（探针分类）');
+  assert.ok(typeof v1.navError.message === 'string' && v1.navError.message.length > 0, 'message 是非空中文文案');
+  assert.equal(v1.navError.deterministic, true);
+  assert.equal(v1.navError.dispatchState, 'not-dispatched');
+  // 探针登录墙（旧调用方不传 wall）：login-wall 兜底
+  const nav2 = createNavGuard();
+  nav2.noteLoginWall({ tabId: 9, url: 'https://vela.test/members' });
+  const v2 = await nav2.gateTool({ tool: { name: 'click_element' }, args: { ref: '#1' }, target: { tabId: 9 } });
+  assert.equal(v2.action, 'block');
+  assert.ok(v2.navError, 'B11：登录墙 verdict 同样带五字段 navError');
+  assert.equal(v2.navError.code, 'needs_user', 'code=needs_user（行 13）');
+  assert.equal(v2.navError.reason, 'login-wall', 'wall 缺省按 login-wall（登录墙是更宽的分类）');
+  assert.equal(v2.navError.deterministic, true);
+  assert.equal(v2.navError.dispatchState, 'not-dispatched');
+  // 对照：signal-b 事件范围命中（到达界外登记）维持旧结论——不带 navError（不在本次出口清单）。
+  // noteLoginWall 会置阻断态，手动登记的界外事件不置——测试按生产时序补（先 noteArrival 之类
+  // 置态、事件后到），这里直接置阻断态让 gateTool 进阻断分支
+  const nav3 = createNavGuard();
+  nav3.state = 'blocked';
+  nav3.blockedEvents.push({ tabIds: new Set([9]), urls: new Set(), keys: new Set(), origin: 'signal-b', ts: 0, closed: false });
+  const v3 = await nav3.gateTool({ tool: { name: 'click_element' }, args: { ref: '#1' }, target: { tabId: 9 } });
+  assert.equal(v3.action, 'block', 'signal-b 范围命中照旧拦截');
+  assert.equal(v3.navError, undefined, 'signal-b 命中不带 K6 块（旧行为不变）');
+});
+
+test('r43 B11⑦ 桥链审批拒绝 / 超时 / 中止（行 17-19）：outcome 差异化文案 + 五字段块（code 空缺不进四码体系）', async () => {
+  const cases = [
+    ['deny', 'manual-confirm'],
+    ['timeout', 'approval-timeout'],
+    ['aborted', 'aborted'],
+  ];
+  for (const [outcome, reason] of cases) {
+    // page_click
+    const tc = mkClickDeps({});
+    tc.deps.onPermissionWithGrant = async () => ({ ok: false, outcome });
+    const rc = await pageClickHandler(tc.deps, { ref: '#3' });
+    assert.ok(resultText(rc).includes('用户在 Vela 中拒绝了这次页面点击'), `${outcome}：拒绝文案仍在；实际：${resultText(rc).slice(0, 120)}`);
+    const fc = parseNavErrorLine(resultText(rc));
+    assert.ok(fc, `page_click ${outcome}：带 VELA_NAV_ERROR 行（修复前只有统一拒绝文案）`);
+    assert.equal(fc.code, '', '行 17-19 code=null：code 槽空缺');
+    assert.equal(fc.reason, reason, `reason=${reason}`);
+    assert.equal(fc.deterministic, 'true');
+    assert.equal(fc.dispatchState, 'not-dispatched');
+    if (outcome !== 'deny') {
+      assert.ok(resultText(rc).includes('不是用户主动拒绝'), `${outcome}：带差异化澄清行（不再冒充「用户拒绝」）`);
+    } else {
+      assert.ok(!resultText(rc).includes('不是用户主动拒绝'), 'deny 无澄清行');
+    }
+    // page_type
+    const tt = mkTypeDeps({});
+    tt.deps.onPermissionWithGrant = async () => ({ ok: false, outcome });
+    const rt = await pageTypeHandler(tt.deps, { ref: '#3', text: '内容' });
+    assert.ok(resultText(rt).includes('用户在 Vela 中拒绝了这次页面输入'), `${outcome}：输入拒绝文案仍在`);
+    const ft = parseNavErrorLine(resultText(rt));
+    assert.ok(ft, `page_type ${outcome}：带 VELA_NAV_ERROR 行`);
+    assert.equal(ft.code, '');
+    assert.equal(ft.reason, reason);
+    assert.equal(ft.deterministic, 'true');
+    assert.equal(ft.dispatchState, 'not-dispatched');
+  }
+  // page_snapshot 同款（timeout 样例）
+  const ts = mkClickDeps({});
+  ts.deps.onPermissionWithGrant = async () => ({ ok: false, outcome: 'timeout' });
+  const rs = await pageSnapshotHandler(ts.deps, {});
+  assert.ok(resultText(rs).includes('用户在 Vela 中拒绝了读取当前页面的可交互元素'), 'snapshot 拒绝文案仍在');
+  const fs = parseNavErrorLine(resultText(rs));
+  assert.ok(fs, 'page_snapshot timeout：带 VELA_NAV_ERROR 行');
+  assert.equal(fs.reason, 'approval-timeout');
+  assert.equal(fs.code, '');
+  // outcome 缺失按 deny（manual-confirm）保守收口
+  const tn = mkClickDeps({});
+  tn.deps.onPermissionWithGrant = async () => ({ ok: false });
+  const rn = await pageClickHandler(tn.deps, { ref: '#3' });
+  assert.equal(parseNavErrorLine(resultText(rn))?.reason, 'manual-confirm', 'outcome 缺失按 deny 收口');
+});
+
+test('r43 B11⑧ 桥链 meta / full 错误 catch：deterministic 错误保五字段块（不再只留 message）；非 deterministic 维持旧文案', async () => {
+  const det = errFromPayload({ code: 'tab-gone', message: '标签页已关闭', deterministic: true, reason: 'tab-gone', dispatchState: 'not-dispatched', navCode: 'stale_ref' });
+  const plain = new Error('扩展没有在 12 秒内回应页面读取');
+  // page_click meta catch
+  const t1 = mkClickDeps({});
+  t1.deps.requestExt = async (op, params) => { if (params?.mode === 'meta') throw det; return { tabId: 5, url: 'https://vela.test/list', element: { ok: true, tag: 'button', text: '保存' } }; };
+  const r1 = await pageClickHandler(t1.deps, { ref: '#3' });
+  assert.ok(resultText(r1).includes('页面点击失败'), 'meta 失败旧文案头仍在');
+  const f1 = parseNavErrorLine(resultText(r1));
+  assert.ok(f1, 'B11：meta catch 的 deterministic 错误带 VELA_NAV_ERROR 行（修复前只留 message）');
+  assert.equal(f1.code, 'stale_ref');
+  assert.equal(f1.reason, 'tab-gone');
+  assert.equal(f1.deterministic, 'true');
+  assert.equal(f1.dispatchState, 'not-dispatched');
+  // page_snapshot meta / full catch
+  const t2 = mkClickDeps({});
+  const r2a = await pageSnapshotHandler({ ...t2.deps, requestExt: async () => { throw det; } }, {});
+  assert.ok(resultText(r2a).includes('读取当前页面失败'), 'snapshot meta 失败旧文案头仍在');
+  const f2a = parseNavErrorLine(resultText(r2a));
+  assert.ok(f2a, 'B11：snapshot meta catch 带 VELA_NAV_ERROR 行');
+  assert.equal(f2a.reason, 'tab-gone');
+  const r2b = await pageSnapshotHandler({
+    ...t2.deps,
+    onPermissionWithGrant: async () => ({ ok: true, grantTicket: 'g' }),
+    requestExt: async (op, params) => (params?.mode === 'meta' ? { tabId: 5, url: 'https://vela.test/list' } : Promise.reject(det)),
+  }, {});
+  assert.ok(resultText(r2b).includes('读取当前页面失败'), 'snapshot full 失败旧文案头仍在');
+  const f2b = parseNavErrorLine(resultText(r2b));
+  assert.ok(f2b, 'B11：snapshot full catch 带 VELA_NAV_ERROR 行');
+  assert.equal(f2b.reason, 'tab-gone');
+  // page_type meta catch
+  const t3 = mkTypeDeps({});
+  t3.deps.requestExt = async () => { throw det; };
+  const r3 = await pageTypeHandler(t3.deps, { ref: '#3', text: '内容' });
+  assert.ok(resultText(r3).includes('页面输入失败'), 'type meta 失败旧文案头仍在');
+  const f3 = parseNavErrorLine(resultText(r3));
+  assert.ok(f3, 'B11：type meta catch 带 VELA_NAV_ERROR 行');
+  assert.equal(f3.reason, 'tab-gone');
+  // page_click do catch（既有接线回归：deterministic → 点击执行失败 + 块）
+  const t4 = mkClickDeps({ doErr: det });
+  const r4 = await pageClickHandler(t4.deps, { ref: '#3' });
+  assert.ok(resultText(r4).includes('点击执行失败'), 'do catch deterministic 分支文案');
+  const f4 = parseNavErrorLine(resultText(r4));
+  assert.ok(f4, 'do catch 块仍在（既有接线不回退）');
+  assert.equal(f4.reason, 'tab-gone');
+  // 对照：非 deterministic（桥侧超时）维持旧文案、不带块
+  const t5 = mkClickDeps({});
+  t5.deps.requestExt = async () => { throw plain; };
+  const r5 = await pageClickHandler(t5.deps, { ref: '#3' });
+  assert.ok(resultText(r5).includes('页面点击失败'), '非 deterministic 旧文案头仍在');
+  assert.equal(parseNavErrorLine(resultText(r5)), null, '非 deterministic 不带块（不确定措辞不加五字段）');
+});
 
 // 兜底：清干净未决定时器，不给同进程后续测试组留悬挂回调
 await drain();

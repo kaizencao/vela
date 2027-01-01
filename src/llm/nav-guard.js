@@ -77,7 +77,7 @@ export function createNavGuard(deps = {}) {
   const g = {
     state: 'normal', // 'normal' | 'blocked' | 'returned'
     blockedUrls: new Set(), // 规范 URL（去 hash）：任务级永久禁试，任何状态先查
-    blockedEvents: [], // [{ tabIds: Set, urls: Set, origin: 'signal-a'|'signal-b', ts, closed }]
+    blockedEvents: [], // [{ tabIds: Set, urls: Set, origin: 'signal-a'|'signal-b'|'probe', wall?: 'login-wall'|'captcha'（probe 专属，B11）, ts, closed }]
     pendingNavConfirms: [], // [{ requestedUrl, preNavUrl, tabId, gen, key?, ts }] 导航 timeout 一律待确认；每条自带重试键按自身结算（B07）
     detour: { count: 0, attempts: [] }, // attempts: [{ url, count, outcome }]
     attempts: new Map(), // 键 → { count, lastFailed }
@@ -496,14 +496,25 @@ export function createNavGuard(deps = {}) {
 
     // 所有状态先查永久禁试集（open_tab 按目标 URL 判——允许在已阻断 tab 上导航至合规换路地址）
     if (url && g.blockedUrls.has(url)) {
-      return { action: 'block', reason: 'nav-blocked-url', note: NAV_MESSAGES.reachedOutside, message: NAV_MESSAGES.blockedScope };
+      // B11（D6 出口映射行「nav-guard blockedUrls 永久禁试」）：blocked_by_policy / permanent-block
+      return {
+        action: 'block', reason: 'nav-blocked-url', note: NAV_MESSAGES.reachedOutside, message: NAV_MESSAGES.blockedScope,
+        navError: { code: 'blocked_by_policy', reason: 'permanent-block', message: NAV_MESSAGES.blockedScope, deterministic: true, dispatchState: 'not-dispatched' },
+      };
     }
 
     // timeout 待确认：facts 注入前先复核落地（loading → 拒绝；跨主域 → 结算成信号 A）
     if (tabId != null && g.pendingNavConfirms.some((r) => r.tabId === tabId)) {
       const c = await g.confirmPendingNav(tabId);
       if (!c.ok) {
-        return { action: 'block', reason: c.reason === NAV_MESSAGES.reachedOutside ? 'nav-reached-outside' : 'navigating', note: c.reason, message: c.reason };
+        const navigating = c.reason !== NAV_MESSAGES.reachedOutside;
+        // B11（D6 出口映射行「nav-guard navigating」）：stale_ref / navigating
+        return {
+          action: 'block',
+          reason: navigating ? 'navigating' : 'nav-reached-outside',
+          note: c.reason, message: c.reason,
+          ...(navigating ? { navError: { code: 'stale_ref', reason: 'navigating', message: c.reason, deterministic: true, dispatchState: 'not-dispatched' } } : {}),
+        };
       }
     }
 
@@ -517,7 +528,19 @@ export function createNavGuard(deps = {}) {
         hit = unclosedEvents().find((e) => e.urls.has(url)) || null;
       }
       if (hit) {
-        return { action: 'block', reason: 'nav-blocked-scope', note: NAV_MESSAGES.reachedOutside, message: NAV_MESSAGES.blockedScope };
+        // B11（D6 行 13/14「探针登录墙 / 验证码分类」）：探针登记的事件命中 → needs_user
+        // 五字段（reason=wall 分类）；signal-a/b 事件命中维持旧结论（不在本次出口清单）
+        const wall = hit.origin === 'probe' ? (hit.wall || 'login-wall') : null;
+        return {
+          action: 'block', reason: 'nav-blocked-scope', note: NAV_MESSAGES.reachedOutside, message: NAV_MESSAGES.blockedScope,
+          ...(wall ? {
+            navError: {
+              code: 'needs_user', reason: wall,
+              message: wall === 'captcha' ? '页面要求验证码，任务已停止，需要用户处理后才能继续' : '页面要求登录，任务已停止，需要用户登录后才能继续',
+              deterministic: true, dispatchState: 'not-dispatched',
+            },
+          } : {}),
+        };
       }
     }
 
@@ -525,7 +548,11 @@ export function createNavGuard(deps = {}) {
     if (tabId != null && name !== 'snapshot_interactive') {
       for (const [, p] of g.pendingActions) {
         if (p.kind === 'submit' && p.tabId === tabId && !p.verified) {
-          return { action: 'block', reason: 'resnapshot-first', note: NAV_MESSAGES.resnapshotFirst, message: NAV_MESSAGES.resnapshotFirst };
+          // B11（D6 出口映射行「nav-guard resnapshot-first」）：stale_ref / resnapshot-first
+          return {
+            action: 'block', reason: 'resnapshot-first', note: NAV_MESSAGES.resnapshotFirst, message: NAV_MESSAGES.resnapshotFirst,
+            navError: { code: 'stale_ref', reason: 'resnapshot-first', message: NAV_MESSAGES.resnapshotFirst, deterministic: true, dispatchState: 'not-dispatched' },
+          };
         }
       }
     }
@@ -1025,7 +1052,7 @@ export function createNavGuard(deps = {}) {
       // 登录墙 / 验证码：立即登记有范围阻断事件（按候选 tabId + 当时 URL 记账；gateTool
       // 拦截范围=该 tab；优先级高于普通成功——先到 verified-success 也照样登记）
       cand.probes.push({ ts: now(), verdict: ev.captchaWall ? 'captcha-wall' : 'login-wall', evidence: ev });
-      g.noteLoginWall({ tabId: cand.tabId, url: (probe && probe.url) || '' });
+      g.noteLoginWall({ tabId: cand.tabId, url: (probe && probe.url) || '', wall: ev.captchaWall ? 'captcha' : 'login-wall' });
       return { ok: true, verdict: ev.captchaWall ? 'captcha-wall' : 'login-wall', evidence: ev };
     }
     if (ev.ok) {
@@ -1053,14 +1080,17 @@ export function createNavGuard(deps = {}) {
     return { ok: true, verdict: 'insufficient', evidence: ev }; // 证据不足 → 保守保留失败（实例不动）
   };
 
-  // 登录墙有范围阻断登记（origin='probe'；needs_user 只走工具错误协议，这里只记阻断）
-  g.noteLoginWall = ({ tabId, url } = {}) => {
+  // 登录墙有范围阻断登记（origin='probe'；needs_user 只走工具错误协议，这里只记阻断）。
+  // B11（D6 行 13/14）：wall 带探针分类（'captcha' | 'login-wall'，缺省 login-wall——
+  // 登录墙是更宽的分类），gateTool 命中该事件时据此给 needs_user 出口的 reason
+  g.noteLoginWall = ({ tabId, url, wall } = {}) => {
     if (g.lifecycle.disposed || tabId == null) return false;
     g.blockedEvents.push({
       tabIds: new Set([tabId]),
       urls: new Set([normNavUrl(String(url || ''))]),
       keys: new Set(),
       origin: 'probe',
+      wall: wall === 'captcha' ? 'captcha' : 'login-wall',
       ts: now(),
       closed: false,
     });

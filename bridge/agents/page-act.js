@@ -35,7 +35,7 @@
 // 本文件刻意不 createSdkMcpServer：server 仍由 page-tool.js 组装（三个工具同属一个
 // server），这里只借 SDK 的 tool() 定义工具
 import { tool } from '@anthropic-ai/claude-agent-sdk';
-import { formatNavErrorText, navErrorBlock, semanticKeyOf, HOLD_CARD_LINE } from './contracts.js';
+import { formatNavErrorText, navErrorBlock, approvalRefusalText, semanticKeyOf, HOLD_CARD_LINE } from './contracts.js';
 
 // 与 page-tool.js 的 PAGE_SERVER_NAME 同值（import 会成环，留同值副本 + 单测钉相等）
 export const PAGE_ACT_SERVER_NAME = 'vela-page';
@@ -289,7 +289,10 @@ export async function pageSnapshotHandler(deps = {}, input = {}) {
   try {
     meta = await requestExt(PAGE_SNAPSHOT_OP, { mode: 'meta' }, PAGE_SNAPSHOT_TIMEOUT_MS);
   } catch (e) {
-    return textResult(`读取当前页面失败：${e?.message || e}`);
+    // B11（D6 行 10/11 等）：deterministic 错误（扩展结构化明确回执）保五字段块，不再只留
+    // message；桥侧超时 / 断开（非 deterministic）维持旧文案（与 do 阶段 catch 同款分流）
+    const head = `读取当前页面失败：${e?.message || e}`;
+    return textResult(e?.deterministic === true ? `${head}\n${formatNavErrorText(navErrorBlock(e))}` : head);
   }
   // 恰好一次确认：detail=目标标签页地址（复用既有审批卡渲染）；actionRef 钉快照动作，
   // tabId 钉住确认时看到的那页（票据核销时比对，防确认间隙换页）
@@ -299,7 +302,8 @@ export async function pageSnapshotHandler(deps = {}, input = {}) {
     title: PAGE_SNAPSHOT_TOOL_NAME,
     detail: String(meta?.url || '') || '（无法取得目标标签页地址）',
   }, { actionRef, tabId });
-  if (!grant?.ok) return textResult(PAGE_SNAPSHOT_DENIED_TEXT);
+  // B11（D6 行 17-19）：拒绝 / 超时 / 中止按 outcome 差异化 + 五字段块（code 空缺不进四码体系）
+  if (!grant?.ok) return textResult(approvalRefusalText(PAGE_SNAPSHOT_DENIED_TEXT, grant));
   if (!consumeGrant?.(grant.grantTicket, { actionRef, tabId })) return textResult(PAGE_ACT_GRANT_STALE_TEXT);
   let snap;
   try {
@@ -310,7 +314,9 @@ export async function pageSnapshotHandler(deps = {}, input = {}) {
       ...(naOn ? { na: { taskId: naTaskId, toolUseId } } : {}),
     }, PAGE_SNAPSHOT_TIMEOUT_MS);
   } catch (e) {
-    return textResult(`读取当前页面失败：${e?.message || e}`);
+    // B11：同 meta catch——deterministic 错误保五字段块
+    const head = `读取当前页面失败：${e?.message || e}`;
+    return textResult(e?.deterministic === true ? `${head}\n${formatNavErrorText(navErrorBlock(e))}` : head);
   }
   if (naOn && snap?.na && snap.na?.batchId != null) {
     // staging 关联：SDK tool_result（is_error=false）到达后由 claude.js 经反向 op
@@ -356,7 +362,10 @@ export async function pageClickHandler(deps = {}, input = {}) {
   try {
     meta = await requestExt(PAGE_CLICK_OP, { mode: 'meta', ref, ...naParam }, PAGE_CLICK_TIMEOUT_MS);
   } catch (e) {
-    return textResult(`页面点击失败：${e?.message || e}`);
+    // B11：deterministic 错误（扩展结构化明确回执）保五字段块，不再只留 message；桥侧超时 /
+    // 断开（非 deterministic）维持旧文案（与 do 阶段 catch 同款分流）
+    const head = `页面点击失败：${e?.message || e}`;
+    return textResult(e?.deterministic === true ? `${head}\n${formatNavErrorText(navErrorBlock(e))}` : head);
   }
   // 恰好一次确认：detail=反查到的目标元素实际文本（meta 阶段 pageFacts 一次注入带回；
   // 反查失败不拦审批——执行时同款查找会明确失败，不会误点别的元素）。actionRef=ref、
@@ -384,7 +393,8 @@ export async function pageClickHandler(deps = {}, input = {}) {
     detail: clickDetail({ ref, element: meta?.element ?? null, waitText, waitSelector, onSameTab })
       + (holdHits.length ? `\n${HOLD_CARD_LINE}` : ''),
   }, { actionRef, tabId });
-  if (!grant?.ok) return textResult(PAGE_CLICK_DENIED_TEXT);
+  // B11（D6 行 17-19）：拒绝 / 超时 / 中止按 outcome 差异化 + 五字段块
+  if (!grant?.ok) return textResult(approvalRefusalText(PAGE_CLICK_DENIED_TEXT, grant));
   if (!consumeGrant?.(grant.grantTicket, { actionRef, tabId })) return textResult(PAGE_ACT_GRANT_STALE_TEXT);
   // 用户明示重新执行：只解除绑定到这次审批的那一条（其他记录不动）
   if (holdTask && holdBound) holdTask.store.release(holdTask.taskId, holdBound.holdId);

@@ -224,9 +224,10 @@ wss.on('connection', (ws) => {
         } else if (text.includes('输入追加')) {
           await runToolTurn('tu-app', 'page_type', async () => pageTypeHandler(depsFor(), { ref: await refFor('q'), text: TYPE_APPEND, clear_first: false }));
         } else if (text.includes('敏感提交')) {
-          // B4 实链随 B04 作废（硬化路径敏感写入注入层即拒、Enter 不派发、页面不跳）——本 turn
-          // 现在钉的是「落点页第二次快照后引用 external 编号」的完整证据链：refForExt 按模型面
-          // 换算行取号（refFor 会错引旧批 #1、落 doc-changed 拒绝——mock 一度踩过这个坑）
+          // R2-05 方案 A 实链：敏感写入审批后照执行、Enter → GET /typed.html?code=<值>，地址
+          // 出口只留 origin（回显链由内核 note 驱动的 formatter 截断）。本 turn 同时钉「落点页
+          // 第二次快照后引用 external 编号」的证据链：refForExt 按模型面换算行取号（refFor 会
+          // 错引旧批 #1、落 doc-changed 拒绝——mock 一度踩过这个坑）
           await runToolTurn('tu-sens-submit', 'page_type', async () => pageTypeHandler(depsFor(), { ref: await refForExt('code2'), text: SECRET, submit: true }));
         } else if (text.includes('敏感')) {
           await runToolTurn('tu-sens', 'page_type', async () => pageTypeHandler(depsFor(), { ref: await refFor('code'), text: SECRET }));
@@ -473,21 +474,20 @@ try {
     c4.detail.includes('目标元素：<textarea>（这是敏感输入框）') && !c4.detail.includes('「'), c4.detail);
   await shot(chat, 'r41-sensitive-card.png');
   await clickCard('.om-perm-allow');
-  // r43 B04：桥 page_type 接入硬化路径后，敏感框写入在注入层被结构化拒绝（真输入前、零事件
-  // 派发）——出口走冻结行 blocked_by_policy / sensitive-input / err-sensitive，文案与 LLM
-  // type_text 同一句（TYPE_TEXT_MESSAGES.sensitive）。原「照写入、回执遮罩」是旧 4 参路径行为，
-  // 随 B04 身份复核强制作废（修复前红：等待超时——旧期望的写入结果不再上屏）
+  // r43 R2-05（方案 A 拆分）：敏感框审批后照写入（掩码 + 审批 + 零回显）——桥路径
+  // sensitiveHardReject=false，内核不再注入层硬拒；敏感信号转脱敏注记随回执带回，结果文本
+  // 只给字符数与敏感标注（修复前 B04 曾把敏感硬拒带给桥路径：写入在注入层被拒、
+  // blocked_by_policy 上屏——违反方案 A，本轮恢复写入链）
+  const WROTE_LINE = `已写入 ${SECRET.length} 个字符到 <textarea>（这是敏感输入框）`;
   const reply4 = await waitFor(async () => {
     const t = await domText();
-    return t.includes('输入执行失败：这是敏感输入框，不能代填') ? t.slice(t.lastIndexOf('输入执行失败：这是敏感输入框，不能代填')) : '';
-  }, '敏感框写入拒绝上屏');
-  check('敏感拒绝走冻结出口（blocked_by_policy / sensitive-input / 真输入前未分发）',
-    reply4.includes('VELA_NAV_ERROR code=blocked_by_policy reason=sensitive-input')
-    && reply4.includes('deterministic=true') && reply4.includes('dispatchState=not-dispatched'), reply4.slice(-300));
-  check('敏感拒绝文案与 LLM 引擎同源（TYPE_TEXT_MESSAGES.sensitive）',
-    reply4.includes('这是敏感输入框，不能代填'), reply4.slice(-200));
-  check('拒绝文本零原文', !reply4.includes(SECRET), reply4.slice(-200));
-  check('SECRET 全 DOM 零出现（拒绝路径未写入，textarea 值不进文本节点）', !(await allDom()).includes(SECRET));
+    return t.includes(WROTE_LINE) ? t.slice(t.lastIndexOf(WROTE_LINE)) : '';
+  }, '敏感框写入结果上屏');
+  check('敏感写入照执行（方案 A：审批后可写），结果只给字符数与敏感标注',
+    reply4.includes(WROTE_LINE), reply4.slice(-300));
+  check('结果文本零原文（展示面掩码不变）', !reply4.includes(SECRET), reply4.slice(-200));
+  check('页上敏感框真的写进去了', (await evalIn(pageSess, `document.getElementById('code').value`)) === SECRET, await evalIn(pageSess, `document.getElementById('code').value`));
+  check('SECRET 全 DOM 零出现（写入值在 textarea value，不进文本节点；展示面零回显）', !(await allDom()).includes(SECRET));
   check('敏感框轮恰好一次 permission.respond', roundResponds(mark4).length === 1 && roundResponds(mark4)[0].outcome === 'allow', JSON.stringify(roundResponds(mark4)));
 
   // ---- 场景 ⑤：非 input 元素明确报 not-editable（页上不被误写）----
@@ -612,11 +612,9 @@ try {
   check('升级提示上屏（UNSUPPORTED 文案）', reply11.includes(PAGE_TYPE_UNSUPPORTED_TEXT.slice(0, 30)), reply11.slice(-200));
   check('旧扩展路径零反向请求零确认', rec.extRequests.length === reqMark11 && rec.responds.length === mark11);
 
-  // ---- 场景 ⑨b：敏感框 submit 的拒绝契约（B4 实链随 B04 作废）----
-  // 原链路（写入 + Enter → GET /typed.html?code=<值> → 地址出口只留 origin）依赖旧 4 参路径的
-  // 「照写入、回执遮罩」；r43 B04 桥 page_type 接入硬化路径后敏感写入在注入层被结构化拒绝、
-  // Enter 不派发、页面不跳——查询参数回显链不复存在，改为钉拒绝契约本身：冻结出口四码 +
-  // 零原文 + 页面零跳转。先重新快照种 ref（落点页自己的敏感验证码框）。
+  // ---- 场景 ⑨b：敏感框 submit 实链（R2-05 方案 A 恢复：写入 + Enter → 真实 GET 导航）----
+  // 桥路径敏感写入审批后照执行；查询串回显链由「内核 note → 全地址只留 origin」截断：落点
+  // 地址带 ?code=<SECRET>，结果文本只给 origin。先重新快照种 ref（落点页自己的敏感验证码框）。
   await sendMsg('快照一下这页');
   await waitFor(async () => {
     const c = await lastCard();
@@ -638,25 +636,25 @@ try {
   check('敏感提交卡只给字符数零原文（红线，审批面不变）',
     c9b.detail.includes(`将写入 ${SECRET.length} 个字符（内容不展示）`) && !c9b.detail.includes(SECRET), c9b.detail);
   await clickCard('.om-perm-allow');
+  const WROTE_LINE9B = `已写入 ${SECRET.length} 个字符到 <textarea>（这是敏感输入框）`;
   const reply9b = await waitFor(async () => {
     const t = await domText();
-    // 锚定到本轮消息之后取尾段——④ 的拒绝句在 DOM 里渲染两份（步骤行 + 结果块），按全局
+    // 锚定到本轮消息之后取尾段——④ 的写入行在 DOM 里渲染两份（步骤行 + 结果块），按全局
     // 次数等会在本轮还没回执时就误匹配
     const tail = t.slice(t.lastIndexOf('敏感提交落点验证码'));
-    return tail.includes('输入执行失败：这是敏感输入框，不能代填')
-      ? tail.slice(tail.lastIndexOf('输入执行失败：这是敏感输入框，不能代填'))
-      : '';
-  }, '敏感提交拒绝上屏');
-  check('敏感提交拒绝走冻结出口（submit 场景同款四码）',
-    reply9b.includes('VELA_NAV_ERROR code=blocked_by_policy reason=sensitive-input')
-    && reply9b.includes('deterministic=true') && reply9b.includes('dispatchState=not-dispatched'), reply9b.slice(-300));
-  check('敏感提交结果段零原文（Enter 未派发，查询参数链不存在）',
-    // code= 是冻结出口块自带的（VELA_NAV_ERROR code=…），不能当查询参数回显判；卷入检查改钉
-    // doc-changed 文案——切片从最后一次敏感拒绝起，只应含本轮自己的出口块
-    !reply9b.includes(SECRET) && !reply9b.includes('页面已跳转或已更换文档'), reply9b.slice(-300));
+    return tail.includes(WROTE_LINE9B) ? tail.slice(tail.lastIndexOf(WROTE_LINE9B)) : '';
+  }, '敏感提交写入结果上屏');
+  check('敏感提交照执行（方案 A）：已写入 + Enter + 导航注明',
+    reply9b.includes(WROTE_LINE9B)
+    && reply9b.includes('已派发 Enter 提交')
+    && reply9b.includes(`导航到了 http://vela.test:${pagePort}。若是整页跳转`), reply9b.slice(-400));
+  check('查询串零回显：结果文本只有 origin、零 SECRET 零查询参数',
+    !reply9b.includes(SECRET) && !reply9b.includes('?code='), reply9b.slice(-300));
   const after9b = await activeUrl();
-  check('页面真的没跳（拒绝在真输入前，GET 跳转链不复存在）',
-    after9b === urlBefore9b, `${urlBefore9b} -> ${after9b}`);
+  check('Enter 真的派发：落点页整页跳转到带查询串的地址（页面自己的 GET 链）',
+    after9b === `http://vela.test:${pagePort}/typed.html?code=${encodeURIComponent(SECRET)}`, `${urlBefore9b} -> ${after9b}`);
+  const doReply9b = rec.extReplies.filter((x) => x.ok && x.result?.navChanged !== undefined).pop();
+  check('do 回执带 navChanged=true 与 typedLen', doReply9b?.result?.navChanged === true && doReply9b?.result?.typedLen === SECRET.length, JSON.stringify(doReply9b?.result));
 
   // ---- 协商对账：真实扩展端 hello 上报 type 位 ----
   check('真实扩展端 hello 上报 caps.pageTypeV1=true', rec.hellos.some((h) => h?.caps?.pageTypeV1 === true), JSON.stringify(rec.hellos[0]));

@@ -930,7 +930,9 @@ try {
     // 快照工具结果里拿 {ref: token} 映射与 items。探针保持 tabId 注入（生产 typeFacts 同款：
     // ref-stale / identity-changed 都要在当前文档里真探出来，定点旧文档只会注入失败）
     const snap = async () => ex('snapInteractive', [80]);
-    const typeInto = async (ref, token, text) => ex('typeByRef', [ref, text, true, false, { token, ref }], exDocId ? [exDocId] : null);
+    // r43 R2-05 拆分：硬化需显式 identityStrict；本套件钉的是 LLM 引擎语义（敏感硬拒开），
+    // 与生产 type_text 调用（browser-tools.js writeArgs）同形状
+    const typeInto = async (ref, token, text) => ex('typeByRef', [ref, text, true, false, { token, ref }, true, true], exDocId ? [exDocId] : null);
     const probe = async (ref) => ex('pageFacts', [{ probe: { ref } }]);
 
     console.log('  §8— 初始快照');

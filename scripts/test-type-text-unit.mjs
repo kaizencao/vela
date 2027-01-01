@@ -163,7 +163,8 @@ test('type_text 执行链：写入成功——回执只回字符数（零回显�
   assert.ok(!out.includes('张三的收货备注') && !out.includes('vela.test'), '回执零回显：无原文、无 URL');
   const inj = injectCalls(env.calls)[0];
   assert.equal(inj[1].target.tabId, 7, '注入目标只有 tabId（文档身份靠复核 3 的 docId 比对钉）');
-  assert.deepEqual(inj[1].args, ['omx-3', '张三的收货备注', true, true, { token: 'tok-1', ref: 'omx-3' }], '写入载荷：归一 ref / 原文 / 清空 / 回车 / expect');
+  // r43 R2-05 拆分：LLM 引擎路径载荷带双开关 true,true（身份复核 + 敏感硬拒都显式开）
+  assert.deepEqual(inj[1].args, ['omx-3', '张三的收货备注', true, true, { token: 'tok-1', ref: 'omx-3' }, true, true], '写入载荷：归一 ref / 原文 / 清空 / 回车 / expect / identityStrict / sensitiveHardReject');
   assert.equal(nav.lastObserved.get(7) && nav.lastObserved.get(7).url, TAB.url, '成功后最近观察回写（{url, ts} 形态）');
   const pend = nav.pendingFor(7);
   assert.equal(pend.length, 1, 'submit=true 登记「提交待验证」');
@@ -602,9 +603,11 @@ test('审批卡与步骤行零回显：approvalText / approvalDetail / summarize
   assert.equal(TYPE_TOOL.approvalEffect(), 'AI 会在这个输入框里代输入内容');
 });
 
-test('内核结构钉（typeByRef）：五参签名 + hardened 三段次序——写前复核 → 复核二段（敏感）→ 写入失败分类 → 双回执分岔', () => {
-  assert.ok(KERNEL.startsWith('export function typeByRef(ref, text, clearFirst, submit, expect) {'), '五参签名（第 5 参 expect 是 r42 写前复核载荷）');
-  assert.ok(KERNEL.includes("const hardened = expect != null && typeof expect === 'object';"));
+test('内核结构钉（typeByRef）：七参签名 + hardened 三段次序——写前复核 → 复核二段（敏感分流）→ 写入失败分类 → 双回执分岔', () => {
+  // r43 R2-05（方案 A 拆分，仿 clickByRef 五参）：硬化需显式 identityStrict；sensitiveHardReject
+  // 独立布尔——桥路径 false（审批后可写，敏感转脱敏注记）/ LLM 路径 true（维持硬拒）
+  assert.ok(KERNEL.startsWith('export function typeByRef(ref, text, clearFirst, submit, expect, identityStrict, sensitiveHardReject) {'), '七参签名（expect 载荷 + 双开关）');
+  assert.ok(KERNEL.includes("const hardened = expect != null && typeof expect === 'object' && identityStrict === true;"), '硬化需显式 identityStrict（仿 clickByRef；expect 无开关回退旧路径）');
   const marks = [...KERNEL.matchAll(/if \(hardened\) \{/g)].map((m) => m.index);
   assert.equal(marks.length, 3, '三段 hardened：①写前复核 ⑤复核二段 ⑥写入回执');
   // ①段：ref 全量唯一命中 + 身份成对校验
@@ -625,6 +628,11 @@ test('内核结构钉（typeByRef）：五参签名 + hardened 三段次序—�
   // 缺省清空时把预置值洗掉会漏判；现值与最终值任一命中即硬拒绝（值只进判定零回显）
   assert.ok(KERNEL.includes('const attrsNow = { ...attrs2, value: curValue };'), '现值复判用同一份 attrs 换值');
   assert.ok(KERNEL.includes("if (type2 !== 'password') {"), '现值复判跳过密码框（掩码口径不变）');
+  // r43 R2-05（方案 A 拆分）：敏感处置按 sensitiveHardReject 分流——true 硬拒；false 不拒写、
+  // sensNote 脱敏注记随硬化回执带回（桥侧据此全地址只留 origin）。判定口径本身不变
+  assert.ok(KERNEL.includes('if (sensitiveHardReject === true) return { ok: false, error: \'sensitive\' };'), '敏感硬拒收在显式开关后（桥路径 false 不再拒写）');
+  assert.ok(KERNEL.includes("sensNote = '这是敏感输入框';"), '非硬拒路径敏感信号转脱敏注记');
+  assert.ok(KERNEL.includes('...(sensNote ? { note: sensNote } : {})'), '硬化回执带脱敏注记（零原文零 URL 不变）');
   // 修复轮 2 B06：写后回读实值——number / date / time 原生 setter 静默清空不抛，
   // 空写不进（写了变空 / 清了没清）按写失败收口，不派发事件
   assert.ok(KERNEL.includes("if (hardened && (next ? String(el.value || '') === '' : String(el.value || '') !== '')) wrote = false;"), '回读按空/非空比对（原生归一化差异不算失败），仅 hardened 路径');
@@ -647,7 +655,7 @@ test('内核结构钉（typeByRef）：五参签名 + hardened 三段次序—�
   assert.ok(legacyFace.includes("...(view ? { note: view.note } : {})"));
   assert.ok(legacyFace.includes("url: location.href.split('#')[0]"));
   assert.ok(legacyFace.includes('submit: submit || undefined'));
-  assert.ok(SOURCE.includes('expect 为空（桥 page_type / SW om:page-type 的'), '四参旧路径兼容契约写在文档注释里');
+  assert.ok(SOURCE.includes('expect 为空（旧四参调用）保持既有行为逐字节不变'), '四参旧路径兼容契约写在文档注释里');
 });
 
 test('内核结构钉（pageFacts 探针）：omx 序号白名单、三种分类码、机器载荷字段、describe 的 value 不进 desc', () => {

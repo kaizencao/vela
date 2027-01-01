@@ -724,18 +724,24 @@ export function clickByRef(ref, suppressNav, expect, identityStrict, sensitiveHa
 // 写了什么不出扩展页这条链；敏感框另带遮罩标注）。clearFirst=false 保留原值追加。
 // 下面两个函数是 src/perm/sensitive-input.js 与 src/perm/sensitive-view.js 的源码原样嵌入
 //（规则只留一份：那边改了，单测会比较五个出口嵌入的文字，不一致就红）。除此之外完全自包含
-// r42 type_text：第 5 参 expect（{ token, ref } 写前复核载荷）非空 = LLM 工具路径——写前复核
-// 按固定次序走：①ref 全量唯一命中（多个 / 没有都算过期）②身份（isConnected + 隔离世界
-// __omState.elems 的 (token, ref) 成对校验，防互换属性）④focus ⑤复核二段（focus 重渲染后重新
-// 按 ref 查询：对象同一 + 成对一致 + 完整敏感复核——inputType∈{password,email,tel} 与
-// isSensitiveInput 全规则重算）⑥写入（失败 = write-failed）。失败一律 { ok:false, error:分类码 }，
-// 零写入零回显；回执只回字符数（URL 不回执）。expect 为空（桥 page_type / SW om:page-type 的
-// 四参旧路径）保持既有行为逐字节不变：write 失败仍回 ok:true、敏感复核不触发
-export function typeByRef(ref, text, clearFirst, submit, expect) {
-  const hardened = expect != null && typeof expect === 'object';
+// r42 type_text：expect（{ token, ref } 写前复核载荷）非空且 identityStrict === true = 硬化
+// 路径——写前复核按固定次序走：①ref 全量唯一命中（多个 / 没有都算过期）②身份（isConnected +
+// 隔离世界 __omState.elems 的 (token, ref) 成对校验，防互换属性）④focus ⑤复核二段（focus 重
+// 渲染后重新按 ref 查询：对象同一 + 成对一致 + 完整敏感复核——inputType∈{password,email,tel}
+// 与 isSensitiveInput 全规则重算）⑥写入（失败 = write-failed）。身份失败一律
+// { ok:false, error:分类码 }，零写入零回显；回执只回字符数（URL 不回执）。
+// r43 R2-05 仿 clickByRef 拆分两开关：sensitiveHardReject 独立布尔——true（LLM type_text）维持
+// 敏感硬拒（{ok:false,error:'sensitive'}，真输入前收口）；false（桥 page_type，方案 A：
+// 掩码+审批+零回显）审批后照写入，敏感信号转脱敏注记随回执带回（note:'这是敏感输入框'，
+// 桥侧据此把全部地址出口只留 origin）。expect 为空（旧四参调用）保持既有行为逐字节不变：
+// write 失败仍回 ok:true、敏感复核不触发
+export function typeByRef(ref, text, clearFirst, submit, expect, identityStrict, sensitiveHardReject) {
+  const hardened = expect != null && typeof expect === 'object' && identityStrict === true;
   let el = null;
   let S = null;
   let rec = null;
+  // r43 R2-05：脱敏注记——复核二段命中敏感时置位（sensitiveHardReject=false 不拒写），随硬化回执带回
+  let sensNote = '';
   if (hardened) {
     // ①ref 查询：全量唯一命中——多个同 ref（重打编号撞车）与没有都按过期拒
     const hits = document.querySelectorAll(`[data-om-ref="${ref}"]`);
@@ -911,17 +917,24 @@ export function typeByRef(ref, text, clearFirst, submit, expect) {
       inputmode: el.getAttribute('inputmode'),
       pattern: el.getAttribute('pattern'),
     };
+    // r43 R2-05：敏感复核的处置按 sensitiveHardReject 分流——true（LLM type_text）维持硬拒
+    //（{ok:false,error:'sensitive'}，真输入前收口）；false（桥 page_type，方案 A）不拒写，
+    // 敏感信号转脱敏注记（sensNote）随回执带回。判定口径本身不变：全规则 + password/email/tel
     if (isSensitiveInput(attrs2) || type2 === 'password' || type2 === 'email' || type2 === 'tel') {
-      return { ok: false, error: 'sensitive' };
+      if (sensitiveHardReject === true) return { ok: false, error: 'sensitive' };
+      sensNote = '这是敏感输入框';
     }
     // 现值同样查敏（修复轮 2 B01）：预置值本身像验证码 / 卡号的框，最终值表达式在
-    // clear_first 缺省清空时把预置值洗掉会漏判——现值与最终值任一命中即硬拒绝（保守侧）。
-    // 值只进判定不出页面：回执零回显，语义与上方敏感拒绝一致
+    // clear_first 缺省清空时把预置值洗掉会漏判——现值与最终值任一命中即按敏感处置（保守侧）。
+    // 值只进判定不出页面：回执零回显，处置与上方敏感分流一致
     if (type2 !== 'password') {
       const curValue = String(el.value || '');
       if (curValue) {
         const attrsNow = { ...attrs2, value: curValue };
-        if (isSensitiveInput(attrsNow)) return { ok: false, error: 'sensitive' };
+        if (isSensitiveInput(attrsNow)) {
+          if (sensitiveHardReject === true) return { ok: false, error: 'sensitive' };
+          sensNote = '这是敏感输入框';
+        }
       }
     }
   }
@@ -960,11 +973,13 @@ export function typeByRef(ref, text, clearFirst, submit, expect) {
   }
   if (hardened) {
     // ⑥expect 路径回执：只回字符数 + 提交标记 + 提交前基线（标题 / 全文字符数 / 节点数，
-    // 后置条件对照用，机器消费不出扩展；URL 不回执——路径段也可能含搜索文本）
+    // 后置条件对照用，机器消费不出扩展；URL 不回执——路径段也可能含搜索文本）。
+    // R2-05：桥路径敏感命中带脱敏注记（桥侧据此全地址只留 origin、目标行加敏感标注）
     return {
       ok: true,
       typedLen: String(text == null ? '' : text).length,
       ...(submit ? { submit: true } : {}),
+      ...(sensNote ? { note: sensNote } : {}),
       baseline,
     };
   }

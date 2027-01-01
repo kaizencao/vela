@@ -1028,16 +1028,18 @@ async function pageTypeForAgent(params = {}) {
       throw navError('stale-generation', '页面已跳转或已更换文档，快照序号随旧文档失效，请重新 page_snapshot_interactive', { k6Code: 'stale_ref', k6Reason: 'doc-changed', messageKey: 'err-identity' });
     }
   }
-  // r43 B04：页内定位编号（omx-<innerN>）与元素身份分离；契约写入改走五参硬化路径——
-  // expect 身份载荷（token=快照随机元素身份）+ identityStrict（写前复核 / 复核二段 / 敏感硬拒
-  // 全部生效，写失败回 ok:false 结构化回执，不再按旧路径 ok:true 吞掉）；documentId 在场时
-  // 注入定点到快照看到的那个主帧文档。B06 后 do 必带 na（cap-missing 拦旧桥），无 legacy 分支
+  // r43 B04：页内定位编号（omx-<innerN>）与元素身份分离；契约写入改走硬化路径——expect 身份
+  // 载荷（token=快照随机元素身份）+ identityStrict=true（写前复核 / 复核二段 / 写失败回
+  // ok:false 结构化回执，不按旧路径 ok:true 吞掉）+ sensitiveHardReject=false（r43 R2-05 方案 A
+  // 拆分：桥路径审批后可写，敏感信号不硬拒、转脱敏注记随回执带回，展示面掩码不变）；documentId
+  // 在场时注入定点到快照看到的那个主帧文档。B06 后 do 必带 na（cap-missing 拦旧桥），无 legacy 分支
   ref = `omx-${nv.innerN}`;
   naExternal = nv.externalRef;
   const before = url.split('#')[0];
   const clearFirst = params.clearFirst !== false;
   const submit = params.submit === true;
   const typeExpect = { token: String(nv.token ?? ''), ref };
+  const typeArgs = [ref, params.text, clearFirst, submit, typeExpect, true, false];
   const typeTarget = nv.documentId ? { tabId: tab.id, documentIds: [String(nv.documentId)] } : { tabId: tab.id };
   // 护栏必须在写入前挂上（submit 可能开出新标签页），否则 onCreated 已错过；finally 里统一摘监听并处置
   const guard = guardNewTabsBlock(tab.id);
@@ -1054,7 +1056,7 @@ async function pageTypeForAgent(params = {}) {
     try {
       const exec = chrome.scripting.executeScript({
         target: typeTarget,
-        args: [ref, params.text, clearFirst, submit, typeExpect],
+        args: typeArgs,
         func: typeByRef,
       });
       const [res] = await Promise.race([
@@ -1071,14 +1073,14 @@ async function pageTypeForAgent(params = {}) {
       uncertain = true;
     } else if (c.ok === false) {
       // 明确失败（ref-stale / identity-changed / sensitive / 不是输入框…）：确定性错误，交桥侧
-      // 转述。D6 出口映射「注入明确身份错误（真输入前）」行：stale_ref——B04 后身份类拒绝按
-      // K6 理由细分（ref-stale → ref-unknown；identity-changed → elem-replaced），其余
+      // 转述。D6 出口映射「注入明确身份错误（真输入前）」行：stale_ref——身份类拒绝按 K6
+      // 理由细分（ref-stale → ref-unknown；identity-changed → elem-replaced），其余
       //（sensitive / write-failed / 非输入框）保留 ref-unknown 兜底；具体原委在 message 原样保留
       const code0 = String(c.error || '写入失败');
       if (code0 === 'sensitive') {
-        // r43 B04：桥 page_type 接入硬化路径后，敏感框写入在注入层即被结构化拒绝（真输入
-        // 前、零事件派发）——对齐 LLM type_text 的冻结出口行（runtime 敏感硬拒绝：
-        // blocked_by_policy / sensitive-input / err-sensitive，文案同 TYPE_TEXT_MESSAGES.sensitive）
+        // r43 R2-05 方案 A 拆分后桥路径 sensitiveHardReject=false，内核不再回 sensitive——
+        // 敏感写入审批后照常执行、脱敏注记随回执走。此分支保留作开关接线的兜底防线：万一
+        // 未来改动让敏感硬拒重新到达桥路径，宁可按冻结出口拒绝（不回显），不悄悄放开
         throw navError('type-failed', '这是敏感输入框，不能代填', { k6Code: 'blocked_by_policy', k6Reason: 'sensitive-input', messageKey: 'err-sensitive' });
       }
       throw navError('type-failed', code0, {

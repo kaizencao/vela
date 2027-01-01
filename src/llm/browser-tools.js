@@ -2288,9 +2288,11 @@ export const BROWSER_TOOLS = [
       if (typeArmed && typeArmed.error === 'quota') return { text: QUOTA_ERROR_TEXT, isError: true };
       // 写入注入：经 documentIds 定点到快照时的那个文档（B02① / TRD §3.6——注入只落「看到的
       // 那个文档」，同 tab 重渲染出的新文档不接写）；docId 个别框架带不出时退回 tabId 注入，
-      // 文档身份仍由 expect 在页面里复核（不一致按 identity-changed 拒）。注入失败 = 拒绝
+      // 文档身份仍由 expect 在页面里复核（不一致按 identity-changed 拒）。注入失败 = 拒绝。
+      // r43 R2-05 拆分：LLM 引擎路径显式传 identityStrict=true + sensitiveHardReject=true——
+      // 敏感硬拒维持（桥路径才按方案 A 审批后可写，两路径各自显式，不靠缺省）
       const expect = { token: bind.elemToken, ref };
-      const writeArgs = [ref, text, args.clear_first !== false, args.submit === true, expect];
+      const writeArgs = [ref, text, args.clear_first !== false, args.submit === true, expect, true, true];
       // r43 E：armed 即登记在途未知记录（写入是否生效由回执证据定）；结算按回执分类
       const holdRec = holdArm(nav, holdKey, `#${typeof args.ref === 'number' ? args.ref : '?'}`);
       let r = null;

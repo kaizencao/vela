@@ -24,6 +24,7 @@ import { PAGE_ACT_SERVER_NAME, PAGE_ACT_SERVER_VERSION, PAGE_CLICK_TOOL_FULL_NAM
 import { PAGE_SERVER_NAME, parseCaps } from '../bridge/agents/page-tool.js';
 import { redactToolInput, preToolUseHook, claudeAdapter, setQueryForTests } from '../bridge/agents/claude.js';
 import { createTurnState, applyEvent, turnStateToMeta } from '../src/agent/render.js';
+import * as injected from '../src/content/injected.js';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const read = (p) => readFileSync(`${root}${p}`, 'utf8');
@@ -443,13 +444,14 @@ test('接线结构钉：SW om:page-type 处理端（meta/do 同形复用 / typeB
   assert.ok(src.includes("msg?.type === 'om:page-type'"));
   assert.ok(src.includes('pageTypeForAgent'));
   assert.ok(src.includes('pageTypeMetaForAgent'));
-  // r43 B04：契约 do 改走五参硬化路径（expect 身份载荷 + identityStrict）——旧四参形状升级
-  assert.ok(src.includes('args: [ref, params.text, clearFirst, submit, typeExpect]'), 'typeByRef 五参硬化注入（expect 载荷在位，写前复核/复核二段/敏感硬拒生效）');
+  // r43 R2-05（方案 A 拆分）：契约 do 走七参注入——expect 身份载荷 + identityStrict=true
+  //（身份复核开启）+ sensitiveHardReject=false（敏感硬拒关闭：审批后可写，方案 A）
+  assert.ok(src.includes('args: typeArgs'), 'typeByRef 契约注入走组装好的 args');
+  assert.ok(src.includes('const typeArgs = [ref, params.text, clearFirst, submit, typeExpect, true, false]'), '桥路径七参（身份复核开、敏感硬拒关——方案 A 审批后可写）');
   assert.ok(src.includes('func: typeByRef'));
-  // r43 B04：注入层敏感回执走冻结出口行（与 LLM type_text 同款：blocked_by_policy /
-  // sensitive-input / err-sensitive，文案 TYPE_TEXT_MESSAGES.sensitive）——旧路径「照写入、
-  // 回执遮罩」随身份复核强制作废
-  assert.ok(src.includes("k6Code: 'blocked_by_policy', k6Reason: 'sensitive-input', messageKey: 'err-sensitive'"), '敏感写入拒绝走冻结出口（修复前无此分支）');
+  // r43 R2-05：注入层敏感回执分支保留作开关接线兜底（方案 A 下内核不再回 sensitive；万一
+  // 开关意外回退，冻结出口宁拒不回显）——出口行与文案与 LLM type_text 同源不变
+  assert.ok(src.includes("k6Code: 'blocked_by_policy', k6Reason: 'sensitive-input', messageKey: 'err-sensitive'"), '敏感写入拒绝走冻结出口（兜底防线）');
   assert.ok(src.includes("'这是敏感输入框，不能代填'"), '敏感拒绝文案与 TYPE_TEXT_MESSAGES.sensitive 同源');
   // r43 D6 七层映射反转：SW 侧 type-failed / click-failed 改走 navError（K6 stale_ref/ref-unknown）
   assert.ok(src.includes("navError('type-failed'"), 'type do 明确失败改走 navError');
@@ -466,9 +468,9 @@ test('接线结构钉：SW om:page-type 处理端（meta/do 同形复用 / typeB
 
 test('接线结构钉：injected.js typeByRef 只认输入框、回执零原文、原生 setter 写入', () => {
   const src = read('src/content/injected.js');
-  // r42：第 5 参 expect 是 LLM type_text 的复核通道（可选）；四参旧路径（桥 page_type / SW
-  // om:page-type，expect=undefined）行为逐字节不变，行为回归断言见 test-type-text-unit.mjs
-  assert.ok(src.includes('export function typeByRef(ref, text, clearFirst, submit, expect)'));
+  // r43 R2-05（方案 A 拆分）：七参签名——expect 载荷 + identityStrict（硬化需显式开，仿
+  // clickByRef）+ sensitiveHardReject（桥 false / LLM true）；旧四参调用行为逐字节不变
+  assert.ok(src.includes('export function typeByRef(ref, text, clearFirst, submit, expect, identityStrict, sensitiveHardReject)'));
   assert.ok(src.includes("el.tagName !== 'INPUT' && el.tagName !== 'TEXTAREA'"), '只认 INPUT/TEXTAREA');
   assert.ok(src.includes("['text', 'password', 'email', 'search', 'tel', 'url', 'number', 'date', 'month', 'week', 'time', 'datetime-local']"), 'input 子类型白名单（checkbox / radio / submit / file 拒写，r41 复审第 3 条）');
   assert.ok(src.includes('该元素不是文本输入框（page_type 只支持 input 与 textarea）'), 'not-editable 中文报错');
@@ -649,4 +651,99 @@ test('S1 行为级掩码回归：真 startTurn→turnStateToMeta，持久化步�
   assert.ok(!String(step.result).includes('?code='), '持久化结果零查询参数');
   assert.ok(String(step.result).includes('导航到了 https://vela.test'), '导航事实保留');
   assert.ok(String(step.result).includes('到 <input>（这是敏感输入框）'), '敏感标注在持久化结果里');
+});
+
+// ---- R2-05（方案 A 拆分）：真实输入内核行为测试——假 DOM 跑真 typeByRef（不开浏览器）----
+// clickByRef 五参拆分（identityStrict / sensitiveHardReject 独立布尔）镜像到 typeByRef：
+// 桥路径 identityStrict=true + sensitiveHardReject=false（审批后可写——方案 A 掩码+审批+零回显，
+// 敏感信号转脱敏回执 note）；LLM 路径 (true, true) 维持敏感硬拒。修复前合并 hardened 曾把
+// 敏感硬拒带给桥路径（敏感写入在注入层被拒），违反方案 A。
+const KSECRET = 'VelaR2Secret99';
+function kernelEnv({ aria = '验证码', value = '' } = {}) {
+  const saved = {
+    document: globalThis.document,
+    location: globalThis.location,
+    HTMLTextAreaElement: globalThis.HTMLTextAreaElement,
+    HTMLInputElement: globalThis.HTMLInputElement,
+    KeyboardEvent: globalThis.KeyboardEvent,
+    __omState: globalThis.__omState,
+  };
+  const events = [];
+  class FakeArea {
+    constructor() {
+      this.tagName = 'TEXTAREA';
+      this.isConnected = true;
+      this.labels = [];
+      this.aria = aria;
+      this._value = value;
+    }
+    get type() { return 'textarea'; }
+    getAttribute(n) { return n === 'aria-label' ? this.aria : null; }
+    focus() {}
+    dispatchEvent(e) { events.push(String(e?.type)); return true; }
+  }
+  Object.defineProperty(FakeArea.prototype, 'value', {
+    get() { return this._value; },
+    set(v) { this._value = String(v ?? ''); },
+    configurable: true,
+  });
+  const el = new FakeArea();
+  globalThis.HTMLTextAreaElement = FakeArea;
+  globalThis.HTMLInputElement = class FakeInput {};
+  globalThis.KeyboardEvent = saved.KeyboardEvent || class { constructor(t, o) { this.type = t; Object.assign(this, o || {}); } };
+  globalThis.document = {
+    title: 'r43 kernel',
+    body: { innerText: 'r43 kernel body', children: [] },
+    querySelectorAll: (sel) => (sel.startsWith('[data-om-ref') ? [el] : []),
+    querySelector: (sel) => (sel.startsWith('[data-om-ref') ? el : null),
+    getElementById: () => null,
+  };
+  globalThis.location = { href: 'https://vela.test/form' };
+  globalThis.__omState = { elems: new WeakMap() };
+  globalThis.__omState.elems.set(el, { token: 'tok-k1', ref: 'omx-1' });
+  return {
+    el,
+    events,
+    restore() {
+      for (const [k, v] of Object.entries(saved)) {
+        if (v === undefined) delete globalThis[k];
+        else globalThis[k] = v;
+      }
+    },
+  };
+}
+
+test('R2-05 内核行为（方案 A 拆分）：桥路径敏感框审批后照写入（note 随回执脱敏、零回显零 URL）；LLM 路径维持敏感硬拒零派发；expect 缺 identityStrict 回退旧路径', () => {
+  // ①桥路径（identityStrict=true, sensitiveHardReject=false）：敏感 textarea 真写入——
+  // ok:true + typedLen + note + baseline；回执零原文零 URL（§3.6）；input/change 真实派发
+  let env = kernelEnv();
+  try {
+    const r = injected.typeByRef('omx-1', KSECRET, true, false, { token: 'tok-k1', ref: 'omx-1' }, true, false);
+    assert.equal(r.ok, true, `桥路径敏感框写入应成功（方案 A 审批后可写），实际 ${JSON.stringify(r)}`);
+    assert.equal(r.typedLen, KSECRET.length, '回执只给字符数');
+    assert.equal(r.note, '这是敏感输入框', '敏感信号转脱敏注记随回执带回（formatPageTypeResult 据此全地址只留 origin）');
+    assert.ok(r.baseline && typeof r.baseline === 'object', '硬化回执带提交前基线');
+    assert.ok(!JSON.stringify(r).includes(KSECRET), '回执零写入原文');
+    assert.ok(!('url' in r), '硬化回执无 URL（§3.6 零回显）');
+    assert.equal(env.el.value, KSECRET, '页上值真的写进去了');
+    assert.deepEqual(env.events, ['input', 'change'], 'input/change 已派发（写入确实生效）');
+  } finally { env.restore(); }
+  // ②LLM 路径（identityStrict=true, sensitiveHardReject=true）：维持敏感硬拒——
+  // {ok:false, error:'sensitive'}，真输入前收口：零写入零事件派发
+  env = kernelEnv();
+  try {
+    const r2 = injected.typeByRef('omx-1', KSECRET, true, false, { token: 'tok-k1', ref: 'omx-1' }, true, true);
+    assert.deepEqual(r2, { ok: false, error: 'sensitive' }, 'LLM 引擎路径敏感硬拒不回归');
+    assert.equal(env.el.value, '', '硬拒路径零写入');
+    assert.deepEqual(env.events, [], '硬拒路径零事件派发');
+  } finally { env.restore(); }
+  // ③expect 载荷缺 identityStrict：不硬化（仿 clickByRef），回退旧路径——回执带 URL、
+  // 敏感框照写不拒（旧世界兼容面：硬化必须显式开启）
+  env = kernelEnv();
+  try {
+    const r3 = injected.typeByRef('omx-1', KSECRET, true, false, { token: 'tok-k1', ref: 'omx-1' });
+    assert.equal(r3.ok, true, 'expect 无 identityStrict 按旧路径走（不硬化）');
+    assert.ok('url' in r3, '旧路径回执带 URL（旧回执形状不变）');
+    assert.equal(env.el.value, KSECRET, '旧路径照写入');
+  } finally { env.restore(); }
 });

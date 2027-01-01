@@ -12,7 +12,7 @@ import { mergeFrameTexts, FRAME_TEXT_BUDGET_MS } from '../agent/frame-merge.js';
 import { detectRedLine } from '../perm/redline.js';
 import { isPrivateAddress } from '../perm/private-address.js';
 import { siteKey } from '../perm/decide.js';
-import { loadSiteRules } from '../perm/site-rules.js';
+import { getSiteState, loadSiteRules } from '../perm/site-rules.js';
 import { allowedLocalAddress, openTabTargetOf, pageOnlyBaseline, recheckStep, sameOrigin } from '../perm/runtime.js';
 import { NAV_MESSAGES, NAV_TIMEOUT_MS, NAV_QUIET_MS, RETURN_SCHEMA_KEYS, TYPE_TEXT_MESSAGES, formatNavErrorText, NA_DELIVERY_MESSAGES, semanticKeyOf, HOLD_REFUSE_TEXT } from './nav-contracts.js';
 import { crossMainDomain, normNavUrl } from './nav-guard.js';
@@ -216,6 +216,19 @@ export async function resolveTarget(tool, args, nav) {
   if (name === 'open_tab' && openTabTargetOf(args) === 'new') return { tabId: null, source: 'new' };
   if (name === 'fetch_url' || name === 'download_file' || name === 'list_tabs') return { tabId: null };
   try {
+    // 候选跟随（r43 B01，D2④⑤）：守卫带候选管线且有可提案候选（验证成功 + 权限 granted +
+    // 无阻断）时，隐式解析跟随提案目标——来源 'candidate'，带 targetGen 供执行前二次复核
+    //（D2⑤：审批等待期间换代 / 阻断使 gen 失效 → run 拒绝执行）。提案失败（无候选 /
+    // target-invalid / tab 已关）按没有提案算，回退既有口径（任务目标页 > 当前标签页）
+    if (nav && typeof nav.proposeCandidateTarget === 'function') {
+      try {
+        const prop = await nav.proposeCandidateTarget({ taskId: nav.taskId });
+        if (prop && prop.error == null && Number.isInteger(prop.tabId)) {
+          const t = await chrome.tabs.get(prop.tabId);
+          if (t && readable(t.url)) return { tabId: t.id, windowId: t.windowId, source: 'candidate', targetGen: prop.targetGen };
+        }
+      } catch { /* 候选跟随失败按没有提案算 */ }
+    }
     const t = (await taskTargetTabOf(nav)) || (await currentTab());
     return { tabId: t.id, windowId: t.windowId, source: 'implicit' };
   } catch {
@@ -923,22 +936,59 @@ const tabUrlNow = async (tabId, fallback) => {
   try { return String((await chrome.tabs.get(tabId))?.url || fallback || ''); } catch { return String(fallback || ''); }
 };
 
-// 挂护栏，返回 { finish }；allow 或模式不认识返回 null。finish() 等待与处置、摘监听，
+// 挂护栏，返回 { finish }；模式不认识返回 null；allow 只在带候选管线（navCtx，r43 B01）时
+// 挂只观察候选的护栏，否则返回 null（旧行为）。finish() 等待与处置、摘监听，
 // 返回给模型看的说明（无新标签页时是空串）。必须在点击前挂上，否则 onCreated 已错过。
 // allowedLocal = 用户在红线卡上看到并允许了的那个链接地址（src/perm/runtime.js 的 allowedLocalAddress）：
 // capture 模式下新标签页落到的正是它，才照常读正文
 // sourceUrl = 源网页点击时的地址：capture 模式下新标签页落到和它同源的地址（哪怕那是本机 / 内网地址），
 // 照常读正文——与权限闸门对点击目标的同源链接不查第三类是同一条规则。调用方在点击之前取，
 // 不要在 finish() 里现取（那时源标签页可能已经跳走）
-function guardNewTabs(sourceTabId, mode, allowedLocal = '', sourceUrl = '') {
-  if (!NEW_TAB_MODES.includes(mode) || mode === 'allow') return null;
+// navCtx = { nav, submitWord }（r43 B01，可选）：导航守卫与点击目标文本（提交词基线）。
+// 在场时新标签页走 D2 候选管线：权限检查（红线 / 网站禁止不通过不登记）→ probeDocId 绑
+// 基线文档 → noteCandidate（真实 tabs 事件）→ noteCandidatePermission(granted) → 绑定探针
+//（原始读正文 + 二次 probeDocId → noteProbe）——候选归属结算 / 目标提案 / 审批后复核的
+// 生产源头。capture 在 finish() 读取正文之前登记（页面还活着）；allow 由 onUpdated status
+// complete 触发（rec.candKicked 防重），探针经守卫 registerProbe 异步存续（settleAsync 收尾
+// 等待）；block URL 一到就关、无活页可探、不登记。无 navCtx = 全部旧行为（allow 也不挂）。
+// 探针命中登录墙 / 验证码经 noteLoginWall 立即进有范围阻断（M2 生产闭环）
+function guardNewTabs(sourceTabId, mode, allowedLocal = '', sourceUrl = '', navCtx = null) {
+  if (!NEW_TAB_MODES.includes(mode)) return null;
+  const nav = navCtx && typeof navCtx.nav === 'object' ? navCtx.nav : null;
+  const candidateEnabled = !!(nav && typeof nav.noteCandidate === 'function' && typeof nav.noteProbe === 'function');
+  if (mode === 'allow' && !candidateEnabled) return null;
   const seen = []; // {id, url, title, loaded?}
   const byId = new Map();
   let extra = 0;
   const settle = (ms) => new Promise((r) => setTimeout(r, ms));
+  // 候选登记与绑定探针（D2①/②）：权限检查（红线 open / 网站禁止）→ probeDocId 取登记时
+  // 文档代次作基线 → noteCandidate → granted → 探针（原始读 + 二次 probeDocId → noteProbe，
+  // 基线换代由 noteProbe 拒收）。任何一步失败按没有候选算（保守：实例保持原状，不误冲销）
+  const kickCandidate = async (tabId) => {
+    try {
+      if (!candidateEnabled) return;
+      const url = await tabUrlNow(tabId, '');
+      if (!readable(url)) return;
+      if (detectRedLine({ kind: 'open', url })) return; // 本机 / 内网等红线地址不登记（allowedLocal / 同源豁免是读取口径，不是跟随口径）
+      if ((await getSiteState(url)) === 'block') return; // 网站被禁止：不登记
+      const baseDoc = await probeDocId(tabId, 4000);
+      if (!baseDoc) return; // 文档代次读不出 = 身份绑不住，探针无意义
+      const reg = nav.noteCandidate({ tabId, openerTabId: sourceTabId, source: 'tabs-event', baseline: { submitWord: String(navCtx.submitWord || ''), documentId: baseDoc } });
+      if (!reg || !reg.candidateId) return;
+      if (typeof nav.noteCandidatePermission === 'function') nav.noteCandidatePermission(reg.candidateId, true);
+      const p = (async () => {
+        try {
+          const a = await runIn(tabId, injected.extractArticle);
+          const doc2 = await probeDocId(tabId, 4000);
+          nav.noteProbe({ candidateId: reg.candidateId, documentId: doc2 || null, probe: { url: String(a && a.url || ''), title: String(a && a.title || ''), text: String(a && a.text || ''), hitIsNavLink: false } });
+        } catch { /* 探针失败：候选无 verified-success 证据，propose 不会选中它 */ }
+      })();
+      if (typeof nav.registerProbe === 'function') nav.registerProbe({ promise: p, abort: () => {} });
+    } catch { /* 候选登记失败不扰动点击主流程 */ }
+  };
   const onCreated = (tab) => {
     if (tab.openerTabId !== sourceTabId || tab.id === sourceTabId) return;
-    if (seen.length >= NEW_TAB_MAX) {
+    if (mode !== 'allow' && seen.length >= NEW_TAB_MAX) {
       extra++;
       chrome.tabs.remove(tab.id).catch(() => {});
       return;
@@ -959,12 +1009,24 @@ function guardNewTabs(sourceTabId, mode, allowedLocal = '', sourceUrl = '') {
       rec.resolve();
       rec.resolve = null;
     }
+    // 候选登记（navCtx 在场）：capture 在 finish 读取正文前登记；allow 由 status complete
+    // 触发（候选照常探针、标签页照常保留），每 tab 只登记一次
+    if (candidateEnabled && mode === 'allow' && info.status === 'complete' && !rec.candKicked) {
+      rec.candKicked = true;
+      kickCandidate(tabId);
+    }
   };
   chrome.tabs.onCreated.addListener(onCreated);
   chrome.tabs.onUpdated.addListener(onUpdated);
   return {
     async finish() {
       try {
+        if (mode === 'allow') {
+          // 只观察候选的护栏：不读结果、不关标签页（allow 语义不变）；候选登记已由
+          // onUpdated 触发，探针异步存续（守卫 registerProbe，settleAsync 收尾等待），这里
+          // 不等探针——说明恒为空串
+          return '';
+        }
         await settle(NEW_TAB_GRACE_MS); // window.open 可能晚于点击注入返回
         if (seen.some((t) => t.loaded)) {
           await Promise.race([Promise.all(seen.map((t) => t.loaded)), settle(mode === 'capture' ? NEW_TAB_LOAD_MS : 1200)]);
@@ -981,6 +1043,7 @@ function guardNewTabs(sourceTabId, mode, allowedLocal = '', sourceUrl = '') {
             if (finalUrl && detectRedLine({ kind: 'open', url: finalUrl }) && finalUrl !== allowedLocal && !sameOrigin(finalUrl, sourceUrl)) {
               notes.push(`点开的新标签页落到了本机 / 内网地址，没有读取，已关闭：${finalUrl}`);
             } else {
+              if (candidateEnabled) kickCandidate(t.id); // 读取正文之前登记候选（页面还活着；探针与读取并发）
               try {
                 const body = await readTab({ id: t.id, url: t.url }, 4000);
                 notes.push(`点开的新标签页已读取并关闭：\n${body}`);
@@ -1285,6 +1348,17 @@ async function targetTabOf(ctx, fallback) {
   if (hasGateTarget(ctx)) return null;
   return fallback();
 }
+
+// 执行前二次复核（r43 B01，D2⑤）：候选来源的目标带 targetGen——审批等待期间主帧换代 /
+// 登录墙阻断命中 / 重新提案都会使 gen 失效，拒绝本次执行（不改向当前页）。放在一切注入
+//（含浮层基线探针 / na 解析）之前：复核拒绝页面零接触。只有 candidate 来源的 target 带
+// targetGen——explicit / implicit 旧流程零行为变化。返回拒绝文案或 null（放行）
+const candidateTargetRecheck = async (nav, target) => {
+  if (!nav || !target || target.targetGen == null || typeof nav.resolveTarget !== 'function') return null;
+  const rt = nav.resolveTarget({ taskId: nav.taskId, targetGen: target.targetGen });
+  if (!rt || rt.error) return NAV_MESSAGES.tabChanged;
+  return null;
+};
 
 // 事实读取端的同款钉住（B04 / 修复轮 2 B02）：facts 与 run 共用同一个调用级 target，
 // 闸门批准的目标与实际注入点不会漂移；目标已关或闸门活跃期解析不了 → throw，
@@ -1850,6 +1924,9 @@ export const BROWSER_TOOLS = [
     run: async (args, ctx = {}) => {
       const { signal } = ctx;
       const nav = ctx?.state?.navGuard;
+      // r43 B01（D2⑤）：候选目标的审批后复核——gen 已失效就拒绝，一切注入之前（页面零接触）
+      const genRej = await candidateTargetRecheck(nav, ctx.target);
+      if (genRej) return { text: genRej, isError: true };
       const tab = await targetTabOf(ctx, () => implicitTabOf(ctx));
       if (!tab) return { text: NAV_MESSAGES.tabChanged, isError: true }; // 目标已关：拒绝不回退（B04）
       // r43 C：na 模式先经交付集解析换出真实页内 token——na 激活（守卫带交付账本，契约任务
@@ -1914,8 +1991,18 @@ export const BROWSER_TOOLS = [
       // 模型不带 on_new_tab（系统提示里写的就是「默认 capture，不用传参」）时按 capture 挂——
       // 此前缺省直接不挂护栏，文档和工具说明里写的默认处置从来没有生效过，新标签页一律留着不读不关。
       // 用户在红线卡上看到并允许的那个链接地址一并交给护栏：新标签页落在它上面才读正文。
-      // 源网页现在的地址（点击之前取）也交给护栏：新标签页落到和它同源的地址照常读正文
-      const guard = guardNewTabs(tab.id, args.on_new_tab || 'capture', allowedLocalAddress(ctx.decision), String(tab.url || ''));
+      // 源网页现在的地址（点击之前取）也交给护栏：新标签页落到和它同源的地址照常读正文。
+      // r43 B01：守卫在场时把候选管线一并交给护栏（navCtx；提交词取点击目标文本 / 线索，
+      // 作候选基线 submitWord）——新标签页经真实 tabs 事件登记候选并探针（D2 生产源头）
+      const submitWord = (() => {
+        const t = ctx.decision && typeof ctx.decision === 'object' ? ctx.decision.target : null;
+        if (t && typeof t === 'object') {
+          if (typeof t.text === 'string' && t.text.trim()) return t.text.trim();
+          if (Array.isArray(t.cues)) { const c = t.cues.find((x) => typeof x === 'string' && x.trim()); if (c) return c.trim(); }
+        }
+        return '';
+      })();
+      const guard = guardNewTabs(tab.id, args.on_new_tab || 'capture', allowedLocalAddress(ctx.decision), String(tab.url || ''), nav ? { nav, submitWord } : null);
       let note = '';
       let clickErr = null; // 重试账本用：finally 里统一按键记账，成功清键、失败记键（B10④）
       let unknownOut = false; // r43 B12：结果未知（uncertain 回执 / 非确定性异常）——finally 按未知收口
@@ -2110,6 +2197,9 @@ export const BROWSER_TOOLS = [
     run: async (args, ctx = {}) => {
       const nav = ctx?.state?.navGuard;
       const decision = ctx?.decision && typeof ctx.decision === 'object' ? ctx.decision : {};
+      // r43 B01（D2⑤）：候选目标的审批后复核——gen 已失效就拒绝，一切注入之前（页面零接触）
+      const genRej = await candidateTargetRecheck(nav, ctx.target);
+      if (genRej) return { text: genRej, isError: true };
       // r43 C：na 模式先经交付集解析换出页内定位编号（B04：token 是元素身份，页内只认
       // omx-<innerN>）——na 激活（守卫带交付账本，契约任务全程激活——B05）时解析失败给结构化
       // 拒绝；未激活（旧世界）回落 omxRef 走既有机械

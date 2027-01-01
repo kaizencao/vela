@@ -10,6 +10,9 @@ import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createNavGuard, finishNavTurn } from '../src/llm/nav-guard.js';
 import { runToolLoop } from '../src/llm/tool-loop.js';
+import { BROWSER_TOOLS, resolveTarget } from '../src/llm/browser-tools.js';
+import { createPermGate } from '../src/perm/runtime.js';
+import * as injected from '../src/content/injected.js';
 import {
   RETURN_SCHEMA_KEYS, ASSOCIATE_WINDOW_MS, MAX_UNSETTLED_ACTIONS, deriveAttempts,
   formatNavErrorText, TARGET_INVALID,
@@ -327,76 +330,275 @@ test('A1/A2/A3 反例（D1③）：同键独立失败互不洗，重试成功只
   assert.notEqual(obj.step, '同一操作已重试超限', '独立失败的交还不是重试超限文案');
 });
 
-test('验收 1i：生产链断言——真实工具循环中权限判定 / 审批展示 / 执行三者 tabId 一致，旧 tab 零动作，targetGen 失效拒绝', async () => {
-  const clk = mkClock();
-  const tabs = new Map([[2, { url: 'https://vela.test/order', status: 'complete' }]]);
-  const g = mkGuard(clk, async (id) => tabs.get(id) || null);
-  const a1 = clickInst(g, { key: 'click_element 去结算', tabId: 1 });
-  g.recordAttempt('click_element 去结算', true, 1, a1.actionId);
-  clk.advance(200);
-  const c = candidate(g, { tabId: 2, submitWord: '提交订单' });
-  g.candidates[0].permissionState = 'granted'; // 接线层探针前权限检查通过后置位
-  assert.equal(probeOk(g, c).verdict, 'verified-success');
-  const prop = await g.proposeCandidateTarget({ taskId: 'task-1', actionId: a1.actionId });
-  assert.equal(prop.tabId, 2, '目标提案指向候选 tab');
-  assert.equal(prop.taskId, 'task-1');
-  assert.equal(prop.targetGen, 1);
+// ---------- 验收 1i（r43 B01 重写）：生产链全闭环 ----------
+// 此前 1i 用手工布置候选 + 桩工具（评审 B01 否决：D2 候选机制零生产调用方，验收在测内部状态
+// 拼装而不是生产行为）。现版驱动真实工具与生产 gate 组合：真实 snapshot_interactive /
+// click_element / get_current_page 经真实 runToolLoop，gate 是 chat-ui 同款组合
+// （browser-tools resolveTarget → 守卫 gateTool → perm 权限判定），候选由真实 tabs 事件
+// （onCreated / onUpdated）经生产接线登记与探针，不经任何手工布置。
+const byName = (n) => BROWSER_TOOLS.find((t) => t.name === n);
+// 等候选登记管线与在途探针落定（探针自落定即从守卫摘除；轮间排空模拟真实时序里下一轮
+// gate 前探针已回写）。登记是点击返回后的异步链（tabs 事件 → 权限检查 → 基线 docId →
+// noteCandidate → 探针），真实浏览器里发生在点击工具的宽限等待（真 timer）期间；Node 假
+// 浏览器全微任务、可能晚于工具返回排空——先泵宏任务补拍等价时序，再等探针清空
+const drainProbes = async (g) => {
+  for (let n = 0; n < 50; n++) await new Promise((r) => setTimeout(r, 0));
+  for (let n = 0; n < 500 && g.probes.size > 0; n++) await new Promise((r) => setImmediate(r));
+  assert.equal(g.probes.size, 0, '探针在下一轮 gate 前全部落定');
+};
 
-  const seen = { tabs: [], gens: [] };
-  const tools = [{
-    name: 'act_on_target',
-    description: '在当前任务目标页上执行动作（桩）',
-    parameters: { type: 'object', properties: {} },
-    needsApproval: false,
-    run: async (_args, ctx) => {
-      seen.tabs.push(ctx.target ? ctx.target.tabId : null);
-      seen.gens.push(ctx.target ? ctx.target.targetGen : null);
-      return { text: 'done' };
+// 假浏览器（无 chrome.runtime → na 镜像按 Node 本地收口，编号链端到端走 guard 侧账本）。
+// 第一幕的 clickByRef 回执由 clickReply 控制；首次点击后经真实 tabs 事件开出新标签页。
+// onNewTab 回调在 events 队列里把「审批期失效」等各幕钩子留给用例
+const fakeBrowser = ({ orderUrl, orderTitle, orderText, orderSignalsLogin = false }) => {
+  const SRC = 1, NEW = 2;
+  // fixture 口径：源页路径与点击目标文本都不能撞红线词表（'checkout' 是敏感页路径词、
+  // '提交订单' 是第 2 类危险目标词——撞了任何一类，点击在生产 gate 上直接红线拒绝，链路走不到候选）
+  const SHOP = 'https://vela.test/app/cart';
+  const SUBMIT_WORD = '下一步';
+  const SIGNALS = { password: false, otpInputs: 0, oneCharInputs: 0, cardNumber: false };
+  const listeners = { created: [], updated: [] };
+  const removed = [];
+  const inj = []; // 执行面注入审计 { func, tabId }（facts 探针不算执行面）
+  let clickReply = { ok: true, clicked: SUBMIT_WORD, url: SHOP, heldNav: null };
+  let clickSeq = 0; // 只有第一次点击开新标签页
+  const srcTab = { id: SRC, url: SHOP, title: '结算页', windowId: 1, status: 'complete', active: true };
+  const newTab = { id: NEW, url: orderUrl, title: orderTitle, windowId: 1, status: 'complete', openerTabId: SRC, active: false };
+  let newTabGone = false;
+  globalThis.chrome = {
+    // get/set/remove 三件套都要在：候选管线的探针权限检查经 src/perm/site-rules.js 的
+    // getSiteState，其 storage() 入口校验 get/set/remove 齐全（缺了视为存储不可用）
+    storage: { local: { get: async () => ({}), set: async () => {}, remove: async () => {} } },
+    tabs: {
+      query: async () => [srcTab],
+      get: async (id) => {
+        if (id === NEW && newTabGone) throw new Error('No tab with id: 2');
+        const t = id === SRC ? srcTab : id === NEW ? newTab : null;
+        if (!t) throw new Error(`No tab with id: ${id}`);
+        return { ...t };
+      },
+      remove: async (id) => { removed.push(id); if (id === NEW) newTabGone = true; },
+      onCreated: { addListener: (f) => listeners.created.push(f), removeListener: (f) => { listeners.created = listeners.created.filter((x) => x !== f); } },
+      onUpdated: { addListener: (f) => listeners.updated.push(f), removeListener: (f) => { listeners.updated = listeners.updated.filter((x) => x !== f); } },
     },
-  }];
-  let modelTurn = 0;
+    scripting: {
+      executeScript: async ({ target, func }) => {
+        const tid = target.tabId;
+        if (func === injected.clickByRef) {
+          inj.push({ func: 'click', tabId: tid });
+          if (clickSeq++ === 0) {
+            queueMicrotask(() => {
+              for (const f of [...listeners.created]) f({ id: NEW, openerTabId: SRC, url: '', title: '' });
+              for (const f of [...listeners.updated]) f(NEW, { status: 'complete', url: orderUrl, title: orderTitle });
+            });
+          }
+          const r = clickReply;
+          clickReply = { ok: true, clicked: '查看订单', url: orderUrl, heldNav: null }; // 后续点击默认成功
+          return [{ result: { ...r } }];
+        }
+        if (func === injected.snapInteractive) {
+          inj.push({ func: 'snap', tabId: tid });
+          return [{
+            result: tid === SRC
+              ? { url: SHOP, title: '结算页', total: 1, truncated: false, items: [{ n: 1, tag: 'button', text: SUBMIT_WORD, path: 'html>body>button' }], tokens: { 'omx-1': 'tok-pay' } }
+              : { url: orderUrl, title: orderTitle, total: 1, truncated: false, items: [{ n: 1, tag: 'button', text: '查看订单', path: 'html>body>button' }], tokens: { 'omx-1': 'tok-ord' } },
+            documentId: tid === SRC ? 'doc-1' : 'doc-2',
+          }];
+        }
+        if (func === injected.extractArticle) {
+          inj.push({ func: 'article', tabId: tid });
+          return [{
+            result: tid === SRC
+              ? { url: SHOP, title: '结算页', text: `请核对订单并点击${SUBMIT_WORD}。`, stats: { iframes: 0 } }
+              : { url: orderUrl, title: orderTitle, text: orderText, stats: { iframes: 0 } },
+          }];
+        }
+        if (func === injected.overlayProbe) {
+          inj.push({ func: 'overlay', tabId: tid });
+          return [{ result: { maskCount: 0 } }];
+        }
+        if (func === injected.pageFacts) {
+          inj.push({ func: 'facts', tabId: tid });
+          return [{
+            result: {
+              ok: true, top: true, url: tid === SRC ? SHOP : orderUrl, signals: { ...SIGNALS },
+              target: tid === SRC
+                ? { kind: 'element', ok: true, tag: 'button', text: SUBMIT_WORD, cues: [SUBMIT_WORD], tabId: SRC, docId: 'doc-1', elemToken: 'tok-pay', gen: 1, desc: `按钮 ${SUBMIT_WORD}` }
+                : { kind: 'element', ok: true, tag: 'button', text: '查看订单', cues: ['查看订单'], tabId: NEW, docId: 'doc-2', elemToken: 'tok-ord', gen: 1, desc: '按钮 查看订单' },
+            },
+            documentId: tid === SRC ? 'doc-1' : 'doc-2',
+          }];
+        }
+        // 文档代次探针（probeDocId 注入 `() => true`）——按 target 返回该页 documentId
+        inj.push({ func: 'docProbe', tabId: tid });
+        return [{ documentId: tid === SRC ? 'doc-1' : 'doc-2' }];
+      },
+    },
+  };
+  return { SRC, NEW, SHOP, SUBMIT_WORD, listeners, removed, inj, srcTab, newTab,
+    setClickReply: (r) => { clickReply = r; },
+    closeNewTab: () => { newTabGone = true; } };
+};
+
+test('验收 1i：生产链全闭环——真实点击经真实 tabs 事件登记候选 + 绑定探针（M1 迟到成功冲销），生产 gate 组合隐式跟随候选 tab，审批期 targetGen 失效拒绝执行', async () => {
+  const clk = mkClock();
+  const ORDER = 'https://vela.test/order?no=9';
+  const fb = fakeBrowser({
+    orderUrl: ORDER, orderTitle: '订单详情',
+    orderText: '您的下一步操作已成功处理，订单已生成，预计 3 天送达。',
+  });
+  const g = mkGuard(clk, async (id) => {
+    try { return await globalThis.chrome.tabs.get(id); } catch { return null; }
+  });
+  // 生产 gate 组合（chat-ui 同款）：resolveTarget → 状态袋 → gateTool → perm 判定。
+  // permMode 可切换：前两幕 bypass（自动放行），审批失效幕 default（弹卡 → approve 制造审批间隙）。
+  // 注意 deps 只认创建时的：每次 gate 现建一个 permGate（permMode 是闭包变量）
+  let permMode = 'bypassPermissions';
+  const seenGate = [];
+  const approveCalls = [];
+  const gate = async ({ tool, args, bag }) => {
+    const target = await resolveTarget(tool, args, bag && bag.navGuard);
+    if (bag) bag.target = target;
+    const gv = bag && bag.navGuard ? await bag.navGuard.gateTool({ tool, args, target }) : null;
+    if (gv) return gv;
+    seenGate.push({ tool: tool.name, target });
+    const pg = createPermGate({ getMode: () => permMode, isAllowed: () => false, getSiteState: async () => 'none' });
+    return pg({ tool, args, target, nav: bag && bag.navGuard });
+  };
+  const approve = async (req) => {
+    approveCalls.push(req.tool.name);
+    // 审批间隙（D2⑤ 复核的对象）：用户看卡期间目标失效（主帧换代 / 登录墙命中都会 bump）
+    g.bumpTargetGen('doc-changed-during-approval');
+    return true;
+  };
+  const readPage = byName('get_current_page');
+  const tools = [
+    byName('snapshot_interactive'),
+    byName('click_element'),
+    { ...readPage, run: async (a, ctx) => { seenGate.push({ tool: 'get_current_page@run', target: ctx.target || null }); return readPage.run(a, ctx); } },
+  ];
+  let turn = 0;
   const callModel = async () => {
-    modelTurn += 1;
-    if (modelTurn === 1) return { toolCalls: [{ id: 'c1', name: 'act_on_target', arguments: {} }] };
+    turn += 1;
+    if (turn === 1) return { toolCalls: [{ id: 't1', name: 'snapshot_interactive', arguments: {} }] };
+    if (turn === 2) return { toolCalls: [{ id: 't2', name: 'click_element', arguments: { ref: '#1', on_new_tab: 'allow' } }] };
+    if (turn === 3) { await drainProbes(g); return { toolCalls: [{ id: 't3', name: 'get_current_page', arguments: {} }] }; }
+    if (turn === 4) { permMode = 'default'; return { toolCalls: [{ id: 't4', name: 'snapshot_interactive', arguments: { tab_id: 2 } }] }; }
+    if (turn === 5) return { toolCalls: [{ id: 't5', name: 'click_element', arguments: { ref: '#2' } }] };
     return {};
   };
-  // 生产组合：gate 内 resolveTarget → 写状态袋 → run ctx 经同一袋取回（chat-ui 同款接线）
-  const gate = async ({ bag }) => {
-    const t = g.resolveTarget({ taskId: 'task-1', targetGen: prop.targetGen });
-    if (t && t.error === 'target-invalid') return { action: 'block', message: '候选目标已失效，未切换' };
-    bag.target = t;
-    return { action: 'run' };
-  };
+
+  // 第一幕点击的结构化回执故意给明确失败（页面实际处理了点击、扩展读回执丢失）——
+  // 主实例进 pending_settle，等候选探针迟到冲销
+  fb.setClickReply({ ok: false, error: 'identity-changed', ref: 'omx-1' });
   const r = await runToolLoop({
-    messages: [{ role: 'user', content: '继续结算' }],
-    tools, callModel, gate, state: { navGuard: g }, maxSteps: 4,
+    messages: [{ role: 'user', content: '下单并确认' }],
+    tools, callModel, gate, approve, state: { navGuard: g }, maxSteps: 8,
   });
   assert.equal(r.stopReason, 'end');
-  assert.deepEqual(seen.tabs, [2], '执行命中正确 tab；旧 tab（1）零动作');
-  assert.deepEqual(seen.gens, [prop.targetGen], 'gate 解析 / 审批结论 / 执行 ctx 三者同一 target');
 
-  // 目标失效：主帧换代后按旧 gen 解析拒绝，后续动作零执行
-  g.bumpTargetGen('doc-changed');
-  const bad = g.resolveTarget({ taskId: 'task-1', targetGen: prop.targetGen });
-  assert.deepEqual(bad, { ...TARGET_INVALID }, 'targetGen 不符 → 统一失效结论');
-  let executed = 0;
-  const tools2 = [{
-    name: 'act_on_target', description: 'x', parameters: { type: 'object', properties: {} },
-    needsApproval: false,
-    run: async () => { executed += 1; return { text: 'done' }; },
-  }];
-  let turn2 = 0;
-  const callModel2 = async () => {
-    turn2 += 1;
-    if (turn2 === 1) return { toolCalls: [{ id: 'c2', name: 'act_on_target', arguments: {} }] };
+  // ---- 第一幕：真实点击（allow）开出新页 → 真实 tabs 事件登记候选 → 绑定探针验证成功。
+  // 点击回执本次故意给结构化明确失败（页面实际处理了点击、扩展回执丢失的形态）——主实例
+  // pending_settle，由候选探针迟到冲销（M1 新页成功冲销的生产闭环）
+  const cand = g.candidates[0];
+  assert.ok(cand, '真实 tabs 事件登记了候选');
+  assert.equal(cand.tabId, fb.NEW, '候选是点击开出的新标签页');
+  assert.equal(cand.openerTabId, fb.SRC, 'opener 严格匹配源标签页');
+  assert.equal(cand.source, 'tabs-event', '登记来源是真实 tabs 事件');
+  assert.equal(cand.permissionState, 'granted', '探针权限检查通过后置 granted');
+  assert.equal(cand.baseline.submitWord, fb.SUBMIT_WORD, '基线带点击目标文本（提交词）');
+  assert.equal(cand.baseline.documentId, 'doc-2', '基线绑定登记时的文档代次');
+  assert.equal(cand.actionIds.length, 1, '归属唯一（单 opener 单实例）');
+  const clickAct = g.actions.get(cand.actionIds[0]);
+  assert.equal(clickAct.kind, 'click', '归属到点击实例');
+  assert.ok(cand.probes.some((p) => p.verdict === 'verified-success'), '绑定探针验证成功');
+  assert.equal(clickAct.status, 'cleared', 'M1：pending_settle 被候选探针迟到冲销');
+  assert.equal(g.openFailures.size, 0, '键级失败同步解除（派生视图为空）');
+
+  // ---- 第二幕：生产 gate 隐式解析跟随候选 tab——get_current_page 真实读到新页内容，旧页零动作
+  const readCall = seenGate.find((x) => x.tool === 'get_current_page@run');
+  assert.ok(readCall, '读页工具真实执行');
+  assert.equal(readCall.target.tabId, fb.NEW, '执行 tab = 候选 tab');
+  assert.equal(readCall.target.source, 'candidate', '目标来自候选提案（生产 resolveTarget 消费）');
+  assert.ok(Number.isInteger(readCall.target.targetGen) && readCall.target.targetGen > 0, '候选目标带 targetGen');
+  const gateRow = seenGate.find((x) => x.tool === 'get_current_page' && x.target);
+  assert.equal(gateRow.target.tabId, fb.NEW, 'gate 解析与执行同一 tab');
+  const readMsg = r.messages.filter((m) => m.role === 'tool' && m.name === 'get_current_page').at(-1);
+  assert.ok(readMsg, '读页有工具回执');
+  assert.ok(readMsg.content.includes('vela.test/order?no=9'), '真实读到的是候选页内容（订单页）');
+  assert.ok(!readMsg.content.includes('vela.test/app/cart'), '不是旧任务页内容');
+
+  // ---- 第三幕：审批期失效 → 执行前复核拒绝（真实 ask → approve 间隙里 bump 了 targetGen）
+  const execInj = () => fb.inj.filter((x) => x.func === 'click' || x.func === 'overlay').length;
+  const execBefore = execInj();
+  assert.deepEqual(approveCalls, ['click_element'], '第三幕 click 走了真实审批路径（ask → approve）');
+  const clickMsg = r.messages.filter((m) => m.role === 'tool' && m.name === 'click_element').at(-1);
+  assert.ok(clickMsg, '第二次点击有工具回执');
+  assert.ok(clickMsg.content.includes('目标标签页已切换或关闭，本次操作未执行'), '执行前复核拒绝：审批期 targetGen 已失效');
+  assert.equal(execInj(), execBefore, '复核拒绝发生在任何执行面注入之前（浮层探针 / 点击注入零发生）');
+
+  const fin = await finishNavTurn(g, 'end');
+  assert.deepEqual(fin, { terminal: 'completed' }, 'M1 闭环后正常收尾，不交还');
+});
+
+test('验收 1i-M2：生产链登录墙阻断——候选探针判出登录墙即有范围阻断，生产 gate 不跟随被阻断候选，收尾交还', async () => {
+  const clk = mkClock();
+  const LOGIN = 'https://pay.test/login?next=%2Forder';
+  const fb = fakeBrowser({
+    orderUrl: LOGIN, orderTitle: '登录 - 统一认证平台',
+    orderText: '您的提交订单请求需要验证身份，请先登录后继续。提交订单相关信息已保留。',
+  });
+  const g = mkGuard(clk, async (id) => {
+    try { return await globalThis.chrome.tabs.get(id); } catch { return null; }
+  });
+  const gate = async ({ tool, args, bag }) => {
+    const target = await resolveTarget(tool, args, bag && bag.navGuard);
+    if (bag) bag.target = target;
+    const gv = bag && bag.navGuard ? await bag.navGuard.gateTool({ tool, args, target }) : null;
+    if (gv) return gv;
+    const pg = createPermGate({ getMode: () => 'bypassPermissions', isAllowed: () => false, getSiteState: async () => 'none' });
+    return pg({ tool, args, target, nav: bag && bag.navGuard });
+  };
+  const readPage = byName('get_current_page');
+  const tools = [byName('snapshot_interactive'), byName('click_element'), readPage];
+  let turn = 0;
+  const callModel = async () => {
+    turn += 1;
+    if (turn === 1) return { toolCalls: [{ id: 'm1', name: 'snapshot_interactive', arguments: {} }] };
+    if (turn === 2) return { toolCalls: [{ id: 'm2', name: 'click_element', arguments: { ref: '#1', on_new_tab: 'allow' } }] };
+    if (turn === 3) { await drainProbes(g); return { toolCalls: [{ id: 'm3', name: 'get_current_page', arguments: {} }] }; }
     return {};
   };
-  const r2 = await runToolLoop({
-    messages: [{ role: 'user', content: '继续' }],
-    tools: tools2, callModel: callModel2, gate, state: { navGuard: g }, maxSteps: 4,
+  // 与 1i 第一幕同款：点击回执结构化明确失败，主实例 pending_settle，等候选探针判定
+  fb.setClickReply({ ok: false, error: 'identity-changed', ref: 'omx-1' });
+  const r = await runToolLoop({
+    messages: [{ role: 'user', content: '下单' }],
+    tools, callModel, gate, state: { navGuard: g }, maxSteps: 6,
   });
-  assert.equal(r2.stopReason, 'end');
-  assert.equal(executed, 0, '目标失效后按旧 gen 的调用全部拒绝，零页面动作');
+  assert.equal(r.stopReason, 'end');
+
+  const cand = g.candidates[0];
+  assert.ok(cand, '候选已由真实 tabs 事件登记');
+  assert.ok(cand.probes.some((p) => p.verdict === 'login-wall'), '绑定探针判出登录墙');
+  assert.equal(g.state, 'blocked', '登录墙立即进阻断态');
+  const ev = g.blockedEvents.find((e) => e.origin === 'probe');
+  assert.ok(ev, '有范围阻断事件（origin=probe）');
+  assert.ok(ev.tabIds.has(fb.NEW), '阻断范围 = 候选 tab');
+  const clickAct = g.actions.get(cand.actionIds[0]);
+  assert.equal(clickAct.status, 'pending_settle', '登录墙证据不冲销失败实例');
+
+  // 阻断候选不跟随：propose 拒绝，读页回退原任务页（结算页），登录页内容零出现
+  const prop = await g.proposeCandidateTarget({ taskId: g.taskId });
+  assert.deepEqual(prop, { ...TARGET_INVALID }, '有未闭合阻断的候选不提案');
+  const readMsg = r.messages.filter((m) => m.role === 'tool' && m.name === 'get_current_page').at(-1);
+  assert.ok(readMsg, '读页有工具回执');
+  assert.ok(!readMsg.content.includes('请先登录'), '被阻断的登录页内容不给模型');
+  assert.ok(readMsg.content.includes('vela.test/app/cart'), '读页回退到原任务页');
+
+  const fin = await finishNavTurn(g, 'end');
+  assert.equal(fin.terminal, 'returned', '阻断态收尾交还');
+  const obj = JSON.parse(fin.message);
+  assert.equal(obj.step, '任务在阻断状态下收尾', '登录墙交还文案（非「操作结果未得到确认」）');
 });
 
 test('max_steps 时序与生命周期矩阵：pause（先于收尾、账本保留、窗口不终判）→ resume（原窗口）→ settleAsync 幂等 → dispose 隔离', async () => {

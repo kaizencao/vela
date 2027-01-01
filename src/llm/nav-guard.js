@@ -1031,6 +1031,17 @@ export function createNavGuard(deps = {}) {
     return true;
   };
 
+  // 候选权限回填（K2 生产 setter，r43 B01）：接线层在候选登记后、内容探针前做权限检查
+  //（红线 / 网站禁止不通过就根本不登记），通过后置 granted——proposeCandidateTarget 只认
+  // granted 候选。此前只有 QA 手工直改 cand.permissionState 的路径，生产零调用方（评审 B01）
+  g.noteCandidatePermission = (candidateId, granted) => {
+    if (g.lifecycle.disposed) return { ok: false, error: 'disposed' };
+    const cand = g.candidates.find((c) => c.candidateId === candidateId);
+    if (!cand) return { ok: false, error: 'candidate-unknown' };
+    cand.permissionState = granted ? 'granted' : 'denied';
+    return { ok: true, permissionState: cand.permissionState };
+  };
+
   // 多成功候选选取（D2④）：最早验证成功者胜（detectedTs 最小且证据等价），其余 superseded
   //（诊断保留，不删账）
   const resolveCandidateWinner = () => {

@@ -126,8 +126,10 @@ export function wantsPrivateAddressHook(session) {
 export function preToolUseHook({ onPermission, turnSignal, onToolUse, timeoutMs = REDLINE_TIMEOUT_MS } = {}) {
   return async (input, toolUseID, { signal: hookSignal } = {}) => {
     // r43 C 包：钩子第二参 toolUseID（sdk.d.ts 文档化）是 bypass 档的关联通道——CLI 不调
-    // canUseTool，钩子在 handler 执行前照跑，先记下本轮当前 tool_use_id 再走内网红线扫描
-    if (typeof onToolUse === 'function') { try { onToolUse(String(toolUseID ?? '')); } catch { /* 关联失败不拦工具 */ } }
+    // canUseTool，钩子在 handler 执行前照跑，先记下本轮当前 tool_use_id 再走内网红线扫描。
+    // R2-06②：onToolUse 第二参带 tool_name（钩子第一参 tool_name 原样透传）——交付槽
+    // 关联方据此只对页面工具 arm，普通工具不占槽
+    if (typeof onToolUse === 'function') { try { onToolUse(String(toolUseID ?? ''), String(input?.tool_name || '')); } catch { /* 关联失败不拦工具 */ } }
     if (turnSignal?.aborted) return redlineDeny('aborted'); // 轮已停止后才到的钩子：不再问，直接拒
     // page_type 的 text / wait_text 是自由文本（往表单里输内网地址是合法用法，r41 复审第 2 轮 B1）：
     // 原文参与扫描会把命中地址原样回显进红线卡（matched 渲染审批卡=回显），且钩子先于
@@ -325,9 +327,15 @@ export const claudeAdapter = {
       abortController: abort,
       canUseTool: async (toolName, input, options) => {
         // r43 C 包：canUseTool 的 options.toolUseID（sdk.d.ts 必填字段）是关联通道之一——
-        // 先记本轮当前 tool_use_id 再走放行 / 审批，页面 handler 经 deliveryCtx 读取。
-        // B07①：写进交付槽——串行工具下正常换槽；交错的多未决关联冲突黏住、读出空串
-        naSlot.arm(String(options?.toolUseID ?? ''));
+        // 页面工具先记本轮当前 tool_use_id 再走放行，页面 handler 经 deliveryCtx 读取。
+        // B07①：写进交付槽——串行工具下正常换槽；交错的多未决关联冲突黏住、读出空串。
+        // R2-06②：交付槽只对页面工具 arm——普通工具没有 deliveryCtx() 消费动作，白占槽
+        // 会顶掉页面工具的未决关联，下一次快照 arm 被误判成冲突、整轮读出空串（评审复现）
+        if (toolName === PAGE_SNAPSHOT_TOOL_FULL_NAME
+          || toolName === PAGE_CLICK_TOOL_FULL_NAME
+          || toolName === PAGE_TYPE_TOOL_FULL_NAME) {
+          naSlot.arm(String(options?.toolUseID ?? ''));
+        }
         // r33 读页：read_current_page 的确认在工具 handler 内置管线里做（审批卡要展示
         // 目标标签页地址，得先 page.read meta 取到；canUseTool 时机上拿不到地址）。这里对
         // 该工具名直接放行防双重询问——default / acceptEdits 档 CLI 会调 canUseTool，
@@ -348,9 +356,15 @@ export const claudeAdapter = {
       // 自动放行档：bypass 下 CLI 不调 canUseTool，桥侧对操作零拦截——挂内网红线钩子补上
       // 「访问本机 / 内网地址要问一次」（每步审批档不挂，canUseTool 本来就在问）。signal 是
       // 本轮的中止信号：停止按钮 / session.cancel 时钩子按拒绝收场、等待中的卡片由桥撤下。
-      // onToolUse：bypass 档的 tool_use_id 关联通道（canUseTool 不在场，钩子第二参顶上）
+      // onToolUse：bypass 档的 tool_use_id 关联通道（canUseTool 不在场，钩子第二参顶上）。
+      // R2-06②：与 canUseTool 同一口径——只对三个页面工具 arm（钩子第一参的 tool_name
+      // 甄别），普通工具不占交付槽、不制造冲突
       ...(wantsPrivateAddressHook(session)
-        ? bypassHookOptions({ onPermission, turnSignal: signal, onToolUse: (id) => { naSlot.arm(id); } })
+        ? bypassHookOptions({ onPermission, turnSignal: signal, onToolUse: (id, toolName) => {
+            if (toolName === PAGE_SNAPSHOT_TOOL_FULL_NAME
+              || toolName === PAGE_CLICK_TOOL_FULL_NAME
+              || toolName === PAGE_TYPE_TOOL_FULL_NAME) naSlot.arm(id);
+          } })
         : {}),
       // r33 读页：扩展 hello 上报 pageReadV1 能力才挂 SDK 进程内 MCP 读页工具（旧扩展
       // 不挂载——工具不存在，模型自然不会调）；r40 起该 server（vela-page 1.1.0）同时

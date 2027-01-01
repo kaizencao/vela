@@ -688,8 +688,11 @@ async function currentPageDocumentId(tabId) {
 async function pageClickForAgent(params = {}) {
   if (params.mode === 'meta') return pageClickMetaForAgent(params);
   // r43 C 包（K4 执行前权威判定）：refContractV1 生效 → do 前经 na.delivery.verify（SW 权威），
-  // 外部整数解析不到 / 代次不符 → 结构化错误，不注入；解析成功换真实页内 token 再点
-  const naMode = !!(params.na && params.na.taskId != null);
+  // 外部整数解析不到 / 代次不符 → 结构化错误，不注入；解析成功换真实页内 token 再点。
+  // R2-06③：身份门从只查 taskId 收严为全字段——taskId + toolUseId + swGen 缺一即证据
+  // 不足（naMode=false 走 cap-missing 结构化拒绝），不降级不注入
+  const na = params.na;
+  const naMode = !!(na && na.taskId != null && na.toolUseId != null && String(na.toolUseId) !== '' && na.swGen != null && String(na.swGen) !== '');
   let ref = String(params.ref || '');
   let naExternal = null; // naMode 解析到的任务内外部整数（回执带回桥侧换算文本行）——声明必须在 naMode 复核之前（复核成功即赋值）
   if (!naMode && !/^omx-\d+$/.test(ref)) {
@@ -972,8 +975,9 @@ async function pageTypeMetaForAgent(params = {}) {
 async function pageTypeForAgent(params = {}) {
   if (params.mode === 'meta') return pageTypeMetaForAgent(params);
   // r43 C 包（K4 执行前权威判定）：与 page.click do 同款——na 在位先权威解析换 token，
-  // 解析不到不注入（结构化错误交桥侧转述）
-  const naMode = !!(params.na && params.na.taskId != null);
+  // 解析不到不注入（结构化错误交桥侧转述）。R2-06③：身份门同款全字段收严
+  const na = params.na;
+  const naMode = !!(na && na.taskId != null && na.toolUseId != null && String(na.toolUseId) !== '' && na.swGen != null && String(na.swGen) !== '');
   let ref = String(params.ref || '');
   let naExternal = null; // naMode 解析到的任务内外部整数（回执带回桥侧换算文本行）——声明必须在 naMode 复核之前（复核成功即赋值）
   if (!naMode && !/^omx-\d+$/.test(ref)) {

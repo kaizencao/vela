@@ -119,6 +119,14 @@ test('钩子收场①：参数没有本机 / 内网地址 → 空对象（CLI �
   assert.equal(asked, 0);
 });
 
+test('R2-06②：onToolUse 带 (toolUseID, toolName)——交付槽关联方据此只对页面工具 arm', async () => {
+  const seen = [];
+  const hook = preToolUseHook({ onPermission: async () => 'allow', onToolUse: (id, name) => { seen.push([id, name]); } });
+  await hook({ tool_name: 'WebFetch', tool_input: { url: 'https://vela.test/a' } }, 'tu-a', {});
+  await hook({ tool_name: 'mcp__vela-page__page_click', tool_input: { ref: '#1' } }, 'tu-b', {});
+  assert.deepEqual(seen, [['tu-a', 'WebFetch'], ['tu-b', 'mcp__vela-page__page_click']], 'onToolUse 第二参带 tool_name（页面工具甄别的依据）');
+});
+
 test('钩子收场②：命中 → 走审批并等结论；允许 → 放行，事件字段齐全', async () => {
   const seen = [];
   const hook = preToolUseHook({ onPermission: async (req) => { seen.push(req); return 'allow'; } });

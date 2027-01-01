@@ -349,23 +349,29 @@ export const HOLD_CARD_LINE = '注意：上一次对相似目标的操作结果�
 // 串行工具下新 tool_use arm 顶掉旧值；「未消费又 arm 不同关联」= 多未决关联交错
 // （Task 子智能体并行等）——冲突黏住、read 一律回空串，调用方 naOn=false 走结构化拒绝
 // （fail-closed：证明不了「这次操作属于哪个 tool_use」就不给关联），直到本轮 reset 才恢复。
-// 替换 claude.js 里共享可变单值 naToolUseCur（交错覆写不设防），冻结注释「多未决关联时拒绝」由此落地
+// 替换 claude.js 里共享可变单值 naToolUseCur（交错覆写不设防），冻结注释「多未决关联时拒绝」由此落地。
+// R2-06①：read 一次性消费——读走即清槽（cur 清空），已消费的旧关联不得被下一个没有
+// 新关联的工具调用复用（旧语义只清 pending 保留 cur，评审复现旧关联喂给下一次 meta+do）。
+// 配套 R2-06②：arm 只发生在页面工具（claude.js canUseTool / bypass 钩子按工具名甄别），
+// 普通工具不占槽、不制造冲突
 export function createDeliverySlot() {
-  let cur = ''; // 槽内当前关联
+  let cur = ''; // 槽内当前关联（未消费）
   let pending = false; // 已 arm 但还没被读走（未决关联）
   let conflicted = false;
   return {
     arm(id) {
       const next = String(id ?? '');
-      if (!next) return; // 空 id 不算关联（通道缺席不制造冲突）
+      if (!next) return; // 空 id 不算关联（通道缺席不制造冲突、不复活旧关联）
       if (pending && cur !== next) conflicted = true; // 上一关联还没读走又 arm 不同关联 = 多未决交错
       cur = next;
       pending = true;
     },
     read() {
       if (conflicted) return ''; // 冲突黏住，直到本轮 reset（调用方 naOn=false 走结构化拒绝）
-      pending = false; // 读取即捕获关联（读算消费）：串行工具随后 arm 新关联是正常换槽
-      return cur;
+      const v = cur;
+      cur = ''; // 一次性消费：读走即清槽，空关联明确失效（不复用上一次）
+      pending = false;
+      return v;
     },
     reset() {
       cur = '';

@@ -358,17 +358,22 @@ test('桥链交付：SDK tool_result 失败 → staging 丢弃（证据不足拒
   const again = hub.handle({ type: NA_DELIVERY_MESSAGES.commit, params: { toolUseId: 'tu-2', taskId: T, ok: true } });
   assert.deepEqual({ ok: again.ok, committed: again.committed }, { ok: true, committed: 0 }, '重复关联按未知关联幂等收口');
 
-  // (3) verifyForBridge（桥链 do 前权威判定）：前缀归一 / 代次不符 / 身份不符 / 未交付
-  const okV = hub.verifyForBridge({ na: { taskId: T, swGen: c2.swGen }, ref: '#3', tabId: 5 });
+  // (3) verifyForBridge（桥链 do 前权威判定）：前缀归一 / 代次不符 / 身份不符 / 未交付 /
+  // toolUseId 缺失（R2-06③：na 必带全部身份字段——交付链关联证据缺失按 cap-missing 拒绝）
+  const okV = hub.verifyForBridge({ na: { taskId: T, toolUseId: 'tu-2', swGen: c2.swGen }, ref: '#3', tabId: 5 });
   assert.equal(okV.token, 'omx-1', '外部整数解析出页内 token（桥链注入用它）');
-  assert.equal(hub.verifyForBridge({ na: { taskId: T, swGen: c2.swGen }, ref: 'omx-3', tabId: 5 }).externalRef, 3, 'omx- 前缀归一');
-  assert.throws(() => hub.verifyForBridge({ na: { taskId: T, swGen: c2.swGen }, ref: '#3', tabId: 9 }), (e) => e.code === 'stale-generation' && e.reason === 'tab-changed', 'tabId 不符 → 结构化拒绝');
-  assert.throws(() => hub.verifyForBridge({ na: { taskId: T, swGen: c2.swGen }, ref: '#404', tabId: 5 }), (e) => e.code === 'not-delivered' && e.reason === 'ref-unknown', '未交付编号 → 拒绝');
-  assert.throws(() => hub.verifyForBridge({ na: { taskId: T, swGen: 'sw-old' }, ref: '#1', tabId: 5 }), (e) => e.code === 'stale-generation' && e.reason === 'sw-generation', 'SW 换代 → 旧代次请求拒绝');
+  assert.equal(hub.verifyForBridge({ na: { taskId: T, toolUseId: 'tu-2', swGen: c2.swGen }, ref: 'omx-3', tabId: 5 }).externalRef, 3, 'omx- 前缀归一');
+  assert.throws(() => hub.verifyForBridge({ na: { taskId: T, toolUseId: 'tu-2', swGen: c2.swGen }, ref: '#3', tabId: 9 }), (e) => e.code === 'stale-generation' && e.reason === 'tab-changed', 'tabId 不符 → 结构化拒绝');
+  assert.throws(() => hub.verifyForBridge({ na: { taskId: T, toolUseId: 'tu-2', swGen: c2.swGen }, ref: '#404', tabId: 5 }), (e) => e.code === 'not-delivered' && e.reason === 'ref-unknown', '未交付编号 → 拒绝');
+  assert.throws(() => hub.verifyForBridge({ na: { taskId: T, toolUseId: 'tu-2', swGen: 'sw-old' }, ref: '#1', tabId: 5 }), (e) => e.code === 'stale-generation' && e.reason === 'sw-generation', 'SW 换代 → 旧代次请求拒绝');
   // B07③：缺 swGen 的桥链请求一律拒绝（SW 重建后外部编号重新分配，旧请求不得解析到新代次编号）——
   // 不带 swGen 就无法证明请求出自本代快照链，宁可拒绝
-  assert.throws(() => hub.verifyForBridge({ na: { taskId: T }, ref: '#3', tabId: 5 }), (e) => e.code === 'stale-generation' && e.reason === 'sw-generation', '缺 swGen → 拒绝（fail-closed）');
-  assert.throws(() => hub.verifyForBridge({ na: { taskId: T, swGen: '' }, ref: '#3', tabId: 5 }), (e) => e.code === 'stale-generation' && e.reason === 'sw-generation', 'swGen 空串 → 拒绝（fail-closed）');
+  assert.throws(() => hub.verifyForBridge({ na: { taskId: T, toolUseId: 'tu-2' }, ref: '#3', tabId: 5 }), (e) => e.code === 'stale-generation' && e.reason === 'sw-generation', '缺 swGen → 拒绝（fail-closed）');
+  assert.throws(() => hub.verifyForBridge({ na: { taskId: T, toolUseId: 'tu-2', swGen: '' }, ref: '#3', tabId: 5 }), (e) => e.code === 'stale-generation' && e.reason === 'sw-generation', 'swGen 空串 → 拒绝（fail-closed）');
+  // R2-06③：缺 toolUseId 的桥链请求一律拒绝——SW 侧无法证明这次 do 出自哪个 tool_use 的
+  // 交付链，缺失即证据不足（与 swGen 同一口径的 fail-closed，码走 cap-missing 身份行）
+  assert.throws(() => hub.verifyForBridge({ na: { taskId: T, swGen: c2.swGen }, ref: '#3', tabId: 5 }), (e) => e.code === 'cap-missing', '缺 toolUseId → 拒绝（fail-closed）');
+  assert.throws(() => hub.verifyForBridge({ na: { taskId: T, toolUseId: '', swGen: c2.swGen }, ref: '#3', tabId: 5 }), (e) => e.code === 'cap-missing', 'toolUseId 空串 → 拒绝（fail-closed）');
 });
 
 // ---------- TRD：resolveDeliveredRef 多入口一致性（facts 与执行解析同一元素） ----------

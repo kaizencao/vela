@@ -326,8 +326,8 @@ function kernelTypeDoSw(params) {
   return {
     ...out,
     runs: { value: el.value, events },
-    url: 'https://pay.form/typed?code=' + encodeURIComponent(String(params.text ?? '')),
-    ...(params.submit === true ? { navChanged: true, navTo: 'https://pay.form/typed?code=' + encodeURIComponent(String(params.text ?? '')) } : {}),
+    url: 'https://pay.test/typed?code=' + encodeURIComponent(String(params.text ?? '')),
+    ...(params.submit === true ? { navChanged: true, navTo: 'https://pay.test/typed?code=' + encodeURIComponent(String(params.text ?? '')) } : {}),
   };
 }
 
@@ -937,7 +937,7 @@ test('验收 10·方案 A 对照（桥接写入审批后可写，R2-05 进真实
   assert.ok(outText.includes('已写入 4 个字符'), `真实内核回执字符数在文案里：${outText.slice(0, 120)}`);
   assert.ok(outText.includes('到 <textarea>（这是敏感输入框）'), '内核敏感判定转脱敏注记：目标行敏感标注（meta 没认出，note 驱动）');
   assert.ok(outText.includes('已派发 Enter 提交'), 'submit 场景 Enter 注记保留');
-  assert.ok(outText.includes('导航到了 https://pay.form'), '导航事实保留（地址只留 origin）');
+  assert.ok(outText.includes('导航到了 https://pay.test'), '导航事实保留（地址只留 origin）');
   assert.ok(!outText.includes('机密内容'), '结果文本零写入原文');
   assert.ok(!outText.includes('?code='), '内核 note 驱动：查询串地址出口只留 origin（r.url / navTo 全遮）');
   assert.ok(!outText.includes('「'), '敏感目标行不引任何文本（含 meta 的 aria）');

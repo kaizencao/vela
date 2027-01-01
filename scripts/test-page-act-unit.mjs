@@ -326,8 +326,28 @@ test('B07 交付槽：先后关联正常换槽；未消费又 arm 不同关联 �
   assert.equal(slot.read(), '', 'reset 后为空');
   slot.arm('tu-5');
   assert.equal(slot.read(), 'tu-5', 'reset 后可重新关联');
+  // R2-06①：一次性消费——读后槽清空，空关联明确失效。旧语义只清 pending 保留 cur，
+  // 已消费的旧关联会被喂给下一个没有新关联的工具调用（评审复现：pageClickHandler 照发
+  // meta+do 两次反向请求）
+  assert.equal(slot.read(), '', '消费后再读 → 空串（一次性消费，旧关联不复用）');
   slot.arm('');
-  assert.equal(slot.read(), 'tu-5', '空 id 不算关联');
+  assert.equal(slot.read(), '', '空 id 不算关联（不复活上一次）');
+});
+
+test('R2-06① handler 级：关联被消费后，下一次未 arm 的 page_click 结构化拒绝（cap-missing），零反向请求', async () => {
+  const slot = createDeliverySlot();
+  slot.arm('tu-1'); // 上一轮工具的关联
+  const first = makeDeps();
+  first.deps.deliveryCtx = () => slot.read();
+  const r1 = await pageClickHandler(first.deps, { ref: '#1' });
+  assert.ok(!r1.isError, '第一次调用：读到关联，正常走 meta+do');
+  assert.ok(first.calls[PAGE_CLICK_OP].some((c) => c.params?.mode !== 'meta'), '第一次调用：do 反向请求照发');
+  const second = makeDeps({ outcome: 'allow' });
+  second.deps.deliveryCtx = () => slot.read();
+  const r2 = await pageClickHandler(second.deps, { ref: '#1' });
+  assert.ok(r2.isError, '第二次调用：槽已消费读出空串 → toolUseId 缺失 → 结构化拒绝');
+  assert.ok(resultText(r2).includes('cap-missing'), `拒绝码写进文案（${resultText(r2).slice(0, 80)}）`);
+  assert.equal(second.calls[PAGE_CLICK_OP].length, 0, '零 do 反向请求（旧关联不复用，评审复现收口）');
 });
 
 test('点击 handler：结构化明确回执（deterministic）→ 失败文案+K6 错误块；已发未观察（带旧码但不确定）→ 原样转述；桥侧超时 → 不确定措辞', async () => {

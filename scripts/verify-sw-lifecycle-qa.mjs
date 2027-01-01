@@ -493,10 +493,14 @@ test('四态交叉表②③ 旧协议降级（只读快照不受限，B06 后副
   const fullOp3 = row3.ops.find((o) => o.op === PAGE_SNAPSHOT_OP && o.params.mode === 'full');
   assert.equal(fullOp3.params.na, undefined, '③ 同一降级路径（旧桥不回能力位）');
 
-  // 扩展侧（SW）naMode 门：桥不带 na → 旧协议校验，扩展不要求加法字段。
+  // 扩展侧（SW）do 身份门：na 缺失或缺任一身份字段 → cap-missing 结构化拒绝（B06 身份严格；
+  // R2-06③ 收严为 taskId+toolUseId+swGen 全字段）。
   // 结构钉 SW 源的 naMode 判定形状（四象限浏览器行为面由 verify-error-contract 盖）
   const sw = readFileSync(new URL('../src/background/service-worker.js', import.meta.url), 'utf8');
-  assert.ok(sw.includes('const naMode = !!(params.na && params.na.taskId != null)'), '扩展 naMode 门按 params.na 收口（旧桥不带 na → B06 结构化拒绝，不再旧协议）');
+  // R2-06③：do 侧身份门从只查 taskId 收严为 taskId+toolUseId+swGen 全字段——缺任一即
+  // 证据不足（cap-missing 拒绝），不降级不注入
+  assert.ok(sw.includes("const naMode = !!(na && na.taskId != null && na.toolUseId != null && String(na.toolUseId) !== '' && na.swGen != null && String(na.swGen) !== '')") , '扩展 do 身份门收严为全字段（taskId+toolUseId+swGen，R2-06③）');
+  assert.ok(sw.split('const naMode = !!(na && na.taskId != null').length - 1 === 2, '点击与输入两处 do 身份门同款收严');
   assert.equal(fullOp3.params.swGen, undefined, '③ 旧协议请求不带代次字段（不加法强求）');
 });
 
@@ -530,8 +534,12 @@ test('两注入入口：LLM 直注入口 verify 消息带 {taskId, externalRef, 
     '① verify 消息字段按 K4 冻结请求形状（信封 {type, params}）',
   );
 
-  // 入口② 桥接链（SW do 前权威判定 hub.verifyForBridge(params.na)）：同一编号换出同一页内 token
-  const nv = world.hub.verifyForBridge({ na: { taskId: nav.taskId, swGen: GEN_A }, ref: '#1', tabId: TAB.id });
+  // 入口② 桥接链（SW do 前权威判定 hub.verifyForBridge(params.na)）：同一编号换出同一页内 token。
+  // R2-06③：na 必带全部身份字段（taskId+toolUseId+swGen），缺 toolUseId 走 cap-missing 拒绝
+  const nv = world.hub.verifyForBridge({ na: { taskId: nav.taskId, toolUseId: 'tu-lc-1', swGen: GEN_A }, ref: '#1', tabId: TAB.id });
+  assert.equal(nv.token, 'omx-1', '② 桥接入口解析同一元素（与入口① 同账同号）');
+  assert.equal(nv.externalRef, 1);
+  assert.throws(() => world.hub.verifyForBridge({ na: { taskId: nav.taskId, swGen: GEN_A }, ref: '#1', tabId: TAB.id }), (e) => e.code === 'cap-missing', '② 缺 toolUseId → 拒绝（fail-closed，R2-06③）');
   assert.equal(nv.token, 'omx-1', '② 桥接入口解析同一元素（与入口① 同账同号）');
   assert.equal(nv.externalRef, 1);
 

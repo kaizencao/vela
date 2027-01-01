@@ -85,7 +85,14 @@ export function createNaDeliveryHub({ ledger, gen, stageByToolUse } = {}) {
     // 桥链 do params 的 na 镜像快照回执的 na（含 swGen）——代次核对读 na.swGen（params 顶层
     // 只有 ref / tabId / na；na.* 消息的 params 顶层 swGen 是另一条入口，hub.handle 已核）。
     // B07③：swGen 必带必符——缺失 / 空串 / 不符都拒绝。SW 重建后外部编号重新从 1 分配，
-    // 缺 swGen 就证明不了请求出自本代快照链，旧审批不得解析到新代次重新分配的编号（fail-closed）
+    // 缺 swGen 就证明不了请求出自本代快照链，旧审批不得解析到新代次重新分配的编号（fail-closed）。
+    // R2-06③：toolUseId 同口径必带——缺了就证明不了这次 do 出自哪个 tool_use 的交付链，
+    // 身份证据不足按 cap-missing 拒绝（与 B06 缺身份要素同一码，注入前 fail-closed）
+    if (na && (na.toolUseId == null || String(na.toolUseId) === '')) {
+      const e = new Error('缺少身份关联（toolUseId 缺失），为防无证据执行已拒绝');
+      e.code = 'cap-missing';
+      throw e;
+    }
     if (na && (na.swGen == null || String(na.swGen) === '' || String(na.swGen) !== swGen)) {
       const e = new Error('SW 已换代，请重新 page_snapshot_interactive');
       e.code = 'stale-generation';

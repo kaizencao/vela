@@ -53,9 +53,11 @@ export function isValidRecoveryResponse(r) {
     && Array.isArray(r.requests);
 }
 
-// 单调序号核对：响应带的 seq 落后于本地已应用的 lastSeq → 整个响应是过期帧，丢弃
+// 单调序号核对（权威状态快照口径，与事件去重的 `<=` 有意不同）：响应带的 seq 落后于
+// 本地已应用的 lastSeq → 过期帧，丢弃；相等 = replay 推进 lastSeq 之后桥侧没有新事件
+// ——正常重连的常态（R2-07①：旧 `<=` 把无新事件的有效恢复判成过期，挂起审批被永久锁住）
 export function recoveryResponseIsStale(r, lastSeq) {
-  return Number.isFinite(r?.seq) && Number.isFinite(lastSeq) && r.seq <= lastSeq;
+  return Number.isFinite(r?.seq) && Number.isFinite(lastSeq) && r.seq < lastSeq;
 }
 
 // 恢复补事件决策（纯函数）：桥侧仍 open、本地没有同 id 卡、K5 item 字段形状可信的

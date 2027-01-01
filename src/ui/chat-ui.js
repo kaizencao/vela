@@ -844,19 +844,22 @@ export async function createChatView() {
   }
 
   // 重连补帧 + 审批恢复对账（r43 B 包）。回调捕获（TRD §3.3）：await 前捕获身份
-  // {sessionId}，await 后核对未变才应用——等待期间用户重发（agentTurn 换代）或收尾
-  // （置空）时，迟到的补帧不碰新轮。补帧带单调序号拒过期帧；补帧完成后走权威
-  // perm.recovery 对账：本地已收场的不复活，桥侧仍挂起的把卡补回来（S12：对账期间
-  // 卡先出禁用态，返回后按对账结果分流——ok/unsupported 开放，failed 保持禁用（B09））。
-  // 旧桥无此 op → unsupported，不补但开放（无权威状态源，锁着没有意义）。
+  // {sessionId, at}，at 钉住本轮 agentTurn 对象（每轮新建，引用即轮身份）——每个 await
+  // 后核对引用未变才继续/应用（R2-07③：只捕 sessionId 时同会话换轮的新轮会被旧恢复
+  // 的收尾误伤）。补帧带单调序号拒过期帧；补帧完成后走权威 perm.recovery 对账，按
+  // requestId 逐条处理（R2-07②）：settled 是权威结算，逐条释放对应锁（sent 也释）；
+  // open 且本地已 sent 的保持锁定——sent 只能由权威结算或轮次结束释放。本地已收场的
+  // 不复活，桥侧仍挂起的把卡补回来（S12：对账期间卡先出禁用态，返回后按对账结果
+  // 分流——只有 ok 开放；failed / unsupported 保持禁用（R2-07③：旧桥无权威状态源，
+  // 按 TRD §3.3 保守禁用并提示，不再开放））。
   async function catchUpAgentTurn() {
     if (!agentTurn) return;
-    const captured = { sessionId: agentTurn.sessionId };
+    const captured = { sessionId: agentTurn.sessionId, at: agentTurn };
     let recoveryResult = null; // B09：对账结果三态，finally 按它分流开放/保持禁用
     permRecoveryVerifying = true; // 核验开始：这之后新画的卡一律禁用（S12 先渲染后权威）
     try {
-      const { events } = await agentClient.replay(captured.sessionId, agentTurn.lastSeq);
-      if (!agentTurn || agentTurn.sessionId !== captured.sessionId) return; // await 后核对
+      const { events } = await agentClient.replay(captured.sessionId, captured.at.lastSeq);
+      if (!agentTurn || agentTurn !== captured.at || agentTurn.sessionId !== captured.sessionId) return; // await 后核对（含轮次引用）
       for (const e of events) {
         if (Number.isFinite(e.seq) && e.seq <= agentTurn.lastSeq) continue; // 拒过期帧
         agentTurn.lastSeq = e.seq;
@@ -870,19 +873,25 @@ export async function createChatView() {
       scheduleAgentFlush();
     } catch {
       // 已 ready 还 replay 失败，基本是 bridge 重启丢了会话：本地收尾，不再死等
-      agentTurn.interrupt?.('bridge 已重启，本轮上下文丢失；请重新发送');
+      if (agentTurn === captured.at) agentTurn.interrupt?.('bridge 已重启，本轮上下文丢失；请重新发送');
     } finally {
       permRecoveryVerifying = false;
-      // 核验结束按对账结果分流（B09）：'ok'（对账完成）与 'unsupported'（旧桥无权威
-      // 状态源，锁着没有意义）开放禁用卡；'failed' / 未完成保持禁用（显式 lock）——
-      // 结果未知时开放会让人对可能已收场的请求再应答，等下次对账（重连会再跑 catchUp）。
+      // 核验结束按对账结果分流（B09 + R2-07②③）：只有 'ok'（对账完成、桥侧权威确认）
+      // 才解除当前卡的核验禁用；'failed' / 'unsupported' / 未完成一律显式 lock——旧桥
+      // 无权威状态源按 TRD §3.3 保守禁用，结果未知时开放会让人对可能已收场的请求再
+      // 应答，等下次对账（重连会再跑 catchUp）。当前卡本地已是 'sent'（已发送结果未知）
+      // 时保持锁定不解除也不降格（R2-07②：sent 只能由权威结算或轮次结束释放，「桥侧
+      // 仍 open」不洗掉它——评审复现 finally 无条件 release 后同一请求可再次发送）。
       // 并强制下一帧重建过程块（没补到事件时 changed 标志是干净的，不置位就不会重画，
       // 禁用态会一直留在屏上）
-      if (agentTurn?.sessionId === captured.sessionId && agentTurn.state.permission) {
-        if (recoveryResult === 'ok' || recoveryResult === 'unsupported') {
-          permRespond.release(agentTurn.state.permission.requestId);
-        } else {
-          permRespond.lock(agentTurn.state.permission.requestId);
+      if (agentTurn === captured.at && agentTurn?.sessionId === captured.sessionId && agentTurn.state.permission) {
+        const curReq = agentTurn.state.permission.requestId;
+        if (permRespond.stateOf(curReq) !== 'sent') {
+          if (recoveryResult === 'ok') {
+            permRespond.release(curReq);
+          } else {
+            permRespond.lock(curReq);
+          }
         }
         agentTurn.state.changed.meta = true;
         scheduleAgentFlush();
@@ -891,18 +900,26 @@ export async function createChatView() {
   }
 
   // 审批恢复对账：perm.recovery 返回 sinceSeq 之后 emit 过的审批及权威状态。
-  // 只有「桥侧仍 open 且本地没在画」的才补 permission_request（恢复卡先禁用，核对完成后
-  // 开放——由 catchUp 的 finally 按对账结果分流）；已收场的（超时 / 撤销 / 已答）跳过不复活
-  // 可操作旧卡（验收 7d，普通与红线同路）。返回三态（B09）：'ok'（对账完成）|
-  // 'unsupported'（旧桥无权威状态源）| 'failed'（形状不齐 / 过期帧 / 查询失败——核验
-  // 没有完成，卡保持禁用等下次对账，不能当作「没有挂起审批」放行）。
+  // 对账按 requestId 逐条处理（R2-07②）：settled 条目是权威结算，释放对应本地锁
+  // （含 sent）；只有「桥侧仍 open 且本地没在画」的才补 permission_request（恢复卡先
+  // 禁用，核对完成后由 catchUp 的 finally 按对账结果分流）；已收场的跳过不复活可操作
+  // 旧卡（验收 7d，普通与红线同路）。返回三态（B09）：'ok'（对账完成）|
+  // 'unsupported'（旧桥无权威状态源——catchUp 的 finally 按禁用分流，R2-07③）|
+  // 'failed'（形状不齐 / 过期帧 / 查询失败 / 轮次已换代——核验没有完成，卡保持禁用
+  // 等下次对账，不能当作「没有挂起审批」放行）。
   async function recoverPermissions(captured) {
     try {
-      const r = await agentClient.permRecovery(captured.sessionId, null, agentTurn.lastSeq);
+      const r = await agentClient.permRecovery(captured.sessionId, null, captured.at.lastSeq);
+      // R2-07③：await 后核对轮次引用——同会话换轮的新轮不受旧恢复结果影响
+      if (!agentTurn || agentTurn !== captured.at || agentTurn.sessionId !== captured.sessionId) return 'failed';
       if (r === PERM_RECOVERY_UNSUPPORTED) return 'unsupported'; // 旧桥：无权威状态源，保守不补
       if (!isValidRecoveryResponse(r)) return 'failed'; // 形状不齐：整体丢弃（保守）
       if (recoveryResponseIsStale(r, agentTurn.lastSeq)) return 'failed'; // 过期帧：丢弃
-      if (!agentTurn || agentTurn.sessionId !== captured.sessionId) return 'failed';
+      for (const req of r.requests) {
+        if (req && typeof req === 'object' && req.state === 'settled' && typeof req.requestId === 'string' && req.requestId !== '') {
+          permRespond.release(req.requestId); // R2-07②：权威结算逐条释放（open/sent 均释）
+        }
+      }
       for (const ev of recoveryApplyEvents(r.requests, agentTurn.state.permission?.requestId)) {
         applyEvent(agentTurn.state, ev);
       }

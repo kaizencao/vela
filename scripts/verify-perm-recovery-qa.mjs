@@ -773,10 +773,27 @@ section('恢复链：响应形状核对与单调序号');
   ok(!isValidRecoveryResponse({ requests: [] }), '缺 seq → 丢弃');
   ok(!isValidRecoveryResponse({ seq: 9, requests: 'x' }), 'requests 非数组 → 丢弃');
   ok(!isValidRecoveryResponse(null), 'null → 丢弃');
-  ok(recoveryResponseIsStale({ seq: 5 }, 5), 'seq == lastSeq 是过期帧');
+  ok(!recoveryResponseIsStale({ seq: 5 }, 5), 'seq == lastSeq 不是过期帧（R2-07① 反转：恢复快照允许相等——replay 推进 lastSeq 后桥侧没有新事件是正常重连的常态，旧 <= 把有效审批永久锁住）');
   ok(recoveryResponseIsStale({ seq: 4 }, 5), 'seq < lastSeq 是过期帧');
   ok(!recoveryResponseIsStale({ seq: 6 }, 5), 'seq > lastSeq 接受');
   ok(!recoveryResponseIsStale({ seq: 'x' }, 5), 'seq 非数字不判过期（保守放行给形状核对兜底）');
+}
+
+section('R2-07 恢复链收严：sent 不被恢复释放 / unsupported 禁用 / 轮次引用捕获（chat-ui 结构钉）');
+{
+  const src = readFileSync(join(dirname(fileURLToPath(import.meta.url)), '..', 'src', 'ui', 'chat-ui.js'), 'utf8');
+  const cuAt = src.indexOf('async function catchUpAgentTurn');
+  ok(cuAt > 0, 'catchUpAgentTurn 存在');
+  const cuEnd = src.indexOf('\n  // ---- 设置页', cuAt);
+  const cuSeg = src.slice(cuAt, cuEnd);
+  ok(cuSeg.includes("at: agentTurn }"), 'R2-07③：catchUp 捕获轮次引用 at（不只 sessionId）');
+  ok((cuSeg.match(/agentTurn !== captured\.at/g) || []).length >= 2, 'R2-07③：每个 await 后核对轮次引用（replay 与 recovery 两处）');
+  ok(cuSeg.includes('agentTurn === captured.at && agentTurn?.sessionId === captured.sessionId'), 'R2-07③：finally 收尾按轮次引用核对（同会话换轮的新轮不被旧恢复收尾误伤）');
+  ok(!/recoveryResult === 'ok' \|\| recoveryResult === 'unsupported'/.test(cuSeg), 'R2-07③：unsupported 不再进开放分支（TRD §3.3 保守禁用，旧桥无权威状态源不放开）');
+  ok(cuSeg.includes("permRespond.stateOf(curReq) !== 'sent'"), 'R2-07②：恢复收尾不释放 sent 锁（sent 只能由权威结算或轮收尾释放，桥侧仍 open 不洗掉已发送未知）');
+  const rpAt = cuSeg.indexOf('async function recoverPermissions');
+  const rpSeg = cuSeg.slice(rpAt);
+  ok(rpSeg.includes("req.state === 'settled'"), 'R2-07②：对账按 requestId 逐条处理——settled 是权威结算，逐条释放对应锁');
 }
 
 section('恢复链：契约常量两端一致（扩展权威源 = 桥侧镜像）');

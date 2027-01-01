@@ -10,6 +10,7 @@ const CONNECT_TIMEOUT_MS = 10000;
 import { loadSettings, saveSettings } from '../llm/store.js';
 import { isCtxInvalid } from '../util/ctx-guard.js';
 import { EXT_PROTOCOL_VERSION, protocolMismatch, helloCaps } from './protocol.js';
+import { PERM_RECOVERY_OP, PERM_RECOVERY_UNSUPPORTED } from '../llm/nav-contracts.js';
 import { compressShot, fileToBase64Data } from '../ui/screenshot-qa.js';
 
 let singleton = null;
@@ -278,6 +279,18 @@ function createClient() {
       return client._request('permission.respond', { sessionId, requestId, outcome });
     },
     replay(sessionId, fromSeq) { return client._request('events.replay', { sessionId, fromSeq }); },
+    // 审批恢复（r43 B 包 K5 契约）：断线重连后带「最后见过的 seq」问桥侧审批的权威状态
+    //（还挂着 / 已收场带结果）。请求字段钉 PERM_RECOVERY_REQUEST_FIELDS（op 由 _request 加）；
+    // 旧桥无此 op 回 bad-op → 翻译成 PERM_RECOVERY_UNSUPPORTED 保守信号，调用方据此
+    // 跳过对账（不补卡不禁用），兼容四象限的「旧桥 + 新扩展不裸执行」。
+    async permRecovery(sessionId, turnId, sinceSeq) {
+      try {
+        return await client._request(PERM_RECOVERY_OP, { sessionId, turnId: turnId ?? null, sinceSeq });
+      } catch (e) {
+        if (e?.code === 'bad-op') return PERM_RECOVERY_UNSUPPORTED;
+        throw e;
+      }
+    },
     // root（可选）：KB 条目路径，bridge 据此把请求路径约束在授权目录内（AI 改不了 root）
     fsCheck(path, root) { return client._request('fs.check', { path, ...(root ? { root } : {}) }); },
     // opts.hidden：保留点号目录；opts.stat：条目附带 size / mtimeMs（LLM 文件工具用）

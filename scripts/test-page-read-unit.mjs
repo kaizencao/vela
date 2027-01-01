@@ -104,7 +104,9 @@ test('接线结构钉：反向请求通道两端的关键串在场', () => {
   const claude = read('bridge/agents/claude.js');
   assert.ok(claude.includes('toolName === PAGE_TOOL_FULL_NAME'));
   assert.ok(claude.includes('strictMcpConfig: true'));
-  assert.ok(claude.includes('createPageReadMcpServer({ caps, requestExt, onPermission })'));
+  // r43 B 包：grant 分路接线后 MCP 依赖扩展（onPermissionWithGrant / consumeGrant / isCtxLive）——
+  // 申报表外断言改动，记偏差表
+  assert.ok(claude.includes('createPageReadMcpServer({ caps, requestExt, onPermission, onPermissionWithGrant, consumeGrant, isCtxLive })'));
 
   const pageTool = read('bridge/agents/page-tool.js');
   assert.ok(pageTool.includes("title: PAGE_TOOL_NAME"));

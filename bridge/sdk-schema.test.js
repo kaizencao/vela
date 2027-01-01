@@ -30,10 +30,14 @@ const assert = (name, ok, detail = '') => {
 const resultText = (r) => (r?.content?.[0]?.text ?? '');
 
 // 生产装配路径：真 createSdkMcpServer + 真 tool() + 真鸭子 schema（page-act/page-type 内部构造）
+// r43 B 包：读页走字符串审批（onPermission），点击 / 输入 / 快照走 grant 通道（onPermissionWithGrant
+// + consumeGrant）——假依赖两条通道都给（onPermission 缺位会让 read_current_page 拒答）
 const server = createPageReadMcpServer({
   caps: { pageRead: true, act: true, type: true },
   requestExt: async () => ({}),
   onPermission: async () => 'allow',
+  onPermissionWithGrant: async () => ({ ok: true, grantTicket: 'g-schema' }),
+  consumeGrant: () => true,
 });
 const inst = server.instance;
 const TOOL_NAMES = [PAGE_TOOL_NAME, PAGE_SNAPSHOT_TOOL_NAME, PAGE_CLICK_TOOL_NAME, PAGE_TYPE_TOOL_NAME];
@@ -118,7 +122,7 @@ const registered = (name) => inst._registeredTools[name];
   const call = (name, args) => callHandler({ method: 'tools/call', params: { name, arguments: args } }, {});
 
   // 无 caps 的 server：handler 可达且返回干净中文不支持文案（P0-3 探针断言的进程内对照）
-  const bare = createPageReadMcpServer({ caps: {}, requestExt: async () => ({}), onPermission: async () => 'allow' });
+  const bare = createPageReadMcpServer({ caps: {}, requestExt: async () => ({}), onPermission: async () => 'allow', onPermissionWithGrant: async () => ({ ok: true, grantTicket: 'g-bare' }), consumeGrant: () => true });
   const bareCall = bare.instance.server._requestHandlers.get('tools/call');
   const r1 = await bareCall({ method: 'tools/call', params: { name: PAGE_SNAPSHOT_TOOL_NAME, arguments: {} } }, {});
   assert('无 caps：handler 可达，干净中文不支持文案（非 safeParseAsync 崩溃）',
@@ -143,12 +147,25 @@ const registered = (name) => inst._registeredTools[name];
       throw new Error(`unexpected mode ${params?.mode}`);
     },
     onPermission: async () => 'allow',
+    onPermissionWithGrant: async (req, ids) => {
+      calls.grant = (calls.grant || 0) + 1;
+      calls.grantIds = ids;
+      return { ok: true, grantTicket: 'g-full' };
+    },
+    consumeGrant: (ticket, expected) => {
+      calls.consume = (calls.consume || 0) + 1;
+      calls.consumeExpected = expected;
+      return true;
+    },
   });
   const fullCall = full.instance.server._requestHandlers.get('tools/call');
   const r3 = await fullCall({ method: 'tools/call', params: { name: PAGE_SNAPSHOT_TOOL_NAME, arguments: {} } }, {});
   assert('正例全链路：快照文本返回（非 isError）', !r3.isError && resultText(r3).includes('页面：快照页')
     && resultText(r3).includes('#1 <a> 链接一') && resultText(r3).includes('page_click'), resultText(r3).slice(0, 60));
   assert('正例全链路：meta→full 各恰一次', calls.meta === 1 && calls.full === 1);
+  // r43 B 包：快照走 grant 通道——授权恰一次、核销恰一次，且带 meta 的 tabId
+  assert('正例全链路：grant 授权 + 核销各恰一次', calls.grant === 1 && calls.consume === 1);
+  assert('正例全链路：票据核对带 tabId=7', calls.consumeExpected?.tabId === 7);
 }
 
 // ---- 5. 泵存活钉（P1-1 实证结论）：损坏版复制品不炸请求泵 ----

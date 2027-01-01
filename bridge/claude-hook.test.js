@@ -201,7 +201,14 @@ test('红线审批事件带 redLine / matched / reason；普通审批事件不�
 
   const p2 = hub.requestPermission(s, { title: 'Bash', detail: 'npm test' });
   const ev2 = frames.at(-1).event;
-  assert.deepEqual(ev2, { kind: 'permission_request', requestId: ev2.requestId, title: 'Bash', detail: 'npm test' }, '普通审批事件不带红线字段');
+  // r43：全部审批事件带 issuedTs/expiresTs（TRD §3.3 第 7 条「所有审批都带时限」）；
+  // 申报表未列此行——原 deepEqual 整卡形状断言改为逐字段，记偏差表
+  assert.equal(ev2.kind, 'permission_request');
+  assert.equal(ev2.redLine, undefined, '普通审批事件不带红线字段');
+  assert.equal(ev2.matched, undefined);
+  assert.equal(ev2.reason, undefined);
+  assert.equal(typeof ev2.issuedTs, 'number', '审批事件带 issuedTs');
+  assert.equal(typeof ev2.expiresTs, 'number', '审批事件带 expiresTs');
   hub.respondPermission(s, ev2.requestId, 'deny');
   assert.equal(await p2, 'deny');
 });
@@ -238,29 +245,39 @@ test('普通审批不设 timeoutMs：短等内不落地、无 settled；respond 
   assert.equal(await p, 'allow');
 });
 
-test('红线审批：本轮中止 → 撤卡（resolve aborted）并补发 settled；普通审批不受中止影响', async () => {
+test('红线审批：本轮中止 → 撤卡（resolve aborted）并补发 settled；普通审批同路撤销（r43 反转）', async () => {
   const { hub, frames, s } = setup();
-  s.abort = new AbortController(); // server.js 每轮挂的同一个 AbortController，测试里手动装
-  const p = hub.requestPermission(s, { title: 'WebFetch', detail: 'x', redLine: true, matched: ['10.0.0.5'], reason: REDLINE_REASON });
-  s.abort.abort();
+  // runTurn 每轮的接线形状：turnCtx 捕获进 session.turnCtx，abort.signal 的监听调 abortAllPermissions
+  const ac = new AbortController();
+  s.turnSeq += 1;
+  const turnCtx = { sessionId: s.id, turnId: s.turnSeq, signal: ac.signal };
+  s.turnCtx = turnCtx;
+  const p = hub.requestPermission(s, { title: 'WebFetch', detail: 'x', redLine: true, matched: ['10.0.0.5'], reason: REDLINE_REASON }, { sessionCtx: turnCtx });
+  ac.abort();
+  hub.abortAllPermissions(turnCtx);
   assert.equal(await p, 'aborted');
   const settled = frames.find((f) => f.event.kind === 'permission_settled')?.event;
   assert.ok(settled, '中止补发 permission_settled');
   assert.equal(settled.reason, 'aborted');
   assert.equal(settled.outcome, 'deny');
 
+  // r43 反转（申报表行）：普通审批不再「不受中止影响」——取消与 hook 独立中止接同一撤销路径，
+  // 本轮停掉时挂着的普通卡一并撤下并补发 settled，前端不再留一张永远等不到收场的卡
   const s2 = hub.create({ agentId: 'claude-code' });
   const frames2 = [];
   hub.attachBroadcast((f) => { if (f.sessionId === s2.id) frames2.push(f); });
-  s2.abort = new AbortController();
-  const p2 = hub.requestPermission(s2, { title: 'Bash', detail: 'y' });
-  s2.abort.abort();
-  await new Promise((r) => setTimeout(r, 20));
-  let done2 = false;
-  p2.then(() => { done2 = true; });
-  hub.respondPermission(s2, frames2.at(-1).event.requestId, 'deny');
-  assert.equal(await p2, 'deny', '普通审批不受中止影响，仍等 respond');
-  assert.equal(frames2.filter((f) => f.event.kind === 'permission_settled').length, 0);
+  const ac2 = new AbortController();
+  s2.turnSeq += 1;
+  const turnCtx2 = { sessionId: s2.id, turnId: s2.turnSeq, signal: ac2.signal };
+  s2.turnCtx = turnCtx2;
+  const p2 = hub.requestPermission(s2, { title: 'Bash', detail: 'y' }, { sessionCtx: turnCtx2 });
+  ac2.abort();
+  hub.abortAllPermissions(turnCtx2);
+  assert.equal(await p2, 'aborted', '普通审批随本轮中止一并撤销');
+  const settled2 = frames2.find((f) => f.event.kind === 'permission_settled')?.event;
+  assert.ok(settled2, '普通审批中止也补发 settled（失效依据可验证）');
+  assert.equal(settled2.reason, 'aborted');
+  assert.equal(settled2.outcome, 'deny');
 });
 
 test('红线审批：用户 respond 与超时只收一个（先到先收，后到无效）', async () => {
@@ -271,6 +288,32 @@ test('红线审批：用户 respond 与超时只收一个（先到先收，后�
   assert.equal(await p, 'allow', '先 respond 先收');
   await new Promise((r) => setTimeout(r, 50));
   assert.equal(frames.filter((f) => f.event.kind === 'permission_settled').length, 0, '收过之后超时不再补发 settled');
+});
+
+test('grant 分路（r43 B 包）：WithGrant allow 建票据、核销恰一次；本轮中止作废票据', async () => {
+  const { hub, frames, s } = setup();
+  const ac = new AbortController();
+  s.turnSeq += 1;
+  const turnCtx = { sessionId: s.id, turnId: s.turnSeq, signal: ac.signal };
+  s.turnCtx = turnCtx;
+  const gp = hub.requestPermissionWithGrant(turnCtx, { title: 'page_click', detail: '#btn' }, { actionRef: 'omx-1', tabId: 3 });
+  const requestId = frames.at(-1).event.requestId;
+  hub.respondPermission(s, requestId, 'allow');
+  const g = await gp;
+  assert.ok(g.ok === true && typeof g.grantTicket === 'string', 'allow 返回 {ok, grantTicket}');
+  assert.equal(hub.consumeGrant(turnCtx, g.grantTicket, { actionRef: 'omx-1', tabId: 3 }), true, '首次同步核销 true');
+  assert.equal(hub.consumeGrant(turnCtx, g.grantTicket, { actionRef: 'omx-1', tabId: 3 }), false, '重复核销 false（最多消费一次）');
+  assert.equal(hub.consumeGrant(turnCtx, '不存在的票据'), false, '伪造票据 false');
+
+  // 取消后迟到的允许：票据已作废，consume 一次都不会过（迟到响应矩阵第 1 行）
+  const gp2 = hub.requestPermissionWithGrant(turnCtx, { title: 'page_click', detail: '#b2' }, { actionRef: 'omx-2', tabId: 3 });
+  hub.respondPermission(s, frames.at(-1).event.requestId, 'allow');
+  const g2 = await gp2;
+  assert.ok(g2.ok === true, '第二张照常拿到票据');
+  ac.abort();
+  hub.abortAllPermissions(turnCtx);
+  assert.equal(hub.consumeGrant(turnCtx, g2.grantTicket, { actionRef: 'omx-2', tabId: 3 }), false, '撤销后票据作废，consume 0 次');
+  assert.equal(hub.respondPermission(s, requestId, 'allow'), false, '已收场的卡不再响应');
 });
 
 // ---------- 前端状态归并：可选字段进 render.js，旧事件照旧 ----------

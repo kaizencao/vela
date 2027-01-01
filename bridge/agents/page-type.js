@@ -36,8 +36,9 @@
 // 这里只借 SDK 的 tool() 定义工具
 import { tool } from '@anthropic-ai/claude-agent-sdk';
 
-// omxRefOf 沿 page-act.js 复用（同文件单向 import 不成环）；server 名留同值副本 + 单测钉相等
-import { omxRefOf, PAGE_ACT_SERVER_NAME } from './page-act.js';
+// omxRefOf 沿 page-act.js 复用（同文件单向 import 不成环）；server 名留同值副本 + 单测钉相等。
+// r43 B 包：执行授权票据失效文案同源复用（page_type 与 click 同一授权通道）
+import { omxRefOf, PAGE_ACT_SERVER_NAME, PAGE_ACT_GRANT_STALE_TEXT } from './page-act.js';
 
 // 与 page-tool.js 的 PAGE_SERVER_NAME 同值（import page-tool 会成环，留同值副本 + 单测钉相等）
 export const PAGE_TYPE_SERVER_NAME = 'vela-page';
@@ -220,10 +221,14 @@ const PAGE_TYPE_INPUT_SCHEMA = typeToolSchema();
 // 工具执行体（依赖注入便于单测；caps 缺失 / ref 不成形 / text 非空串不符时直接报错，
 // 不发起反向请求也不弹确认——注定失败的调用不该打扰用户）。requestExt(op, params,
 // timeoutMs?, failText?) 返回 Promise（server.js 注入，超时 / 连接断开时 reject）；
-// onPermission({title, detail}) 返回 Promise<'allow'|'deny'|…>。每次调用恰好一次确认（红线）
+// r43 B 包起确认走执行授权通道：onPermissionWithGrant({title, detail}, {actionRef, tabId})
+// 返回 Promise<{ok, grantTicket?|outcome?}>（server.runTurn 注入，绑本轮不可变上下文），
+// allow 后 consumeGrant(grantTicket, expected) 同步核销——票据失效 / 身份不符 / 任务已取消
+// → 这次输入不发生。每次调用恰好一次确认（红线）
 export async function pageTypeHandler(deps = {}, input = {}) {
-  const { caps, requestExt, onPermission } = deps;
+  const { caps, requestExt, onPermissionWithGrant, consumeGrant } = deps;
   if (!caps?.type) return textResult(PAGE_TYPE_UNSUPPORTED_TEXT);
+  if (typeof onPermissionWithGrant !== 'function') return textResult(PAGE_TYPE_DENIED_TEXT);
   const ref = omxRefOf(input?.ref);
   // ref 不成形直接报错，不发起反向请求也不弹确认（同 page_click 对注定失败调用的口径）
   if (!/^omx-\d+$/.test(ref)) {
@@ -246,12 +251,16 @@ export async function pageTypeHandler(deps = {}, input = {}) {
     return textResult(`页面输入失败：${e?.message || e}`);
   }
   // 恰好一次确认：detail=反查到的目标输入框 + 要写入什么（敏感框只给字符数，零回显——红线；
-  // 反查失败不拦审批——执行时同款查找会明确失败，不会误写别的元素）
-  const outcome = await onPermission({
+  // 反查失败不拦审批——执行时同款查找会明确失败，不会误写别的元素）。actionRef=ref、
+  // tabId=meta 带回的那页：票据核销时逐字比对，审批与写入之间目标被换掉就不写
+  const actionRef = ref;
+  const tabId = meta?.tabId ?? null;
+  const grant = await onPermissionWithGrant({
     title: PAGE_TYPE_TOOL_NAME,
     detail: typeDetail({ ref, element: meta?.element ?? null, text, clearFirst, submit }),
-  });
-  if (outcome !== 'allow') return textResult(PAGE_TYPE_DENIED_TEXT);
+  }, { actionRef, tabId });
+  if (!grant?.ok) return textResult(PAGE_TYPE_DENIED_TEXT);
+  if (!consumeGrant?.(grant.grantTicket, { actionRef, tabId })) return textResult(PAGE_ACT_GRANT_STALE_TEXT);
   let r;
   try {
     // tabId：确认时看到的那页（meta 带回），扩展侧 do 还会核对它仍是活动标签，防确认间隙切走写错页。

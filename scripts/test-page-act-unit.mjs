@@ -20,7 +20,7 @@ import {
   PAGE_CLICK_OP, PAGE_CLICK_TIMEOUT_MS, PAGE_ACT_CAP as BRIDGE_ACT_CAP,
   PAGE_SNAPSHOT_TOOL_NAME, PAGE_SNAPSHOT_TOOL_FULL_NAME, PAGE_CLICK_TOOL_NAME, PAGE_CLICK_TOOL_FULL_NAME,
   PAGE_ACT_UNSUPPORTED_TEXT, PAGE_SNAPSHOT_DENIED_TEXT, PAGE_CLICK_DENIED_TEXT,
-  PAGE_CLICK_UNCERTAIN_TEXT, omxRefOf, formatPageSnapshotResult, formatPageClickResult,
+  PAGE_CLICK_UNCERTAIN_TEXT, PAGE_ACT_GRANT_STALE_TEXT, omxRefOf, formatPageSnapshotResult, formatPageClickResult,
   clickDetail, pageSnapshotHandler, pageClickHandler, createPageActTools,
 } from '../bridge/agents/page-act.js';
 
@@ -118,10 +118,18 @@ function makeDeps({
       }
       throw new Error(`unexpected op ${op}`);
     },
-    onPermission: async (req) => {
+    // r43 B 包 grant 分路：page-act 的确认走 onPermissionWithGrant + consumeGrant（执行授权通道）。
+    // 假依赖同形更新（申报表未列此行，记偏差表）；字符串 onPermission 缺位时 handler fail-closed 拒答
+    onPermissionWithGrant: async (req, ids) => {
       calls.asked += 1;
       calls.askReq = req;
-      return outcome;
+      calls.grantIds = ids;
+      return outcome === 'allow' ? { ok: true, grantTicket: 'g-test' } : { ok: false, outcome };
+    },
+    consumeGrant: (ticket, expected) => {
+      calls.consume = (calls.consume || 0) + 1;
+      calls.consumeExpected = expected;
+      return true;
     },
   };
   return { deps, calls };
@@ -134,6 +142,9 @@ test('快照 handler：meta → 恰一次确认 → full 钉 tabId，结果编�
   assert.equal(calls.asked, 1, '恰一次确认');
   assert.equal(calls.askReq?.title, PAGE_SNAPSHOT_TOOL_NAME);
   assert.equal(calls.askReq?.detail, 'https://vela.test/page', '确认卡展示目标页地址');
+  assert.deepEqual(calls.grantIds, { actionRef: 'snapshot', tabId: 42 }, '授权带动作标识与 meta 的 tabId');
+  assert.equal(calls.consume, 1, '票据核销恰一次');
+  assert.deepEqual(calls.consumeExpected, { actionRef: 'snapshot', tabId: 42 }, '核销比对同一身份');
   assert.equal(calls[PAGE_SNAPSHOT_OP].length, 2, 'meta + full 两步反向请求');
   assert.deepEqual(calls[PAGE_SNAPSHOT_OP][0], { params: { mode: 'meta' }, timeoutMs: 12000, failText: undefined });
   assert.equal(calls[PAGE_SNAPSHOT_OP][1].params.tabId, 42, 'full 钉 meta 的 tabId');
@@ -156,6 +167,19 @@ test('快照 handler：拒绝返回明确中文错误且不读 full', async () =
   assert.ok(r.isError && resultText(r) === PAGE_SNAPSHOT_DENIED_TEXT);
   assert.equal(calls[PAGE_SNAPSHOT_OP].length, 1, '只有 meta 无 full');
   assert.equal(calls.asked, 1, '仍然恰一次确认');
+});
+
+test('快照 / 点击 handler：票据核销失败 → 授权失效文案，操作不发生（r43 B 包 grant 分路）', async () => {
+  const a = makeDeps();
+  a.deps.consumeGrant = () => false;
+  const ra = await pageSnapshotHandler(a.deps, {});
+  assert.ok(ra.isError && resultText(ra) === PAGE_ACT_GRANT_STALE_TEXT, resultText(ra));
+  assert.equal(a.calls[PAGE_SNAPSHOT_OP].length, 1, '只有 meta 无 full');
+  const b = makeDeps();
+  b.deps.consumeGrant = () => false;
+  const rb = await pageClickHandler(b.deps, { ref: '#1' });
+  assert.ok(rb.isError && resultText(rb) === PAGE_ACT_GRANT_STALE_TEXT, resultText(rb));
+  assert.equal(b.calls[PAGE_CLICK_OP].length, 1, '只有 meta 无 do');
 });
 
 test('快照 handler：max_items 透传 full', async () => {
@@ -185,6 +209,8 @@ test('点击 handler：meta（反查目标）→ 恰一次确认（卡带元素�
   assert.equal(calls.askReq?.title, PAGE_CLICK_TOOL_NAME);
   assert.ok(calls.askReq?.detail.includes('目标元素：<button>「保存全部」'), calls.askReq?.detail);
   assert.ok(calls.askReq?.detail.includes('点击后等待文本出现：已保存'));
+  assert.deepEqual(calls.grantIds, { actionRef: 'omx-3', tabId: 42 }, '授权带归一后的 ref 与 meta 的 tabId');
+  assert.equal(calls.consume, 1, '票据核销恰一次');
   assert.equal(calls[PAGE_CLICK_OP].length, 2, 'meta + do 两步');
   assert.deepEqual(calls[PAGE_CLICK_OP][0].params, { mode: 'meta', ref: 'omx-3' }, 'ref 归一后进 meta');
   const doCall = calls[PAGE_CLICK_OP][1];

@@ -73,6 +73,11 @@ export const PAGE_SNAPSHOT_DENIED_TEXT =
 export const PAGE_CLICK_DENIED_TEXT =
   '用户在 Vela 中拒绝了这次页面点击。不要重复尝试点击，向用户说明你想做什么，或改用其他方式。';
 
+// 执行授权票据失效（r43 B 包）：allow 之后、真正执行之前票据核销没过（任务已取消 /
+// 审批已过期 / 目标身份与审批时不一致）。操作没有发生——按「结果已知且未执行」收口。
+export const PAGE_ACT_GRANT_STALE_TEXT =
+  '这次页面操作的执行授权已失效（任务已取消、审批已过期或目标已变化），操作没有发生；请重新发起或向用户说明。';
+
 // snapshot 序号归一化（与 src/llm/browser-tools.js 的 omxRef 同一条算法：桥侧零扩展源码
 // 依赖，一行复制 + 单测钉两边同形）。'#3' / 'omx-3' / '3' 都收，统一成页内 data-om-ref 的值
 export function omxRefOf(raw) {
@@ -240,23 +245,30 @@ const PAGE_ACT_INPUT_SCHEMA = actToolSchema();
 
 // 工具执行体（依赖注入便于单测；caps 缺失时直接报错，不发起反向请求也不弹确认——
 // 注定失败的调用不该打扰用户）。requestExt(op, params, timeoutMs?, failText?) 返回 Promise
-//（server.js 注入，超时 / 连接断开时 reject）；onPermission({title, detail}) 返回
-// Promise<'allow'|'deny'|…>。每次调用恰好一次确认（红线）。
+//（server.js 注入，超时 / 连接断开时 reject）；r43 B 包起确认走执行授权通道：
+// onPermissionWithGrant({title, detail}, {actionRef, tabId}) 返回 Promise<{ok, grantTicket?|outcome?}>
+//（server.runTurn 注入，绑本轮不可变上下文）；allow 后 consumeGrant(grantTicket, expected)
+// 同步核销（票据失效 / 身份不符 / 任务已取消 → 操作不发生）。每次调用恰好一次确认（红线）。
 export async function pageSnapshotHandler(deps = {}, input = {}) {
-  const { caps, requestExt, onPermission } = deps;
+  const { caps, requestExt, onPermissionWithGrant, consumeGrant } = deps;
   if (!caps?.act) return textResult(PAGE_ACT_UNSUPPORTED_TEXT);
+  if (typeof onPermissionWithGrant !== 'function') return textResult(PAGE_SNAPSHOT_DENIED_TEXT);
   let meta;
   try {
     meta = await requestExt(PAGE_SNAPSHOT_OP, { mode: 'meta' }, PAGE_SNAPSHOT_TIMEOUT_MS);
   } catch (e) {
     return textResult(`读取当前页面失败：${e?.message || e}`);
   }
-  // 恰好一次确认：detail=目标标签页地址（复用既有审批卡渲染）；tabId 钉住确认时看到的那页
-  const outcome = await onPermission({
+  // 恰好一次确认：detail=目标标签页地址（复用既有审批卡渲染）；actionRef 钉快照动作，
+  // tabId 钉住确认时看到的那页（票据核销时比对，防确认间隙换页）
+  const actionRef = 'snapshot';
+  const tabId = meta?.tabId ?? null;
+  const grant = await onPermissionWithGrant({
     title: PAGE_SNAPSHOT_TOOL_NAME,
     detail: String(meta?.url || '') || '（无法取得目标标签页地址）',
-  });
-  if (outcome !== 'allow') return textResult(PAGE_SNAPSHOT_DENIED_TEXT);
+  }, { actionRef, tabId });
+  if (!grant?.ok) return textResult(PAGE_SNAPSHOT_DENIED_TEXT);
+  if (!consumeGrant?.(grant.grantTicket, { actionRef, tabId })) return textResult(PAGE_ACT_GRANT_STALE_TEXT);
   let snap;
   try {
     snap = await requestExt(PAGE_SNAPSHOT_OP, { mode: 'full', tabId: meta?.tabId, maxItems: input?.max_items }, PAGE_SNAPSHOT_TIMEOUT_MS);
@@ -267,8 +279,9 @@ export async function pageSnapshotHandler(deps = {}, input = {}) {
 }
 
 export async function pageClickHandler(deps = {}, input = {}) {
-  const { caps, requestExt, onPermission } = deps;
+  const { caps, requestExt, onPermissionWithGrant, consumeGrant } = deps;
   if (!caps?.act) return textResult(PAGE_ACT_UNSUPPORTED_TEXT);
+  if (typeof onPermissionWithGrant !== 'function') return textResult(PAGE_CLICK_DENIED_TEXT);
   const ref = omxRefOf(input?.ref);
   // ref 不成形直接报错，不发起反向请求也不弹确认（同 read_current_page 对注定失败调用的口径）
   if (!/^omx-\d+$/.test(ref)) {
@@ -286,12 +299,16 @@ export async function pageClickHandler(deps = {}, input = {}) {
     return textResult(`页面点击失败：${e?.message || e}`);
   }
   // 恰好一次确认：detail=反查到的目标元素实际文本（meta 阶段 pageFacts 一次注入带回；
-  // 反查失败不拦审批——执行时同款查找会明确失败，不会误点别的元素）
-  const outcome = await onPermission({
+  // 反查失败不拦审批——执行时同款查找会明确失败，不会误点别的元素）。actionRef=ref、
+  // tabId=meta 带回的那页：票据核销时逐字比对，审批与执行之间目标被换掉就不执行
+  const actionRef = ref;
+  const tabId = meta?.tabId ?? null;
+  const grant = await onPermissionWithGrant({
     title: PAGE_CLICK_TOOL_NAME,
     detail: clickDetail({ ref, element: meta?.element ?? null, waitText, waitSelector, onSameTab }),
-  });
-  if (outcome !== 'allow') return textResult(PAGE_CLICK_DENIED_TEXT);
+  }, { actionRef, tabId });
+  if (!grant?.ok) return textResult(PAGE_CLICK_DENIED_TEXT);
+  if (!consumeGrant?.(grant.grantTicket, { actionRef, tabId })) return textResult(PAGE_ACT_GRANT_STALE_TEXT);
   let r;
   try {
     // tabId：确认时看到的那页（meta 带回），扩展侧 do 还会核对它仍是活动标签，防确认间隙切走点错页。

@@ -253,6 +253,19 @@ export function startServer({ port, token, hub, bridgeVersion, onShutdown }) {
         }
         return { ok: true };
       }
+      case 'perm.recovery': {
+        // r43 B 包审批恢复（K5 契约）：断线重连 / 视图重载后，前端带「最后见过的 seq」来问
+        // 错过的审批现在的权威状态（还挂着 / 已收场带结果）。响应形状钉
+        // PERM_RECOVERY_RESPONSE_FIELDS {seq, requests}；旧前端不调这个 op，零影响。
+        const session = hub.get(params.sessionId);
+        if (!session) throw err('no-session', '会话不存在');
+        const requests = hub.recoveryRequests(
+          session,
+          params.turnId == null ? null : Number(params.turnId),
+          Number(params.sinceSeq) || 0,
+        );
+        return { seq: session.seq, requests };
+      }
       case 'events.replay': {
         const session = hub.get(params.sessionId);
         if (!session) throw err('no-session', '会话不存在');
@@ -464,6 +477,9 @@ export function startServer({ port, token, hub, bridgeVersion, onShutdown }) {
   // prompt 即开 turn：busy 守卫 → 轮前快照（回滚用，失败不拦发送）→ abort 接线 →
   // 适配器跑完自动落 busy=false。适配器保证发 turn_end，busy 复位不依赖调用方。
   // 响应带 rollbackable: true（有可回滚快照）——旧前端忽略该字段；前端据此画「回滚本轮改动」。
+  // r43 B 包（D5①）：启动时捕获不可变 turn 上下文 {sessionId, turnId, signal}（turnId=session.turnSeq
+  // 快照），经 adapter→handler 全链传递；审批全走这轮的上下文（注册前核存活性、按轮排队、
+  // 取消 / turn_end 联动撤销）。
   async function runTurn({ sessionId, text }, ws) {
     const session = hub.get(sessionId);
     if (!session) throw err('no-session', '会话不存在');
@@ -485,11 +501,21 @@ export function startServer({ port, token, hub, bridgeVersion, onShutdown }) {
     const abort = new AbortController();
     session.abort = abort;
     session.busy = true;
+    session.turnSeq += 1;
+    const turnCtx = { sessionId: session.id, turnId: session.turnSeq, signal: abort.signal };
+    session.turnCtx = turnCtx;
+    // cancel（session.cancel → abort.abort）接审批撤销的同一入口；finally 再兜底一次（幂等）
+    abort.signal.addEventListener('abort', () => hub.abortAllPermissions(turnCtx), { once: true });
     adapter
       .startTurn(session, String(text), {
         emit: (event) => hub.emit(session, event),
         signal: abort.signal,
-        onPermission: (req) => hub.requestPermission(session, req),
+        sessionCtx: turnCtx,
+        onPermission: (req, extra = {}) => hub.requestPermission(session, req, { sessionCtx: turnCtx, abortSignal: extra.abortSignal }),
+        // r43 执行授权通道：仅 page-act / page-type 页面执行 handler 使用（字符串消费者不受影响）
+        onPermissionWithGrant: (req, ids = {}) => hub.requestPermissionWithGrant(turnCtx, req, ids),
+        consumeGrant: (ticket, expected) => hub.consumeGrant(turnCtx, ticket, expected),
+        isCtxLive: () => hub.ctxLive(turnCtx),
         // r33 读页：桥→扩展反向请求通道（用带来本轮 prompt 的这条连接——它刚说过话，
         // 一定活着）+ hello caps 协商结果（parseCaps 归一，旧扩展无 caps → {pageRead:false}
         // → 工具不挂载，模型自然不会调；挂了但 caps 缺失的极端路径由工具层自报不可用兜底）。
@@ -500,6 +526,8 @@ export function startServer({ port, token, hub, bridgeVersion, onShutdown }) {
       .finally(() => {
         session.busy = false;
         session.abort = null;
+        session.turnCtx = null;
+        hub.abortAllPermissions(turnCtx); // turn_end / finally 幂等兜底：撤残留审批、作废票据、封闭队列
       });
     return { accepted: true, ...(rollbackable ? { rollbackable: true } : {}) };
   }

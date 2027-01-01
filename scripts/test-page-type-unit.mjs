@@ -61,7 +61,9 @@ test('桥侧常量钉值：op / 超时 / 完整工具名 / server 名副本与�
 
 test('page-type.js 单向依赖：import page-act 复用 omxRefOf，不回头引 page-tool / page-act 不引 page-type', () => {
   const pt = read('bridge/agents/page-type.js');
-  assert.ok(pt.includes("import { omxRefOf, PAGE_ACT_SERVER_NAME } from './page-act.js'"), '单向 import page-act');
+  // r43 B 包：同一条 import 带上 PAGE_ACT_GRANT_STALE_TEXT（票据失效文案），单向性不变——
+  // 结构钉逐字更新（申报表未列此行，记偏差表）
+  assert.ok(pt.includes("import { omxRefOf, PAGE_ACT_SERVER_NAME, PAGE_ACT_GRANT_STALE_TEXT } from './page-act.js'"), '单向 import page-act');
   assert.ok(!pt.includes("from './page-tool.js'"), 'page-type 不 import page-tool（防环）');
   const pa = read('bridge/agents/page-act.js');
   assert.ok(!pa.includes("from './page-type.js'"), 'page-act 不回头 import page-type（防环）');
@@ -87,10 +89,18 @@ function makeDeps({
       if (doErr) throw doErr;
       return doResult;
     },
-    onPermission: async (req) => {
+    // r43 B 包 grant 分路：page_type 确认走 onPermissionWithGrant + consumeGrant（执行授权通道）。
+    // 假依赖同形更新（申报表未列此行，记偏差表）；字符串 onPermission 缺位时 handler fail-closed 拒答
+    onPermissionWithGrant: async (req, ids) => {
       calls.asked += 1;
       calls.askReq = req;
-      return outcome;
+      calls.grantIds = ids;
+      return outcome === 'allow' ? { ok: true, grantTicket: 'g-test' } : { ok: false, outcome };
+    },
+    consumeGrant: (ticket, expected) => {
+      calls.consume = (calls.consume || 0) + 1;
+      calls.consumeExpected = expected;
+      return true;
     },
   };
   return { deps, calls };
@@ -141,6 +151,9 @@ test('输入 handler：meta（带 ref 反查）→ 恰一次确认（卡带元�
   assert.ok(calls.askReq?.detail.includes('向页面输入框写入 omx-3'), calls.askReq?.detail);
   assert.ok(calls.askReq?.detail.includes('目标元素：<input role=searchbox>「站内搜索」'), calls.askReq?.detail);
   assert.ok(calls.askReq?.detail.includes('将写入：「你好」'), '非敏感框审批卡显示明文');
+  assert.deepEqual(calls.grantIds, { actionRef: 'omx-3', tabId: 42 }, '授权带归一后的 ref 与 meta 的 tabId');
+  assert.equal(calls.consume, 1, '票据核销恰一次');
+  assert.deepEqual(calls.consumeExpected, { actionRef: 'omx-3', tabId: 42 }, '核销比对同一身份');
   assert.equal(calls[PAGE_TYPE_OP].length, 2, 'meta + do 两步');
   assert.deepEqual(calls[PAGE_TYPE_OP][0].params, { mode: 'meta', ref: 'omx-3' }, 'ref 归一后进 meta');
   assert.equal(calls[PAGE_TYPE_OP][0].timeoutMs, 12000, 'meta 用 12s 反向超时');
@@ -440,7 +453,7 @@ test('版本钉：manifest 1.22.0 / bridge 0.14.0', () => {
 test('工具组装：createPageTypeTools 返回 1 个工具（page_type），MCP server 四工具齐', async () => {
   const { createPageReadMcpServer, PAGE_TOOL_NAME: READ } = await import('../bridge/agents/page-tool.js');
   const { PAGE_SNAPSHOT_TOOL_NAME, PAGE_CLICK_TOOL_NAME } = await import('../bridge/agents/page-act.js');
-  const deps = { caps: { pageRead: true, type: true }, requestExt: async () => ({}), onPermission: async () => 'allow' };
+  const deps = { caps: { pageRead: true, type: true }, requestExt: async () => ({}), onPermission: async () => 'allow', onPermissionWithGrant: async () => ({ ok: true, grantTicket: 'g-t' }), consumeGrant: () => true };
   const tools = createPageTypeTools(deps);
   assert.equal(tools.length, 1);
   const s = createPageReadMcpServer(deps);
@@ -465,6 +478,8 @@ test('S1 行为级掩码回归：真 startTurn→turnStateToMeta，持久化步�
       ? { url: 'https://vela.test/pay', title: '登录页', tabId: 7, element: { tag: 'input', role: '', text: '', aria: '', value: '（已隐藏）', note: '这是敏感输入框', href: '', link: null, disabled: false } }
       : { url: `https://vela.test/typed?code=${SECRET}`, typedLen: SECRET.length, note: '这是敏感输入框', submit: true, navChanged: true, navTo: `https://vela.test/typed?code=${SECRET}&t=2`, newTabs: { closed: [], extra: 0 } }),
     onPermission: async () => 'allow',
+    onPermissionWithGrant: async () => ({ ok: true, grantTicket: 'g-s1' }),
+    consumeGrant: () => true,
   };
   const toolR = await pageTypeHandler(handlerDeps, { ref: '#5', text: SECRET, submit: true, wait_text: SECRET });
   const outText = resultText(toolR);

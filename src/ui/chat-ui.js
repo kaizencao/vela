@@ -26,7 +26,7 @@ import { runToolLoop, repairToolTrail } from '../llm/tool-loop.js';
 import { BROWSER_TOOLS, TOOLS_SYSTEM_PROMPT, buildDisplayArgs, resolveTarget, setNavHostProvider } from '../llm/browser-tools.js';
 import { createPermGate } from '../perm/runtime.js';
 import { createNavGuard, finishNavTurn } from '../llm/nav-guard.js';
-import { NAV_MESSAGES } from '../llm/nav-contracts.js';
+import { NAV_MESSAGES, PERM_RECOVERY_UNSUPPORTED } from '../llm/nav-contracts.js';
 import {
   BYPASS_PREFIX, bypassKey, isBypassKey, effectivePermMode, normalizeDefaultMode, normalizeBypassEngine, engineKind,
   bypassConfirmLines, bypassEnabledToast, bypassOffToast, BYPASS_CONFIRM_TITLE, BYPASS_ERROR_TOAST, BYPASS_OFF_ERROR_TOAST,
@@ -38,6 +38,11 @@ import { shouldShowSite, shouldShowSiteAllow, settingsSiteHash, toastSiteStored,
 import { plainDetailEl, redlineCardEl } from './perm-card.js';
 import { createCommandPalette, nextOptionValue } from './command-palette.js';
 import { buildQuoteBlock, clipChipText } from './selection-ref.js';
+import { createTurnScheduler } from './turn-scheduler.js';
+import {
+  createPermRespondTable, canSendResponse, isValidRecoveryResponse,
+  recoveryResponseIsStale, recoveryApplyEvents,
+} from './perm-recovery-ui.js';
 import { compressShot, withoutStaleShots, shotFileName, fileToBase64Data, dataUrlToFile } from './screenshot-qa.js';
 import { createFsTools, discoverSkills, fsSystemPrompt } from '../llm/fs-tools.js';
 import { putHandle, putSnapshot, deleteHandle, loadRoots, ensurePermission } from '../kb/store.js';
@@ -779,9 +784,11 @@ export async function createChatView() {
     refreshAgentModels();
   });
 
-  // agent 事件帧 → 当前 turn；断线重连后补帧
+  // agent 事件帧 → 当前 turn；断线重连后补帧。
+  // 单调序号（r43 B 包）：落后于已应用 seq 的帧一律丢弃（恢复 / 补帧竞态下的过期帧）
   function handleAgentEvent(frame) {
     if (!agentTurn || frame.sessionId !== agentTurn.sessionId) return;
+    if (Number.isFinite(frame.seq) && frame.seq <= agentTurn.lastSeq) return;
     agentTurn.lastSeq = frame.seq;
     agentLastEventAt = Date.now();
     applyEvent(agentTurn.state, frame.event);
@@ -835,19 +842,56 @@ export async function createChatView() {
     }, 5000);
   }
 
+  // 重连补帧 + 审批恢复对账（r43 B 包）。回调捕获（TRD §3.3）：await 前捕获身份
+  // {sessionId}，await 后核对未变才应用——等待期间用户重发（agentTurn 换代）或收尾
+  // （置空）时，迟到的补帧不碰新轮。补帧带单调序号拒过期帧；补帧完成后走权威
+  // perm.recovery 对账：本地已收场的不复活，桥侧仍挂起的把卡补回来（S12：对账期间
+  // 卡先出禁用态，返回后立即开放或移除）。旧桥无此 op → 保守跳过（不补不禁）。
   async function catchUpAgentTurn() {
     if (!agentTurn) return;
+    const captured = { sessionId: agentTurn.sessionId };
+    permRecoveryVerifying = true; // 核验开始：这之后新画的卡一律禁用（S12 先渲染后权威）
     try {
-      const { events } = await agentClient.replay(agentTurn.sessionId, agentTurn.lastSeq);
+      const { events } = await agentClient.replay(captured.sessionId, agentTurn.lastSeq);
+      if (!agentTurn || agentTurn.sessionId !== captured.sessionId) return; // await 后核对
       for (const e of events) {
+        if (Number.isFinite(e.seq) && e.seq <= agentTurn.lastSeq) continue; // 拒过期帧
         agentTurn.lastSeq = e.seq;
         applyEvent(agentTurn.state, e.event);
         if (e.event.kind === 'turn_end') agentTurn.done?.();
       }
+      await recoverPermissions(captured);
       scheduleAgentFlush();
     } catch {
       // 已 ready 还 replay 失败，基本是 bridge 重启丢了会话：本地收尾，不再死等
       agentTurn.interrupt?.('bridge 已重启，本轮上下文丢失；请重新发送');
+    } finally {
+      permRecoveryVerifying = false;
+      // 核验结束后开放禁用卡：强制下一帧重建过程块（没补到事件时 changed 标志是干净的，
+      // 不置位就不会重画，禁用态会一直留在屏上）
+      if (agentTurn?.sessionId === captured.sessionId && agentTurn.state.permission) {
+        agentTurn.state.changed.meta = true;
+        scheduleAgentFlush();
+      }
+    }
+  }
+
+  // 审批恢复对账：perm.recovery 返回 sinceSeq 之后 emit 过的审批及权威状态。
+  // 只有「桥侧仍 open 且本地没在画」的才补 permission_request（恢复卡先禁用，核对完成后
+  // 开放——由 catchUp 的 finally 统一开放）；已收场的（超时 / 撤销 / 已答）跳过不复活
+  // 可操作旧卡（验收 7d，普通与红线同路）。旧桥（PERM_RECOVERY_UNSUPPORTED）保守跳过。
+  async function recoverPermissions(captured) {
+    try {
+      const r = await agentClient.permRecovery(captured.sessionId, null, agentTurn.lastSeq);
+      if (r === PERM_RECOVERY_UNSUPPORTED) return; // 旧桥：无权威状态源，保守不补
+      if (!isValidRecoveryResponse(r)) return; // 形状不齐：整体丢弃（保守）
+      if (recoveryResponseIsStale(r, agentTurn.lastSeq)) return; // 过期帧：丢弃
+      if (!agentTurn || agentTurn.sessionId !== captured.sessionId) return;
+      for (const ev of recoveryApplyEvents(r.requests, agentTurn.state.permission?.requestId)) {
+        applyEvent(agentTurn.state, ev);
+      }
+    } catch {
+      // 恢复查询失败（瞬断 / 超时）：保守跳过，本轮补帧链照常收场
     }
   }
 
@@ -2231,41 +2275,41 @@ export async function createChatView() {
 
   // ---- agent turn：bridge 会话 + 事件流渲染 + 审批卡 ----
   // 与 runAssistantTurn 同一套持久化纪律：内存权威、写入串行化、500ms 节流、结束强制落盘。
-  let agentRaf = 0;
-  // 增量渲染：changed 标志在节流窗口内被消费却不渲染时并入 pending，防止丢帧
-  const agentPending = { content: false, thought: false, steps: false, meta: false };
-  let agentBodyTimer = 0; // 正文节流兜底：模型思考间隙没有新事件也要补渲染
-  let agentBodyAt = 0; // 上次正文 Markdown 重渲染时间
+  // 渲染调度走 turn-scheduler（r43 B 包）：rAF 竞速去重 / 旧轮回调隔离 / 隐藏页可见性补渲染，
+  // pending 标志与正文兜底定时器纳入轮生命周期（begin/end）
+  const agentScheduler = createTurnScheduler({
+    bodyMs: BODY_RENDER_MS,
+    flush: () => flushAgentTurn(),
+  });
+  // 审批响应锁（r43 B 包）：requestId → 'open'|'sent'|'locked'。最多发送一次（验收 7f）：
+  // 只有 open 可发；发送后结果未知保持 sent；恢复核验期间一律 locked（S12，verifying 全局开关）
+  const permRespond = createPermRespondTable({ verifying: () => permRecoveryVerifying });
+  let permRecoveryVerifying = false; // 恢复核验进行中：审批卡先出禁用态，对账完成后开放
 
   function scheduleAgentFlush() {
-    if (!agentRaf) agentRaf = requestAnimationFrame(flushAgentTurn);
+    agentScheduler.schedule();
   }
 
   function scheduleBodyCatchup() {
-    if (agentBodyTimer) return;
-    agentBodyTimer = setTimeout(() => {
-      agentBodyTimer = 0;
-      agentPending.content = true;
-      scheduleAgentFlush();
-    }, BODY_RENDER_MS);
+    agentScheduler.scheduleBodyCatchup();
   }
 
   function flushAgentTurn() {
-    agentRaf = 0;
     if (!agentTurn) return;
     const { state, liveEl, answer } = agentTurn;
     const wrap = R.column.querySelector(`[data-item-id='${answer.id}']`);
     if (!wrap) return;
     const c = state.changed;
-    if (c.content) agentPending.content = true;
-    if (c.thought) agentPending.thought = true;
-    if (c.steps) agentPending.steps = true;
-    if (c.meta) agentPending.meta = true;
+    const flags = agentScheduler.flags;
+    if (c.content) flags.content = true;
+    if (c.thought) flags.thought = true;
+    if (c.steps) flags.steps = true;
+    if (c.meta) flags.meta = true;
     markRendered(state);
     let touched = false;
     // 思考/步骤/审批卡按各自事件到达重建——文本增量帧完全不碰这三块。
     // 步骤整块重建仍是 O(n)，但每轮只发生 ~步骤数次，不再逐 token 触发
-    if (agentPending.thought || agentPending.steps || agentPending.meta) {
+    if (flags.thought || flags.steps || flags.meta) {
       // 重建前记下时间线的展开态：整块重建不把用户手动展开的时间线折回去
       const tlOpen = liveEl.querySelector('.om-timeline')?.open ?? null;
       liveEl.querySelector('.om-agent-live-top')?.remove();
@@ -2282,22 +2326,21 @@ export async function createChatView() {
       // 计时头常驻最顶：过程块插在它后面（轮结束 renderMessages 全量重建时一并消失）
       const anchor = liveEl.querySelector('.om-agent-running');
       if (anchor) anchor.after(top); else liveEl.prepend(top);
-      agentPending.thought = false;
-      agentPending.steps = false;
-      agentPending.meta = false;
+      flags.thought = false;
+      flags.steps = false;
+      flags.meta = false;
       touched = true;
     }
     // 正文全量重解析按 250ms 节流；轮结束强制渲染一次
-    if (agentPending.content) {
-      const now = Date.now();
-      if (state.stopReason || now - agentBodyAt >= BODY_RENDER_MS) {
+    if (flags.content) {
+      if (state.stopReason || agentScheduler.shouldRenderBodyNow()) {
         const bodyEl = wrap.querySelector('.om-body');
         if (bodyEl) renderBodyInto(bodyEl, state.content);
-        agentBodyAt = now;
-        agentPending.content = false;
+        agentScheduler.noteBodyRendered();
+        flags.content = false;
         touched = true;
       } else {
-        scheduleBodyCatchup();
+        agentScheduler.scheduleBodyCatchup();
       }
     }
     if (touched && scrollPinned) R.messages.scrollTop = R.messages.scrollHeight;
@@ -2724,6 +2767,12 @@ export async function createChatView() {
       card.append(...parts);
       return card;
     }
+    // 响应锁（r43 B 包 / 验收 7f）：建卡时捕获身份，渲染按状态表定按钮可用性——
+    // 'locked'（恢复核验中，S12：先出禁用卡，对账完成后整体重画开放）/'sent'（已发送
+    // 结果未知，保持锁定）→ 禁用；'open' → 可点。locked 是核验期的临时态（verifying
+    // 全局开关），不写进状态表，核验结束自然开放
+    const captured = { sessionId: agentTurn.sessionId, requestId: perm.requestId };
+    const respondState = permRespond.stateOf(perm.requestId);
     const actions = document.createElement('div');
     actions.className = 'om-perm-actions';
     const allow = document.createElement('button');
@@ -2732,12 +2781,26 @@ export async function createChatView() {
     const deny = document.createElement('button');
     deny.className = 'om-perm-deny';
     deny.textContent = '拒绝';
+    if (respondState !== 'open') {
+      allow.disabled = true;
+      deny.disabled = true;
+      if (respondState === 'locked') {
+        const note = document.createElement('div');
+        note.className = 'om-perm-reason';
+        note.textContent = '恢复核验中，稍候可操作…';
+        parts.push(note);
+      }
+    }
     const respond = (outcome) => {
+      // 最多发送一次：非 open 状态的点击一律忽略；旧 DOM 回调（会话已换代 / 已占锁）不发送
+      if (!canSendResponse(permRespond, captured, agentTurn?.sessionId)) return;
       applyEvent(agentTurn.state, { kind: 'permission_settled', requestId: perm.requestId });
-      agentClient.respondPermission(agentTurn.sessionId, perm.requestId, outcome).catch((e) => {
+      agentClient.respondPermission(captured.sessionId, perm.requestId, outcome).catch((e) => {
+        // 已发送结果未知：保持锁定不回退可点，等桥侧 settled / 超时收场
         showToast(R.toast, `审批发送失败：${e.message}`, 'error');
       });
       card.remove();
+      permRespond.release(perm.requestId);
       // 形态即状态（二十五轮）：应答即回「running」（与 bridge 回帧的 settled 复位重复也无妨，状态幂等）
       notifyHostTask('running');
     };
@@ -2887,8 +2950,7 @@ export async function createChatView() {
         ({ sessionId, workspacePath } = await agentClient.newSession({ agentId, ...bridgeParams }));
       }
       conv.agentId = agentId;
-      agentPending.content = agentPending.thought = agentPending.steps = agentPending.meta = false;
-      agentBodyAt = 0;
+      agentScheduler.begin(); // 轮生命周期起点：清 pending 标志与正文时间，作废上一轮在途回调
       agentTurn = {
         sessionId,
         state: createTurnState(),
@@ -2930,10 +2992,8 @@ export async function createChatView() {
       showToast(R.toast, `本轮发送失败：${localError}`, 'error');
     }
     await persist();
-    if (agentRaf) cancelAnimationFrame(agentRaf);
-    agentRaf = 0;
-    clearTimeout(agentBodyTimer);
-    agentBodyTimer = 0;
+    agentScheduler.end(); // 轮收尾：作废在途 rAF / 正文兜底回调（幂等）
+    permRespond.clear(); // 响应锁随轮清空：旧 DOM 回调（持有旧 requestId）不能再对任何请求占锁
     clearInterval(runTimer);
     answerWrap?.classList.remove('om-streaming');
     liveEl.querySelector('.om-perm')?.remove();

@@ -138,8 +138,10 @@ export function preToolUseHook({ onPermission, turnSignal, timeoutMs = REDLINE_T
     if (!matched.length) return {};
     const title = String(input?.tool_name || '');
     const outcome = await Promise.race([
-      // 审批管线自己出错（不该发生）：按拒绝收口——钩子的故障既不打断这轮，也不悄悄放行
-      Promise.resolve().then(() => onPermission({ title, detail: summarizeInput(input?.tool_input), redLine: true, matched, reason: REDLINE_REASON })).catch(() => 'deny'),
+      // 审批管线自己出错（不该发生）：按拒绝收口——钩子的故障既不打断这轮，也不悄悄放行。
+      // 第二参带 hookSignal：hook 独立中止（D5③）接入桥侧审批的同一撤销路径——钩子这边按
+      // 拒绝收场的同时，桥里还挂着的这张卡也同步撤下（不再等满 180 秒）
+      Promise.resolve().then(() => onPermission({ title, detail: summarizeInput(input?.tool_input), redLine: true, matched, reason: REDLINE_REASON }, { abortSignal: hookSignal })).catch(() => 'deny'),
       signalOutcome(turnSignal),
       signalOutcome(hookSignal),
       new Promise((resolve) => { const t = setTimeout(() => resolve('timeout'), Math.max(0, timeoutMs)); if (typeof t.unref === 'function') t.unref(); }),
@@ -262,7 +264,9 @@ export const claudeAdapter = {
 
   // 跑一个 turn：文本增量、思考增量、工具调用、审批、结果全部经 emit 出去。
   // 结束保证发 turn_end（含 abort 宽限超时的强制收场）；signal 已中止时 stopReason='cancelled'。
-  async startTurn(session, text, { emit, signal, onPermission, requestExt, caps }) {
+  // r43 B 包：onPermissionWithGrant / consumeGrant / isCtxLive / sessionCtx 由 server.runTurn
+  // 按「本轮不可变上下文」注入（页面执行 handler 走 grant 通道，其余消费者字符串路径不变）。
+  async startTurn(session, text, { emit, signal, onPermission, onPermissionWithGrant, consumeGrant, isCtxLive, sessionCtx, requestExt, caps }) {
     const abort = new AbortController();
     let ended = false;
     const endTurn = (ev) => { if (ended) return; ended = true; emit(ev); };
@@ -322,7 +326,7 @@ export const claudeAdapter = {
       // mcp__vela-page__read_current_page。
       ...(caps?.pageRead && typeof requestExt === 'function'
         ? {
-            mcpServers: { [PAGE_SERVER_NAME]: createPageReadMcpServer({ caps, requestExt, onPermission }) },
+            mcpServers: { [PAGE_SERVER_NAME]: createPageReadMcpServer({ caps, requestExt, onPermission, onPermissionWithGrant, consumeGrant, isCtxLive }) },
             strictMcpConfig: true,
           }
         : {}),

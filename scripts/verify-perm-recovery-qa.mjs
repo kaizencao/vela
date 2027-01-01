@@ -1,0 +1,545 @@
+#!/usr/bin/env node
+// r43 B 包 QA verify（离线 Node，零浏览器、零第三方依赖）：PRD §七验收 7a-7h + TRD §3.3 迟到响应矩阵。
+// 三块真实件直驱（禁替身 UI 状态）：
+//   调度器 createTurnScheduler（假时钟 / 假 rAF）→ 7a 兜底渲染 / 7b 竞速仅一次 / 7c 回前台 / 7e 旧回调隔离 / teardown 幂等；
+//   桥侧 createHub（真队列 / 票据 / 撤销 / 恢复登记）→ 7g 迟到允许 0 次执行 + 授权矩阵；
+//   render.js applyEvent + perm-recovery-ui（真状态落地）→ 7d 无可操作旧卡 / 7f 响应锁最多发送一次。
+// 另钉 client.permRecovery 的 bad-op→unsupported 翻译（假 ws 注入单例）与 K5 / grant 契约形状。
+
+import assert from 'node:assert/strict';
+import { createHub, REDLINE_TIMEOUT_TEXT } from '../bridge/turn.js';
+import { createTurnScheduler } from '../src/ui/turn-scheduler.js';
+import {
+  createPermRespondTable, canSendResponse,
+  isValidRecoveryResponse, recoveryResponseIsStale, recoveryApplyEvents,
+} from '../src/ui/perm-recovery-ui.js';
+import { createTurnState, applyEvent } from '../src/agent/render.js';
+import { getAgentClient } from '../src/agent/client.js';
+import {
+  GRANT_FIELDS, TURN_CONTEXT_FIELDS,
+  PERM_RECOVERY_REQUEST_FIELDS, PERM_RECOVERY_RESPONSE_FIELDS,
+  PERM_RECOVERY_REQUEST_ITEM_FIELDS, PERM_RECOVERY_UNSUPPORTED,
+} from '../src/llm/nav-contracts.js';
+
+let passed = 0;
+const groups = [];
+function section(name) { groups.push(name); console.log(`\n== ${name}`); }
+function ok(cond, msg) { assert.ok(cond, msg); passed += 1; console.log(`   ok ${msg}`); }
+function eq(actual, expected, msg) { assert.deepEqual(actual, expected, msg); passed += 1; console.log(`   ok ${msg}`); }
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// hub 的审批计时器 unref'd（防挂死惯例）：裸 top-level await 时事件循环没有别的活计，
+// unref'd setTimeout 到点不触发——保活一个 ref'd 空转 interval，收尾再清
+const keepAlive = setInterval(() => {}, 1000);
+
+// ---------- 假时钟 / 假 rAF（§1 调度器用） ----------
+
+function makeClock() {
+  const rafs = new Map();
+  const timers = new Map();
+  let rafId = 0;
+  let timerId = 0;
+  let nowMs = 1000;
+  let visibleCbs = [];
+  return {
+    now: () => nowMs,
+    raf(cb) { rafId += 1; rafs.set(rafId, cb); return rafId; },
+    cancelRaf(id) { rafs.delete(id); },
+    timer(cb, ms) { timerId += 1; timers.set(timerId, { cb, at: nowMs + ms }); return timerId; },
+    clearTimer(id) { timers.delete(id); },
+    onVisible(cb) { visibleCbs.push(cb); return cb; },
+    offVisible(cb) { visibleCbs = visibleCbs.filter((f) => f !== cb); },
+    fireRaf() { const list = [...rafs.values()]; rafs.clear(); for (const cb of list) cb(); },
+    advance(ms) {
+      nowMs += ms;
+      for (const [id, t] of [...timers]) {
+        if (t.at <= nowMs) { timers.delete(id); t.cb(); }
+      }
+    },
+    goVisible() { for (const cb of [...visibleCbs]) cb(); },
+    rafPending: () => rafs.size,
+    timerPending: () => timers.size,
+    get visibleCount() { return visibleCbs.length; },
+  };
+}
+
+// 调度器 + 计数 flush 的组合件：「渲染一次」按真正干了活的 flush 次数计（空转 flush 不计）
+function makeFlushedScheduler(clock, bodyMs = 250) {
+  let renders = 0;
+  let flags = null; // 指向待建调度器的 flags（闭包先建、后接线）
+  const countFlush = () => {
+    if (flags && (flags.content || flags.thought || flags.steps || flags.meta)) {
+      renders += 1;
+      flags.content = flags.thought = flags.steps = flags.meta = false;
+    }
+  };
+  const scheduler = createTurnScheduler({
+    raf: clock.raf, cancelRaf: clock.cancelRaf,
+    timer: clock.timer, clearTimer: clock.clearTimer,
+    onVisible: clock.onVisible, offVisible: clock.offVisible,
+    now: clock.now, bodyMs,
+    flush: countFlush,
+  });
+  flags = scheduler.flags;
+  return { scheduler, renders: () => renders };
+}
+
+// ---------- §1 调度器（验收 7a / 7b / 7c / 7e + teardown 幂等） ----------
+
+section('调度器：7a rAF 永不回调仍经兜底渲染');
+{
+  const clock = makeClock();
+  const { scheduler: s, renders } = makeFlushedScheduler(clock, 250);
+  s.flags.content = true;
+  s.schedule(); // rAF 挂起后永不回调（隐藏页）
+  s.scheduleBodyCatchup();
+  ok(clock.rafPending() === 1, 'rAF 在途句柄已登记');
+  clock.advance(250); // 正文兜底到点：接管渲染链路直渲
+  ok(renders() === 1, '7a：rAF 永不回调，兜底计时器到点渲染了 1 次');
+  s.flags.steps = true;
+  s.schedule(); // 内部句柄已被兜底接管清零：能再次排队（孤儿回调留在假时钟里无碍）
+  ok(clock.rafPending() === 2, '兜底接管后渲染链路未被占位堵死');
+  s.dispose();
+}
+
+section('调度器：7b rAF + 定时器竞速仅渲染一次');
+{
+  // 方向一：rAF 先落地，兜底到点时已无积压 → 不再渲染
+  const clock = makeClock();
+  const { scheduler: s, renders } = makeFlushedScheduler(clock, 250);
+  s.flags.content = true;
+  s.schedule();
+  s.scheduleBodyCatchup();
+  clock.fireRaf(); // rAF 赢得竞速
+  ok(renders() ===1, 'rAF 落地渲染 1 次');
+  clock.advance(250); // 兜底到点：无积压，早退
+  ok(renders() ===1, '7b：兜底不再二次渲染（合计恰好 1 次）');
+  s.dispose();
+  // 方向二：兜底先到点（rAF 慢），随后落地的 rAF 只幂等空转
+  const clock2 = makeClock();
+  const { scheduler: s2, renders: renders2 } = makeFlushedScheduler(clock2, 100);
+  s2.flags.content = true;
+  s2.schedule();
+  s2.scheduleBodyCatchup();
+  clock2.advance(100); // 兜底先赢
+  ok(renders2() === 1, '兜底先到点渲染 1 次');
+  clock2.fireRaf(); // 迟到 rAF：空转
+  ok(renders2() === 1, '7b：迟到 rAF 空转不渲染（合计恰好 1 次）');
+  s2.dispose();
+}
+
+section('调度器：7c 回前台立即补渲染 + dispose 注销可见性监听');
+{
+  const clock = makeClock();
+  const { scheduler: s, renders } = makeFlushedScheduler(clock, 0);
+  ok(clock.visibleCount === 1, '可见性监听已注册');
+  s.flags.content = true;
+  s.schedule();
+  clock.goVisible(); // 回前台：有在途回调不重复排（等 rAF 落地）
+  ok(renders() ===0, '在途回调存在时不重复排');
+  clock.fireRaf();
+  ok(renders() ===1, 'rAF 落地渲染');
+  s.flags.meta = true;
+  clock.goVisible(); // 无在途：立即补一次 flush（7c——不用等下一条消息）
+  ok(renders() ===2, '7c：回前台立即补渲染');
+  s.dispose();
+  ok(clock.visibleCount === 0, 'dispose 注销了可见性监听');
+  s.flags.meta = true;
+  clock.goVisible();
+  ok(renders() ===2, 'dispose 后回前台不再渲染');
+  s.dispose(); // 幂等
+  s.end(); // 已销毁的调度器 end 也不炸
+  ok(true, 'teardown 幂等：dispose/end 重复调用不炸');
+}
+
+section('调度器：7e 旧回调隔离（begin/end 代次作废）');
+{
+  const clock = makeClock();
+  const { scheduler: s, renders } = makeFlushedScheduler(clock, 100);
+  s.begin(); // 第 1 轮
+  s.flags.content = true;
+  s.schedule();
+  s.scheduleBodyCatchup();
+  s.end(); // 轮收尾：作废在途 rAF 与兜底计时器
+  ok(clock.rafPending() === 0, 'end 取消在途 rAF');
+  ok(clock.timerPending() === 0, 'end 取消在途兜底计时器');
+  clock.fireRaf();
+  clock.advance(100);
+  ok(renders() ===0, '7e：旧轮回调落地一律丢弃，新轮零污染');
+  s.begin(); // 第 2 轮复用同一调度器
+  ok(!s.flags.content && !s.flags.thought && !s.flags.steps && !s.flags.meta, 'begin 清空全部 pending 标志');
+  ok(s.shouldRenderBodyNow(), 'begin 重置正文节流窗（lastBodyAt 清零）');
+  s.dispose();
+}
+
+// ---------- §2 响应锁（验收 7f） ----------
+
+section('响应锁：状态表三态与最多发送一次');
+{
+  const t = createPermRespondTable();
+  eq(t.stateOf('p1'), 'open', '未登记请求默认 open');
+  ok(t.actionable('p1'), 'open 可操作');
+  ok(t.markSent('p1') === true, '首次占锁成功');
+  eq(t.stateOf('p1'), 'sent', '已标 sent');
+  ok(!t.markSent('p1'), '7f：已发送的请求二次占锁拒绝（最多发送一次）');
+  ok(!t.actionable('p1'), 'sent 不可操作（结果未知保持锁定）');
+  t.release('p1');
+  eq(t.stateOf('p1'), 'open', 'release 后回到 open（桥侧 settled 收场释放）');
+}
+
+section('响应锁：旧 DOM 回调不能操作新会话 / 恢复核验期锁定');
+{
+  const t = createPermRespondTable();
+  const oldCard = { sessionId: 's:old', requestId: 'p1' };
+  ok(!canSendResponse(t, oldCard, 's:new'), '7f：旧回调持有旧 sessionId，不能操作新会话的请求');
+  eq(t.stateOf('p1'), 'open', '被拒的占锁不落表（状态不被旧回调污染）');
+  ok(canSendResponse(t, { sessionId: 's:new', requestId: 'p1' }, 's:new') === true, '身份一致 + open → 占锁发送');
+  // 恢复核验期（S12）：一律 locked
+  let verifying = true;
+  const tv = createPermRespondTable({ verifying: () => verifying });
+  eq(tv.stateOf('p9'), 'locked', '核验期 stateOf 一律 locked');
+  ok(!tv.markSent('p9'), '核验期不发送');
+  tv.lock('p9');
+  verifying = false;
+  eq(tv.stateOf('p9'), 'locked', '核验结束，显式 lock 的请求保持锁定');
+  tv.release('p9');
+  eq(tv.stateOf('p9'), 'open', 'release 解锁');
+  tv.markSent('p2');
+  tv.clear();
+  eq(tv.stateOf('p2'), 'open', 'clear 清空全表（轮收尾：旧回调不能再对任何请求占锁）');
+}
+
+// ---------- §3 桥侧 hub：迟到响应矩阵（验收 7g）+ 授权矩阵 ----------
+
+// 起一个带不可变 turn 上下文的会话（模拟 server.runTurn 的捕获）
+function makeTurn(hub) {
+  const s = hub.create({ agentId: 'claude' });
+  s.turnSeq += 1;
+  const ac = new AbortController();
+  const ctx = { sessionId: s.id, turnId: s.turnSeq, signal: ac.signal };
+  s.turnCtx = ctx;
+  return { s, ctx, ac };
+}
+
+section('hub：grant 正常链路——allow 建票据、同步核销恰一次');
+{
+  const hub = createHub();
+  const { s, ctx } = makeTurn(hub);
+  const p = hub.requestPermissionWithGrant(ctx, { title: '点击「发布」' }, { actionRef: 'omx-1', tabId: 7 });
+  const req = hub.replay(s, 0)[0].event;
+  eq(req.kind, 'permission_request', '发卡事件');
+  ok(typeof req.issuedTs === 'number' && typeof req.expiresTs === 'number' && req.expiresTs >= req.issuedTs,
+    '第 7 条契约：permission_request 带 issuedTs/expiresTs');
+  hub.respondPermission(s, [...s.pending.keys()][0], 'allow'); // 用户点「允许」
+  const r = await p;
+  ok(r.ok === true && typeof r.grantTicket === 'string', 'allow → {ok:true, grantTicket}');
+  eq(Object.keys(s.grants.get(r.grantTicket)), [...GRANT_FIELDS], '票据键序与 GRANT_FIELDS 逐字一致');
+  const expected = { actionRef: 'omx-1', tabId: 7 };
+  ok(hub.consumeGrant(ctx, r.grantTicket, expected) === true, '首次核销成功');
+  ok(hub.consumeGrant(ctx, r.grantTicket, expected) === false, '二次核销失败（consumed）');
+  ok(hub.consumeGrant(ctx, 'g999', expected) === false, '伪造票据核销失败');
+  ok(hub.consumeGrant(ctx, r.grantTicket, { actionRef: 'omx-other', tabId: 7 }) === false, 'actionRef 不一致核销失败');
+  ok(hub.consumeGrant(ctx, r.grantTicket, { actionRef: 'omx-1', tabId: 8 }) === false, 'tabId 不一致核销失败');
+  hub.abortAllPermissions(ctx); // 清场（票据作废）
+}
+
+section('hub：字符串路径 allow 不建票据、队列位立即释放');
+{
+  const hub = createHub();
+  const { s, ctx } = makeTurn(hub);
+  const pStr = hub.requestPermission(s, { title: '读页面' }, { sessionCtx: ctx });
+  hub.respondPermission(s, [...s.pending.keys()][0], 'allow');
+  eq(await pStr, 'allow', '字符串路径返回 allow');
+  ok(s.grants.size === 0, '字符串消费者的 allow 不建票据');
+  const pGrant = hub.requestPermissionWithGrant(ctx, { title: '点击' }, { actionRef: 'a', tabId: 1 });
+  hub.respondPermission(s, [...s.pending.keys()][0], 'allow');
+  const r = await pGrant;
+  ok(r.ok === true, '字符串收场后队列位释放，grant 请求立即激活（不再等待）');
+  hub.consumeGrant(ctx, r.grantTicket, { actionRef: 'a', tabId: 1 }); // 清场（释放队列位）
+}
+
+section('hub：验收 7h——同轮两个待审批，队列串行出队');
+{
+  const hub = createHub();
+  const { s, ctx } = makeTurn(hub);
+  const p1 = hub.requestPermissionWithGrant(ctx, { title: '第一张' }, { actionRef: 'a1', tabId: 1 });
+  const p2 = hub.requestPermissionWithGrant(ctx, { title: '第二张' }, { actionRef: 'a2', tabId: 1 });
+  ok(s.pending.size === 1, '活审批在位时第二张入队不激活');
+  hub.respondPermission(s, [...s.pending.keys()][0], 'allow'); // 第一张 allow
+  const r1 = await p1;
+  ok(r1.ok === true, '第一张 allow 建票据');
+  ok(s.pending.size === 0, '票据未消费：第二张仍在队列（不出队）');
+  ok(hub.consumeGrant(ctx, r1.grantTicket, { actionRef: 'a1', tabId: 1 }) === true, '核销票据');
+  ok(s.pending.size === 1, '票据核销 → 队列位释放，第二张立即出队激活');
+  hub.respondPermission(s, [...s.pending.keys()][0], 'deny');
+  eq(await p2, { ok: false, outcome: 'deny' }, '出队后的卡正常收场');
+  // 消费票据后「新来的」请求也立即激活（活审批判定：挂起卡 或 未消费票据）
+  const p3 = hub.requestPermissionWithGrant(ctx, { title: '第三张' }, { actionRef: 'a3', tabId: 1 });
+  ok(s.pending.size === 1, '票据已消费、无挂起卡：新请求直接激活');
+  hub.abortAllPermissions(ctx);
+  eq(await p3, { ok: false, outcome: 'aborted' }, '清场');
+}
+
+section('hub：7g——取消后迟到允许，票据 0 次建立、核销 0 次成功');
+{
+  const hub = createHub();
+  const { s, ctx, ac } = makeTurn(hub);
+  const p = hub.requestPermissionWithGrant(ctx, { title: '点击' }, { actionRef: 'a', tabId: 1 });
+  const seq0 = s.seq;
+  ac.abort();
+  hub.abortAllPermissions(ctx); // cancel / hook 中止接的同一撤销路径
+  eq(await p, { ok: false, outcome: 'aborted' }, '挂起中的审批按中止收场');
+  const settled = hub.replay(s, seq0).map((f) => f.event);
+  const settledEv = settled.find((e) => e.kind === 'permission_settled');
+  ok(settledEv && settledEv.reason === 'aborted', '补 permission_settled 作失效依据（前端撤卡）');
+  ok(!hub.respondPermission(s, settledEv.requestId, 'allow'), '7g：取消后迟到的「允许」落不到任何条目');
+  ok(s.grants.size === 0, '票据 0 次建立');
+  ok(hub.consumeGrant(ctx, 'g1', {}) === false, '核销 0 次成功');
+  // 撤销后同一上下文再注册：注册前检查直接按中止收场
+  eq(await hub.requestPermissionWithGrant(ctx, { title: '再点' }, { actionRef: 'a', tabId: 1 }),
+    { ok: false, outcome: 'aborted' }, 'signal 已 aborted：注册前检查拒绝，不挂 pending');
+  ok(s.pending.size === 0, '未挂 pending');
+}
+
+section('hub：turn 结束（换代）后迟到允许——上下文核对拒绝');
+{
+  const hub = createHub();
+  const t1 = makeTurn(hub);
+  const p = hub.requestPermissionWithGrant(t1.ctx, { title: '点击' }, { actionRef: 'a', tabId: 1 });
+  hub.abortAllPermissions(t1.ctx); // runTurn finally 撤审批
+  eq(await p, { ok: false, outcome: 'aborted' }, 'T1 收尾撤销挂起审批');
+  t1.s.turnSeq += 1; // T2 启动：换代
+  const ctx2 = { sessionId: t1.s.id, turnId: t1.s.turnSeq, signal: new AbortController().signal };
+  t1.s.turnCtx = ctx2;
+  ok(!hub.respondPermission(t1.s, [...t1.s.permLog.keys()][0], 'allow'), 'turn 结束后迟到允许落不到条目（已收场）');
+  // T1 的 meta 迟到遇 T2：用旧上下文注册 → 注册前检查按中止收场（引用不相等）
+  eq(await hub.requestPermissionWithGrant(t1.ctx, { title: '旧轮点击' }, { actionRef: 'a', tabId: 1 }),
+    { ok: false, outcome: 'aborted' }, 'T1 迟到请求遇 T2：上下文核对拒绝');
+  ok(t1.s.pending.size === 0, '不挂 pending 不弹卡');
+  const okP = hub.requestPermissionWithGrant(ctx2, { title: '新轮点击' }, { actionRef: 'a', tabId: 1 });
+  ok(t1.s.pending.size === 1, 'T2 上下文正常激活');
+  hub.abortAllPermissions(ctx2);
+  eq(await okP, { ok: false, outcome: 'aborted' }, '清场');
+}
+
+section('hub：超时收场——普通 deny / 红线 timeout 定格文案');
+{
+  const hub = createHub();
+  const { s, ctx } = makeTurn(hub);
+  const seq0 = s.seq;
+  const pNormal = hub.requestPermission(s, { title: '普通' }, { sessionCtx: ctx, timeoutMs: 30 });
+  const pRed = hub.requestPermission(s, { title: '红线', redLine: true, matched: ['验证码'], reason: '命中' },
+    { sessionCtx: ctx, timeoutMs: 30 });
+  eq(await pNormal, 'deny', '普通审批超时按 deny 收场');
+  eq(await pRed, 'timeout', '红线审批超时按 timeout 收场');
+  const settledEvs = hub.replay(s, seq0).map((f) => f.event).filter((e) => e.kind === 'permission_settled');
+  ok(settledEvs.length === 2, '两张卡各补一条 settled 事件（可验证的失效依据）');
+  eq(settledEvs.find((e) => e.message)?.message, REDLINE_TIMEOUT_TEXT, '红线超时事件带定格文案');
+  ok(s.grants.size === 0, '超时不建票据');
+  ok(hub.respondPermission(s, [...s.permLog.keys()][0], 'allow') === false, '已收场卡 respond 无效');
+}
+
+section('hub：到期前批准、到期后消费——同步 Date.now 拒绝');
+{
+  const hub = createHub();
+  const { s, ctx } = makeTurn(hub);
+  const p = hub.requestPermissionWithGrant(ctx, { title: '点击' }, { actionRef: 'a', tabId: 1, timeoutMs: 40 });
+  hub.respondPermission(s, [...s.pending.keys()][0], 'allow'); // 到期内批准
+  const r = await p;
+  ok(r.ok === true, '批准成功建票据');
+  ok(hub.consumeGrant(ctx, r.grantTicket, { actionRef: 'a', tabId: 1 }) === true, '到期内核销成功');
+  // 票据过期后再消费（惰性过期：Date.now 现查）——短 TTL 审批的票据 expiresTs 取 min
+  const p2 = hub.requestPermissionWithGrant(ctx, { title: '点击2' }, { actionRef: 'a2', tabId: 1, timeoutMs: 30 });
+  hub.respondPermission(s, [...s.pending.keys()][0], 'allow');
+  const r2 = await p2;
+  ok(r2.ok === true, '第二张批准建票据');
+  await sleep(45); // 审批 30ms 到期 < GRANT_TTL 5s：票据此刻已过期
+  ok(hub.consumeGrant(ctx, r2.grantTicket, { actionRef: 'a2', tabId: 1 }) === false,
+    '到期后消费被同步 Date.now 拒绝（到期前批准、到期后消费的竞态封死）');
+  ok(s.grants.get(r2.grantTicket) === undefined, '过期票据已惰性清理');
+  hub.abortAllPermissions(ctx);
+}
+
+section('hub：排队条目 hook 独立中止——静默落地、原子封闭收掉其余排队');
+{
+  const hub = createHub();
+  const { s, ctx } = makeTurn(hub);
+  const hook1 = new AbortController();
+  const hook2 = new AbortController();
+  const p1 = hub.requestPermissionWithGrant(ctx, { title: '第一张' }, { actionRef: 'a', tabId: 1, abortSignal: hook1.signal });
+  const p2 = hub.requestPermissionWithGrant(ctx, { title: '第二张' }, { actionRef: 'a', tabId: 1, abortSignal: hook2.signal });
+  const p3 = hub.requestPermissionWithGrant(ctx, { title: '第三张' }, { actionRef: 'a', tabId: 1 });
+  ok(s.pending.size === 1, '第二、三张排队中');
+  const seq0 = s.seq;
+  hook2.abort(); // 排队条目的 hook 超时：静默收场（没发过卡，无 settled 事件）
+  eq(await p2, { ok: false, outcome: 'aborted' }, '排队条目按中止落地');
+  ok(s.seq === seq0, '排队条目没发过卡：零事件');
+  ok(s.pending.size === 1, '活审批不受排队条目中止影响');
+  hub.abortQueued(ctx); // 原子封闭（先标 closed 再逐条收场）：仍在排队的第三张一并落地
+  eq(await p3, { ok: false, outcome: 'aborted' }, '封闭收掉其余排队条目');
+  ok(s.seq === seq0, '第三张也是排队中收场：零事件');
+  ok(s.pending.size === 1, '活审批不受封闭影响');
+  hub.abortAllPermissions(ctx);
+  eq(await p1, { ok: false, outcome: 'aborted' }, '收尾撤销第一张');
+}
+
+section('hub：perm.recovery 状态源——只给发过的审批、形状逐字钉契约');
+{
+  const hub = createHub();
+  const { s, ctx } = makeTurn(hub);
+  const pFirst = hub.requestPermissionWithGrant(ctx, { title: '先收场' }, { actionRef: 'a', tabId: 1 });
+  hub.respondPermission(s, [...s.pending.keys()][0], 'allow');
+  const rFirst = await pFirst;
+  hub.consumeGrant(ctx, rFirst.grantTicket, { actionRef: 'a', tabId: 1 }); // 队列位释放
+  const pGone = hub.requestPermission(s, { title: '已超时' }, { sessionCtx: ctx, timeoutMs: 20 });
+  eq(await pGone, 'deny', '第二张激活后超时收场');
+  const pOpen = hub.requestPermissionWithGrant(ctx, { title: '还开着' }, { actionRef: 'a', tabId: 1 });
+  hub.requestPermissionWithGrant(ctx, { title: '还在排队' }, { actionRef: 'a', tabId: 1 }); // 排队：没发过卡不进登记
+  let openResolved = false;
+  pOpen.then(() => { openResolved = true; }).catch(() => {});
+  await sleep(10);
+  ok(!openResolved, '活审批 promise 仍挂起（未收场）');
+  const items = hub.recoveryRequests(s, null, 0);
+  eq(items.map((i) => i.state), ['settled', 'settled', 'open'], '恢复登记按发卡序，排队条目不在（没发过卡）');
+  for (const item of items) {
+    eq(Object.keys(item), [...PERM_RECOVERY_REQUEST_ITEM_FIELDS], `K5 item 字段逐字一致（${item.requestId}）`);
+  }
+  const byTurn = hub.recoveryRequests(s, ctx.turnId, 0);
+  ok(byTurn.length === items.length, '同轮登记按 turnId 过滤后一致');
+  ok(hub.recoveryRequests(s, null, s.seq).length === 0, 'sinceSeq 之后的登记为空（无新发卡）');
+  hub.abortAllPermissions(ctx); // open 卡撤销 + 排队条目封闭落地
+  await pOpen;
+  const after = hub.recoveryRequests(s, null, 0);
+  eq(after.map((i) => i.state), ['settled', 'settled', 'settled'], '撤销后全部 settled（无可操作旧卡）');
+  ok(after.every((i) => ['allow', 'deny', 'timeout', 'aborted'].includes(i.settledOutcome)),
+    'settledOutcome 是四种收场之一');
+}
+
+section('hub：字符串路径四消费者回归（无 sessionCtx 直通）');
+{
+  const hub = createHub();
+  const s = hub.create({ agentId: 'claude' }); // 生产接线恒带 sessionCtx；无 ctx 是旧行为兼容面
+  let p = hub.requestPermission(s, { title: 'a' });
+  hub.respondPermission(s, [...s.pending.keys()][0], 'allow');
+  eq(await p, 'allow', 'respond allow → allow');
+  p = hub.requestPermission(s, { title: 'b' });
+  hub.respondPermission(s, [...s.pending.keys()][0], 'deny');
+  eq(await p, 'deny', 'respond deny → deny');
+  p = hub.requestPermission(s, { title: 'c', redLine: true }, { timeoutMs: 20 });
+  eq(await p, 'timeout', '超时 → timeout');
+  p = hub.requestPermission(s, { title: 'd' }, { abortSignal: AbortSignal.abort() });
+  eq(await p, 'aborted', '预中止信号 → aborted');
+  eq(Object.keys(hub.recoveryRequests(s, null, 0)[0]), [...PERM_RECOVERY_REQUEST_ITEM_FIELDS],
+    '登记形状同契约（对外投影剥内部 turnId/emitSeq）');
+}
+
+// ---------- §4 前端恢复链（验收 7d）+ K5 纯函数 ----------
+
+section('恢复链：7d——撤销 / 超时 / turn 结束后无可操作旧卡（普通 + 红线）');
+{
+  // 普通卡 + 桥侧中止：settled 无 reason 定格 → 卡撤下（state.permission = null）
+  const st1 = createTurnState();
+  applyEvent(st1, { kind: 'permission_request', requestId: 'p1', title: '点击', issuedTs: 1, expiresTs: 2 });
+  ok(st1.permission?.requestId === 'p1', '卡在画');
+  applyEvent(st1, { kind: 'permission_settled', requestId: 'p1', outcome: 'deny', reason: 'aborted' });
+  eq(st1.permission, null, '7d（普通×中止）：卡撤下，无可操作旧卡');
+  // 红线卡 + 超时：定格已拒绝状态（不可操作）
+  const st2 = createTurnState();
+  applyEvent(st2, { kind: 'permission_request', requestId: 'p2', title: '内网地址', redLine: true, matched: ['192.168.1.1'], reason: 'r' });
+  ok(st2.permission?.redLine === true, '红线卡带装饰');
+  applyEvent(st2, { kind: 'permission_settled', requestId: 'p2', outcome: 'deny', reason: 'timeout', message: REDLINE_TIMEOUT_TEXT });
+  eq(st2.permission.settled, { reason: 'timeout', message: REDLINE_TIMEOUT_TEXT }, '7d（红线×超时）：卡定格已拒绝，无可点按钮态');
+  // turn 结束：stopReason 落地；残卡在中止 settled 后撤下
+  const st3 = createTurnState();
+  applyEvent(st3, { kind: 'permission_request', requestId: 'p3', title: 'x' });
+  applyEvent(st3, { kind: 'turn_end', stopReason: 'interrupted' });
+  eq(st3.stopReason, 'interrupted', 'turn 结束落地');
+  applyEvent(st3, { kind: 'permission_settled', requestId: 'p3', outcome: 'deny', reason: 'aborted' });
+  eq(st3.permission, null, '7d（turn 结束×中止）：卡撤下');
+  // 别的 requestId 的 settled 不误撤当前卡
+  applyEvent(st3, { kind: 'permission_request', requestId: 'p4', title: 'y' });
+  applyEvent(st3, { kind: 'permission_settled', requestId: 'p9', outcome: 'deny', reason: 'aborted' });
+  ok(st3.permission?.requestId === 'p4', '单槽保留：异 id settled 不动当前卡');
+}
+
+section('恢复链：recoveryApplyEvents 只补仍 open 且不在画的卡');
+{
+  const evs = recoveryApplyEvents([
+    { requestId: 'p1', kind: 'normal', title: '还开着', issuedTs: 11, expiresTs: 22, state: 'open', settledOutcome: null },
+    { requestId: 'p2', kind: 'normal', title: '已收场', state: 'settled', settledOutcome: 'deny' },
+    { requestId: 'p3', kind: 'redline', title: '当前卡', state: 'open', settledOutcome: null },
+    { requestId: '', kind: 'normal', title: '畸形', state: 'open', settledOutcome: null },
+    null,
+  ], 'p3');
+  eq(evs.length, 1, '只补一张（settled 跳过不复活、当前卡跳过、畸形跳过）');
+  eq(evs[0], { kind: 'permission_request', requestId: 'p1', title: '还开着', issuedTs: 11, expiresTs: 22 },
+    '恢复事件形状：标题 + 时限，无 detail（K5 item 冻结无 detail）');
+  const st = createTurnState();
+  applyEvent(st, evs[0]); // 补事件经真实 applyEvent 落地：卡重建
+  ok(st.permission?.requestId === 'p1' && st.permission.title === '还开着', '恢复卡经真 applyEvent 重建');
+  ok(recoveryApplyEvents('x', null).length === 0, '非数组输入保守返回空');
+}
+
+section('恢复链：响应形状核对与单调序号');
+{
+  const good = { seq: 9, requests: [] };
+  ok(isValidRecoveryResponse(good), '形状齐 → 通过');
+  eq(Object.keys(good), [...PERM_RECOVERY_RESPONSE_FIELDS], '响应键序与契约逐字一致');
+  ok(!isValidRecoveryResponse({ seq: 9 }), '缺 requests → 丢弃');
+  ok(!isValidRecoveryResponse({ requests: [] }), '缺 seq → 丢弃');
+  ok(!isValidRecoveryResponse({ seq: 9, requests: 'x' }), 'requests 非数组 → 丢弃');
+  ok(!isValidRecoveryResponse(null), 'null → 丢弃');
+  ok(recoveryResponseIsStale({ seq: 5 }, 5), 'seq == lastSeq 是过期帧');
+  ok(recoveryResponseIsStale({ seq: 4 }, 5), 'seq < lastSeq 是过期帧');
+  ok(!recoveryResponseIsStale({ seq: 6 }, 5), 'seq > lastSeq 接受');
+  ok(!recoveryResponseIsStale({ seq: 'x' }, 5), 'seq 非数字不判过期（保守放行给形状核对兜底）');
+}
+
+section('恢复链：契约常量两端一致（扩展权威源 = 桥侧镜像）');
+{
+  const bridge = await import('../bridge/agents/contracts.js');
+  eq([...TURN_CONTEXT_FIELDS], [...bridge.TURN_CONTEXT_FIELDS], 'TURN_CONTEXT_FIELDS 两端一致');
+  eq([...PERM_RECOVERY_REQUEST_FIELDS], [...bridge.PERM_RECOVERY_REQUEST_FIELDS], 'PERM_RECOVERY_REQUEST_FIELDS 两端一致');
+  eq([...PERM_RECOVERY_RESPONSE_FIELDS], [...bridge.PERM_RECOVERY_RESPONSE_FIELDS], 'PERM_RECOVERY_RESPONSE_FIELDS 两端一致');
+  eq([...PERM_RECOVERY_REQUEST_ITEM_FIELDS], [...bridge.PERM_RECOVERY_REQUEST_ITEM_FIELDS], 'ITEM_FIELDS 两端一致');
+  eq({ ...PERM_RECOVERY_UNSUPPORTED }, { ...bridge.PERM_RECOVERY_UNSUPPORTED }, 'UNSUPPORTED 信号两端一致');
+  ok(bridge.GRANT_TTL_MS === 5000, 'GRANT_TTL_MS=5000（票据不延长原审批有效期的上限）');
+}
+
+// ---------- §5 client.permRecovery：bad-op → unsupported 翻译（假 ws 注入单例） ----------
+
+section('client.permRecovery：请求形状、bad-op 翻译、正常响应');
+{
+  const client = getAgentClient({});
+  const sent = [];
+  const reply = (m, body) => queueMicrotask(() => client._onMessage(JSON.stringify({ id: m.id, ...body })));
+  client._ws = {
+    readyState: 1, // WebSocket.OPEN
+    send(raw) {
+      const m = JSON.parse(raw);
+      sent.push(m);
+      reply(m, { ok: false, error: { code: 'bad-op', message: 'unknown op: perm.recovery' } }); // 旧桥
+    },
+  };
+  eq(await client.permRecovery('s:abc', null, 5), { ...PERM_RECOVERY_UNSUPPORTED },
+    '旧桥 bad-op → 翻译成 PERM_RECOVERY_UNSUPPORTED（保守降级信号）');
+  eq(sent[0].op, 'perm.recovery', 'op 名逐字一致');
+  eq(Object.keys(sent[0].params), PERM_RECOVERY_REQUEST_FIELDS.filter((k) => k !== 'op'),
+    '请求参数键与契约逐字一致（op 在帧顶、其余在 params）');
+  eq(sent[0].params.turnId, null, 'turnId 缺省传 null（全会话口径）');
+  client._ws.send = (raw) => { // 新桥正常响应
+    const m = JSON.parse(raw);
+    sent.push(m);
+    reply(m, { ok: true, result: { seq: 9, requests: [{ requestId: 'p1', state: 'open' }] } });
+  };
+  eq(await client.permRecovery('s:abc', 3, 7), { seq: 9, requests: [{ requestId: 'p1', state: 'open' }] },
+    '新桥正常响应原样返回');
+  ok(sent[1].params.turnId === 3 && sent[1].params.sinceSeq === 7, 'turnId / sinceSeq 透传');
+  client._ws = null;
+}
+
+// ---------- 汇总 ----------
+
+clearInterval(keepAlive);
+console.log(`\n全部通过：${passed} 项断言（${groups.length} 个组）`);

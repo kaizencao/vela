@@ -53,7 +53,7 @@ test('桥侧常量钉值：op / 超时 / 完整工具名 / server 名与版本',
   assert.equal(PAGE_SNAPSHOT_TIMEOUT_MS, 12000, '快照沿读页 12s');
   assert.equal(PAGE_CLICK_OP, 'page.click');
   assert.equal(PAGE_CLICK_TIMEOUT_MS, 36000, '点击 36s（PRD 钉值）');
-  assert.equal(PAGE_ACT_SERVER_VERSION, '1.2.0');
+  assert.equal(PAGE_ACT_SERVER_VERSION, '1.3.0');
   assert.equal(PAGE_ACT_SERVER_NAME, 'vela-page');
   assert.equal(PAGE_ACT_SERVER_NAME, PAGE_SERVER_NAME, 'page-act 副本与 page-tool 的 server 名一致（防 import 环的同值副本）');
   assert.equal(PAGE_SNAPSHOT_TOOL_NAME, 'page_snapshot_interactive');

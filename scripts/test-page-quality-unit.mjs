@@ -244,5 +244,5 @@ test('零新协商：hello caps 不变（字段存在性即协商），桥侧阈
   const vp = read('src/browser/viewport.js');
   assert.ok(vp.includes('export function needsShotHint'));
   const pkg = JSON.parse(read('bridge/package.json'));
-  assert.equal(pkg.version, '0.14.0');
+  assert.equal(pkg.version, '0.15.0');
 });

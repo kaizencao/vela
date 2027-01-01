@@ -197,8 +197,8 @@ test('红线：manifest 仅版本变更、bridge 零接线（桥侧常量原样�
   const manifest = JSON.parse(read('manifest.json'));
   // r40：1.18.0 → 1.19.0（页面操作原语）；r41：1.19.0 → 1.20.0（页面输入原语）；
   // r42：1.20.0 → 1.21.0（拟人四件套）；r42 最小修复：1.21.0 → 1.22.0（ref 作用域 /
-  // 任务目标页 / 策略五要素），权限表零改动
-  assert.equal(manifest.version, '1.22.0');
+  // 任务目标页 / 策略五要素）；r43：1.22.0 → 1.23.0（确定性控制层骨架），权限表零改动
+  assert.equal(manifest.version, '1.23.0');
   assert.deepEqual(manifest.permissions, ['storage', 'sidePanel', 'contextMenus', 'scripting', 'downloads', 'offscreen']);
   const pageTool = read('bridge/agents/page-tool.js');
   assert.equal(pageTool.includes('extractFrameText'), false, '桥不接触子帧抽取');

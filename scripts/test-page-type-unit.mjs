@@ -58,7 +58,7 @@ test('桥侧常量钉值：op / 超时 / 完整工具名 / server 名副本与�
   assert.equal(PAGE_TYPE_SERVER_NAME, PAGE_SERVER_NAME, '与 page-tool 组装的 server 名一致');
   assert.equal(PAGE_TYPE_TOOL_NAME, 'page_type');
   assert.equal(PAGE_TYPE_TOOL_FULL_NAME, 'mcp__vela-page__page_type');
-  assert.equal(PAGE_ACT_SERVER_VERSION, '1.2.0', 'server 版本 1.2.0（r41 四工具）');
+  assert.equal(PAGE_ACT_SERVER_VERSION, '1.3.0', 'server 版本 1.3.0（r43 确定性控制层）');
 });
 
 test('page-type.js 单向依赖：import page-act 复用 omxRefOf，不回头引 page-tool / page-act 不引 page-type', () => {
@@ -462,11 +462,11 @@ test('B3/B4：do 回执 note 判敏合并 + 敏感时三个地址出口只留 or
   assert.ok(plainNav.includes(`https://vela.test/search?q=${CODE}`), '非敏感地址出口保持原样');
 });
 
-test('版本钉：manifest 1.22.0 / bridge 0.14.0', () => {
+test('版本钉：manifest 1.23.0 / bridge 0.15.0', () => {
   const manifest = JSON.parse(read('manifest.json'));
-  assert.equal(manifest.version, '1.22.0');
+  assert.equal(manifest.version, '1.23.0');
   const pkg = JSON.parse(read('bridge/package.json'));
-  assert.equal(pkg.version, '0.14.0');
+  assert.equal(pkg.version, '0.15.0');
 });
 
 test('工具组装：createPageTypeTools 返回 1 个工具（page_type），MCP server 四工具齐', async () => {

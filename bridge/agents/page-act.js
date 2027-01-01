@@ -39,7 +39,7 @@ import { formatNavErrorText, navErrorBlock, semanticKeyOf, HOLD_CARD_LINE } from
 
 // 与 page-tool.js 的 PAGE_SERVER_NAME 同值（import 会成环，留同值副本 + 单测钉相等）
 export const PAGE_ACT_SERVER_NAME = 'vela-page';
-export const PAGE_ACT_SERVER_VERSION = '1.2.0';
+export const PAGE_ACT_SERVER_VERSION = '1.3.0';
 
 // hello caps 里的页面操作能力标记（扩展侧 src/agent/protocol.js helloCaps 与这里共用这一份拼写）
 export const PAGE_ACT_CAP = 'pageActV1';

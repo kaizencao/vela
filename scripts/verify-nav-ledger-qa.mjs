@@ -784,6 +784,66 @@ test('r43 B02-C：探针提前落定不提前终判——收尾等待仍覆盖�
   assert.deepEqual(g.__waits, [W - clk.value()], '收尾等待按完整剩余窗口计时，不按探针落定截断');
 });
 
+// ---------- r43 B03：重试计数以实例账本为唯一权威（评审 B03 三反例） ----------
+
+test('r43 B03-①：同键两个独立失败后重试第一个成功——键级计数回填派生值 1，独立失败实例保留不洗（修复前成功把整键计数清零）', async () => {
+  const clk = mkClock();
+  const g = mkGuard(clk);
+  const a1 = clickInst(g, { key: 'click_element #B03a', tabId: 1 });
+  g.recordAttempt('click_element #B03a', true, 1, a1.actionId); // 首败（窗口开 → pending_settle）
+  const a3 = clickInst(g, { key: 'click_element #B03a', tabId: 1 });
+  g.recordAttempt('click_element #B03a', true, 1, a3.actionId); // 同键第二独立失败
+  assert.equal(g.attempts.get('click_element #B03a').count, 2, '两次独立失败记 2（窗口开着不提前超限，验收 1j 语义）');
+
+  const a2 = g.armAction({ retryKey: 'click_element #B03a', kind: 'click', tabId: 1 });
+  assert.equal(a2.retryOfActionId, a1.actionId, '重试关系指向最早的开放失败实例 a1');
+  g.settleAction(a2.actionId, 'dispatched');
+  g.recordAttempt('click_element #B03a', false, 1, a2.actionId); // 重试成功——只应解除被重试的 a1
+
+  assert.equal(inst(g, a1.actionId).status, 'cleared', '重试链解除被重试实例 a1（历史失败转移 cleared）');
+  assert.equal(inst(g, a2.actionId).status, 'settled-success', '重试实例 a2 自身语义闭合成功');
+  assert.ok(inst(g, a3.actionId).status === 'pending_settle' || inst(g, a3.actionId).status === 'settled-failed', '独立失败实例 a3 保留（不被别人的成功洗掉）');
+  assert.equal(g.attempts.get('click_element #B03a').count, 1, '键级计数=派生值 1（修复前：成功回写把整键清零成 0，重试次数凭空蒸发）');
+  assert.equal(g.attempts.get('click_element #B03a').lastFailed, false, '本次成功按成功口径回写 lastFailed');
+  assert.ok(g.openFailures.has('click_element #B03a'), 'a3 未解除 → 键保持开放（D1 守卫既已保住，此处复核）');
+  assert.equal(g.checkRetry('click_element #B03a', 1), null, '计数 1 未超限，不误判');
+});
+
+test('r43 B03-②：同一 actionId 重复回写失败只计一次——聚合只随合法状态转移更新（修复前重复回写把计数顶到 2 误判超限）', async () => {
+  const clk = mkClock();
+  const g = mkGuard(clk);
+  const a = clickInst(g, { key: 'click_element #B03b', tabId: 1 });
+  g.recordAttempt('click_element #B03b', true, 1, a.actionId); // 首败 → pending_settle
+  clk.advance(ASSOCIATE_WINDOW_MS + 50); // 窗口到期（旧实现在此回写会因计数 2 且窗口关触发 markReturned）
+  g.recordAttempt('click_element #B03b', true, 1, a.actionId); // 同一实例重复回写失败（迟到 / 重复证据）
+
+  assert.equal(inst(g, a.actionId).status, 'pending_settle', 'pending_settle 的重复失败回写被转移表拒绝，实例状态不动');
+  assert.equal(g.attempts.get('click_element #B03b').count, 1, '同一实例只计一次（修复前：计数被顶到 2）');
+  assert.equal(g.deriveLedger().attempts.get('click_element #B03b').count, 1, '键级计数与派生一致');
+  assert.equal(g.checkRetry('click_element #B03b', 1), null, '不因重复回写误判超限交还');
+});
+
+test('r43 B03-③：open_tab 超时后确认已正确落地——待确认记录携带原 actionId 回填实例 cleared，收尾按完成（修复前实例停在 pending_settle 被终判 returned）', async () => {
+  const clk = mkClock();
+  const g = mkGuard(clk, async () => ({ id: 1, url: 'https://vela.test/x', status: 'complete' }));
+  const key = 'open_tab https://vela.test/x';
+  const armed = g.armAction({ retryKey: key, kind: 'nav', tabId: 1 });
+  g.settleAction(armed.actionId, 'dispatched');
+  g.recordAttempt(key, true, 1, armed.actionId); // 导航超时 → 失败入账（窗口开 → pending_settle）
+  g.pendingNavConfirms.push({
+    requestedUrl: 'https://vela.test/x', preNavUrl: 'https://vela.test/cart', tabId: 1, gen: 0,
+    key, ts: clk.now(), actionId: armed.actionId, // B03：记录带原动作 id
+  });
+
+  const r = await g.confirmPendingNav(1);
+  assert.equal(r.ok, true, '确认放行');
+  assert.equal(inst(g, armed.actionId).status, 'cleared', '到达确认回填原动作实例（修复前：记录不带 actionId，实例无人认领）');
+  assert.equal(g.attempts.get(key).count, 0, '键级计数随实例解除归零');
+  assert.ok(!g.openFailures.has(key), '键级开放失败收口');
+  const res = await g.settleAsync('end');
+  assert.deepEqual(res, { terminal: 'completed' }, '收尾按完成（修复前 pending_settle 无证据终判 returned）');
+});
+
 test('quota 上限与 K6 出口：MAX_UNSETTLED_ACTIONS 拒绝不淘汰旧实例；单行错误文本契约；接线结构钉', async () => {
   const clk = mkClock();
   const g = mkGuard(clk);

@@ -664,9 +664,10 @@ test('nav-guard 二轮 B12：成功统一 recordAttempt(false)——noteArrival 
   g2.noteNavigation({ requestedUrl: 'https://vela.test/p1', landedUrl: 'https://vela.test/p1', tabId: 3, navStatus: 'completed', reachedOutside: false });
   assert.ok(!g2.openFailures.has('open_tab https://vela.test/p1'), '同键收口');
   assert.deepEqual([g2.attempts.get('open_tab https://vela.test/p1').count, g2.attempts.get('open_tab https://vela.test/p1').lastFailed], [0, false], '账本计数一并清零');
-  // r43 A 申报反转（:576-640）：实例层首写定局——失败实例不被迟到的成功回写翻转（转移表
-  // 冻结 settled-failed→settled-success 非法；迟到证据只能走候选探针 K2），键级开放性由
-  // 实例层守卫（实例仍开放 → closeFailure 不摘键）；别的实例不受影响
+  // r43 A 申报反转（:576-640）→ r43 B03 再申报反转：带原实例 actionId 的成功回写经
+  // pending_settle→cleared（转移表合法边）冲销——动作自己的到达证据就该认领自己的实例
+  //（评审 B03-③：导航确认必须回填原动作实例）；候选探针 K2 仍是「无 actionId 证据」的
+  // 冲销通道，纯键成功洗不动实例（closeFailure 守卫）。别的实例不受影响
   const gi = mk();
   const a1 = gi.armAction({ retryKey: 'nav-key', kind: 'nav', tabId: 3 });
   gi.settleAction(a1.actionId, 'dispatched');
@@ -675,10 +676,11 @@ test('nav-guard 二轮 B12：成功统一 recordAttempt(false)——noteArrival 
   gi.settleAction(b1.actionId, 'dispatched');
   gi.recordAttempt('other-key', true, 4, b1.actionId);
   gi.noteArrival('nav', true, { key: 'nav-key', evidence: 'https://vela.test/p1', tabId: 3, actionId: a1.actionId });
-  assert.equal(gi.actions.get(a1.actionId).status, 'pending_settle', '失败实例进可恢复态；不被迟到成功翻转（转移表无 pending_settle→settled-success）');
+  assert.equal(gi.actions.get(a1.actionId).status, 'cleared', '同实例的迟到成功证据经 pending_settle→cleared 冲销（B03：带 actionId 的回写认领自己的实例）');
   assert.equal(gi.actions.get(b1.actionId).status, 'pending_settle', '别的实例不动');
-  assert.ok(gi.openFailures.has('nav-key'), '实例仍开放 → 键不被迟到成功洗白（D1 守卫）');
+  assert.ok(!gi.openFailures.has('nav-key'), '实例解除 → 键级开放失败收口');
   assert.ok(gi.openFailures.has('other-key'), '无关键失败保留');
+  assert.deepEqual([gi.attempts.get('nav-key').count, gi.attempts.get('nav-key').lastFailed], [0, false], '键级计数随实例解除回填派生值');
 });
 
 test('nav-guard 二轮 B14：失败账本兜底 returned 归属——current_url 不再退回空串', async () => {

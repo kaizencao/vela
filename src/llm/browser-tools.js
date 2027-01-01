@@ -1685,6 +1685,7 @@ export const BROWSER_TOOLS = [
           requestedUrl, preNavUrl: bind ? bind.sourceUrl : '', tabId: r.tabId,
           gen: typeof guard.genOf === 'function' ? guard.genOf(r.tabId) : 0,
           key: `open_tab ${normNavUrl(requestedUrl)}`, ts: Date.now(), // 每条自带重试键（B07 按自身结算）
+          actionId: armed && armed.actionId ? armed.actionId : null, // B03：确认到达回填原动作实例
         });
       }
       // 7+8) 信号 A 判定与 guard 全路径回写（跨主域 → reachedOutside → 阻断态 + 永久禁试）

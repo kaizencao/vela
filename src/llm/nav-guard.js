@@ -171,6 +171,18 @@ export function createNavGuard(deps = {}) {
     if (!anyOpenFailureInstance(k)) g.openFailures.delete(k);
   };
 
+  // B03：键级重试聚合的派生回填——实例账本是重试计数的唯一权威（r43 A 起键级账本只是
+  // 它的缓存），合法状态转移成功后在这里同步回填。只更新既有条目：键从未进过键级账就不
+  // 凭空建条目（首次入账时机由 recordAttempt 保证），派生无失败实例的键归零但不动
+  // lastFailed（口径仍由 recordAttempt 的成功 / 失败回写负责）
+  const syncKeyAgg = (key) => {
+    const k = String(key ?? '');
+    const rec = g.attempts.get(k);
+    if (!rec) return;
+    const d = deriveAttempts([...g.actions.values()]).attempts.get(k);
+    rec.count = d ? d.count : 0;
+  };
+
   // 解除被重试实例：settled-failed | pending_settle → cleared（D1②：历史失败转移，走转移表）
   const clearByRetryChain = (byActionId) => {
     const e = g.actions.get(byActionId);
@@ -214,9 +226,10 @@ export function createNavGuard(deps = {}) {
     return { actionId: id, retryOfActionId: retryOf };
   };
 
-  // 按冻结转移表结算一次（终态幂等不改；非法转移拒绝不动账）。效果段只管实例域：
-  // 开窗 / 重试链解除 / 键级开放性重算。重试计数与 noteFailure 仍由 recordAttempt 统一收口
-  //（调用方走 recordAttempt(key, failed, tabId, actionId)），这里不重复记账
+  // 按冻结转移表结算一次（终态幂等不改；非法转移拒绝不动账）。效果段管实例域：
+  // 开窗 / 重试链解除 / 键级开放性重算 / 键级聚合的派生回填（B03：合法转移成功才动聚合）。
+  // 失败进账与 noteFailure 仍由 recordAttempt 统一收口（调用方走 recordAttempt(key, failed,
+  // tabId, actionId)），这里不重复记账
   g.settleAction = (actionId, status, info = {}) => {
     const e = g.actions.get(actionId);
     if (!e) return { ok: false, reason: 'unknown-action' };
@@ -248,6 +261,12 @@ export function createNavGuard(deps = {}) {
     if (status === 'returned' || status === 'cancelled' || status === 'dispatched-unknown' || status === 'dispatched-unknown-final') {
       e.settledTs = now();
     }
+    // B03：计数相关转移（进入 / 解除计数控状态）后回填键级派生，键级计数与实例账本单一
+    // 权威保持一致。dispatched / cancelled / dispatched-unknown 不碰计数相关状态，不同步
+    //（避免无关转移把纯键路径的手工计数抹掉）
+    if (['settled-failed', 'pending_settle', 'returned', 'settled-success', 'cleared'].includes(status)) {
+      syncKeyAgg(e.retryKey);
+    }
     if (typeof info.onSettled === 'function') info.onSettled({ entry: e, prev });
     return { ok: true, from: prev, to: status, entry: e };
   };
@@ -272,7 +291,7 @@ export function createNavGuard(deps = {}) {
   // open_tab 全路径回写：触发事件的三元组增广；reachedOutside → enterBlocked('signal-a')。
   // 返回 { postcondOk }（navStatus 非 completed 时为 null）——接线层必须把它并进重试账本的
   // failed 位，否则同事件的「成功」回写会把刚记的未闭环失败洗掉（重定向改路径的保守交还永不触发）
-  g.noteNavigation = ({ requestedUrl, landedUrl, tabId, navStatus, reachedOutside, expectUrl, expectKey }) => {
+  g.noteNavigation = ({ requestedUrl, landedUrl, tabId, navStatus, reachedOutside, expectUrl, expectKey, actionId }) => {
     const req = normNavUrl(requestedUrl);
     // 最近观察只在有真实落地地址时刷新（修复轮 4 ⑤ B14①）：失败 / 超时的落地地址是空，
     // 不能拿空串覆写该 tab 既有的成功观察——否则交还面 current_url 把已知地址抹成空，
@@ -287,7 +306,7 @@ export function createNavGuard(deps = {}) {
     const expectOk = navStatus === 'completed' && (!exp || pathPrefixMatch(exp.url, landedUrl));
     if (exp && navStatus === 'completed') {
       if (expectUrl == null) g.navExpect = null; // 单一槽位只被自己的到达消费
-      g.noteArrival('nav', expectOk, { key: exp.key, evidence: landedUrl, tabId });
+      g.noteArrival('nav', expectOk, { key: exp.key, evidence: landedUrl, tabId, actionId });
     } else if (navStatus === 'completed') {
       g.recordAttempt(`open_tab ${req}`, false); // 只收口本次导航自己的键（按键结算；B12：成功统一进 recordAttempt 清账本）
     }
@@ -363,6 +382,7 @@ export function createNavGuard(deps = {}) {
       g.noteNavigation({
         requestedUrl: rec.requestedUrl, landedUrl: t.url, tabId, navStatus: 'completed', reachedOutside: out,
         expectUrl: rec.requestedUrl, expectKey: `open_tab ${normNavUrl(rec.requestedUrl)}`,
+        actionId: rec.actionId || null, // B03：确认回填原动作实例（pending_settle → cleared 冲销）
       });
     }
     if (outside) return { ok: false, reason: NAV_MESSAGES.reachedOutside };
@@ -614,10 +634,12 @@ export function createNavGuard(deps = {}) {
     }
     return null;
   };
-  // 重试账本统一收口（r43 A：第 4 参 actionId 进实例结算）。failed=true：键级计数 + 未闭环
-  // 失败 + 实例 settled-failed（D1：实例入账，同键其他实例不受影响）；failed=false：键级清零 +
-  // 实例 settled-success（重试链解除被重试实例）。无 actionId 的调用保持旧键级路径
-  //（open_tab 到达等纯键收口），closeFailure 里的实例守卫保证它们洗不掉实例背书的失败
+  // 重试账本统一收口（r43 A：第 4 参 actionId 进实例结算；r43 B03：键级计数以实例账本为
+  // 唯一权威——带 actionId 的回写经合法状态转移驱动聚合，转移被拒（同一实例重复回写失败
+  // 等）计数不动；无 actionId 的纯键路径保持旧键级口径）。failed=true：实例 settled-failed
+  //（窗口开自动推进 pending_settle）+ 键级计数按派生回填 + 未闭环失败按键记账（同键其他
+  // 实例不受影响）；failed=false：实例 settled-success / 冲销 cleared（重试链解除被重试实例）+
+  // 键级计数按派生回填。closeFailure 的实例守卫保证纯键成功洗不掉实例背书的失败
   g.recordAttempt = (key, failed, tabId, actionId) => {
     // 实例已终态：迟到 / 重复的回写不再记账（验收 1k「不重新记账」）——实例层已有结论，
     // 键级账本也不可被陈旧证据改写（成功后的迟到失败、returned 后的迟到成功都跳过）
@@ -626,29 +648,39 @@ export function createNavGuard(deps = {}) {
       if (done && LEDGER_TERMINAL_STATES.includes(done.status)) return;
     }
     const rec = g.attempts.get(key) || { count: 0, lastFailed: false };
+    g.attempts.set(key, rec); // B03：条目先入账——转移成功后效果段的派生回填要能找到它
     if (failed) {
-      rec.count += 1;
       rec.lastFailed = true;
       noteFailure(key, tabId); // 按键记未闭环失败：只有同键的成功才解除（tabId 进归属账，B14）
-      // 实例背书的失败（带 actionId）：关联窗口内失败自动推进 pending_settle（settleAction
-      // D1①，含首败自己开窗的情形），属「等待关联证据」而非终局——不提前触发重试超限
-      // markReturned（验收 1j：原页先失败入账、关联页后成功可完整恢复）；超限终局只由窗口
-      // 到期后的新失败（此时实例停在 settled-failed）或收尾终判（settleAsync / dispose 把
-      // pending_settle → returned）驱动。无 actionId 的纯键路径保持旧口径
+      if (actionId) {
+        // 实例背书的失败（带 actionId）：合法转移 dispatched→settled-failed（窗口开时
+        // settleAction 自动推进 pending_settle，D1①，含首败自己开窗的情形）驱动键级计数
+        // 回填派生值；重复回写（实例已 settled-failed / pending_settle）被转移表拒绝，
+        // 计数不动（评审反例②：同一 actionId 重复回写不得把计数顶到超限）
+        g.settleAction(actionId, 'settled-failed', { tabId });
+      } else {
+        rec.count += 1; // 无 actionId 的纯键路径保持旧口径
+      }
+      // 关联窗口内不提前触发重试超限 markReturned（验收 1j：原页先失败入账、关联页后成功
+      // 可完整恢复）；超限终局只由窗口到期后的新失败（此时实例停在 settled-failed）或收尾
+      // 终判（settleAsync / dispose 把 pending_settle → returned）驱动
       const windowOpen = g.windowDeadlineTs == null || now() < g.windowDeadlineTs;
       if (rec.count >= RETRY_LIMIT + 1 && (!actionId || !windowOpen)) {
         g.markReturned({ kind: 'retry', tabId, step: '同一操作已重试超限', suggestedAction: '请检查地址或手动操作' });
       }
-      if (actionId) g.settleAction(actionId, 'settled-failed', { tabId });
     } else {
-      rec.count = 0;
       rec.lastFailed = false;
       if (actionId) {
-        g.settleAction(actionId, 'settled-success', { tabId }); // 实例语义闭合（重试链解除在效果段）
+        // 到达证据回填原动作实例（评审反例③：待确认导航记录带 actionId 的回填路径）——
+        // 窗口内已进可恢复态的走 pending_settle→cleared（冲销），其余走 dispatched→
+        // settled-success（重试链解除被重试实例在效果段）；键级计数由效果段按派生回填
+        const e0 = g.actions.get(actionId);
+        g.settleAction(actionId, e0 && e0.status === 'pending_settle' ? 'cleared' : 'settled-success', { tabId });
+      } else {
+        rec.count = 0; // 无 actionId 的纯键路径保持旧口径
       }
       closeFailure(key);
     }
-    g.attempts.set(key, rec);
   };
 
   // type_text 重试键（文本经等值标识，键=ID 不落盘不出扩展；等长不同文本不同键）

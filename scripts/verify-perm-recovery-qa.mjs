@@ -7,6 +7,9 @@
 // 另钉 client.permRecovery 的 bad-op→unsupported 翻译（假 ws 注入单例）与 K5 / grant 契约形状。
 
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { join, dirname } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { createHub, REDLINE_TIMEOUT_TEXT } from '../bridge/turn.js';
 import { createTurnScheduler } from '../src/ui/turn-scheduler.js';
 import {
@@ -50,7 +53,16 @@ function makeClock() {
     clearTimer(id) { timers.delete(id); },
     onVisible(cb) { visibleCbs.push(cb); return cb; },
     offVisible(cb) { visibleCbs = visibleCbs.filter((f) => f !== cb); },
-    fireRaf() { const list = [...rafs.values()]; rafs.clear(); for (const cb of list) cb(); },
+    fireRaf(id) {
+      // 不带参：全部落地（旧测试用法）；带参：只落地指定句柄（S03 跨代隔离测试按 id 定向）
+      const ids = id != null ? [id] : [...rafs.keys()];
+      for (const i of ids) {
+        const cb = rafs.get(i);
+        if (!cb) continue;
+        rafs.delete(i);
+        cb();
+      }
+    },
     advance(ms) {
       nowMs += ms;
       for (const [id, t] of [...timers]) {
@@ -59,13 +71,14 @@ function makeClock() {
     },
     goVisible() { for (const cb of [...visibleCbs]) cb(); },
     rafPending: () => rafs.size,
+    rafIds: () => [...rafs.keys()],
     timerPending: () => timers.size,
     get visibleCount() { return visibleCbs.length; },
   };
 }
 
 // 调度器 + 计数 flush 的组合件：「渲染一次」按真正干了活的 flush 次数计（空转 flush 不计）
-function makeFlushedScheduler(clock, bodyMs = 250) {
+function makeFlushedScheduler(clock, bodyMs = 250, over = {}) {
   let renders = 0;
   let flags = null; // 指向待建调度器的 flags（闭包先建、后接线）
   const countFlush = () => {
@@ -80,6 +93,7 @@ function makeFlushedScheduler(clock, bodyMs = 250) {
     onVisible: clock.onVisible, offVisible: clock.offVisible,
     now: clock.now, bodyMs,
     flush: countFlush,
+    ...over,
   });
   flags = scheduler.flags;
   return { scheduler, renders: () => renders };
@@ -171,6 +185,115 @@ section('调度器：7e 旧回调隔离（begin/end 代次作废）');
   ok(!s.flags.content && !s.flags.thought && !s.flags.steps && !s.flags.meta, 'begin 清空全部 pending 标志');
   ok(s.shouldRenderBodyNow(), 'begin 重置正文节流窗（lastBodyAt 清零）');
   s.dispose();
+}
+
+// ---------- §1b 调度器 r43 B08 / S03 修复（评审复现时序，先红后绿） ----------
+
+section('调度器 r43 B08①：审批元数据首次调度即建立 rAF/定时器竞速——隐藏页悬挂 rAF 不再吞渲染（生产调用形态）');
+{
+  const clock = makeClock();
+  const { scheduler: s, renders } = makeFlushedScheduler(clock, 250);
+  s.begin();
+  // 生产等价形态：审批事件（permission_request）到达 → scheduleAgentFlush 落地待渲染标志后
+  // 只调 schedule()（评审 B08 复现：旧测试手工 flags.content=true + scheduleBodyCatchup()，
+  // 生产审批路径没有这两步——只有 schedule()，rAF 悬挂时计时器数量 0、flush 次数 0）
+  s.flags.meta = true;
+  s.schedule();
+  ok(clock.timerPending() === 1, 'B08：首次调度即建立独立的兜底计时器（修复前计时器数量 0）');
+  clock.goVisible(); // 用户切回前台
+  clock.advance(250); // 兜底到点
+  ok(renders() === 1, 'B08：悬挂 rAF 下审批元数据经兜底竞速上屏（修复前 flush 次数 0，审批卡永不上屏）');
+  s.dispose();
+}
+
+section('调度器 r43 B08②：回前台不因悬挂 rAF 跳过补渲染——有在途 rAF 时武装兜底竞速');
+{
+  const clock = makeClock();
+  const { scheduler: s, renders } = makeFlushedScheduler(clock, 250);
+  s.flags.content = true;
+  s.schedule();
+  clock.goVisible(); // 有在途 rAF：不重复排（7c 语义保留），但也不干等
+  ok(renders() === 0, '7c 语义保留：在途 rAF 未决时不重复排，当下不渲染');
+  clock.advance(250); // 兜底到点：悬挂 rAF 被接管
+  ok(renders() === 1, 'B08：悬挂 rAF 不再吞掉回前台后的补渲染（修复前 goVisible 直接 return，此后无人渲染）');
+  s.dispose();
+}
+
+section('调度器 r43 S03①：默认可见性监听真 add/remove 身份配对——注销的是注册的同一引用');
+{
+  const added = [];
+  const removed = [];
+  globalThis.document = {
+    hidden: false,
+    addEventListener: (type, fn) => added.push(fn),
+    removeEventListener: (type, fn) => removed.push(fn),
+  };
+  try {
+    const s = createTurnScheduler({}); // 默认 onVisible / offVisible：走真 document 桩
+    s.dispose();
+    eq(removed, added, 'S03：removeEventListener 收到的正是 addEventListener 注册的同一函数（修复前注销传 fn._omRaw，监听器永不移除）');
+  } finally {
+    delete globalThis.document;
+  }
+}
+
+section('调度器 r43 S03②：旧 rAF 回调不抹新轮在途句柄——代次武装时捕获、先核对再动共享状态');
+{
+  const clock = makeClock();
+  const { scheduler: s, renders } = makeFlushedScheduler(clock, 100, { cancelRaf: () => {} }); // 替身：cancel 无效（timer 式 raf 等不可取消实现）
+  s.begin();
+  s.flags.content = true;
+  s.schedule(); // 第 1 轮 rAF 在途（cancel 无效 → 稍后仍会落地）
+  const [id1] = clock.rafIds();
+  s.end(); // 轮收尾：代次作废（取消无效，回调仍挂在时钟里）
+  s.begin(); // 第 2 轮
+  s.flags.content = true;
+  s.schedule(); // 新轮 rAF 在途
+  const id2 = clock.rafIds().at(-1);
+  ok(clock.rafPending() === 2, '新轮在途（第 1 轮回调 cancel 无效仍挂在时钟里）');
+  clock.fireRaf(id2); // 新轮回调先落地
+  ok(renders() === 1, '新轮回调正常渲染');
+  s.flags.steps = true;
+  s.schedule(); // 竞速去重：排下一帧（id3）
+  const id3 = clock.rafIds().at(-1);
+  ok(clock.rafPending() === 2, '下一帧在途（旧轮回调 + 新帧）');
+  clock.fireRaf(id1); // 旧轮回调落地：不得碰新轮共享句柄
+  s.schedule(); // 竞速去重：在途未决不得重复排队
+  ok(clock.rafPending() === 1, 'S03：旧回调不抹新轮在途句柄——竞速去重仍只一帧（修复前旧回调先清 rafHandle 再判代次，schedule 会重复排队出第二帧）');
+  clock.fireRaf(id3);
+  ok(renders() === 2, '新轮第二次增量照常渲染');
+  s.dispose();
+}
+
+section('调度器 r43 S03③：跨代旧兜底计时器到点丢弃——代次在武装时捕获（修复前回调执行时才读，旧计时器用新代次渲染）');
+{
+  const clock = makeClock();
+  const { scheduler: s, renders } = makeFlushedScheduler(clock, 100, { clearTimer: () => {} }); // 替身：cancel 无效
+  s.begin();
+  s.flags.content = true;
+  s.schedule(); // 武装 rAF + 兜底计时器（cancel 无效 → 到点仍会跑）
+  s.end(); // gen+1（取消无效，计时器仍在时钟里）
+  s.begin(); // 新轮：begin 清空标志
+  s.flags.meta = true; // 新轮也有待渲染增量（此刻未调度）
+  clock.advance(100); // 旧代兜底到点
+  ok(renders() === 0, 'S03：旧代兜底回调跨代丢弃（修复前执行时才读 gen → 拿新代次接管渲染，旧回调污染新轮）');
+  // 跨代丢弃后新轮的调度链路不受残留影响：正常武装 rAF + 兜底并渲染
+  s.flags.meta = true;
+  s.schedule();
+  clock.fireRaf();
+  ok(renders() === 1, '新轮自己的调度照常渲染');
+  s.dispose();
+}
+
+section('调度器 r43 B08③：生产接线结构钉——scheduleAgentFlush 落地待渲染标志后才 schedule');
+{
+  const src = readFileSync(join(dirname(fileURLToPath(import.meta.url)), '..', 'src', 'ui', 'chat-ui.js'), 'utf8');
+  const at = src.indexOf('function scheduleAgentFlush');
+  ok(at > 0, 'scheduleAgentFlush 存在');
+  const nextFn = src.indexOf('\n  function ', at + 10);
+  const seg = src.slice(at, nextFn < 0 ? at + 600 : nextFn);
+  ok(/flags\.content = true/.test(seg) && /flags\.meta = true/.test(seg) && /agentScheduler\.schedule\(\)/.test(seg),
+    'B08：生产审批路径先落地待渲染标志再调度（修复后与 QA 手工步骤对齐，评审 B08 生产调用形态闭环）');
 }
 
 // ---------- §2 响应锁（验收 7f） ----------

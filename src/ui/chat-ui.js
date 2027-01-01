@@ -2287,6 +2287,18 @@ export async function createChatView() {
   let permRecoveryVerifying = false; // 恢复核验进行中：审批卡先出禁用态，对账完成后开放
 
   function scheduleAgentFlush() {
+    // r43 B08：待渲染标志在调度时落地——此前只在 flushAgentTurn 进入时才从 state.changed
+    // 复制，隐藏页 rAF 悬挂时兜底竞速回查 anyPending 看到全空、永不接管。审批事件
+    //（permission_request）走的就是这条路径：卡片渲染不依赖 flush 先跑过一次
+    const at = agentTurn;
+    if (at) {
+      const c = at.state.changed;
+      const flags = agentScheduler.flags;
+      if (c.content) flags.content = true;
+      if (c.thought) flags.thought = true;
+      if (c.steps) flags.steps = true;
+      if (c.meta) flags.meta = true;
+    }
     agentScheduler.schedule();
   }
 

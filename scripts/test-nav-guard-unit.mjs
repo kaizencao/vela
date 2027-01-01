@@ -12,7 +12,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createNavGuard, normNavUrl, pathPrefixMatch, crossMainDomain } from '../src/llm/nav-guard.js';
-import { NAV_DETOUR_LIMIT, NAV_MESSAGES, RETURN_SCHEMA_KEYS } from '../src/llm/nav-contracts.js';
+import { ASSOCIATE_WINDOW_MS, NAV_DETOUR_LIMIT, NAV_MESSAGES, RETURN_SCHEMA_KEYS } from '../src/llm/nav-contracts.js';
 
 let tick = 0;
 // setTimer 同步到点（r43 B02：settleAsync 终判等待经 deps.setTimer 注入；单测假时钟不走真等待，
@@ -402,6 +402,100 @@ test('nav-guard 转移表：重试账本——1 次失败不终局、第 2 次�
   g3.recordAttempt(urlKey, true);
   const gv = await g3.gateTool({ tool: 'open_tab', args: { url: 'https://vela.test/same#x' } });
   assert.equal(gv.terminal, true, '同地址重试超限在 gate 即终局');
+});
+
+// R2-04：checkRetry 只看计数——同键两个 pending_settle 实例、窗口还开着时就把任务打成
+// returned 不可逆终态，关联证据再也进不来。窗口开着拒绝继续分发但保持可恢复，终态统一
+// 由窗口收敛后决定（settleAsync / 到期后终判口径）
+test('nav-guard 重试账本（R2-04）：窗口开着 checkRetry 拒绝分发不终局——状态可恢复；窗口收敛后恢复终判', () => {
+  // 窗口开着：两个失败实例都在 pending_settle 等关联证据
+  let t = 5000;
+  const g = mk({ now: () => t });
+  const a1 = g.armAction({ retryKey: 'kk', kind: 'click', tabId: 1 });
+  g.settleAction(a1.actionId, 'dispatched');
+  g.recordAttempt('kk', true, 1, a1.actionId); // 首败 → 开窗 + pending_settle
+  const a2 = g.armAction({ retryKey: 'kk', kind: 'click', tabId: 1 });
+  g.settleAction(a2.actionId, 'dispatched');
+  g.recordAttempt('kk', true, 1, a2.actionId); // 计数控实例 2 个 ≥ RETRY_LIMIT+1
+  const v = g.checkRetry('kk', 1);
+  assert.ok(v, '窗口内超限仍拒绝继续分发同键操作');
+  assert.equal(v.terminal, false, '窗口未收敛：非 terminal（旧世界直接 markReturned 不可逆）');
+  assert.equal(v.reason, 'retry-window-open');
+  assert.equal(v.note, NAV_MESSAGES.retryWindowOpen);
+  assert.equal(g.state, 'normal', '任务状态保持可恢复（不进 returned）');
+  // 可恢复的实质：窗口内关联证据仍可进来——重试成功链式解除被重试实例
+  const a3 = g.armAction({ retryKey: 'kk', kind: 'click', tabId: 1 });
+  g.settleAction(a3.actionId, 'dispatched');
+  g.recordAttempt('kk', false, 1, a3.actionId);
+  assert.equal(g.actions.get(a1.actionId).status, 'cleared', '被重试实例经 retryOf 链解除');
+  assert.equal(g.actions.get(a3.actionId).status, 'settled-success', '重试实例成功');
+  assert.equal(g.actions.get(a2.actionId).status, 'pending_settle', '独立失败实例保留（D1）');
+  assert.equal(g.state, 'normal', '冲销后任务仍可正常收尾');
+  // 窗口收敛（到期）后无人冲销：恢复既有终判口径（终态统一由收敛后决定）
+  const g4 = mk({ now: () => t });
+  const b1 = g4.armAction({ retryKey: 'kk', kind: 'click', tabId: 1 });
+  g4.settleAction(b1.actionId, 'dispatched');
+  g4.recordAttempt('kk', true, 1, b1.actionId);
+  const b2 = g4.armAction({ retryKey: 'kk', kind: 'click', tabId: 1 });
+  g4.settleAction(b2.actionId, 'dispatched');
+  g4.recordAttempt('kk', true, 1, b2.actionId);
+  t = 5000 + ASSOCIATE_WINDOW_MS + 1; // 窗口到期，两个实例仍停在 pending_settle
+  const v2 = g4.checkRetry('kk', 1);
+  assert.equal(v2.terminal, true, '窗口到期：checkRetry 恢复 terminal 终判');
+  assert.equal(g4.state, 'returned');
+});
+
+// R2-04：迟到成功确认经 recordAttempt(false, actionId) 与候选成功（noteProbe）收敛同一
+// 实例成功结算——pending_settle 冲销的同时解除它的 retryOf 链（旧世界只冲销自己，被重试
+// 实例滞留 pending_settle、计数残留 1）
+test('nav-guard 重试账本（R2-04）：recordAttempt 迟到成功与候选成功同一结算——冲销同时解除 retryOf 链', () => {
+  const g = mk();
+  const a1 = g.armAction({ retryKey: 'kk', kind: 'click', tabId: 1 });
+  g.settleAction(a1.actionId, 'dispatched');
+  g.recordAttempt('kk', true, 1, a1.actionId); // 原动作失败 → pending_settle
+  const a2 = g.armAction({ retryKey: 'kk', kind: 'click', tabId: 1 });
+  assert.equal(a2.retryOfActionId, a1.actionId);
+  g.settleAction(a2.actionId, 'dispatched');
+  g.recordAttempt('kk', true, 1, a2.actionId); // 重试实例也失败 → pending_settle
+  g.recordAttempt('kk', false, 1, a2.actionId); // 重试实例的迟到成功确认（原页复核）
+  assert.equal(g.actions.get(a2.actionId).status, 'cleared', '重试实例冲销');
+  assert.equal(g.actions.get(a1.actionId).status, 'cleared', '被重试实例经 retryOf 链一并解除（旧世界滞留 pending_settle）');
+  assert.ok(!g.openFailures.has('kk'), '两个失败实例都解除后键级失败闭合');
+  const led = g.deriveLedger();
+  assert.equal(led.attempts.get('kk')?.count ?? 0, 0, '计数随冲销归零（旧世界残留 1）');
+});
+
+// R2-S01：键级记账（条目创建 / lastFailed / noteFailure）以状态转移成功为前置条件——
+// 未知实例、非法转移的回写完全无副作用（旧世界这些痕迹先于转移校验发生）
+test('nav-guard 重试账本（R2-S01）：recordAttempt 副作用以转移成功为前置——未知 / 非法 / 终态回写零副作用', () => {
+  // 未知 actionId：转移被拒（unknown-action），键级零痕迹
+  const g = mk();
+  g.recordAttempt('ghost', true, 1, 'act-404');
+  assert.equal(g.attempts.has('ghost'), false, '未知实例失败回写不建键级条目');
+  assert.equal(g.openFailures.has('ghost'), false, '未知实例失败回写不记未闭环失败');
+  assert.equal(g.failureTabs.has('ghost'), false, '未知实例失败回写不记归属 tab');
+  g.recordAttempt('ghost2', false, 1, 'act-404');
+  assert.equal(g.attempts.has('ghost2'), false, '未知实例成功回写不建键级条目');
+  assert.equal(g.checkRetry('ghost'), null, '幽灵键不进重试账本');
+  // 非法转移：armed 实例（未分发）的失败 / 成功回写被转移表拒绝，键级零副作用
+  const g2 = mk();
+  const armed = g2.armAction({ retryKey: 'kk', kind: 'click', tabId: 1 });
+  g2.recordAttempt('kk', true, 1, armed.actionId);
+  assert.equal(g2.actions.get(armed.actionId).status, 'armed', 'armed 实例不被失败回写结算');
+  assert.equal(g2.attempts.has('kk'), false, '非法转移失败回写不建键级条目');
+  assert.equal(g2.openFailures.has('kk'), false, '非法转移失败回写不记未闭环失败');
+  g2.recordAttempt('kk', false, 1, armed.actionId);
+  assert.equal(g2.actions.get(armed.actionId).status, 'armed', 'armed 实例不被成功回写结算');
+  assert.equal(g2.attempts.has('kk'), false, '非法转移成功回写不建键级条目');
+  // 终态重复回写完全无副作用（验收 1k 既有行为，R2-S01 一并钉住）
+  const g3 = mk();
+  const d = g3.armAction({ retryKey: 'kk', kind: 'click', tabId: 1 });
+  g3.settleAction(d.actionId, 'dispatched');
+  g3.recordAttempt('kk', false, 1, d.actionId); // settled-success（终态）
+  g3.recordAttempt('kk', true, 1, d.actionId); // 成功后的迟到失败回写
+  assert.equal(g3.actions.get(d.actionId).status, 'settled-success', '终态不被迟到失败改写');
+  assert.equal(g3.attempts.get('kk').lastFailed, false, '键级 lastFailed 不被迟到失败翻转');
+  assert.equal(g3.openFailures.has('kk'), false, '迟到失败不记未闭环失败');
 });
 
 test('nav-guard 转移表：type_text 重试键——等值文本同键、等长不同文本异键、键不含原文（等值标识不出扩展）', () => {

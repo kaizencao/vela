@@ -315,7 +315,10 @@ test('type_text 执行链：同动作原样重试 ≤1——两次失败后第�
   await withChrome(env, () => TYPE_TOOL.run({ ref: 3, text: '张三' }, ctx));
   // r43 A（D1 任务终态分离 / 验收 1j「不提前进入重试超限终态」）：实例背书的失败在关联
   // 窗口内各入可恢复实例（pending_settle），任务级终局不在此刻触发——重试纪律改由第三次
-  // 原样重试的预检 enforce（下方断言：五字段 JSON + 零注入），用户可见的「重试 ≤1」不变
+  // 原样重试的预检 enforce（下方断言：非 terminal 拒绝 + 零注入），用户可见的「重试 ≤1」不变。
+  // R2-04：窗口开着时拒绝不再带终局五字段 JSON（旧世界把可冲销的账打成 returned 不可逆），
+  // 改为「拒绝继续分发但保留可恢复状态」的非 terminal 阻断；窗口收敛后的终判由 settleAsync /
+  // checkRetry 到期口径驱动（钉在 test-nav-guard-unit R2-04 组）
   assert.equal(nav.state, 'normal', '窗口内第二次失败不提前终局（1j）');
   const key = nav.typeTextKey({ desc: '<input「收件人」>', text: '张三' });
   const insts = [...nav.actions.values()].filter((e) => e.retryKey === key);
@@ -323,8 +326,8 @@ test('type_text 执行链：同动作原样重试 ≤1——两次失败后第�
   const env3 = fakeChromeForRun({ kernel: { ok: false, error: 'write-failed' } });
   const third = await withChrome(env3, () => TYPE_TOOL.run({ ref: 3, text: '张三' }, ctx));
   assert.equal(third.isError, true);
-  const obj = JSON.parse(third.text);
-  assert.deepEqual(Object.keys(obj), [...RETURN_SCHEMA_KEYS], '重试超限返回五字段 JSON');
+  assert.equal(third.text, NAV_MESSAGES.retryWindowOpen, 'R2-04：窗口开着拒绝分发但不终局（旧世界五字段 JSON terminal）');
+  assert.equal(nav.state, 'normal', '拒绝后任务状态保持可恢复');
   assert.equal(injectCalls(env3.calls).length, 0, '重试预检在注入前拦下');
 });
 

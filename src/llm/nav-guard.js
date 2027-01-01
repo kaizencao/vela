@@ -222,6 +222,22 @@ export function createNavGuard(deps = {}) {
     }
   };
 
+  // R2-04：实例成功结算的唯一入口——确认成功（recordAttempt(false, actionId) 的迟到证据）
+  // 与候选成功（noteProbe verified-success 的内容证据）收敛到这一份。pending_settle 走冲销
+  // cleared（冲销路径同样解除它的 retryOf 链——此前只有候选成功调 clearByRetryChain，确认
+  // 成功只冲销自己，被重试实例滞留 pending_settle、计数残留）；其余合法态走 settled-success
+  //（重试链解除在 settleAction 效果段）。转移被拒（未知实例 / 非法转移 / 终态）返回 false，
+  // 调用方据此保持键级零副作用（R2-S01）
+  const settleInstanceSuccess = (actionId, info = {}) => {
+    const e = g.actions.get(actionId);
+    if (!e || LEDGER_TERMINAL_STATES.includes(e.status)) return false;
+    const to = e.status === 'pending_settle' ? 'cleared' : 'settled-success';
+    const res = g.settleAction(actionId, to, info);
+    if (!res || res.ok !== true) return false;
+    if (to === 'cleared') clearByRetryChain(actionId); // D1②：冲销路径同样解除 retryOf 目标（验收 1j 闭环）
+    return true;
+  };
+
   // 登记 provisional 实例（分发前调用）。quota 满（未决实例 ≥ MAX_UNSETTLED_ACTIONS）拒绝
   //（{error:'quota'}，不淘汰旧实例），调用方把拒绝按 K6 错误协议文本化交回模型。
   // retryOf = 同键最早的开放失败实例（登记序即时间序；含 settled-failed / pending_settle）
@@ -682,10 +698,19 @@ export function createNavGuard(deps = {}) {
   };
 
   // 重试账本：≥2 次同键失败 → 超限（markReturned）。PRD：普通失败同动作原样重试 ≤1。
-  // step 不回显键内容（B13③：键里可能带 URL / 元素描述原文，交还面不回显）
+  // step 不回显键内容（B13③：键里可能带 URL / 元素描述原文，交还面不回显）。
+  // R2-04：关联窗口开着时不提前终局——此时计数背后是 pending_settle 实例，关联证据仍可能
+  // 进来冲销；把任务打成 returned 会把可冲销的账永久封死。窗口内拒绝继续分发（非 terminal
+  // 阻断，消费端只挡这一次调用、模型可换路），终态统一由窗口收敛后决定（settleAsync / dispose
+  // 把 pending_settle → returned；窗口到期后走到这里的回写恢复既有终判口径——无窗口（纯键
+  // 路径）或已到期都按旧世界 terminal）
   g.checkRetry = (key, tabId) => {
     const rec = g.attempts.get(key);
     if (rec && rec.count >= RETRY_LIMIT + 1) {
+      const windowOpen = g.windowDeadlineTs != null && now() < g.windowDeadlineTs;
+      if (windowOpen) {
+        return { action: 'block', terminal: false, reason: 'retry-window-open', note: NAV_MESSAGES.retryWindowOpen, message: NAV_MESSAGES.retryWindowOpen };
+      }
       g.markReturned({ kind: 'retry', tabId, step: '同一操作已重试超限' });
       return { action: 'block', terminal: true, reason: 'returned', note: NAV_MESSAGES.retryExhausted, message: g.returnMessage() };
     }
@@ -695,47 +720,63 @@ export function createNavGuard(deps = {}) {
   // 唯一权威——带 actionId 的回写经合法状态转移驱动聚合，转移被拒（同一实例重复回写失败
   // 等）计数不动；无 actionId 的纯键路径保持旧键级口径）。failed=true：实例 settled-failed
   //（窗口开自动推进 pending_settle）+ 键级计数按派生回填 + 未闭环失败按键记账（同键其他
-  // 实例不受影响）；failed=false：实例 settled-success / 冲销 cleared（重试链解除被重试实例）+
-  // 键级计数按派生回填。closeFailure 的实例守卫保证纯键成功洗不掉实例背书的失败
+  // 实例不受影响）；failed=false：实例 settled-success / 冲销 cleared（重试链解除被重试实例，
+  // R2-04 起与候选成功走同一 settleInstanceSuccess）+ 键级计数按派生回填。closeFailure 的
+  // 实例守卫保证纯键成功洗不掉实例背书的失败。
+  // R2-S01：带 actionId 时状态转移成功是键级记账的前置条件——转移被拒（未知实例 / 非法
+  // 转移）立即返回，键级条目、lastFailed、noteFailure 一概不发生；终态重复回写在最前面
+  // 的守卫处无副作用跳过
   g.recordAttempt = (key, failed, tabId, actionId) => {
     // 实例已终态：迟到 / 重复的回写不再记账（验收 1k「不重新记账」）——实例层已有结论，
     // 键级账本也不可被陈旧证据改写（成功后的迟到失败、returned 后的迟到成功都跳过）
     if (actionId) {
       const done = g.actions.get(actionId);
       if (done && LEDGER_TERMINAL_STATES.includes(done.status)) return;
+      if (failed) {
+        // 实例背书的失败（带 actionId）：先过转移表（合法转移 dispatched→settled-failed，
+        // 窗口开时 settleAction 自动推进 pending_settle，D1①，含首败自己开窗的情形），转移
+        // 成功才动键级账；重复回写（实例已 settled-failed / pending_settle）与 armed 等非法
+        // 转移被拒——计数不动（评审反例②），键级零副作用（R2-S01）
+        const res = g.settleAction(actionId, 'settled-failed', { tabId });
+        if (!res || res.ok !== true) return;
+        const rec = g.attempts.get(key) || { count: 0, lastFailed: false };
+        g.attempts.set(key, rec); // 首次入账在转移成功后（syncKeyAgg 只更新既有条目，这里入账后补派生回填）
+        rec.lastFailed = true;
+        noteFailure(key, tabId); // 按键记未闭环失败：只有同键的成功才解除（tabId 进归属账，B14）
+        syncKeyAgg(key);
+        // 关联窗口内不提前触发重试超限 markReturned（验收 1j：原页先失败入账、关联页后成功
+        // 可完整恢复）；超限终局只由窗口到期后的新失败（此时实例停在 settled-failed）或收尾
+        // 终判（settleAsync / dispose 把 pending_settle → returned）驱动
+        const windowOpen = g.windowDeadlineTs == null || now() < g.windowDeadlineTs;
+        if (rec.count >= RETRY_LIMIT + 1 && !windowOpen) {
+          g.markReturned({ kind: 'retry', tabId, step: '同一操作已重试超限', suggestedAction: '请检查地址或手动操作' });
+        }
+      } else {
+        // 到达证据回填原动作实例（评审反例③：待确认导航记录带 actionId 的回填路径）——
+        // R2-04：与候选成功同一结算入口 settleInstanceSuccess（pending_settle→cleared 冲销
+        // 同时解除 retryOf 链，其余走 dispatched→settled-success）；转移被拒键级零副作用
+        if (!settleInstanceSuccess(actionId, { tabId })) return;
+        const rec = g.attempts.get(key) || { count: 0, lastFailed: false };
+        g.attempts.set(key, rec);
+        rec.lastFailed = false;
+        closeFailure(key);
+      }
+      return;
     }
+    // 无 actionId 的纯键路径保持旧口径（键级账本自身权威，无实例转移可依；超限不看窗口
+    // 立即终局——旧口径 `(!actionId || !windowOpen)` 对纯键恒真）
     const rec = g.attempts.get(key) || { count: 0, lastFailed: false };
-    g.attempts.set(key, rec); // B03：条目先入账——转移成功后效果段的派生回填要能找到它
+    g.attempts.set(key, rec);
     if (failed) {
       rec.lastFailed = true;
       noteFailure(key, tabId); // 按键记未闭环失败：只有同键的成功才解除（tabId 进归属账，B14）
-      if (actionId) {
-        // 实例背书的失败（带 actionId）：合法转移 dispatched→settled-failed（窗口开时
-        // settleAction 自动推进 pending_settle，D1①，含首败自己开窗的情形）驱动键级计数
-        // 回填派生值；重复回写（实例已 settled-failed / pending_settle）被转移表拒绝，
-        // 计数不动（评审反例②：同一 actionId 重复回写不得把计数顶到超限）
-        g.settleAction(actionId, 'settled-failed', { tabId });
-      } else {
-        rec.count += 1; // 无 actionId 的纯键路径保持旧口径
-      }
-      // 关联窗口内不提前触发重试超限 markReturned（验收 1j：原页先失败入账、关联页后成功
-      // 可完整恢复）；超限终局只由窗口到期后的新失败（此时实例停在 settled-failed）或收尾
-      // 终判（settleAsync / dispose 把 pending_settle → returned）驱动
-      const windowOpen = g.windowDeadlineTs == null || now() < g.windowDeadlineTs;
-      if (rec.count >= RETRY_LIMIT + 1 && (!actionId || !windowOpen)) {
+      rec.count += 1;
+      if (rec.count >= RETRY_LIMIT + 1) {
         g.markReturned({ kind: 'retry', tabId, step: '同一操作已重试超限', suggestedAction: '请检查地址或手动操作' });
       }
     } else {
       rec.lastFailed = false;
-      if (actionId) {
-        // 到达证据回填原动作实例（评审反例③：待确认导航记录带 actionId 的回填路径）——
-        // 窗口内已进可恢复态的走 pending_settle→cleared（冲销），其余走 dispatched→
-        // settled-success（重试链解除被重试实例在效果段）；键级计数由效果段按派生回填
-        const e0 = g.actions.get(actionId);
-        g.settleAction(actionId, e0 && e0.status === 'pending_settle' ? 'cleared' : 'settled-success', { tabId });
-      } else {
-        rec.count = 0; // 无 actionId 的纯键路径保持旧口径
-      }
+      rec.count = 0;
       closeFailure(key);
     }
   };
@@ -1139,11 +1180,12 @@ export function createNavGuard(deps = {}) {
             }
             if (settledPending) continue;
           }
-          if (e.status === 'dispatched') g.settleAction(aid, 'settled-success', { tabId: cand.tabId });
-          else if (e.status === 'pending_settle') {
-            g.settleAction(aid, 'cleared', { via: 'own-verify', tabId: cand.tabId });
-            clearByRetryChain(aid); // D1②：本实例验证成功（迟到证据）同样解除它的 retryOf 目标（验收 1j 关联页后成功的完整闭环）
-          }
+          // R2-04：与确认成功收敛同一实例成功结算入口（settleInstanceSuccess）——
+          // dispatched → settled-success（重试链解除走效果段）；pending_settle → cleared
+          //（本实例验证成功冲销——含 D1① 失败即进可恢复态后的迟到证据，验收 1a/1b 的机制，
+          // 冲销同时解除 retryOf 链）；settled-failed（窗口已到期才失败的实例）迟到证据不
+          // 转移（冻结表无此出边，settleAction 拒绝，保守留失败）
+          settleInstanceSuccess(aid, { via: 'own-verify', tabId: cand.tabId });
         }
       }
       resolveCandidateWinner();

@@ -16,6 +16,8 @@ export const NAV_MESSAGES = Object.freeze({
   tabChanged: '目标标签页已切换或关闭，本次操作未执行',
   navigating: '页面正在跳转，请稍后重试',
   retryExhausted: '同一操作已重试超限，请改用其他方式或向用户说明',
+  // R2-04：关联窗口开着达到重试上限的拒绝文案——拒绝分发但不终局，终态由窗口收敛后决定
+  retryWindowOpen: '同一操作已重试超限，本次尝试的结果还在等待确认；不要继续重试同一操作，可改用其他方式或等待页面结果',
   resnapshotFirst: '提交结果尚未确认，请先调用 snapshot_interactive 确认后再重试',
   panelBound: '当前会话面板依附于本页面，本页导航会中断任务；请改用 target:\'new\' 或把任务移到侧栏 / 独立聊天页',
   signalBAck: '已停止该路径的自动操作；可尝试其他真实路径，或交还用户处理',

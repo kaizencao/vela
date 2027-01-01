@@ -297,8 +297,12 @@ export function createHub() {
       entry.expiresTs = entry.issuedTs + timeoutMs;
       entry.timer = setTimeout(() => {
         // 普通审批超时也补 settled（B04：可验证的失效依据；红线一直如此）。queued 条目没发过卡
-        // ——settledEvent 由 settleEntry 按状态忽略
-        settleEntry(entry, req.redLine ? 'timeout' : 'deny', settledEventFor(entry, 'timeout'));
+        // ——settledEvent 由 settleEntry 按状态忽略。
+        // R2-09：grant 路径（页面执行审批）超时返回明确 'timeout'——K6 approval-timeout，
+        // 不再冒充「用户主动拒绝」（APPROVAL_OUTCOME_EXITS 的映射在 contracts.js，此前真实
+        // 生产者只出 deny，差异化出口永远走不到）；字符串路径普通审批维持 'deny'（旧字符串
+        // 消费者的 deny 语义适配层就是这个条件）
+        settleEntry(entry, req.redLine || needsGrant ? 'timeout' : 'deny', settledEventFor(entry, 'timeout'));
       }, timeoutMs);
       if (typeof entry.timer.unref === 'function') entry.timer.unref();
       if (entry.abortSignal) {

@@ -1719,6 +1719,45 @@ test('r43 B11⑦ 桥链审批拒绝 / 超时 / 中止（行 17-19）：outcome �
   assert.equal(parseNavErrorLine(resultText(rn))?.reason, 'manual-confirm', 'outcome 缺失按 deny 收口');
 });
 
+test('r43 B11⑦-R2 真实链：真实 hub 计时器超时 → 真实 handler 最终 K6 块 approval-timeout（不再冒充用户拒绝）', async () => {
+  // R2-09 评审：B11⑦ 直构三种 outcome 绕开了真实生产者——真实 hub 的计时器此前把普通
+  // grant 审批超时折叠成 deny，approvalRefusalText 的 approval-timeout 出口永远走不到。
+  // 本联测从真实生产者（createHub 计时器）打到真实 handler 最终错误块，替代直构的盲区。
+  // 手法：本文件把 setTimeout 换成手动轮（Wheel），hub 的审批计时器也走轮——handler
+  // 与 pumpUntil 并发驱动（与 SW do 回执同款）。
+  const { createHub } = await import('../bridge/turn.js');
+  const hub = createHub();
+  const s = hub.create({ agentId: 'claude-code' });
+  s.turnSeq += 1;
+  const turnCtx = { sessionId: s.id, turnId: s.turnSeq, signal: new AbortController().signal };
+  s.turnCtx = turnCtx;
+  try {
+    // page_click 真链
+    const tc = mkClickDeps({});
+    tc.deps.onPermissionWithGrant = (req, ids) => hub.requestPermissionWithGrant(turnCtx, req, { ...ids, timeoutMs: 40 });
+    const rc = await pumpUntil(pageClickHandler(tc.deps, { ref: '#3' }));
+    const fc = parseNavErrorLine(resultText(rc));
+    assert.ok(fc, '真链 page_click：带 VELA_NAV_ERROR 行');
+    assert.equal(fc.reason, 'approval-timeout', '真实 hub 计时器超时 → reason=approval-timeout（修复前真实生产者只出 deny→manual-confirm）');
+    assert.equal(fc.code, '', '行 17 code 空缺');
+    assert.equal(fc.deterministic, 'true', '审批发生在任何分发之前：deterministic=true');
+    assert.equal(fc.dispatchState, 'not-dispatched');
+    assert.ok(resultText(rc).includes('不是用户主动拒绝'), '真链 page_click：差异化澄清行');
+    // page_type 真链（同 turn 新审批，计时器同样 40ms）
+    const tt = mkTypeDeps({});
+    tt.deps.onPermissionWithGrant = (req, ids) => hub.requestPermissionWithGrant(turnCtx, req, { ...ids, timeoutMs: 40 });
+    const rt = await pumpUntil(pageTypeHandler(tt.deps, { ref: '#3', text: '内容' }));
+    const ft = parseNavErrorLine(resultText(rt));
+    assert.ok(ft, '真链 page_type：带 VELA_NAV_ERROR 行');
+    assert.equal(ft.reason, 'approval-timeout', '真链 page_type：reason=approval-timeout');
+    assert.equal(ft.deterministic, 'true');
+    assert.equal(ft.dispatchState, 'not-dispatched');
+    assert.ok(resultText(rt).includes('不是用户主动拒绝'), '真链 page_type：差异化澄清行');
+  } finally {
+    hub.abortAllPermissions(turnCtx); // 清场（幂等；计时器已自收场）
+  }
+});
+
 test('r43 B11⑧ 桥链 meta / full 错误 catch：deterministic 错误保五字段块（不再只留 message）；非 deterministic 维持旧文案', async () => {
   const det = errFromPayload({ code: 'tab-gone', message: '标签页已关闭', deterministic: true, reason: 'tab-gone', dispatchState: 'not-dispatched', navCode: 'stale_ref' });
   const plain = new Error('扩展没有在 12 秒内回应页面读取');

@@ -197,6 +197,14 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   const gg = await gp;
   await sleep(60);
   assert('到期后尝试消费被同步 Date.now 拒绝', hub.consumeGrant(tc11, gg.grantTicket, { actionRef: 'omx-1' }) === false);
+  // R2-09：grant 路径超时返回明确 'timeout'——页面执行审批超时不再冒充用户主动拒绝
+  //（page-act / page-type 的 APPROVAL_OUTCOME_EXITS 按 outcome 差异化，此前真实生产者只出 deny）
+  const s11b = hub.create({ agentId: 'claude-code' });
+  const tc11b = beginTurn(hub, s11b);
+  const keepAlive9 = sleep(120);
+  const gt = await hub.requestPermissionWithGrant(tc11b, { title: 'page_click', detail: 'x' }, { actionRef: 'omx-1', timeoutMs: 40 });
+  await keepAlive9;
+  assert('grant 审批超时返回明确 timeout（R2-09，旧值 deny 冒充用户拒绝）', gt.ok === false && gt.outcome === 'timeout');
 }
 
 // 恢复登记：perm.recovery 的状态源（state / settledOutcome 按 emitSeq 过滤）

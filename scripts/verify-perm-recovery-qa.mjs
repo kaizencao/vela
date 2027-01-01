@@ -638,6 +638,23 @@ section('hub：超时收场——普通 deny / 红线 timeout 定格文案');
   ok(hub.respondPermission(s, [...s.permLog.keys()][0], 'allow') === false, '已收场卡 respond 无效');
 }
 
+section('R2-09 grant 审批超时明确化：真实计时器 → outcome timeout（不再冒充用户拒绝）');
+{
+  const hub = createHub();
+  const { s, ctx } = makeTurn(hub);
+  const seq0 = s.seq;
+  const p = hub.requestPermissionWithGrant(ctx, { title: '点击' }, { actionRef: 'a', tabId: 1, timeoutMs: 30 });
+  eq(await p, { ok: false, outcome: 'timeout' }, 'R2-09：grant 审批超时返回明确 timeout（旧值 deny 把超时冒充成用户拒绝）');
+  const settledEvs = hub.replay(s, seq0).map((f) => f.event).filter((e) => e.kind === 'permission_settled');
+  ok(settledEvs.length === 1 && settledEvs[0].reason === 'timeout', 'R2-09：settled 失效依据 reason=timeout');
+  const rec = [...s.permLog.values()][0];
+  ok(rec && rec.state === 'settled' && rec.settledOutcome === 'timeout',
+    'R2-09：permLog settledOutcome=timeout（perm.recovery 权威状态不再冒充用户拒绝）');
+  // 字符串路径普通审批维持 deny（旧字符串消费者的 deny 语义适配层）
+  const pStr = hub.requestPermission(s, { title: '普通' }, { sessionCtx: ctx, timeoutMs: 30 });
+  eq(await pStr, 'deny', 'R2-09：字符串路径普通审批超时维持 deny（适配层不变）');
+}
+
 section('hub：到期前批准、到期后消费——同步 Date.now 拒绝');
 {
   const hub = createHub();

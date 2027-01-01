@@ -1,6 +1,8 @@
 // 第四十二轮拟人操作四件套——常量单一源 / 主域算法 / force-nav 决策 / 绑定贯穿（node:test，不开浏览器）。
 // 分段（对应 TRD §6.7B 组名申报）：
 //   nav-contracts 常量单一源      导航契约常量从这里 import，不在各处写一份字面量
+//   r43 K1-K6 契约               r43 确定性控制层先行契约：桥镜像一致性 + 独立期望值
+//                                （状态转移表逐转移 / 字段形状 / 拒绝行为 / deriveAttempts 纯函数 / D1 反例闭环）
 //   mainDomain 四类用例           主域算法四类边界（同站子域 / 同主体分类二级 / 不同主体 / 直接二级对照）
 //   decide force-nav 矩阵         任何档位都出卡；红线命中不出卡直接拒绝；与 force-confirm 互斥不串扰
 //   judge navConfirm 与绑定贯穿   导航确认卡结论 / 探针绑定三路径贯穿 / 截图 bind 不串扰
@@ -13,7 +15,21 @@ import { execFileSync } from 'node:child_process';
 import {
   NAV_TIMEOUT_MS, NAV_QUIET_MS, NAV_DETOUR_LIMIT, RETRY_LIMIT,
   NAV_MESSAGES, NAV_REDLINE_MESSAGE, RETURN_SCHEMA_KEYS, TERMINAL_STATES, TYPE_TEXT_MESSAGES,
+  LEDGER_ACTION_STATES, LEDGER_TERMINAL_STATES, LEDGER_TRANSITIONS,
+  RETRY_OPEN_FAILURE_STATES, LEDGER_FAILURE_COUNT_STATES, deriveAttempts,
+  ASSOCIATE_WINDOW_MS, MAX_UNSETTLED_ACTIONS, MAX_CANDIDATES_PER_ACTION, LEDGER_ACTION_KINDS,
+  CANDIDATE_FIELDS, CANDIDATE_SOURCES, TARGET_FIELDS, TARGET_INVALID,
+  DELIVERY_SCOPES, DELIVERY_FAILURE_CODES, DELIVERED_REF_FIELDS,
+  NA_DELIVERY_MESSAGES, NA_FAILURE_CODES, REF_CONTRACT_CAP,
+  GRANT_TTL_MS, GRANT_FIELDS, TURN_CONTEXT_FIELDS,
+  PERM_RECOVERY_OP, PERM_RECOVERY_REQUEST_FIELDS, PERM_RECOVERY_RESPONSE_FIELDS,
+  PERM_RECOVERY_REQUEST_ITEM_FIELDS, PERM_RECOVERY_UNSUPPORTED,
+  NAV_ERROR_CODES, NAV_ERROR_REASONS, DISPATCH_STATES, NAV_ERROR_EXIT_MAP,
+  NAV_ERROR_FIELDS, NAV_ERROR_JSON_FIELDS, NAV_ERROR_TEXT_FIELDS, NAV_ERROR_TEXT_PREFIX, formatNavErrorText,
+  HOLD_RECORD_FIELDS, HOLD_SOURCES,
 } from '../src/llm/nav-contracts.js';
+import * as extContracts from '../src/llm/nav-contracts.js';
+import * as bridgeContracts from '../bridge/agents/contracts.js';
 import { decide } from '../src/perm/decide.js';
 import { judge, mainDomain, openTabTargetOf, sameOrigin } from '../src/perm/runtime.js';
 
@@ -342,4 +358,236 @@ test('nav-contracts：零站点定制守卫——r42 diff 新增行不出现白�
     if (tdHit) problems.push(`${rel}: 生产源出现测试域名 ${tdHit[1]}`);
   }
   assert.ok(!problems.length, `零站点定制守卫命中 ${problems.length} 处：\n${problems.join('\n')}`);
+});
+
+// ==========================================================================
+// r43 K1-K6 先行契约（包 0）：桥镜像一致性 + 独立期望值。
+// 镜像测试防「漏同步」，独立字面量防「两端同错」——两层都要有。
+// ==========================================================================
+
+// ---------- K1-K6 镜像一致性 ----------
+
+test('r43 镜像一致性：bridge/agents/contracts.js 与扩展权威源逐导出深等；桥侧不 import 扩展源；formatNavErrorText 同输出', () => {
+  // 独立列出必须镜像的导出名（这份清单本身也是契约：新增契约常量必须同步桥镜像）
+  const MIRROR_EXPORTS = [
+    'LEDGER_ACTION_STATES', 'LEDGER_TERMINAL_STATES', 'LEDGER_TRANSITIONS',
+    'RETRY_OPEN_FAILURE_STATES', 'LEDGER_FAILURE_COUNT_STATES',
+    'ASSOCIATE_WINDOW_MS', 'MAX_UNSETTLED_ACTIONS', 'MAX_CANDIDATES_PER_ACTION', 'LEDGER_ACTION_KINDS',
+    'CANDIDATE_FIELDS', 'CANDIDATE_SOURCES', 'TARGET_FIELDS', 'TARGET_INVALID',
+    'DELIVERY_SCOPES', 'DELIVERY_FAILURE_CODES', 'DELIVERED_REF_FIELDS',
+    'NA_DELIVERY_MESSAGES', 'NA_FAILURE_CODES', 'REF_CONTRACT_CAP',
+    'GRANT_TTL_MS', 'GRANT_FIELDS', 'TURN_CONTEXT_FIELDS',
+    'PERM_RECOVERY_OP', 'PERM_RECOVERY_REQUEST_FIELDS', 'PERM_RECOVERY_RESPONSE_FIELDS',
+    'PERM_RECOVERY_REQUEST_ITEM_FIELDS', 'PERM_RECOVERY_UNSUPPORTED',
+    'NAV_ERROR_CODES', 'NAV_ERROR_REASONS', 'DISPATCH_STATES', 'NAV_ERROR_EXIT_MAP',
+    'NAV_ERROR_FIELDS', 'NAV_ERROR_JSON_FIELDS', 'NAV_ERROR_TEXT_FIELDS', 'NAV_ERROR_TEXT_PREFIX',
+    'HOLD_RECORD_FIELDS', 'HOLD_SOURCES',
+  ];
+  for (const name of MIRROR_EXPORTS) {
+    assert.ok(name in bridgeContracts, `桥镜像缺导出 ${name}`);
+    assert.ok(name in extContracts, `扩展权威源缺导出 ${name}`);
+    assert.deepEqual(bridgeContracts[name], extContracts[name], `镜像漂移：${name}`);
+  }
+  // 纯函数镜像不能按引用比（各自模块的函数对象）——同一批输入逐个比输出
+  const FUNCS = {
+    deriveAttempts: [[], undefined, [{ actionId: 'a', retryKey: 'k', status: 'settled-failed' }], [{ actionId: 'a', retryKey: 'k', status: 'cleared' }, { actionId: 'b', retryKey: 'k', status: 'pending_settle' }]],
+    formatNavErrorText: [undefined, {}, { code: 'stale_ref', reason: 'ref-unknown', message: 'm', deterministic: true, dispatchState: 'not-dispatched' }],
+  };
+  for (const [name, inputs] of Object.entries(FUNCS)) {
+    assert.ok(name in bridgeContracts && name in extContracts, `镜像缺纯函数 ${name}`);
+    for (const input of inputs) {
+      const a = JSON.stringify(extContracts[name](input), (key, v) => v instanceof Map ? [...v.entries()] : v instanceof Set ? [...v.values()] : v);
+      const b = JSON.stringify(bridgeContracts[name](input), (key, v) => v instanceof Map ? [...v.entries()] : v instanceof Set ? [...v.values()] : v);
+      assert.equal(a, b, `纯函数镜像输出漂移：${name}`);
+    }
+  }
+  // 桥是独立 npm 项目：镜像文件不得 import 扩展源码（跨项目打包会断；注释提及权威源不算）
+  const bridgeSrc = read('../bridge/agents/contracts.js');
+  assert.ok(!/from\s+['"][^'"]*src\//.test(bridgeSrc) && !/import\(\s*['"][^'"]*src\//.test(bridgeSrc), '桥镜像不 import 扩展源码');
+  // 纯函数同输入同输出
+  for (const err of [
+    { code: 'stale_ref', reason: 'ref-unknown', message: 'm', deterministic: true, dispatchState: 'not-dispatched' },
+    { message: '未知', deterministic: false, dispatchState: 'dispatch-unknown' },
+    undefined,
+  ]) {
+    assert.equal(bridgeContracts.formatNavErrorText(err), extContracts.formatNavErrorText(err));
+  }
+});
+
+// ---------- K1：动作实例账本（独立期望值 + deriveAttempts / D1 反例闭环） ----------
+
+test('r43 K1 独立期望值：状态转移表逐转移钉死；终态无出边；常量钉值；retry 未解除失败态', () => {
+  // 逐转移独立字面量（防两端同错——导出表须与这份期望一致，而不是自己与自己比）
+  assert.deepEqual(LEDGER_TRANSITIONS, {
+    armed: ['dispatched', 'cancelled'],
+    dispatched: ['settled-success', 'dispatched-unknown', 'settled-failed', 'cancelled'],
+    'settled-failed': ['pending_settle', 'returned', 'cleared'],
+    'pending_settle': ['returned', 'cleared'],
+    'dispatched-unknown': ['dispatched-unknown-final'],
+  });
+  assert.deepEqual(LEDGER_ACTION_STATES, [
+    'armed', 'dispatched', 'settled-success', 'dispatched-unknown', 'settled-failed',
+    'pending_settle', 'cleared', 'returned', 'cancelled', 'dispatched-unknown-final',
+  ]);
+  assert.deepEqual(LEDGER_TERMINAL_STATES, ['cleared', 'settled-success', 'returned', 'cancelled', 'dispatched-unknown-final']);
+  for (const s of LEDGER_TERMINAL_STATES) {
+    assert.ok(!LEDGER_TRANSITIONS[s], `终态 ${s} 不得有出边（settleAction 幂等）`);
+  }
+  assert.equal(ASSOCIATE_WINDOW_MS, 20000, '关联窗口 20s；到期终判 returned 不重开');
+  assert.equal(MAX_UNSETTLED_ACTIONS, 8, '超限 armAction 拒绝（quota），不淘汰旧实例');
+  assert.equal(MAX_CANDIDATES_PER_ACTION, 4, '第 5+ 候选不登记，标 candidates-truncated，不降级 ambiguous');
+  assert.deepEqual(RETRY_OPEN_FAILURE_STATES, ['settled-failed', 'pending_settle'], 'retryOf 归属只认这两个未解除失败态');
+  assert.deepEqual(LEDGER_FAILURE_COUNT_STATES, ['settled-failed', 'pending_settle', 'returned'], 'attempts 计数三态');
+  assert.deepEqual(LEDGER_ACTION_KINDS, ['overlay', 'submit', 'nav', 'click', 'type', 'wait', 'read']);
+  assert.ok(Object.isFrozen(LEDGER_TRANSITIONS) && Object.isFrozen(LEDGER_ACTION_STATES) && Object.isFrozen(LEDGER_TERMINAL_STATES));
+});
+
+test('r43 K1 deriveAttempts 纯函数：计数口径 / openFailures 只移自身 / D1 反例闭环（A1 失败→A3 同键独立失败→A2 重试 A1 成功→A1 cleared、A3 保留）', () => {
+  // 空账本
+  const empty = deriveAttempts([]);
+  assert.equal(empty.attempts.size, 0);
+  assert.equal(empty.openFailures.size, 0);
+  const k = 'submit 搜索';
+  // ① A1 失败：openFailures={A1}
+  let d = deriveAttempts([{ actionId: 'act-1', retryKey: k, status: 'settled-failed' }]);
+  assert.deepEqual(d.attempts.get(k), { count: 1, lastFailed: 'act-1' });
+  assert.deepEqual([...d.openFailures], ['act-1']);
+  // ② A3 同键独立失败（用户重复操作，无 retryOf 归属）：{A1,A3} 并存
+  d = deriveAttempts([
+    { actionId: 'act-1', retryKey: k, status: 'settled-failed' },
+    { actionId: 'act-3', retryKey: k, status: 'settled-failed' },
+  ]);
+  assert.deepEqual(d.attempts.get(k), { count: 2, lastFailed: 'act-3' });
+  assert.deepEqual([...d.openFailures].sort(), ['act-1', 'act-3']);
+  // ③ A2 重试 A1 成功 → A1 cleared；A3 保留（D1 反例闭环，验收 1 断言核心）
+  d = deriveAttempts([
+    { actionId: 'act-1', retryKey: k, status: 'cleared' },
+    { actionId: 'act-3', retryKey: k, status: 'settled-failed' },
+    { actionId: 'act-2', retryKey: k, status: 'settled-success', retryOfActionId: 'act-1' },
+  ]);
+  assert.deepEqual(d.attempts.get(k), { count: 1, lastFailed: 'act-3' }, 'cleared/settled-success 不计失败数');
+  assert.deepEqual([...d.openFailures], ['act-3'], 'D1：A1 被重试链解除，同键独立失败的 A3 必须保留');
+  // 计数口径：pending_settle/returned 计数，cancelled/dispatched-unknown 不计；openFailures 只认未解除两态
+  d = deriveAttempts([
+    { actionId: 'a', retryKey: k, status: 'pending_settle' },
+    { actionId: 'b', retryKey: k, status: 'returned' },
+    { actionId: 'c', retryKey: k, status: 'cancelled' },
+    { actionId: 'u', retryKey: 'other', status: 'dispatched-unknown' },
+  ]);
+  assert.deepEqual(d.attempts.get(k), { count: 2, lastFailed: 'b' });
+  assert.equal(d.attempts.has('other'), false, '结果未知不计失败（executionHold 管辖）');
+  assert.deepEqual([...d.openFailures].sort(), ['a']);
+  // 不同 retryKey 各自聚合，互不串
+  d = deriveAttempts([
+    { actionId: 'x1', retryKey: 'k1', status: 'settled-failed' },
+    { actionId: 'x2', retryKey: 'k2', status: 'settled-failed' },
+  ]);
+  assert.deepEqual(d.attempts.get('k1'), { count: 1, lastFailed: 'x1' });
+  assert.deepEqual(d.attempts.get('k2'), { count: 1, lastFailed: 'x2' });
+  // undefined / null 入参安全
+  assert.equal(deriveAttempts(undefined).openFailures.size, 0);
+});
+
+// ---------- K2/K3：任务目标与快照交付（独立期望值） ----------
+
+test('r43 K2/K3 独立期望值：Candidate/Target 字段序 / 目标失效返回 / 交付解析字段 / 交付范围与拒绝码', () => {
+  assert.deepEqual(CANDIDATE_FIELDS, ['candidateId', 'actionIds', 'tabId', 'openerTabId', 'detectedTs', 'baseline', 'probes', 'permissionState', 'source', 'ambiguous']);
+  assert.deepEqual(CANDIDATE_SOURCES, ['tabs-event', 'probe']);
+  assert.deepEqual(TARGET_FIELDS, ['taskId', 'tabId', 'targetGen', 'proposedByActionId', 'validUntilTs']);
+  assert.deepEqual(TARGET_INVALID, { error: 'target-invalid' }, '目标失效统一返回（回落当前页并注明，不静默换页）');
+  assert.deepEqual(DELIVERY_SCOPES, ['task', 'tab', 'batch']);
+  assert.deepEqual(DELIVERY_FAILURE_CODES, ['dup-stage', 'no-staging', 'stale-generation', 'not-delivered', 'cap-missing']);
+  assert.deepEqual(DELIVERED_REF_FIELDS, ['tabId', 'docGen', 'documentId', 'snapGen', 'innerN', 'token']);
+});
+
+// ---------- K4：SW 权威登记（独立期望值） ----------
+
+test('r43 K4 独立期望值：na.* 五消息名 / 拒绝码 / refContractV1 能力位', () => {
+  assert.deepEqual(NA_DELIVERY_MESSAGES, {
+    stage: 'na.delivery.stage',
+    commit: 'na.delivery.commit',
+    invalidate: 'na.delivery.invalidate',
+    verify: 'na.delivery.verify',
+    hello: 'na.delivery.hello',
+  });
+  assert.deepEqual(NA_FAILURE_CODES, ['dup-stage', 'no-staging', 'stale-generation', 'ref-unknown', 'cap-missing']);
+  assert.equal(REF_CONTRACT_CAP, 'refContractV1');
+});
+
+// ---------- K5：审批执行授权（独立期望值） ----------
+
+test('r43 K5 独立期望值：GRANT_TTL_MS=5000 / grant 字段序 / turn 上下文字段 / perm.recovery 形状与旧桥不支持返回', () => {
+  assert.equal(GRANT_TTL_MS, 5000);
+  assert.deepEqual(GRANT_FIELDS, ['grantId', 'requestId', 'turnId', 'actionRef', 'tabId', 'expiresTs', 'consumed']);
+  assert.deepEqual(TURN_CONTEXT_FIELDS, ['sessionId', 'turnId', 'signal']);
+  assert.equal(PERM_RECOVERY_OP, 'perm.recovery');
+  assert.deepEqual(PERM_RECOVERY_REQUEST_FIELDS, ['op', 'sessionId', 'turnId', 'sinceSeq']);
+  assert.deepEqual(PERM_RECOVERY_RESPONSE_FIELDS, ['seq', 'requests']);
+  assert.deepEqual(PERM_RECOVERY_REQUEST_ITEM_FIELDS, ['requestId', 'kind', 'title', 'issuedTs', 'expiresTs', 'state', 'settledOutcome']);
+  assert.deepEqual(PERM_RECOVERY_UNSUPPORTED, { error: 'unsupported' }, '旧桥保守禁用恢复的固定返回');
+});
+
+// ---------- K6：错误分发（独立期望值：四码 / 26 reasons / 三态 / 出口映射 / 文本模板 / executionHold） ----------
+
+test('r43 K6 独立期望值：四码 / 26 reasons 逐字 / dispatch 三态 / 出口映射 23 行结构与逐行钉值 / 文本模板 / executionHold', () => {
+  assert.deepEqual(NAV_ERROR_CODES, {
+    STALE_REF: 'stale_ref', BLOCKED_BY_POLICY: 'blocked_by_policy',
+    NEEDS_USER: 'needs_user', SITE_BLOCKED: 'site_blocked',
+  });
+  // 26 条 reason 逐字钉死（文案是跨链路契约，桥侧错误文本同源）
+  assert.deepEqual(NAV_ERROR_REASONS, {
+    'ref-unknown': '编号不在当前页面或未交付', 'doc-changed': '页面已跳转，请重新读取',
+    'tab-changed': '目标已切换到其他标签页', 'not-delivered': '该编号未在快照结果中交付',
+    'elem-replaced': '目标元素已被页面替换', 'sensitive-input': '命中当前引擎敏感输入硬拒绝策略',
+    'nav-redline': '导航目标命中红线规则', 'site-rule': '用户网站规则禁止', 'permanent-block': '该地址已永久禁试',
+    'quota': '新开标签页额度已用尽', 'retry-limit': '同动作重试已达上限',
+    'login-wall': '页面要求登录', 'captcha': '页面要求验证码', 'manual-confirm': '需要人工确认',
+    'approval-timeout': '审批超时未确认', 'aborted': '任务已取消',
+    'no-tab': '目标标签页不存在', 'tab-gone': '标签页已关闭', 'tab-inactive': '标签页未激活',
+    'no-target': '未找到目标元素', 'navigating': '页面正在跳转', 'resnapshot-first': '页面已变化，请重新读取',
+    'param-error': '参数错误', 'cap-missing': '能力未协商', 'probe-failed': '探针失败', 'site-block': '站点侧阻断',
+  });
+  assert.equal(Object.keys(NAV_ERROR_REASONS).length, 26);
+  assert.deepEqual(DISPATCH_STATES, ['not-dispatched', 'dispatched-no-effect', 'dispatch-unknown']);
+  // 出口映射：23 行；每行恰 7 键；reason 引用 26 条表；code 引用四码；确定性↔dispatchState 对应
+  assert.equal(NAV_ERROR_EXIT_MAP.length, 23);
+  for (const row of NAV_ERROR_EXIT_MAP) {
+    assert.deepEqual(Object.keys(row).sort(), ['code', 'deterministic', 'dispatchState', 'exit', 'messageKey', 'reason', 'recovery'], `行结构：${row.exit}`);
+    assert.ok(DISPATCH_STATES.includes(row.dispatchState), `${row.exit} dispatchState 非法`);
+    assert.equal(row.deterministic, row.dispatchState === 'not-dispatched', `${row.exit}：确定性出口必为 not-dispatched，非确定必为 dispatch-unknown`);
+    const reasons = Array.isArray(row.reason) ? row.reason : (row.reason == null ? [] : [row.reason]);
+    for (const r of reasons) assert.ok(NAV_ERROR_REASONS[r] != null, `${row.exit} reason ${r} 不在 26 条表内`);
+    if (row.code != null) assert.ok(Object.values(NAV_ERROR_CODES).includes(row.code), `${row.exit} code 不在四码内`);
+  }
+  // 非确定性出口恰两条（桥断连/注入超时、已发未观察）——都落 dispatch-unknown
+  assert.deepEqual(
+    NAV_ERROR_EXIT_MAP.filter((r) => !r.deterministic).map((r) => r.exit).sort(),
+    ['已发事件未观察效果', '桥断连/注入超时/结果未知'].sort(),
+  );
+  // 复合 reason 出口（执行前复核 / 注入身份错误）恰两行且同键集
+  const compound = NAV_ERROR_EXIT_MAP.filter((r) => Array.isArray(r.reason));
+  assert.deepEqual(
+    compound.map((r) => r.exit).sort(),
+    ['browser-tools 执行前复核失败', '注入明确身份错误（真输入前）'].sort(),
+  );
+  for (const row of compound) {
+    assert.deepEqual(row.reason, ['elem-replaced', 'doc-changed', 'tab-changed', 'not-delivered'], row.exit);
+    assert.equal(row.messageKey, 'err-identity', row.exit);
+  }
+  // 文本化模板：字段顺序冻结（逐入口断言依赖这份键序）
+  assert.equal(NAV_ERROR_TEXT_PREFIX, 'VELA_NAV_ERROR');
+  assert.deepEqual(NAV_ERROR_TEXT_FIELDS, ['code', 'reason', 'message', 'deterministic', 'dispatchState']);
+  assert.deepEqual(NAV_ERROR_JSON_FIELDS, ['code', 'reason', 'message', 'deterministic', 'dispatchState']);
+  assert.equal(
+    formatNavErrorText({ code: 'stale_ref', reason: 'ref-unknown', message: '编号不在当前页面或未交付', deterministic: true, dispatchState: 'not-dispatched' }),
+    'VELA_NAV_ERROR code=stale_ref reason=ref-unknown message=编号不在当前页面或未交付 deterministic=true dispatchState=not-dispatched',
+  );
+  assert.equal(
+    formatNavErrorText({ message: '结果未知', deterministic: false, dispatchState: 'dispatch-unknown' }),
+    'VELA_NAV_ERROR code= reason= message=结果未知 deterministic=false dispatchState=dispatch-unknown',
+    '未知值出口：code/reason 空缺原样保留，不降格编造 stale_ref',
+  );
+  // executionHold 记录形状
+  assert.deepEqual(HOLD_RECORD_FIELDS, ['holdId', 'semanticKey', 'expectedTarget', 'sinceTs', 'source']);
+  assert.deepEqual(HOLD_SOURCES, ['llm', 'bridge']);
 });

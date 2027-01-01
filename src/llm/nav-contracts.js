@@ -42,3 +42,200 @@ export const TYPE_TEXT_MESSAGES = Object.freeze({
   probeFailed: '无法读取目标输入框信息，已拒绝',
   writeFailed: '写入失败：页面可能已重渲染，请重新 snapshot_interactive',
 });
+
+// ==========================================================================
+// r43 确定性控制层——K1-K6 先行契约（TRD §3.0；包 0 冻结，桥侧 bridge/agents/contracts.js
+// 是本段的常量镜像，镜像一致性由 test-nav-contracts-unit.mjs 断言；本文件是扩展权威源）
+// ==========================================================================
+
+// ---------- K1：动作实例账本 ----------
+
+// 账本实例状态全集与合法转移表（TRD §3.1 状态转移表逐行冻结）。
+// 终态：cleared / settled-success / returned / cancelled / dispatched-unknown-final（settleAction 幂等不改）。
+// 实例级 returned/cancelled 不自动置任务 guard.state='returned'（动作实例终态 ⊥ 任务终态）。
+export const LEDGER_ACTION_STATES = Object.freeze([
+  'armed', 'dispatched', 'settled-success', 'dispatched-unknown', 'settled-failed',
+  'pending_settle', 'cleared', 'returned', 'cancelled', 'dispatched-unknown-final',
+]);
+export const LEDGER_TERMINAL_STATES = Object.freeze([
+  'cleared', 'settled-success', 'returned', 'cancelled', 'dispatched-unknown-final',
+]);
+// 合法转移：键=起始状态，值=可达状态数组（逐行对应 TRD §3.1 表；测试按独立字面量另钉一份核对）
+export const LEDGER_TRANSITIONS = Object.freeze({
+  armed: ['dispatched', 'cancelled'],
+  dispatched: ['settled-success', 'dispatched-unknown', 'settled-failed', 'cancelled'],
+  'settled-failed': ['pending_settle', 'returned', 'cleared'],
+  'pending_settle': ['returned', 'cleared'],
+  'dispatched-unknown': ['dispatched-unknown-final'],
+});
+
+// retryOfActionId 确定性生成规则（D1，生成于 armAction、之后不可变）：
+// 同一 taskId 内 retryKey 相同、时间上后发、且发起时账本存在该键的未解除失败实例
+//（status∈{settled-failed, pending_settle}）→ retryOf = 该键最早的未解除失败实例 actionId；
+// 否则 null。无法归属一律 null（保守：不冒充重试关系）。
+export const RETRY_OPEN_FAILURE_STATES = Object.freeze(['settled-failed', 'pending_settle']);
+
+// 失败聚合派生（deriveAttempts 纯函数消费）：attempts 的 count 只数这三个状态；
+// openFailures = 未解除失败实例 actionId 集合（实例 cleared/cancelled/settled-success 时只移自身）。
+export const LEDGER_FAILURE_COUNT_STATES = Object.freeze(['settled-failed', 'pending_settle', 'returned']);
+
+// 失败聚合派生纯函数（K1，D1③；入参=账本实例当前状态快照数组，按登记序）。
+// attempts: Map<retryKey, {count, lastFailed}>——count=status∈LEDGER_FAILURE_COUNT_STATES 实例数；
+//   lastFailed=按登记序最后一个处于计数控的实例 actionId（诊断用；无失败实例的键不出现）。
+// openFailures: Set<actionId>——未解除失败实例集合（非键集合）；实例处于 RETRY_OPEN_FAILURE_STATES
+//   计入，否则只把该实例自身移出（同键其他失败实例保留——D1 反例的正确性来源）。
+export function deriveAttempts(entries) {
+  const attempts = new Map();
+  const openFailures = new Set();
+  for (const e of entries || []) {
+    if (LEDGER_FAILURE_COUNT_STATES.includes(e.status)) {
+      const agg = attempts.get(e.retryKey) || { count: 0, lastFailed: null };
+      agg.count += 1;
+      agg.lastFailed = e.actionId;
+      attempts.set(e.retryKey, agg);
+    }
+    if (RETRY_OPEN_FAILURE_STATES.includes(e.status)) openFailures.add(e.actionId);
+    else openFailures.delete(e.actionId); // 只移自身，不动同键其他实例
+  }
+  return { attempts, openFailures };
+}
+
+// 账本常量（S11 超限行为冻结）
+export const ASSOCIATE_WINDOW_MS = 20000;        // 候选关联窗口；到期未收敛→终判 returned，不重开
+export const MAX_UNSETTLED_ACTIONS = 8;          // 超限：armAction 拒绝（quota 错误），不淘汰旧实例
+export const MAX_CANDIDATES_PER_ACTION = 4;      // 超限：第 5+ 候选不登记，候选池标 candidates-truncated，不降级 ambiguous
+
+// 动作种类全集（LedgerEntry.kind）
+export const LEDGER_ACTION_KINDS = Object.freeze(['overlay', 'submit', 'nav', 'click', 'type', 'wait', 'read']);
+
+// ---------- K2：任务目标 ----------
+
+// Candidate 对象字段（归属索引 candidate.actionIds 保留至窗口收敛；ambiguous ≥2 可能归属）
+export const CANDIDATE_FIELDS = Object.freeze([
+  'candidateId', 'actionIds', 'tabId', 'openerTabId', 'detectedTs', 'baseline',
+  'probes', 'permissionState', 'source', 'ambiguous',
+]);
+export const CANDIDATE_SOURCES = Object.freeze(['tabs-event', 'probe']);
+// Target 对象字段（提案签名 proposeCandidateTarget(taskId, actionId) → Target | {error}）
+export const TARGET_FIELDS = Object.freeze(['taskId', 'tabId', 'targetGen', 'proposedByActionId', 'validUntilTs']);
+// 目标失效统一返回（解析时目标失效→回落当前页并在工具结果注明「候选目标已失效，未切换」）
+export const TARGET_INVALID = Object.freeze({ error: 'target-invalid' });
+
+// ---------- K3：快照交付集 ----------
+
+// 四接口返回值形状（TRD §3.0 K3；实现为 nav-guard 的交付协调器）
+//   stageSnapshot(taskId, batchId, snapshotId, snapshotIdentity, entries) → { stagingId }
+//   commitDelivery(taskId, batchId, deliveredEntryIds, generation) → { committed, rejected: [entryId] }
+//   discardStaging(taskId, batchId) → { discarded }
+//   invalidateDelivery(taskId, scope, generation) → { invalidated }   // scope ∈ 'task'|'tab'|'batch'
+// EntryId = `<taskId>:<batchId>:<snapSeq>:<n>`（snapshotId=`<taskId>:<snapCounter>`；同 snapshotId 重复 stage 幂等拒绝）
+// batchId = 任务内单调递增交付序号（交付协调器分配，独立于 tool-loop step；续轮不重置）
+// resolveDeliveredRef(taskId, externalRef, expectedIdentity)
+//   → { tabId, docGen, documentId, snapGen, innerN, token } | { ok:false, code, reason, message }
+export const DELIVERY_SCOPES = Object.freeze(['task', 'tab', 'batch']);
+export const DELIVERY_FAILURE_CODES = Object.freeze(['dup-stage', 'no-staging', 'stale-generation', 'not-delivered', 'cap-missing']);
+export const DELIVERED_REF_FIELDS = Object.freeze(['tabId', 'docGen', 'documentId', 'snapGen', 'innerN', 'token']);
+
+// ---------- K4：SW 权威登记（na.* 四消息 + 就绪握手） ----------
+
+// 消息名冻结（service-worker.js 单独注册的 na.* 命名域；不搭 fp.* 截图通道）
+export const NA_DELIVERY_MESSAGES = Object.freeze({
+  stage: 'na.delivery.stage',       // {taskId, batchId, snapshotId, identity, entries} → {ok:true, swGen, stagingId} | {ok:false, code}
+  commit: 'na.delivery.commit',     // {taskId, batchId, deliveredEntryIds, generation, swGen} → {ok:true, swGen, committed} | {ok:false, code}
+  invalidate: 'na.delivery.invalidate', // {taskId, scope, generation, swGen} → {ok:true, invalidated}（幂等）
+  verify: 'na.delivery.verify',     // {taskId, externalRef, expectedIdentity, swGen} → {ok:true, entry} | {ok:false, code, reason}
+  hello: 'na.delivery.hello',       // 就绪握手请求 → {swGen, ready:true}（UI 消费前必经；禁止凭 storage 旧戳判断就绪）
+});
+export const NA_FAILURE_CODES = Object.freeze(['dup-stage', 'no-staging', 'stale-generation', 'ref-unknown', 'cap-missing']);
+// refContractV1 能力位：hello caps / bridge hello extCaps 加法协商（四象限兼容见 TRD §3.2 四态交叉表）
+export const REF_CONTRACT_CAP = 'refContractV1';
+
+// ---------- K5：审批执行授权 ----------
+
+export const GRANT_TTL_MS = 5000; // grant 有效期上限；expiresTs=min(now+TTL, 审批 expiresTs)——不延长原审批有效期
+// grant 形状字段（hub.grants 值；仅 requestPermissionWithGrant 且 outcome==='allow' 时创建）
+export const GRANT_FIELDS = Object.freeze(['grantId', 'requestId', 'turnId', 'actionRef', 'tabId', 'expiresTs', 'consumed']);
+// 不可变 turn 上下文（server.runTurn 启动时捕获，全链传递；迟到 meta 核对不符→aborted 不申请审批）
+export const TURN_CONTEXT_FIELDS = Object.freeze(['sessionId', 'turnId', 'signal']);
+// 审批恢复 op（server 分发；旧桥无此 op → {error:'unsupported'}，扩展侧保守禁用恢复）
+export const PERM_RECOVERY_OP = 'perm.recovery';
+export const PERM_RECOVERY_REQUEST_FIELDS = Object.freeze(['op', 'sessionId', 'turnId', 'sinceSeq']);
+export const PERM_RECOVERY_RESPONSE_FIELDS = Object.freeze(['seq', 'requests']);
+export const PERM_RECOVERY_REQUEST_ITEM_FIELDS = Object.freeze(['requestId', 'kind', 'title', 'issuedTs', 'expiresTs', 'state', 'settledOutcome']);
+export const PERM_RECOVERY_UNSUPPORTED = Object.freeze({ error: 'unsupported' });
+
+// ---------- K6：错误分发（四码 / 26 reasons / 三 dispatch 态 / 七层出口映射） ----------
+
+export const NAV_ERROR_CODES = Object.freeze({
+  STALE_REF: 'stale_ref', BLOCKED_BY_POLICY: 'blocked_by_policy',
+  NEEDS_USER: 'needs_user', SITE_BLOCKED: 'site_blocked',
+});
+export const NAV_ERROR_REASONS = Object.freeze({
+  'ref-unknown': '编号不在当前页面或未交付', 'doc-changed': '页面已跳转，请重新读取',
+  'tab-changed': '目标已切换到其他标签页', 'not-delivered': '该编号未在快照结果中交付',
+  'elem-replaced': '目标元素已被页面替换', 'sensitive-input': '命中当前引擎敏感输入硬拒绝策略',
+  'nav-redline': '导航目标命中红线规则', 'site-rule': '用户网站规则禁止', 'permanent-block': '该地址已永久禁试',
+  'quota': '新开标签页额度已用尽', 'retry-limit': '同动作重试已达上限',
+  'login-wall': '页面要求登录', 'captcha': '页面要求验证码', 'manual-confirm': '需要人工确认',
+  'approval-timeout': '审批超时未确认', 'aborted': '任务已取消',
+  'no-tab': '目标标签页不存在', 'tab-gone': '标签页已关闭', 'tab-inactive': '标签页未激活',
+  'no-target': '未找到目标元素', 'navigating': '页面正在跳转', 'resnapshot-first': '页面已变化，请重新读取',
+  'param-error': '参数错误', 'cap-missing': '能力未协商', 'probe-failed': '探针失败', 'site-block': '站点侧阻断',
+});
+// 成功回执省略 dispatchState 字段；dispatched-no-effect 仅当扩展结构化明确回执 ok:false+未分发证据；
+// 「已发未观察」一律 dispatch-unknown。
+export const DISPATCH_STATES = Object.freeze(['not-dispatched', 'dispatched-no-effect', 'dispatch-unknown']);
+
+// 七层出口映射表（TRD §3.4 逐行冻结：原始出口→code→reason→messageKey→deterministic→dispatchState→允许恢复动作）。
+// reason 为数组 = 该出口按实际分支取其一；code/reason null = 不进四码体系（保留原码 / 结果非错误）。
+export const NAV_ERROR_EXIT_MAP = Object.freeze([
+  Object.freeze({ exit: 'runtime 用户网站禁止', code: 'blocked_by_policy', reason: 'site-rule', messageKey: 'err-site-rule', deterministic: true, dispatchState: 'not-dispatched', recovery: '交还用户（site-blocked 原串保留 UI 层）' }),
+  Object.freeze({ exit: 'nav-guard blockedUrls 永久禁试', code: 'blocked_by_policy', reason: 'permanent-block', messageKey: 'err-perm-block', deterministic: true, dispatchState: 'not-dispatched', recovery: '停止该地址重试' }),
+  Object.freeze({ exit: 'runtime 导航硬红线', code: 'blocked_by_policy', reason: 'nav-redline', messageKey: 'err-redline', deterministic: true, dispatchState: 'not-dispatched', recovery: '交还用户' }),
+  Object.freeze({ exit: 'runtime LLM 敏感硬拒绝', code: 'blocked_by_policy', reason: 'sensitive-input', messageKey: 'err-sensitive', deterministic: true, dispatchState: 'not-dispatched', recovery: '交还用户（文案不变）' }),
+  Object.freeze({ exit: 'runtime no-target', code: 'stale_ref', reason: 'no-target', messageKey: 'err-no-target', deterministic: true, dispatchState: 'not-dispatched', recovery: '重新快照' }),
+  Object.freeze({ exit: 'nav-guard navigating', code: 'stale_ref', reason: 'navigating', messageKey: 'err-navigating', deterministic: true, dispatchState: 'not-dispatched', recovery: '等待后重试' }),
+  Object.freeze({ exit: 'nav-guard resnapshot-first', code: 'stale_ref', reason: 'resnapshot-first', messageKey: 'err-resnap', deterministic: true, dispatchState: 'not-dispatched', recovery: '重新快照' }),
+  Object.freeze({ exit: 'browser-tools ref 不在 facts', code: 'stale_ref', reason: 'ref-unknown', messageKey: 'err-ref-unknown', deterministic: true, dispatchState: 'not-dispatched', recovery: '重新快照（受 executionHold 约束）' }),
+  Object.freeze({ exit: 'browser-tools 执行前复核失败', code: 'stale_ref', reason: ['elem-replaced', 'doc-changed', 'tab-changed', 'not-delivered'], messageKey: 'err-identity', deterministic: true, dispatchState: 'not-dispatched', recovery: '重新快照' }),
+  Object.freeze({ exit: 'SW do tab-gone', code: 'stale_ref', reason: 'tab-gone', messageKey: 'err-tab-gone', deterministic: true, dispatchState: 'not-dispatched', recovery: '交还用户' }),
+  Object.freeze({ exit: 'SW do tab-inactive', code: 'stale_ref', reason: 'tab-inactive', messageKey: 'err-tab-inactive', deterministic: true, dispatchState: 'not-dispatched', recovery: '激活后重试' }),
+  Object.freeze({ exit: 'SW do no-tab', code: 'stale_ref', reason: 'no-tab', messageKey: 'err-no-tab', deterministic: true, dispatchState: 'not-dispatched', recovery: '交还用户' }),
+  Object.freeze({ exit: '探针登录墙分类', code: 'needs_user', reason: 'login-wall', messageKey: 'err-login', deterministic: true, dispatchState: 'not-dispatched', recovery: '交还+阻断登记' }),
+  Object.freeze({ exit: '探针验证码分类', code: 'needs_user', reason: 'captcha', messageKey: 'err-captcha', deterministic: true, dispatchState: 'not-dispatched', recovery: '交还+阻断登记' }),
+  Object.freeze({ exit: '探针人工步骤分类', code: 'needs_user', reason: 'manual-confirm', messageKey: 'err-manual', deterministic: true, dispatchState: 'not-dispatched', recovery: '交还' }),
+  Object.freeze({ exit: '探针风控/反爬特征', code: 'site_blocked', reason: 'site-block', messageKey: 'err-site-blocked', deterministic: true, dispatchState: 'not-dispatched', recovery: '交还用户' }),
+  Object.freeze({ exit: '用户拒绝审批（结果非错误）', code: null, reason: 'manual-confirm', messageKey: 'err-denied', deterministic: true, dispatchState: 'not-dispatched', recovery: '交还用户' }),
+  Object.freeze({ exit: '审批超时', code: null, reason: 'approval-timeout', messageKey: 'err-timeout', deterministic: true, dispatchState: 'not-dispatched', recovery: '交还用户' }),
+  Object.freeze({ exit: '审批中止', code: null, reason: 'aborted', messageKey: 'err-aborted', deterministic: true, dispatchState: 'not-dispatched', recovery: '交还用户' }),
+  Object.freeze({ exit: '非副作用协议错误（restricted-page/snap-empty/bad-ref/bad-params）', code: null, reason: null, messageKey: null, deterministic: true, dispatchState: 'not-dispatched', recovery: '按原协议（保留原码原样原 messageKey）' }),
+  Object.freeze({ exit: '桥断连/注入超时/结果未知', code: null, reason: null, messageKey: 'err-uncertain', deterministic: false, dispatchState: 'dispatch-unknown', recovery: 'executionHold+禁自动重发' }),
+  Object.freeze({ exit: '注入明确身份错误（真输入前）', code: 'stale_ref', reason: ['elem-replaced', 'doc-changed', 'tab-changed', 'not-delivered'], messageKey: 'err-identity', deterministic: true, dispatchState: 'not-dispatched', recovery: '重新快照' }),
+  Object.freeze({ exit: '已发事件未观察效果', code: null, reason: null, messageKey: 'err-uncertain', deterministic: false, dispatchState: 'dispatch-unknown', recovery: 'executionHold' }),
+]);
+
+// 错误对象形状（K6）：{code, reason, message, deterministic, dispatchState}
+export const NAV_ERROR_FIELDS = Object.freeze(['code', 'reason', 'message', 'deterministic', 'dispatchState']);
+// 桥链文本化模板：server.js 错误转发按此键序序列化 JSON（字段顺序冻结，逐入口断言）
+export const NAV_ERROR_JSON_FIELDS = Object.freeze(['code', 'reason', 'message', 'deterministic', 'dispatchState']);
+// LLM 链文本化模板（tool-loop 工具结果文本）：单行错误块，字段顺序与 NAV_ERROR_TEXT_FIELDS 一致
+export const NAV_ERROR_TEXT_FIELDS = Object.freeze(['code', 'reason', 'message', 'deterministic', 'dispatchState']);
+export const NAV_ERROR_TEXT_PREFIX = 'VELA_NAV_ERROR';
+// formatNavErrorText(err) → `VELA_NAV_ERROR code=… reason=… message=… deterministic=… dispatchState=…`
+//（契约层的纯函数模板；两个未知值出口 messageKey=err-uncertain 时 code/reason 原样空缺）
+export function formatNavErrorText(err) {
+  const v = (k) => (err && err[k] != null ? String(err[k]) : '');
+  return [NAV_ERROR_TEXT_PREFIX,
+    `code=${v('code')}`, `reason=${v('reason')}`, `message=${v('message')}`,
+    `deterministic=${v('deterministic')}`, `dispatchState=${v('dispatchState')}`].join(' ');
+}
+
+// ---------- executionHold（K6/E 包：未知结果的执行限制） ----------
+
+// HoldRecord={holdId, semanticKey, expectedTarget, sinceTs, source}；任务下多记录集合，多条 unknown 不互覆盖
+export const HOLD_RECORD_FIELDS = Object.freeze(['holdId', 'semanticKey', 'expectedTarget', 'sinceTs', 'source']);
+export const HOLD_SOURCES = Object.freeze(['llm', 'bridge']);
+// semanticKey 稳定身份规则：类型+目标稳定特征（有 URL=类型+目标 URL 去查询串；无 URL=类型+元素稳定特征指纹）。
+// 禁止 token / 外部编号 / snapshotId 作唯一匹配依据。
+// 解除路径仅两条：①扩展结构化明确回执证明未分发（或幂等/可逆动作探针+基线双证据确认未生效——
+// 不可逆动作的「页面没变化」不构成未生效证明）②用户明示重新执行（绑定具体 holdId，走既有审批交互）。

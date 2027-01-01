@@ -28,6 +28,7 @@ import {
   NAV_ERROR_FIELDS, NAV_ERROR_JSON_FIELDS, NAV_ERROR_TEXT_FIELDS, NAV_ERROR_TEXT_PREFIX, formatNavErrorText,
   HOLD_RECORD_FIELDS, HOLD_SOURCES, HOLD_REFUSE_TEXT, HOLD_CARD_LINE,
   semanticKeyOf, createHoldStore, pageRefusalK6,
+  PAGE_REFUSAL_CODES, PAGE_REFUSAL_TEXT_PREFIXES, isKnownPageRefusal,
 } from '../src/llm/nav-contracts.js';
 import * as extContracts from '../src/llm/nav-contracts.js';
 import { createDeliveryLedger } from '../src/llm/nav-guard.js';
@@ -96,6 +97,33 @@ test('pageRefusalK6：页内固定分类 → K6 对象（identity-changed / sens
   }
   assert.ok(sw.includes("pageRefusalK6('sensitive')"), 'SW 敏感分支走共用转换函数');
   assert.ok(!sw.includes("? 'elem-replaced' : 'ref-unknown'"), 'SW 不再内联身份拒绝映射三元式（单一源防漂移）');
+});
+
+// ---------- r43 R2-11：确定性可信边界——isKnownPageRefusal 单一判定源 ----------
+
+test('isKnownPageRefusal：已知未分发拒绝判定（结构化码 + 内核文案拒绝），未知分类 / 空值判否；双入口单一源', () => {
+  // 已知结构化拒绝码（页内核 evidence：未分发即明确拒绝的固定分类）
+  assert.deepEqual(PAGE_REFUSAL_CODES, ['ref-stale', 'identity-changed', 'sensitive', 'write-failed']);
+  // 两条内核纯文案拒绝（injected.js 原样前缀——非结构化但同为未分发证明）
+  assert.deepEqual(PAGE_REFUSAL_TEXT_PREFIXES, ['ref 已过期', '该元素不是文本输入框']);
+  for (const c of PAGE_REFUSAL_CODES) assert.equal(isKnownPageRefusal(c), true, `已知码：${c}`);
+  // 内核文案原样（带全角括号与后缀）逐条判是
+  assert.equal(isKnownPageRefusal('ref 已过期（页面可能已重渲染或已跳转），请重新 snapshot_interactive'), true, '内核 ref 过期文案（原样）');
+  assert.equal(isKnownPageRefusal('该元素不是文本输入框（page_type 只支持 input 与 textarea）'), true, '内核非输入框文案（原样）');
+  // 未知分类 / 空值 / 非字符串 → 判否（未知结果面，不得判确定性失败）
+  assert.equal(isKnownPageRefusal('kernel-junk-unknown'), false, '未知分类判否');
+  assert.equal(isKnownPageRefusal(''), false, '空串判否');
+  assert.equal(isKnownPageRefusal(null), false);
+  assert.equal(isKnownPageRefusal(undefined), false);
+  // 内核源头钉：两条文案在 injected.js 原样在场（词表是内核出口的镜像，防单边漂移）
+  const inj = read('../src/content/injected.js');
+  assert.ok(inj.includes("'ref 已过期（页面可能已重渲染或已跳转），请重新 snapshot_interactive'"), '内核 ref 过期文案在场');
+  assert.ok(inj.includes("'该元素不是文本输入框（page_type 只支持 input 与 textarea）'"), '内核非输入框文案在场');
+  // 双入口单一源钉：LLM 工具链与 SW do 都走 isKnownPageRefusal（R2-11 统一回执分类顺序）
+  const bt = read('../src/llm/browser-tools.js');
+  assert.ok(bt.includes('isKnownPageRefusal'), 'browser-tools 点击/写入回执走共用判定');
+  const sw = read('../src/background/service-worker.js');
+  assert.ok(sw.includes('isKnownPageRefusal'), 'SW click/type do 走共用判定');
 });
 
 // ---------- mainDomain 四类用例 ----------
@@ -459,7 +487,7 @@ test('r43 镜像一致性：bridge/agents/contracts.js 与扩展权威源逐导�
   //（按行为面比对）；EXT_ONLY / BRIDGE_ONLY = 单端独有（运行时文案上限 / 桥链 helper，无共享
   // 常量面，各自列明——新独有导出必须登记进对应清单才许过闸）
   const FUNCS_NAMES = ['createHoldStore', 'deriveAttempts', 'formatNavErrorText', 'navError', 'navErrorBlock', 'navErrorPayload', 'semanticKeyOf', 'semanticNormText', 'semanticNormUrl', 'semanticTextHash'];
-  const EXT_ONLY = ['NAV_DETOUR_LIMIT', 'NAV_MESSAGES', 'NAV_QUIET_MS', 'NAV_REDLINE_MESSAGE', 'NAV_TIMEOUT_MS', 'RETRY_LIMIT', 'RETURN_SCHEMA_KEYS', 'TERMINAL_STATES', 'TYPE_TEXT_MESSAGES', 'pageRefusalK6'];
+  const EXT_ONLY = ['NAV_DETOUR_LIMIT', 'NAV_MESSAGES', 'NAV_QUIET_MS', 'NAV_REDLINE_MESSAGE', 'NAV_TIMEOUT_MS', 'PAGE_REFUSAL_CODES', 'PAGE_REFUSAL_TEXT_PREFIXES', 'RETRY_LIMIT', 'RETURN_SCHEMA_KEYS', 'TERMINAL_STATES', 'TYPE_TEXT_MESSAGES', 'isKnownPageRefusal', 'pageRefusalK6'];
   const BRIDGE_ONLY = ['APPROVAL_OUTCOME_EXITS', 'approvalRefusalText', 'createDeliverySlot', 'navApprovalBlock'];
   const sortedNames = (a) => [...a].sort();
   assert.deepEqual(Object.keys(extContracts).sort(), sortedNames([...MIRROR_EXPORTS, ...FUNCS_NAMES, ...EXT_ONLY]),

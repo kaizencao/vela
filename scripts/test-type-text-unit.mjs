@@ -246,6 +246,64 @@ test('type_text 执行链：内核错误分类码换算（R2-10：isError 文本
   assert.equal(inst.status, 'dispatched-unknown', '实例进独立未知态（修复前 pending_settle）');
 });
 
+test('type_text 执行链（R2-11 回执统一分类）：空回执 / 未知标志与成功并存 / 未知错误分类一律按未知结果收口；内核已知文案拒绝仍判确定性失败', async () => {
+  // ① 空回执（注入返回 null）：按未知结果收口——不判普通失败、不记账、实例进未知态
+  let env = fakeChromeForRun({});
+  let s = setup();
+  let r = await withChrome(env, () => TYPE_TOOL.run({ ref: 3, text: '张三' }, s.ctx));
+  assert.equal(r.isError, true);
+  assert.ok(String(r.text).includes(TYPE_TEXT_MESSAGES.uncertain), `空回执带不确定文案；实际：${String(r.text).slice(0, 120)}`);
+  assert.equal(k6Field(r.text, 'deterministic'), 'false', '空回执不判确定性');
+  assert.equal(k6Field(r.text, 'dispatchState'), 'dispatch-unknown');
+  let k = s.nav.typeTextKey({ desc: '<input「收件人」>', text: '张三' });
+  assert.equal(s.nav.attempts.get(k), undefined, '空回执不计普通失败次数（修复前按 writeFailed 普通失败）');
+  let inst = [...s.nav.actions.values()].find((e) => e.kind === 'type');
+  assert.equal(inst && inst.status, 'dispatched-unknown', '空回执实例进未知态（修复前 pending_settle）');
+
+  // ② ok:true 与 dispatch-unknown 并存：不给成功回执（评审复现第二反例——修复前 settled-success
+  // 且解除 hold，允许后续自动重发）；成功要求明确成功回执且无未知标志
+  env = fakeChromeForRun({ kernel: { ok: true, typedLen: 5, dispatchState: 'dispatch-unknown' } });
+  s = setup();
+  r = await withChrome(env, () => TYPE_TOOL.run({ ref: 3, text: '张三' }, s.ctx));
+  assert.equal(r.isError, true);
+  assert.ok(String(r.text).includes(TYPE_TEXT_MESSAGES.uncertain), '成功字段与未知标志并存 → 未知收口');
+  assert.equal(k6Field(r.text, 'deterministic'), 'false');
+  assert.equal(k6Field(r.text, 'dispatchState'), 'dispatch-unknown');
+  k = s.nav.typeTextKey({ desc: '<input「收件人」>', text: '张三' });
+  assert.equal(s.nav.attempts.get(k), undefined, '未知并存不记成功清键也不记失败');
+  assert.equal(s.nav.pendingFor(7).length, 0, '未知并存不登记提交待验证');
+  inst = [...s.nav.actions.values()].find((e) => e.kind === 'type');
+  assert.equal(inst && inst.status, 'dispatched-unknown');
+
+  // ③ 未知错误分类：ok:false 但错误不在已知拒绝集合——不判确定性失败（可信边界）
+  env = fakeChromeForRun({ kernel: { ok: false, error: 'kernel-junk-unknown' } });
+  s = setup();
+  r = await withChrome(env, () => TYPE_TOOL.run({ ref: 3, text: '张三' }, s.ctx));
+  assert.equal(r.isError, true);
+  assert.equal(k6Field(r.text, 'deterministic'), 'false', '未知分类不判确定性失败（修复前按 writeFailed 普通失败）');
+  assert.equal(k6Field(r.text, 'dispatchState'), 'dispatch-unknown');
+  k = s.nav.typeTextKey({ desc: '<input「收件人」>', text: '张三' });
+  assert.equal(s.nav.attempts.get(k), undefined, '未知分类不计普通失败次数');
+
+  // ④ 防过度降格：内核两条已知文案拒绝仍判确定性失败（hold 解除、按普通失败记账、K6 走
+  // ref-unknown 兜底）——词表收窄不许把真拒绝吞进未知面
+  for (const txt of [
+    'ref 已过期（页面可能已重渲染或已跳转），请重新 snapshot_interactive',
+    '该元素不是文本输入框（page_type 只支持 input 与 textarea）',
+  ]) {
+    env = fakeChromeForRun({ kernel: { ok: false, error: txt } });
+    s = setup();
+    r = await withChrome(env, () => TYPE_TOOL.run({ ref: 3, text: '张三' }, s.ctx));
+    assert.equal(r.isError, true, txt.slice(0, 12));
+    assert.equal(k6Field(r.text, 'deterministic'), 'true', '已知文案拒绝是确定性失败');
+    assert.equal(k6Field(r.text, 'dispatchState'), 'not-dispatched');
+    assert.equal(k6Field(r.text, 'code'), 'stale_ref');
+    assert.equal(k6Field(r.text, 'reason'), 'ref-unknown', '文案拒绝换算保守 ref-unknown 兜底');
+    k = s.nav.typeTextKey({ desc: '<input「收件人」>', text: '张三' });
+    assert.equal(s.nav.attempts.get(k) && s.nav.attempts.get(k).count, 1, '已知文案拒绝记一次失败');
+  }
+});
+
 test('type_text 执行链：同动作原样重试 ≤1——两次失败后第三次在重试预检就被拦，返回五字段 JSON', async () => {
   const env = fakeChromeForRun({ kernel: { ok: false, error: 'write-failed' } });
   const { nav, ctx } = setup();

@@ -14,7 +14,7 @@ import { isPrivateAddress } from '../perm/private-address.js';
 import { siteKey } from '../perm/decide.js';
 import { getSiteState, loadSiteRules } from '../perm/site-rules.js';
 import { allowedLocalAddress, openTabTargetOf, pageOnlyBaseline, recheckStep, sameOrigin } from '../perm/runtime.js';
-import { NAV_MESSAGES, NAV_TIMEOUT_MS, NAV_QUIET_MS, RETURN_SCHEMA_KEYS, TYPE_TEXT_MESSAGES, formatNavErrorText, navError, navErrorBlock, pageRefusalK6, NA_DELIVERY_MESSAGES, semanticKeyOf, HOLD_REFUSE_TEXT } from './nav-contracts.js';
+import { NAV_MESSAGES, NAV_TIMEOUT_MS, NAV_QUIET_MS, RETURN_SCHEMA_KEYS, TYPE_TEXT_MESSAGES, formatNavErrorText, navError, navErrorBlock, pageRefusalK6, isKnownPageRefusal, NA_DELIVERY_MESSAGES, semanticKeyOf, HOLD_REFUSE_TEXT } from './nav-contracts.js';
 import { crossMainDomain, normNavUrl } from './nav-guard.js';
 import { RESULT_LIMIT } from './tool-loop.js';
 import {
@@ -2088,7 +2088,17 @@ export const BROWSER_TOOLS = [
           ? (await runInDoc(tab.id, injected.clickByRef, clickArgs, 8000, [String(naRes.documentId)])).result
           : await runIn(tab.id, injected.clickByRef, clickArgs);
         if (!c) throw new Error('页面没有返回内容');
-        if (!c.ok) {
+        // r43 R2-11 回执统一分类（B12）：分类次序固定——显式未知标志 → 已知未分发拒绝 →
+        // 其余一律按未知结果收口。修复前任何 !c.ok 都提升为确定性 click-failed，未知错误分类
+        //（形状不可信的回执）会被判普通失败、解除 hold，允许后续自动重发已可能发生的点击。
+        // 只有 isKnownPageRefusal 认得的拒绝（结构化码 + 两条内核文案）才判确定性失败
+        if (c.dispatchState === 'dispatch-unknown') {
+          holdUnknown = true;
+          const u = new Error(CLICK_UNCERTAIN_TEXT);
+          u.uncertainReceipt = true; // 非异常：uncertain 回执的短路信号（catch 按未知结果收口，不上抛）
+          throw u;
+        }
+        if (c.ok === false && isKnownPageRefusal(String(c.error || ''))) {
           holdKnown = true; // 页内结构化回执（ref-stale / identity-changed / sensitive…）：未分发证明
           // r43 R2-10①：页内固定分类码经共用转换函数换算 K6 对象（identity-changed →
           // elem-replaced；sensitive → blocked_by_policy / sensitive-input；其余保守 ref-unknown），
@@ -2096,15 +2106,11 @@ export const BROWSER_TOOLS = [
           // {code:'',reason:'',message:'identity-changed'} 由此收口）
           throw navError('click-failed', String(c.error || '点击失败'), pageRefusalK6(c.error));
         }
-        // r43 E：SW uncertain 回执显式带 dispatchState='dispatch-unknown'（注入预算超时 /
-        // 撞文档销毁窗口）——点没点上不知道（B12）：不声明「已点击」，点击后的子步骤
-        //（就地读取 / 等待 / 跳转检测只对已确定的点击有意义）经短路信号跳过，catch 按未知
-        // 结果收口（实例 dispatched-unknown、不计普通失败次数），hold 记录保持；正常成功
-        // 回执 = 结果已确定
-        if (c.dispatchState === 'dispatch-unknown') {
+        if (c.ok !== true) {
+          // 未知错误分类 / 形状不可信：按未知结果收口（同 uncertain 短路），不判确定性失败
           holdUnknown = true;
           const u = new Error(CLICK_UNCERTAIN_TEXT);
-          u.uncertainReceipt = true; // 非异常：uncertain 回执的短路信号（catch 按未知结果收口，不上抛）
+          u.uncertainReceipt = true;
           throw u;
         }
         holdKnown = true;
@@ -2322,6 +2328,18 @@ export const BROWSER_TOOLS = [
       const writeArgs = [ref, text, args.clear_first !== false, args.submit === true, expect, true, true];
       // r43 E：armed 即登记在途未知记录（写入是否生效由回执证据定）；结算按回执分类
       const holdRec = holdArm(nav, holdKey, `#${typeof args.ref === 'number' ? args.ref : '?'}`);
+      // r43 R2-11：未知结果统一收口出口——注入异常（非确定性）、无回执形状、显式未知标志、
+      // 未知错误分类四条路共用。写入可能已发生：不声明「本次输入未执行」（identityChanged 只留
+      // 给分发前的确定拒绝）、不计普通失败次数（重试上限不由未知结果推进，同目标重复分发由
+      // executionHold 拦）；实例进独立未知态 dispatched-unknown（轮收尾终判
+      // dispatched-unknown-final），hold 保持不结算，回执带 K6 五字段块
+      const unknownOut = () => {
+        if (typeArmed && nav && typeof nav.settleAction === 'function') nav.settleAction(typeArmed.actionId, 'dispatched-unknown');
+        return {
+          text: formatNavErrorText({ code: '', reason: '', message: TYPE_TEXT_MESSAGES.uncertain, deterministic: false, dispatchState: 'dispatch-unknown' }),
+          isError: true,
+        };
+      };
       let r = null;
       try {
         r = bind.docId
@@ -2336,28 +2354,26 @@ export const BROWSER_TOOLS = [
           if (ledgerKey) nav.recordAttempt(ledgerKey, true, bind.tabId, typeArmed && typeArmed.actionId);
           return { text: `${TYPE_TEXT_MESSAGES.identityChanged}\n${formatNavErrorText(navErrorBlock(e))}`, isError: true };
         }
-        // r43 B12（PRD P0-4）：注入超时 / 撞文档销毁窗口（非确定性）= 结果未知——注入可能已把
-        // 字符写上。不声明「本次输入未执行」（identityChanged 只留给分发前的确定拒绝）、不计普通
-        // 失败次数（重试上限不由未知结果推进，同目标重复分发由 executionHold 拦）；实例进独立
-        // 未知态 dispatched-unknown（轮收尾终判 dispatched-unknown-final），hold 保持不结算，
-        // 回执带 K6 五字段块（deterministic:false / dispatchState:dispatch-unknown）
-        if (typeArmed && nav && typeof nav.settleAction === 'function') nav.settleAction(typeArmed.actionId, 'dispatched-unknown');
-        return {
-          text: formatNavErrorText({ code: '', reason: '', message: TYPE_TEXT_MESSAGES.uncertain, deterministic: false, dispatchState: 'dispatch-unknown' }),
-          isError: true,
-        };
+        // r43 B12（PRD P0-4）：注入超时 / 撞文档销毁窗口（非确定性）= 结果未知——按未知结果收口
+        return unknownOut();
       }
-      if (!r || r.ok !== true) {
-        // r43 E：页内结构化回执（ref-stale / identity-changed / sensitive / write-failed）=
-        // 结果已确定（未写入或写入明确失败）→ 解除；无回执形状（!r）保持
-        const code = r && typeof r.error === 'string' ? r.error : null;
-        if (code != null) holdClear(nav, holdRec);
+      // r43 R2-11 回执统一分类（B12 评审建议次序）：1 无回执形状 / 显式 unknown 标志 / 形状
+      // 不可信、2 仅已知未分发拒绝判确定性失败、3 成功要求明确成功回执且无未知标志、4 其余
+      // 按未知结果收口。修复前任何 ok!==true 都判普通失败（未知分类推进重试上限）、ok:true 带
+      // unknown 标志会被当成功（解除 hold，允许后续自动重发）
+      const errText = r && typeof r.error === 'string' ? r.error : '';
+      if (!r || r.dispatchState === 'dispatch-unknown' || (r.ok !== true && !isKnownPageRefusal(errText))) {
+        return unknownOut();
+      }
+      if (r.ok !== true) {
+        // 已知未分发拒绝（ref-stale / identity-changed / sensitive / write-failed / 内核文案）=
+        // 结果已确定（未写入或写入明确失败）→ hold 解除、按普通失败记账（sensitive 不记账）
+        const code = errText;
+        if (code) holdClear(nav, holdRec);
         if (code !== 'sensitive' && ledgerKey) nav.recordAttempt(ledgerKey, true, bind.tabId, typeArmed && typeArmed.actionId);
         // r43 R2-10③：结构化回执文本化——文案头 + K6 五字段块（pageRefusalK6 换算，与 SW do
         // 同源单一映射）；write-failed 不是页内身份分类，走保留原码出口（code/reason 空缺，
-        // 不冒充 ref-unknown）。无回执形状（!r / error 缺失）维持纯文案不加块——没拿到回执
-        // 就不声明 deterministic（结果未知面归 R2-11）
-        if (code == null) return { text: TYPE_TEXT_MESSAGES.writeFailed, isError: true };
+        // 不冒充 ref-unknown）
         const msg = code === 'ref-stale' ? TYPE_TEXT_MESSAGES.refStale
           : code === 'identity-changed' ? TYPE_TEXT_MESSAGES.identityChanged
             : code === 'sensitive' ? TYPE_TEXT_MESSAGES.sensitive

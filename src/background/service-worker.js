@@ -13,7 +13,7 @@ import { initFullpage, queuedCapture } from './fullpage.js';
 import { isRestrictedPageUrl, restrictedPageMessage, truncateCodepoints, PAGE_READ_MAX_CODEPOINTS } from '../agent/page-read.js';
 import { createDeliveryLedger } from '../llm/nav-guard.js';
 import { createNaDeliveryHub } from '../llm/na-delivery.js';
-import { navError, navErrorPayload, pageRefusalK6 } from '../llm/nav-contracts.js';
+import { navError, navErrorPayload, pageRefusalK6, isKnownPageRefusal } from '../llm/nav-contracts.js';
 
 const MENU_ROOT = 'om-root';
 const MENU_CHAT_TAB = 'om-chat-tab';
@@ -790,15 +790,23 @@ async function pageClickForAgent(params = {}) {
     }
     if (!c) {
       uncertain = true;
-    } else if (c.ok === false) {
-      // 明确失败（ref-stale / identity-changed / sensitive…）：确定性错误，交桥侧转述。
+    } else if (c.dispatchState === 'dispatch-unknown') {
+      // r43 R2-11：显式未知标志——结果未知，不进成功面（成功要求明确成功回执且无未知标志）
+      uncertain = true;
+    } else if (c.ok === false && isKnownPageRefusal(String(c.error || ''))) {
+      // 已知未分发拒绝（ref-stale / identity-changed / sensitive…）：确定性错误，交桥侧转述。
       // D6 出口映射「注入明确身份错误（真输入前）」行：stale_ref——r43 R2-10 起走共用转换
       // 函数 pageRefusalK6（与 LLM 侧单一映射，防两处漂移）：identity-changed → elem-replaced
       //（目标元素已被页面替换）、sensitive → blocked_by_policy / sensitive-input（敏感框硬拒）、
-      // 其余（ref-stale / write-failed / 未知页内码）保守 ref-unknown 兜底；具体原委在
-      // message 原样保留
-      const code0 = String(c.error || '点击失败');
+      // 其余（ref-stale / write-failed / 内核文案拒绝）保守 ref-unknown 兜底；具体原委在
+      // message 原样保留。r43 R2-11：只有 isKnownPageRefusal 认得的拒绝判确定性——未知错误
+      // 分类落到下方 uncertain，不提升为 click-failed（点击可能已发生）
+      const code0 = String(c.error || '');
       throw navError('click-failed', code0, pageRefusalK6(code0));
+    } else if (c.ok !== true) {
+      // r43 R2-11：未知错误分类 / 形状不可信——按未知结果收口（回执带 dispatchState，
+      // executionHold 保持、桥链不解除记录），不判确定性失败
+      uncertain = true;
     } else {
       clicked = String(c.clicked || '');
       note = String(c.note || '');
@@ -1074,13 +1082,18 @@ async function pageTypeForAgent(params = {}) {
     }
     if (!c) {
       uncertain = true;
-    } else if (c.ok === false) {
-      // 明确失败（ref-stale / identity-changed / sensitive / 不是输入框…）：确定性错误，交桥侧
-      // 转述。D6 出口映射「注入明确身份错误（真输入前）」行：stale_ref——r43 R2-10 起走共用
-      // 转换函数 pageRefusalK6（与 LLM 侧单一映射，防两处漂移）：identity-changed → elem-replaced、
-      // sensitive → blocked_by_policy / sensitive-input，其余保守 ref-unknown 兜底；具体原委在
-      // message 原样保留
-      const code0 = String(c.error || '写入失败');
+    } else if (c.dispatchState === 'dispatch-unknown') {
+      // r43 R2-11：显式未知标志——不给成功面（成功要求明确成功回执且无未知标志）
+      uncertain = true;
+    } else if (c.ok === false && isKnownPageRefusal(String(c.error || ''))) {
+      // 已知未分发拒绝（ref-stale / identity-changed / sensitive / 不是输入框…）：确定性错误，
+      // 交桥侧转述。D6 出口映射「注入明确身份错误（真输入前）」行：stale_ref——r43 R2-10 起走
+      // 共用转换函数 pageRefusalK6（与 LLM 侧单一映射，防两处漂移）：identity-changed →
+      // elem-replaced、sensitive → blocked_by_policy / sensitive-input，其余（ref-stale /
+      // write-failed / 内核文案拒绝）保守 ref-unknown 兜底；具体原委在 message 原样保留。
+      // r43 R2-11：只有 isKnownPageRefusal 认得的拒绝判确定性——未知错误分类落到下方
+      // uncertain，不提升为 type-failed（写入可能已发生）
+      const code0 = String(c.error || '');
       if (code0 === 'sensitive') {
         // r43 R2-05 方案 A 拆分后桥路径 sensitiveHardReject=false，内核不再回 sensitive——
         // 敏感写入审批后照常执行、脱敏注记随回执走。此分支保留作开关接线的兜底防线：万一
@@ -1088,6 +1101,10 @@ async function pageTypeForAgent(params = {}) {
         throw navError('type-failed', '这是敏感输入框，不能代填', pageRefusalK6('sensitive'));
       }
       throw navError('type-failed', code0, pageRefusalK6(code0));
+    } else if (c.ok !== true) {
+      // r43 R2-11：未知错误分类 / 形状不可信——按未知结果收口（回执带 dispatchState，
+      // executionHold 保持、桥链不解除记录），不判确定性失败
+      uncertain = true;
     } else {
       typedLen = Number(c.typedLen) || 0;
       note = String(c.note || '');

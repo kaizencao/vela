@@ -1776,8 +1776,12 @@ test('r43 R2-10②③④ 输入执行前拒绝统一文本化：复核 1/2/3、�
   assert.equal(f4d.reason, '', 'reason 空缺');
   assert.equal(f4d.deterministic, 'true');
   SWENV.typeResult = null;
+  // r43 R2-11：无回执形状按未知结果收口（R2-10 时钉「不加块、归 R2-11」，本次落地反转）
   const r4e = await TYPE_TOOL.run({ ref: 'omx-1', text: '张三' }, typeCtx(nav4, bind31));
-  assert.equal(parseNavErrorLine(r4e.text), null, '无回执形状（result 无 error 字段）不加块——结果未知面归 R2-11，本次不动');
+  const f4e = parseNavErrorLine(r4e.text);
+  assert.ok(f4e, '空回执（result null）带 K6 五字段未知块');
+  assert.equal(f4e.deterministic, 'false', '空回执不判确定性失败');
+  assert.equal(f4e.dispatchState, 'dispatch-unknown', '空回执按未知结果收口');
   SWENV.typeResult = { ok: true, url: '' };
   await drain();
 });
@@ -1987,6 +1991,99 @@ test('r43 B11⑧ 桥链 meta / full 错误 catch：deterministic 错误保五字
   const r5 = await pageClickHandler(t5.deps, { ref: '#3' });
   assert.ok(resultText(r5).includes('页面点击失败'), '非 deterministic 旧文案头仍在');
   assert.equal(parseNavErrorLine(resultText(r5)), null, '非 deterministic 不带块（不确定措辞不加五字段）');
+});
+
+// ---------- r43 R2-11：回执统一分类——未知结果不计普通失败（B12 收口） ----------
+
+test('r43 R2-11 回执统一分类：未知错误分类不判确定性失败（LLM 点击 → 未知块 + hold 保持）；SW click/type do 未知分类与未知标志并存都回 uncertain 回执', async () => {
+  // A. LLM 链点击：内核回执 ok:false 但错误不在已知拒绝集合——点击可能已发生，按未知结果
+  // 收口（修复前任何 !c.ok 都提升为确定性 click-failed，允许后续自动重发）
+  const nav = createNavGuard();
+  swTab({ id: TAB_ID });
+  SWENV.snapItems = [{ n: 1, tag: 'button', text: '保存', aria: '', path: 'body > button' }];
+  naMirrorOn();
+  SWENV.clickResult = { ok: false, error: 'kernel-junk-unknown', clicked: '', note: '', url: '' };
+  let stepI = 0;
+  const steps = [{ name: 'snapshot_interactive', args: {} }, { name: 'click_element', args: { ref: '#1' } }];
+  const p = runToolLoop({
+    messages: [], tools: [SNAP_TOOL, CLICK_TOOL],
+    callModel: async () => {
+      if (stepI >= steps.length) return { toolCalls: [] };
+      const s = steps[stepI++];
+      return { toolCalls: [{ id: `r11-${stepI}`, name: s.name, arguments: s.args }] };
+    },
+    gate: async () => ({ action: 'run' }),
+    approve: async () => true,
+    maxSteps: 8,
+    state: { navGuard: nav },
+  });
+  try {
+    await tick();
+    const r = await pumpUntil(p);
+    const row = r.messages.find((m) => m.role === 'tool' && m.name === 'click_element');
+    assert.ok(row, '点击结果落库');
+    assert.equal(row.isError, true);
+    const f = parseNavErrorLine(row.content);
+    assert.ok(f, '未知分类带 K6 五字段块（修复前确定性 click-failed 块 / 计普通失败）');
+    assert.equal(f.deterministic, 'false', '未知分类不判确定性失败（deterministic 可信边界）');
+    assert.equal(f.dispatchState, 'dispatch-unknown', '按未知结果收口：已发未观察');
+    assert.equal(nav.holds.holdsForTask(nav.taskId).length, 1, 'hold 记录保持——未知结果不解锁限制');
+  } finally {
+    SWENV.clickResult = { ok: true, clicked: '', note: '', url: '' };
+    naMirrorOff();
+    await drain();
+  }
+
+  // B. SW click do：回执 ok:false 未知分类 → uncertain 回执（不抛确定性 click-failed）
+  swTab({ id: TAB_ID });
+  SWENV.snapItems = [{ n: 1, tag: 'button', text: '保存', aria: '', path: 'body > button' }];
+  SWENV.snapTokens = { 'omx-1': 'tok-r11' };
+  SWENV.snapDocId = 'doc-r11';
+  try {
+    const snap = await swMsg('om:page-snapshot', { mode: 'full', na: { taskId: 'e2t-r11', toolUseId: 'tu-r11-s' } });
+    assert.equal(snap.ok, true);
+    const cm = await swMsg(NA_DELIVERY_MESSAGES.commit, { toolUseId: 'tu-r11-s', taskId: 'e2t-r11', ok: true, swGen: snap.result.na.swGen });
+    assert.equal(cm.ok === false, false);
+    const ext1 = snap.result.na.entries.find((e) => e.n === 1).external;
+    SWENV.clickResult = { ok: false, error: 'kernel-junk-unknown', clicked: '', note: '', url: '' };
+    const pendingC = swMsg('om:page-click', { mode: 'do', ref: `omx-${ext1}`, tabId: TAB_ID, na: { taskId: 'e2t-r11', toolUseId: 'tu-r11-c', swGen: snap.result.na.swGen } });
+    await tick();
+    await flushTimers(15000); // 注入预算 + 600ms 导航宽限
+    const click = await pendingC;
+    assert.equal(click.ok, true, '未知分类不按失败收口');
+    assert.equal(click.result.uncertain, true, 'SW click do 未知分类 → uncertain 回执');
+    assert.equal(click.result.dispatchState, 'dispatch-unknown', '显式未知标志（executionHold 保持、桥链不解除记录）');
+    SWENV.clickResult = { ok: true, clicked: '', note: '', url: '' };
+
+    // C. SW type do：未知错误分类 → uncertain 回执（修复前确定性 type-failed）。快照只登记
+    // 一条交互元素，type do 复用同一条目引用（交付账按 toolUseId 一次性，各驱动各验各的）
+    const ext2 = snap.result.na.entries.find((e) => e.n === 1).external;
+    SWENV.typeResult = { ok: false, error: 'kernel-junk-unknown', note: '', url: '' };
+    const pendingT = swMsg('om:page-type', { mode: 'do', ref: `omx-${ext2}`, tabId: TAB_ID, text: '你好', na: { taskId: 'e2t-r11', toolUseId: 'tu-r11-t', swGen: snap.result.na.swGen } });
+    await tick();
+    await flushTimers(15000);
+    const ty = await pendingT;
+    assert.equal(ty.ok, true);
+    assert.equal(ty.result.uncertain, true, 'SW type do 未知分类 → uncertain 回执');
+    assert.equal(ty.result.dispatchState, 'dispatch-unknown');
+
+    // D. SW type do：ok:true 与 dispatch-unknown 并存 → 不给成功回执（成功要求明确成功回执且无未知标志）
+    SWENV.typeResult = { ok: true, typedLen: 3, dispatchState: 'dispatch-unknown', note: '', url: '' };
+    const pendingT2 = swMsg('om:page-type', { mode: 'do', ref: `omx-${ext2}`, tabId: TAB_ID, text: '再写', na: { taskId: 'e2t-r11', toolUseId: 'tu-r11-t2', swGen: snap.result.na.swGen } });
+    await tick();
+    await flushTimers(15000);
+    const ty2 = await pendingT2;
+    assert.equal(ty2.ok, true);
+    assert.equal(ty2.result.uncertain, true, '成功字段与未知标志并存 → uncertain（不给成功回执）');
+    assert.equal(ty2.result.dispatchState, 'dispatch-unknown');
+    assert.equal(ty2.result.typedLen, 0, '未知并存不产出成功面字段（成功面字段保持初值 0）');
+  } finally {
+    SWENV.clickResult = { ok: true, clicked: '', note: '', url: '' };
+    SWENV.typeResult = { ok: true, url: '' };
+    SWENV.snapTokens = null;
+    SWENV.snapDocId = null;
+    await drain();
+  }
 });
 
 // 兜底：清干净未决定时器，不给同进程后续测试组留悬挂回调

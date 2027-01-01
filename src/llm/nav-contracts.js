@@ -300,6 +300,22 @@ export function pageRefusalK6(pageCode) {
   return { k6Code: 'stale_ref', k6Reason: 'ref-unknown', messageKey: 'err-identity' };
 }
 
+// isKnownPageRefusal：回执错误是不是「已知且明确发生在分发前」的页内拒绝（r43 R2-11 确定性
+// 可信边界）。只有已知拒绝可判确定性失败；未知分类 / 空值 / 非字符串一律判否——调用方按未知
+// 结果收口（保留 executionHold、不计普通失败）。两类已知形态：
+//   1. 结构化拒绝码（clickByRef / typeByRef 的固定分类出口）；
+//   2. 两条内核纯文案拒绝（ref 已过期 / 不是文本输入框，injected.js 原样前缀——非结构化但
+//      同为未分发证明，不收录会把真拒绝吞进未知面）。
+// 词表是内核出口的镜像：改 injected.js 的拒绝出口必须同步这里（nav-contracts 单测有源头钉）。
+export const PAGE_REFUSAL_CODES = Object.freeze(['ref-stale', 'identity-changed', 'sensitive', 'write-failed']);
+export const PAGE_REFUSAL_TEXT_PREFIXES = Object.freeze(['ref 已过期', '该元素不是文本输入框']);
+export function isKnownPageRefusal(err) {
+  const s = typeof err === 'string' ? err : '';
+  if (!s) return false;
+  if (PAGE_REFUSAL_CODES.includes(s)) return true;
+  return PAGE_REFUSAL_TEXT_PREFIXES.some((p) => s.startsWith(p));
+}
+
 // 传输帧加法载荷（SW / client 入口用）：旧 code/message 字段原样保留（无码错误 fallbackCode
 // 兜底，形状与旧接线一致），结构化错误追加 K6 字段——下游据 deterministic 判定，传输兼容面
 // 零破坏。K6 四码装 navCode（code 槽留旧码）；「保留原码」出口只有 deterministic/dispatchState。

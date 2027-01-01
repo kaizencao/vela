@@ -450,8 +450,10 @@ test('接线结构钉：SW om:page-type 处理端（meta/do 同形复用 / typeB
   assert.ok(src.includes('const typeArgs = [ref, params.text, clearFirst, submit, typeExpect, true, false]'), '桥路径七参（身份复核开、敏感硬拒关——方案 A 审批后可写）');
   assert.ok(src.includes('func: typeByRef'));
   // r43 R2-05：注入层敏感回执分支保留作开关接线兜底（方案 A 下内核不再回 sensitive；万一
-  // 开关意外回退，冻结出口宁拒不回显）——出口行与文案与 LLM type_text 同源不变
-  assert.ok(src.includes("k6Code: 'blocked_by_policy', k6Reason: 'sensitive-input', messageKey: 'err-sensitive'"), '敏感写入拒绝走冻结出口（兜底防线）');
+  // 开关意外回退，冻结出口宁拒不回显）——r43 R2-10 起出口对象走共用转换函数 pageRefusalK6
+  //（'sensitive' → {k6Code:'blocked_by_policy', k6Reason:'sensitive-input', messageKey:'err-sensitive'}，
+  // 映射逐字段由 test-nav-contracts-unit 的 pageRefusalK6 钉组钉死）；文案与 LLM type_text 同源不变
+  assert.ok(src.includes("pageRefusalK6('sensitive')"), '敏感写入拒绝走冻结出口（共用转换函数单一映射）');
   assert.ok(src.includes("'这是敏感输入框，不能代填'"), '敏感拒绝文案与 TYPE_TEXT_MESSAGES.sensitive 同源');
   // r43 D6 七层映射反转：SW 侧 type-failed / click-failed 改走 navError（K6 stale_ref/ref-unknown）
   assert.ok(src.includes("navError('type-failed'"), 'type do 明确失败改走 navError');

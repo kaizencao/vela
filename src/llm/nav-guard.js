@@ -63,6 +63,29 @@ export function crossMainDomain(a, b) {
   }
 }
 
+// 探针墙分类 → gateTool 的 K6 出口（r43 R2-10⑥）：四类墙全走这一张表——login-wall /
+// captcha 沿 B11 既有文案原样（零行为变化），risk（风控 / 反爬，站点侧阻断）与 manual
+//（人工确认步骤）是 R2-10 新接的生产出口（此前 exit-map 行 15/16 的 needs_user/manual-confirm
+// 与 site_blocked/site-block 没有生产源头）。code/reason 落 D6 出口映射表内既有词汇。
+const WALL_EXIT_BY_WALL = Object.freeze({
+  'login-wall': {
+    code: 'needs_user', reason: 'login-wall',
+    message: '页面要求登录，任务已停止，需要用户登录后才能继续',
+  },
+  captcha: {
+    code: 'needs_user', reason: 'captcha',
+    message: '页面要求验证码，任务已停止，需要用户处理后才能继续',
+  },
+  risk: {
+    code: 'site_blocked', reason: 'site-block',
+    message: '站点侧拦截（风控或反爬特征），任务已停止，本站点这条路径不可自动继续',
+  },
+  manual: {
+    code: 'needs_user', reason: 'manual-confirm',
+    message: '页面要求人工确认（人机验证 / 人工审核），任务已停止，需要用户处理后才能继续',
+  },
+});
+
 /**
  * 造一个任务级导航守卫。
  * @param {{
@@ -77,7 +100,7 @@ export function createNavGuard(deps = {}) {
   const g = {
     state: 'normal', // 'normal' | 'blocked' | 'returned'
     blockedUrls: new Set(), // 规范 URL（去 hash）：任务级永久禁试，任何状态先查
-    blockedEvents: [], // [{ tabIds: Set, urls: Set, origin: 'signal-a'|'signal-b'|'probe', wall?: 'login-wall'|'captcha'（probe 专属，B11）, ts, closed }]
+    blockedEvents: [], // [{ tabIds: Set, urls: Set, origin: 'signal-a'|'signal-b'|'probe', wall?: 'login-wall'|'captcha'|'risk'|'manual'（probe 专属，B11/R2-10）, ts, closed }]
     pendingNavConfirms: [], // [{ requestedUrl, preNavUrl, tabId, gen, key?, ts }] 导航 timeout 一律待确认；每条自带重试键按自身结算（B07）
     detour: { count: 0, attempts: [] }, // attempts: [{ url, count, outcome }]
     attempts: new Map(), // 键 → { count, lastFailed }
@@ -528,15 +551,17 @@ export function createNavGuard(deps = {}) {
         hit = unclosedEvents().find((e) => e.urls.has(url)) || null;
       }
       if (hit) {
-        // B11（D6 行 13/14「探针登录墙 / 验证码分类」）：探针登记的事件命中 → needs_user
-        // 五字段（reason=wall 分类）；signal-a/b 事件命中维持旧结论（不在本次出口清单）
+        // B11（D6 行 13/14「探针登录墙 / 验证码分类」）+ R2-10⑥（行 15/16 接通）：探针登记的
+        // 事件命中 → K6 五字段（code/reason/message 按 WALL_EXIT_BY_WALL 分表——login-wall /
+        // captcha 沿旧文案，risk → site_blocked/site-block，manual → needs_user/manual-confirm）；
+        // signal-a/b 事件命中维持旧结论（不在本次出口清单）
         const wall = hit.origin === 'probe' ? (hit.wall || 'login-wall') : null;
+        const exit = wall ? WALL_EXIT_BY_WALL[wall] || WALL_EXIT_BY_WALL['login-wall'] : null;
         return {
           action: 'block', reason: 'nav-blocked-scope', note: NAV_MESSAGES.reachedOutside, message: NAV_MESSAGES.blockedScope,
-          ...(wall ? {
+          ...(exit ? {
             navError: {
-              code: 'needs_user', reason: wall,
-              message: wall === 'captcha' ? '页面要求验证码，任务已停止，需要用户处理后才能继续' : '页面要求登录，任务已停止，需要用户登录后才能继续',
+              code: exit.code, reason: exit.reason, message: exit.message,
               deterministic: true, dispatchState: 'not-dispatched',
             },
           } : {}),
@@ -988,6 +1013,13 @@ export function createNavGuard(deps = {}) {
   const NEGATIVE_SIGNS = ['登录', '登陆', '请先登录', 'sign in', 'log in', 'sign-in', 'log-in',
     '验证码', 'captcha', '404', 'not found', '页面不存在', '页面已删除', '出错了', '出错了，', '访问出错'];
   const AD_HOST_HINTS = ['adservice', 'adserver', 'adsystem', 'adclick', 'pagead', 'syndication'];
+  // r43 R2-10⑥：人工确认步骤与风控 / 反爬特征词（探针墙分类的另外两类；命中窗口与登录墙
+  // 同款——title + 正文前 200 字符）。人工确认认「要人动手完成验证 / 审核」的明话；风控认
+  // 站点侧拦截的频率 / 异常 / 限制明话。两类都只作用于探针分类，不碰红线判定层词表。
+  const MANUAL_STEP_SIGNS = ['人机验证', '滑动验证', '滑块验证', '拖动滑块', '安全验证', '点击验证', '人工审核', '人工确认', '真人验证',
+    'not a robot', "i'm not a robot", 'verify you are human', 'human verification', 'press and hold'];
+  const RISK_SIGNS = ['访问过于频繁', '请求过于频繁', '操作过于频繁', '访问异常', '异常流量', '访问受限', '已被限制', '暂时封禁', '风险拦截', '访问被拒绝',
+    'rate limit', 'too many requests', 'access denied', 'unusual traffic', 'temporarily blocked'];
 
   g.classifyContentEvidence = ({ candidate, probe } = {}) => {
     const p = probe || {};
@@ -1000,8 +1032,16 @@ export function createNavGuard(deps = {}) {
     const hay = `${title}\n${head}`.toLowerCase();
     // ② 负面排除（登录 / 验证码 / 错误提示特征——命中即整体证据不足，登录类另起阻断）
     const negative = NEGATIVE_SIGNS.some((s) => hay.includes(s));
-    const loginWall = /登录|登陆|sign\s?in|log\s?in|验证码|captcha/i.test(`${title}\n${head.slice(0, 200)}`);
-    const captchaWall = /验证码|captcha/i.test(`${title}\n${head.slice(0, 200)}`);
+    const wallHay = `${title}\n${head.slice(0, 200)}`;
+    const loginWall = /登录|登陆|sign\s?in|log\s?in|验证码|captcha/i.test(wallHay);
+    const captchaWall = /验证码|captcha/i.test(wallHay);
+    // r43 R2-10⑥：人工确认步骤与风控 / 反爬——登录墙 / 验证码之后（更具体的墙先认），
+    // 风控优先于人工（站点侧阻断更严，且「访问受限，请完成滑动验证」这类混合文本按站点
+    // 侧拦截算）。两类只在探针窗口判，不另起红线。
+    const riskControl = !loginWall && !captchaWall
+      && RISK_SIGNS.some((s) => wallHay.toLowerCase().includes(s));
+    const manualStep = !loginWall && !captchaWall && !riskControl
+      && MANUAL_STEP_SIGNS.some((s) => wallHay.toLowerCase().includes(s));
     // ③ 广告形状排除（主机名形状关键词；不带点裸主机按前缀判）
     let adHost = false;
     try {
@@ -1031,6 +1071,7 @@ export function createNavGuard(deps = {}) {
     return {
       ok: positive && !negative && !adHost,
       positive, paramHit, titleHit, bodyHit, negative, adHost, loginWall, captchaWall,
+      riskControl, manualStep, // r43 R2-10⑥：风控 / 人工步骤分类（行 16 / 行 15 的生产探针出口）
       matched: positive,
       structuralOnly: !sw, // 无提交词基线：结构增长单独不充分
     };
@@ -1054,6 +1095,15 @@ export function createNavGuard(deps = {}) {
       cand.probes.push({ ts: now(), verdict: ev.captchaWall ? 'captcha-wall' : 'login-wall', evidence: ev });
       g.noteLoginWall({ tabId: cand.tabId, url: (probe && probe.url) || '', wall: ev.captchaWall ? 'captcha' : 'login-wall' });
       return { ok: true, verdict: ev.captchaWall ? 'captcha-wall' : 'login-wall', evidence: ev };
+    }
+    // r43 R2-10⑥（行 15/16 接通）：风控 / 反爬与人工确认步骤——同登录墙立即登记有范围
+    // 阻断（wall='risk' / 'manual'，gateTool 经 WALL_EXIT_BY_WALL 给 site_blocked/site-block
+    // 与 needs_user/manual-confirm 出口）。风控优先于人工（分类层已压制，这里顺序只作双保险）。
+    if (ev.riskControl || ev.manualStep) {
+      const wall = ev.riskControl ? 'risk' : 'manual';
+      cand.probes.push({ ts: now(), verdict: wall === 'risk' ? 'risk-control' : 'manual-step', evidence: ev });
+      g.noteLoginWall({ tabId: cand.tabId, url: (probe && probe.url) || '', wall });
+      return { ok: true, verdict: wall === 'risk' ? 'risk-control' : 'manual-step', evidence: ev };
     }
     if (ev.ok) {
       cand.probes.push({ ts: now(), verdict: 'verified-success', evidence: ev });
@@ -1082,7 +1132,8 @@ export function createNavGuard(deps = {}) {
 
   // 登录墙有范围阻断登记（origin='probe'；needs_user 只走工具错误协议，这里只记阻断）。
   // B11（D6 行 13/14）：wall 带探针分类（'captcha' | 'login-wall'，缺省 login-wall——
-  // 登录墙是更宽的分类），gateTool 命中该事件时据此给 needs_user 出口的 reason
+  // 登录墙是更宽的分类），gateTool 命中该事件时据此给 needs_user 出口的 reason。
+  // r43 R2-10⑥：wall 词表扩 'risk' | 'manual'（行 15/16 的生产出口），未知值仍兜底 login-wall
   g.noteLoginWall = ({ tabId, url, wall } = {}) => {
     if (g.lifecycle.disposed || tabId == null) return false;
     g.blockedEvents.push({
@@ -1090,7 +1141,7 @@ export function createNavGuard(deps = {}) {
       urls: new Set([normNavUrl(String(url || ''))]),
       keys: new Set(),
       origin: 'probe',
-      wall: wall === 'captcha' ? 'captcha' : 'login-wall',
+      wall: wall === 'captcha' || wall === 'risk' || wall === 'manual' ? wall : 'login-wall',
       ts: now(),
       closed: false,
     });

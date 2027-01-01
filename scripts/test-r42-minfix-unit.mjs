@@ -204,7 +204,10 @@ test('P0-1 type_text：跨页 ref 执行被拒（probeError=refForeignTab → �
   // 执行端：复核 1 绑定缺失时按 refForeignTab 给跨页文案，chrome 一次都不碰
   const env = fakeClickChrome({});
   const r = await withChrome(env, () => TYPE_TOOL.run({ ref: 3, text: '张三' }, { state: {}, decision: { action: 'ask', probeError: 'refForeignTab' } }));
-  assert.deepEqual(r, { text: REF_FOREIGN_TAB, isError: true });
+  // r43 R2-10：复核 1 拒绝文本 = 跨页文案头 + K6 块（文案头原样保留，多钉结构字段——收严）
+  assert.equal(r.isError, true);
+  assert.ok(r.text.startsWith(REF_FOREIGN_TAB), '跨页文案头仍在');
+  assert.ok(r.text.includes('reason=tab-changed'), 'K6 reason=tab-changed');
   assert.equal(env.calls.length, 0, '跨页 ref 不碰 chrome');
 
   // 审批卡明细：跨页说明行 + 零回显
@@ -632,7 +635,9 @@ test('R2-F1 闸门→judge→审批明细链路：probeError 贯穿 ask 结论�
   assert.equal(dt.action, 'ask');
   assert.equal(dt.probeError, 'refForeignTab');
   const r = await withChrome(env, () => TYPE_TOOL.run({ ref: 3, text: '张三' }, { state: {}, decision: dt }));
-  assert.deepEqual(r, { text: REF_FOREIGN_TAB, isError: true }, '执行端复核按跨页文案拒绝');
+  assert.equal(r.isError, true, '执行端复核按跨页文案拒绝');
+  assert.ok(r.text.startsWith(REF_FOREIGN_TAB), 'R2-10：文案头仍在，后面接 K6 块');
+  assert.ok(r.text.includes('reason=tab-changed'), '跨页拒绝 → K6 reason=tab-changed');
   assert.equal(env.calls.length, 0, '链路全程零注入');
 });
 

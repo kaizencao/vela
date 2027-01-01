@@ -13,7 +13,7 @@ import { initFullpage, queuedCapture } from './fullpage.js';
 import { isRestrictedPageUrl, restrictedPageMessage, truncateCodepoints, PAGE_READ_MAX_CODEPOINTS } from '../agent/page-read.js';
 import { createDeliveryLedger } from '../llm/nav-guard.js';
 import { createNaDeliveryHub } from '../llm/na-delivery.js';
-import { navError, navErrorPayload } from '../llm/nav-contracts.js';
+import { navError, navErrorPayload, pageRefusalK6 } from '../llm/nav-contracts.js';
 
 const MENU_ROOT = 'om-root';
 const MENU_CHAT_TAB = 'om-chat-tab';
@@ -726,7 +726,8 @@ async function pageClickForAgent(params = {}) {
   // 执行前权威判定（na.delivery.verify 同源语义）：外部整数 → SW 交付集解析 + tabId 复核，
   // 失败结构化错误不注入；成功换真实页内 token（omx-<innerN>）注入，外部整数随回执带回。
   // D6：复核拒绝发生在真输入之前（页面零接触）= 结构化明确回执——reason 是 K6 词表内的
-  // 身份理由（ref-unknown / not-delivered）→ stale_ref 映射（出口映射「注入明确身份错误」行）；
+  // 身份理由（ref-unknown / not-delivered / tab-changed——r43 R2-10⑤：跨 tab 引用拒绝
+  // 也是身份理由，不再落 plain 丢 K6）→ stale_ref 映射（出口映射「注入明确身份错误」行）；
   // 其余失败码（stale-generation 等协议行）保留原码
   let nv;
   try {
@@ -734,7 +735,7 @@ async function pageClickForAgent(params = {}) {
   } catch (err) {
     const rsn = err?.reason != null ? String(err.reason) : '';
     const msg0 = String(err?.message || err);
-    throw (rsn === 'ref-unknown' || rsn === 'not-delivered')
+    throw (rsn === 'ref-unknown' || rsn === 'not-delivered' || rsn === 'tab-changed')
       ? navError(String(err?.code || 'not-delivered'), msg0, { k6Code: 'stale_ref', k6Reason: rsn, messageKey: 'err-identity' })
       : navError(String(err?.code || 'not-delivered'), msg0);
   }
@@ -791,16 +792,13 @@ async function pageClickForAgent(params = {}) {
       uncertain = true;
     } else if (c.ok === false) {
       // 明确失败（ref-stale / identity-changed / sensitive…）：确定性错误，交桥侧转述。
-      // D6 出口映射「注入明确身份错误（真输入前）」行：stale_ref——B04 后身份类拒绝按 K6
-      // 理由细分（ref-stale → ref-unknown 编号不在当前页面；identity-changed → elem-replaced
-      // 目标元素已被页面替换），其余（sensitive / 旧文案）保留 ref-unknown 兜底；具体原委在
+      // D6 出口映射「注入明确身份错误（真输入前）」行：stale_ref——r43 R2-10 起走共用转换
+      // 函数 pageRefusalK6（与 LLM 侧单一映射，防两处漂移）：identity-changed → elem-replaced
+      //（目标元素已被页面替换）、sensitive → blocked_by_policy / sensitive-input（敏感框硬拒）、
+      // 其余（ref-stale / write-failed / 未知页内码）保守 ref-unknown 兜底；具体原委在
       // message 原样保留
       const code0 = String(c.error || '点击失败');
-      throw navError('click-failed', code0, {
-        k6Code: 'stale_ref',
-        k6Reason: code0 === 'identity-changed' ? 'elem-replaced' : 'ref-unknown',
-        messageKey: 'err-identity',
-      });
+      throw navError('click-failed', code0, pageRefusalK6(code0));
     } else {
       clicked = String(c.clicked || '');
       note = String(c.note || '');
@@ -1013,7 +1011,8 @@ async function pageTypeForAgent(params = {}) {
   // 执行前权威判定（na.delivery.verify 同源语义）：外部整数 → SW 交付集解析 + tabId 复核，
   // 失败结构化错误不注入；成功换真实页内 token（omx-<innerN>）注入，外部整数随回执带回。
   // D6：复核拒绝发生在真输入之前（页面零接触）= 结构化明确回执——reason 是 K6 词表内的
-  // 身份理由（ref-unknown / not-delivered）→ stale_ref 映射（出口映射「注入明确身份错误」行）；
+  // 身份理由（ref-unknown / not-delivered / tab-changed——r43 R2-10⑤：跨 tab 引用拒绝
+  // 也是身份理由，不再落 plain 丢 K6）→ stale_ref 映射（出口映射「注入明确身份错误」行）；
   // 其余失败码（stale-generation 等协议行）保留原码
   let nv;
   try {
@@ -1021,7 +1020,7 @@ async function pageTypeForAgent(params = {}) {
   } catch (err) {
     const rsn = err?.reason != null ? String(err.reason) : '';
     const msg0 = String(err?.message || err);
-    throw (rsn === 'ref-unknown' || rsn === 'not-delivered')
+    throw (rsn === 'ref-unknown' || rsn === 'not-delivered' || rsn === 'tab-changed')
       ? navError(String(err?.code || 'not-delivered'), msg0, { k6Code: 'stale_ref', k6Reason: rsn, messageKey: 'err-identity' })
       : navError(String(err?.code || 'not-delivered'), msg0);
   }
@@ -1077,21 +1076,18 @@ async function pageTypeForAgent(params = {}) {
       uncertain = true;
     } else if (c.ok === false) {
       // 明确失败（ref-stale / identity-changed / sensitive / 不是输入框…）：确定性错误，交桥侧
-      // 转述。D6 出口映射「注入明确身份错误（真输入前）」行：stale_ref——身份类拒绝按 K6
-      // 理由细分（ref-stale → ref-unknown；identity-changed → elem-replaced），其余
-      //（sensitive / write-failed / 非输入框）保留 ref-unknown 兜底；具体原委在 message 原样保留
+      // 转述。D6 出口映射「注入明确身份错误（真输入前）」行：stale_ref——r43 R2-10 起走共用
+      // 转换函数 pageRefusalK6（与 LLM 侧单一映射，防两处漂移）：identity-changed → elem-replaced、
+      // sensitive → blocked_by_policy / sensitive-input，其余保守 ref-unknown 兜底；具体原委在
+      // message 原样保留
       const code0 = String(c.error || '写入失败');
       if (code0 === 'sensitive') {
         // r43 R2-05 方案 A 拆分后桥路径 sensitiveHardReject=false，内核不再回 sensitive——
         // 敏感写入审批后照常执行、脱敏注记随回执走。此分支保留作开关接线的兜底防线：万一
         // 未来改动让敏感硬拒重新到达桥路径，宁可按冻结出口拒绝（不回显），不悄悄放开
-        throw navError('type-failed', '这是敏感输入框，不能代填', { k6Code: 'blocked_by_policy', k6Reason: 'sensitive-input', messageKey: 'err-sensitive' });
+        throw navError('type-failed', '这是敏感输入框，不能代填', pageRefusalK6('sensitive'));
       }
-      throw navError('type-failed', code0, {
-        k6Code: 'stale_ref',
-        k6Reason: code0 === 'identity-changed' ? 'elem-replaced' : 'ref-unknown',
-        messageKey: 'err-identity',
-      });
+      throw navError('type-failed', code0, pageRefusalK6(code0));
     } else {
       typedLen = Number(c.typedLen) || 0;
       note = String(c.note || '');

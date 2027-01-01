@@ -1668,6 +1668,184 @@ test('r43 B11⑥ 探针登录墙 / 验证码（行 13-14）：阻断范围命中
   assert.equal(v3.navError, undefined, 'signal-b 命中不带 K6 块（旧行为不变）');
 });
 
+// ==========================================================================
+// §R2-10 执行前拒绝统一文本化（Codex R2 六缺口）：页内身份拒绝 / 输入敏感与身份拒绝 /
+// 候选 gen 失效 / SW 跨 tab 身份复核 / 探针人工步骤·风控分类——逐出口断言最终工具结果
+// 的 K6 五字段（评审建议修法：共用转换 + isError 文本交给工具循环前完成文本化 +
+// 按最终工具结果逐行断言）
+// ==========================================================================
+
+test('r43 R2-10① LLM 点击页内身份拒绝（行 22）：clickByRef 回执 identity-changed → 最终工具结果带 stale_ref / elem-replaced 块（此前裸 Error 块里 code/reason 空缺）', async () => {
+  const nav = createNavGuard();
+  swTab({ id: TAB_ID });
+  SWENV.snapItems = [{ n: 1, tag: 'button', text: '保存', aria: '', path: 'body > button' }];
+  naMirrorOn();
+  SWENV.clickResult = { ok: false, error: 'identity-changed', clicked: '', note: '', url: '' };
+  let stepI = 0;
+  const steps = [{ name: 'snapshot_interactive', args: {} }, { name: 'click_element', args: { ref: '#1' } }];
+  const p = runToolLoop({
+    messages: [], tools: [SNAP_TOOL, CLICK_TOOL],
+    callModel: async () => {
+      if (stepI >= steps.length) return { toolCalls: [] };
+      const s = steps[stepI++];
+      return { toolCalls: [{ id: `r10-1-${stepI}`, name: s.name, arguments: s.args }] };
+    },
+    gate: async () => ({ action: 'run' }),
+    approve: async () => true,
+    maxSteps: 8,
+    state: { navGuard: nav },
+  });
+  try {
+    await tick();
+    const r = await pumpUntil(p);
+    const row = r.messages.find((m) => m.role === 'tool' && m.name === 'click_element');
+    assert.ok(row, '点击结果落库');
+    const f = parseNavErrorLine(row.content);
+    assert.ok(f, 'R2-10：页内身份拒绝的模型结果带 VELA_NAV_ERROR 行（修复前裸 Error 只有 message）');
+    assert.equal(f.code, 'stale_ref', 'code=stale_ref（行 22）');
+    assert.equal(f.reason, 'elem-replaced', 'reason=elem-replaced（目标元素已被页面替换）');
+    assert.equal(f.message, 'identity-changed', 'message=页内固定分类原文（原样保留）');
+    assert.equal(f.deterministic, 'true', '结构化明确回执');
+    assert.equal(f.dispatchState, 'not-dispatched', '拒绝在派发前：未分发');
+  } finally {
+    SWENV.clickResult = { ok: true, clicked: '', note: '', url: '' };
+    naMirrorOff();
+    await drain();
+  }
+});
+
+test('r43 R2-10②③④ 输入执行前拒绝统一文本化：复核 1/2/3、内核回执与候选 gen 失效的 isError 文本带「文案头 + K6 五字段块」（此前只有纯中文文案）', async () => {
+  const snapOf = (gen, docId, tok) => ({ gen, docId, refIdentity: new Map([['omx-1', tok]]) });
+  const typeCtx = (nav, target) => ({ state: { navGuard: nav }, decision: { action: 'run', target } });
+  const bind31 = { tabId: 31, docId: 'doc-1', gen: 1, elemToken: 'tok-1', desc: '邮箱输入框' };
+  // —— 复核 0：候选 targetGen 失效（genRej）——一切注入之前
+  const rG = await TYPE_TOOL.run({ ref: 'omx-1', text: '张三' }, { state: { navGuard: { resolveTarget: () => ({ error: 'target-gen-stale' }) } }, target: { tabId: 31, targetGen: 5 }, decision: { action: 'run' } });
+  assert.ok(rG.isError);
+  const fG = parseNavErrorLine(rG.text);
+  assert.ok(fG, '候选 gen 失效拒绝带块（修复前纯文案）');
+  assert.equal(fG.code, 'stale_ref');
+  assert.equal(fG.reason, 'tab-changed', 'targetGen 失效 → tab-changed（行 9）');
+  assert.equal(fG.deterministic, 'true');
+  assert.equal(fG.dispatchState, 'not-dispatched');
+  // —— 复核 1：绑定缺失按 probeError 分类
+  const r1a = await TYPE_TOOL.run({ ref: 'omx-1', text: '张三' }, { state: {}, decision: { action: 'ask', probeError: 'refForeignTab' } });
+  const f1a = parseNavErrorLine(r1a.text);
+  assert.ok(f1a, '复核 1 跨页拒绝带块');
+  assert.equal(f1a.code, 'stale_ref');
+  assert.equal(f1a.reason, 'tab-changed', 'ref 属另一标签页 → tab-changed');
+  assert.equal(f1a.deterministic, 'true');
+  assert.equal(f1a.dispatchState, 'not-dispatched');
+  const f1b = parseNavErrorLine((await TYPE_TOOL.run({ ref: 'omx-1', text: '张三' }, { state: {}, decision: { action: 'ask', probeError: 'probeFailed' } })).text);
+  assert.ok(f1b, '复核 1 探针失败带块');
+  assert.equal(f1b.reason, 'probe-failed', '探针失败给 probe-failed（K6 词表内）');
+  assert.equal(parseNavErrorLine((await TYPE_TOOL.run({ ref: 'omx-1', text: '张三' }, { state: {}, decision: {} })).text).reason, 'probe-failed', '没有探针载荷同按 probe-failed');
+  // —— 复核 2：目标标签页没了
+  swTab({ id: 31 });
+  const f2 = parseNavErrorLine((await TYPE_TOOL.run({ ref: 'omx-1', text: '张三' }, typeCtx(null, { tabId: 404, docId: 'doc-1', gen: 1, elemToken: 'tok-1', desc: '邮箱输入框' }))).text);
+  assert.ok(f2, '复核 2 标签页没了带块');
+  assert.equal(f2.code, 'stale_ref');
+  assert.equal(f2.reason, 'tab-gone', '标签页不存在 → tab-gone（修复前纯文案）');
+  // —— 复核 3：代次 / 文档漂移 → doc-changed；元素标识漂移 → elem-replaced
+  const f3 = parseNavErrorLine((await TYPE_TOOL.run({ ref: 'omx-1', text: '张三' }, typeCtx({ snapshotOf: () => snapOf(9, 'doc-1', 'tok-1') }, bind31))).text);
+  assert.ok(f3, '复核 3 代次漂移带块');
+  assert.equal(f3.reason, 'doc-changed', '代次漂移 → doc-changed');
+  assert.equal(parseNavErrorLine((await TYPE_TOOL.run({ ref: 'omx-1', text: '张三' }, typeCtx({ snapshotOf: () => snapOf(1, 'doc-9', 'tok-1') }, bind31))).text).reason, 'doc-changed', '文档漂移 → doc-changed');
+  const f3t = parseNavErrorLine((await TYPE_TOOL.run({ ref: 'omx-1', text: '张三' }, typeCtx({ snapshotOf: () => snapOf(1, 'doc-1', 'tok-1') }, { ...bind31, elemToken: 'tok-OTHER' }))).text);
+  assert.equal(f3t.code, 'stale_ref');
+  assert.equal(f3t.reason, 'elem-replaced', '元素标识漂移 → elem-replaced（修复前纯文案）');
+  // —— 内核回执分类（r.ok false）：sensitive / identity-changed / ref-stale / write-failed
+  const nav4 = { snapshotOf: () => snapOf(1, 'doc-1', 'tok-1') };
+  SWENV.typeResult = { ok: false, error: 'sensitive' };
+  const f4a = parseNavErrorLine((await TYPE_TOOL.run({ ref: 'omx-1', text: '张三' }, typeCtx(nav4, bind31))).text);
+  assert.ok(f4a, '内核敏感拒绝带块');
+  assert.equal(f4a.code, 'blocked_by_policy', 'code=blocked_by_policy（行 4，与 SW do / R2-05 同源）');
+  assert.equal(f4a.reason, 'sensitive-input', 'reason=sensitive-input');
+  assert.equal(f4a.deterministic, 'true');
+  assert.equal(f4a.dispatchState, 'not-dispatched');
+  SWENV.typeResult = { ok: false, error: 'identity-changed' };
+  const f4b = parseNavErrorLine((await TYPE_TOOL.run({ ref: 'omx-1', text: '张三' }, typeCtx(nav4, bind31))).text);
+  assert.equal(f4b.code, 'stale_ref');
+  assert.equal(f4b.reason, 'elem-replaced', '内核 identity-changed → elem-replaced');
+  SWENV.typeResult = { ok: false, error: 'ref-stale' };
+  const f4c = parseNavErrorLine((await TYPE_TOOL.run({ ref: 'omx-1', text: '张三' }, typeCtx(nav4, bind31))).text);
+  assert.equal(f4c.reason, 'ref-unknown', '内核 ref-stale → ref-unknown 兜底');
+  SWENV.typeResult = { ok: false, error: 'write-failed' };
+  const f4d = parseNavErrorLine((await TYPE_TOOL.run({ ref: 'omx-1', text: '张三' }, typeCtx(nav4, bind31))).text);
+  assert.ok(f4d, 'write-failed 也文本化');
+  assert.equal(f4d.code, '', 'write-failed 不是页内身份分类：保留原码出口（code 空缺）');
+  assert.equal(f4d.reason, '', 'reason 空缺');
+  assert.equal(f4d.deterministic, 'true');
+  SWENV.typeResult = null;
+  const r4e = await TYPE_TOOL.run({ ref: 'omx-1', text: '张三' }, typeCtx(nav4, bind31));
+  assert.equal(parseNavErrorLine(r4e.text), null, '无回执形状（result 无 error 字段）不加块——结果未知面归 R2-11，本次不动');
+  SWENV.typeResult = { ok: true, url: '' };
+  await drain();
+});
+
+test('r43 R2-10⑤ SW 身份复核跨 tab 拒绝不再丢 K6：交付项在 tab 7、引用却指 tab 8 → stale_ref / tab-changed（此前 tab-changed 落 plain navError，K6 丢失）', async () => {
+  swTab({ id: TAB_ID });
+  swTab({ id: TAB_ID + 1, url: 'https://vela.test/other', title: '另一页' });
+  SWENV.snapTokens = { 'omx-1': 'tok-r10', 'omx-2': 'tok-r10b' };
+  SWENV.snapDocId = 'doc-r10';
+  try {
+    const snap = await swMsg('om:page-snapshot', { mode: 'full', na: { taskId: 'e2t-r10', toolUseId: 'tu-r10-s' } });
+    assert.equal(snap.ok, true);
+    const cm = await swMsg(NA_DELIVERY_MESSAGES.commit, { toolUseId: 'tu-r10-s', taskId: 'e2t-r10', ok: true, swGen: snap.result.na.swGen });
+    assert.equal(cm.ok === false, false, '提交不按失败收口');
+    const ext1 = snap.result.na.entries.find((e) => e.n === 1).external;
+    // 注入计数按本测试内增量取（execLog 全程累计，前面用例的真实注入不能算到本拒绝头上）
+    const clicksBefore = SWENV.execLog.filter((e) => e.fn === 'clickByRef').length;
+    const resp = await swMsg('om:page-click', { mode: 'do', ref: `omx-${ext1}`, tabId: TAB_ID + 1, na: { taskId: 'e2t-r10', toolUseId: 'tu-r10-x', swGen: snap.result.na.swGen } });
+    assert.equal(resp.ok, false, '跨 tab 引用按身份拒绝收口');
+    const payload = resp.error || {};
+    assert.equal(payload.code, 'stale-generation', '旧协议码保留（resolveDeliveredRef 的 code 原样）');
+    assert.equal(payload.navCode, 'stale_ref', 'R2-10：K6 四码在场（修复前无 navCode 键）');
+    assert.equal(payload.reason, 'tab-changed', 'reason=tab-changed（修复前空缺——非 ref-unknown/not-delivered 分支丢 K6）');
+    assert.equal(payload.deterministic, true, '复核拒绝发生在注入之前：结构化明确回执');
+    assert.equal(payload.dispatchState, 'not-dispatched', '未分发');
+    assert.equal(SWENV.execLog.filter((e) => e.fn === 'clickByRef').length, clicksBefore, '拒绝零注入（本用例内无新 clickByRef）');
+  } finally {
+    SWENV.snapTokens = null;
+    SWENV.snapDocId = null;
+    await drain();
+  }
+});
+
+test('r43 R2-10⑥ 探针人工步骤 / 风控分类接通（行 15/16）：noteProbe 判出 → 阻断登记 → gateTool 命中带 needs_user/manual-confirm 与 site_blocked/site-block', async () => {
+  // 风控/反爬特征：候选结果页带频率限制文本
+  const g1 = createNavGuard();
+  const c1 = g1.noteCandidate({ tabId: 2, openerTabId: 1, source: 'tabs-event', baseline: { submitWord: '提交订单', documentId: 42 } });
+  const v1 = g1.noteProbe({ candidateId: c1.candidateId, documentId: 42, probe: { url: 'https://vela.test/list', title: '访问过于频繁', text: '您的提交订单请求触发异常流量检测，请稍后再试。' } });
+  assert.equal(v1.verdict, 'risk-control', '风控特征判出 risk-control（此前无此分类，落 insufficient）');
+  assert.equal(g1.state, 'blocked', '风控墙立即登记阻断');
+  const gate1 = await g1.gateTool({ tool: { name: 'click_element' }, args: { ref: '#1' }, target: { tabId: 2 } });
+  assert.equal(gate1.action, 'block');
+  assert.ok(gate1.navError, 'R2-10：风控命中带 K6 五字段（行 16，此前无生产出口）');
+  assert.equal(gate1.navError.code, 'site_blocked', 'code=site_blocked');
+  assert.equal(gate1.navError.reason, 'site-block', 'reason=site-block');
+  assert.equal(gate1.navError.deterministic, true);
+  assert.equal(gate1.navError.dispatchState, 'not-dispatched');
+  // 人工确认：人机验证特征
+  const g2 = createNavGuard();
+  const c2 = g2.noteCandidate({ tabId: 2, openerTabId: 1, source: 'tabs-event', baseline: { submitWord: '提交订单', documentId: 42 } });
+  const v2 = g2.noteProbe({ candidateId: c2.candidateId, documentId: 42, probe: { url: 'https://vela.test/check', title: '安全验证', text: '请完成人机验证以继续提交订单流程。not a robot' } });
+  assert.equal(v2.verdict, 'manual-step', '人机验证特征判出 manual-step（此前无此分类）');
+  const gate2 = await g2.gateTool({ tool: { name: 'click_element' }, args: { ref: '#1' }, target: { tabId: 2 } });
+  assert.equal(gate2.navError.code, 'needs_user', 'code=needs_user（行 15）');
+  assert.equal(gate2.navError.reason, 'manual-confirm', 'reason=manual-confirm');
+  assert.equal(gate2.navError.deterministic, true);
+  assert.equal(gate2.navError.dispatchState, 'not-dispatched');
+  // 优先级：登录 / 验证码墙仍最优先——文本同时带登录与风控词时按 login-wall
+  const g3 = createNavGuard();
+  const c3 = g3.noteCandidate({ tabId: 2, openerTabId: 1, source: 'tabs-event', baseline: { submitWord: '提交订单', documentId: 42 } });
+  const v3 = g3.noteProbe({ candidateId: c3.candidateId, documentId: 42, probe: { url: 'https://pay.test/login', title: '请先登录 访问受限', text: '您的提交订单请求需要登录，访问过于频繁的账号请先登录。' } });
+  assert.equal(v3.verdict, 'login-wall', '登录墙优先于风控/人工步骤（更具体的墙先认）');
+  // 分类纯函数钉：风控优先于人工步骤（同现时更严的站点侧阻断先认）
+  const ev = g3.classifyContentEvidence({ candidate: { baseline: { submitWord: '提交订单' } }, probe: { url: 'https://vela.test/x', title: '', text: '操作过于频繁，请完成滑动验证' } });
+  assert.equal(ev.riskControl, true, 'riskControl 与 manualStep 同现时风控优先');
+  assert.equal(ev.manualStep, false, 'manualStep 被风控压制');
+});
+
 test('r43 B11⑦ 桥链审批拒绝 / 超时 / 中止（行 17-19）：outcome 差异化文案 + 五字段块（code 空缺不进四码体系）', async () => {
   const cases = [
     ['deny', 'manual-confirm'],

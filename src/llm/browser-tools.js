@@ -14,7 +14,7 @@ import { isPrivateAddress } from '../perm/private-address.js';
 import { siteKey } from '../perm/decide.js';
 import { getSiteState, loadSiteRules } from '../perm/site-rules.js';
 import { allowedLocalAddress, openTabTargetOf, pageOnlyBaseline, recheckStep, sameOrigin } from '../perm/runtime.js';
-import { NAV_MESSAGES, NAV_TIMEOUT_MS, NAV_QUIET_MS, RETURN_SCHEMA_KEYS, TYPE_TEXT_MESSAGES, formatNavErrorText, NA_DELIVERY_MESSAGES, semanticKeyOf, HOLD_REFUSE_TEXT } from './nav-contracts.js';
+import { NAV_MESSAGES, NAV_TIMEOUT_MS, NAV_QUIET_MS, RETURN_SCHEMA_KEYS, TYPE_TEXT_MESSAGES, formatNavErrorText, navError, navErrorBlock, pageRefusalK6, NA_DELIVERY_MESSAGES, semanticKeyOf, HOLD_REFUSE_TEXT } from './nav-contracts.js';
 import { crossMainDomain, normNavUrl } from './nav-guard.js';
 import { RESULT_LIMIT } from './tool-loop.js';
 import {
@@ -751,6 +751,22 @@ function naRefuseText(r) {
   return `${head}\n${formatNavErrorText(naRefuseBlock(r))}`;
 }
 
+// r43 R2-10：执行前拒绝的 K6 结果块共用组装——isError 文本 = 中文文案头 + 单行五字段块
+//（VELA_NAV_ERROR code=… reason=… …），与 naRefuseText 同形。pageCode 是页内固定分类码
+//（identity-changed / sensitive / ref-stale…），换算走 nav-contracts 的 pageRefusalK6（单一源）。
+function refusalBlock(head, k6) {
+  return {
+    code: k6.k6Code,
+    reason: k6.k6Reason,
+    message: head,
+    deterministic: true,
+    dispatchState: 'not-dispatched',
+  };
+}
+function refusalText(head, k6) {
+  return `${head}\n${formatNavErrorText(refusalBlock(head, k6))}`;
+}
+
 // SW 消息通道（函数体内取 chrome，Node 无 chrome 跳过）：返回响应对象或 null（失败不抛）。
 // 信封 { type, params }——K4 冻结的 na.* 请求字段装在 params 里（hub.handle 按 msg.params 读；
 // 与 om:capture-visible-tab / agent client 的 SW 消息形状同款）。平铺 { type, ...payload } 是
@@ -1383,7 +1399,9 @@ async function targetTabOf(ctx, fallback) {
 const candidateTargetRecheck = async (nav, target) => {
   if (!nav || !target || target.targetGen == null || typeof nav.resolveTarget !== 'function') return null;
   const rt = nav.resolveTarget({ taskId: nav.taskId, targetGen: target.targetGen });
-  if (!rt || rt.error) return NAV_MESSAGES.tabChanged;
+  // r43 R2-10④：候选 targetGen 失效的拒绝也带 K6 块（stale_ref / tab-changed——候选监听
+  // 期待的那一版目标没了）
+  if (!rt || rt.error) return refusalText(NAV_MESSAGES.tabChanged, { k6Code: 'stale_ref', k6Reason: 'tab-changed', messageKey: 'err-identity' });
   return null;
 };
 
@@ -1956,7 +1974,8 @@ export const BROWSER_TOOLS = [
       const genRej = await candidateTargetRecheck(nav, ctx.target);
       if (genRej) return { text: genRej, isError: true };
       const tab = await targetTabOf(ctx, () => implicitTabOf(ctx));
-      if (!tab) return { text: NAV_MESSAGES.tabChanged, isError: true }; // 目标已关：拒绝不回退（B04）
+      // r43 R2-10①：目标已关的拒绝也带 K6 块（stale_ref / tab-gone），文案头原样保留
+      if (!tab) return { text: refusalText(NAV_MESSAGES.tabChanged, { k6Code: 'stale_ref', k6Reason: 'tab-gone', messageKey: 'err-identity' }), isError: true }; // 目标已关：拒绝不回退（B04）
       // r43 C：na 模式先经交付集解析换出真实页内 token——na 激活（守卫带交付账本，契约任务
       // 全程激活——B05）时解析失败给结构化拒绝（猜号 / 引用未交付编号无路可走），页面零接触；
       // 未激活（旧世界）回落 omxRef 走既有机械。解析成功则 na 归属判定已含 tabId 复核，
@@ -2071,9 +2090,11 @@ export const BROWSER_TOOLS = [
         if (!c) throw new Error('页面没有返回内容');
         if (!c.ok) {
           holdKnown = true; // 页内结构化回执（ref-stale / identity-changed / sensitive…）：未分发证明
-          const ex = new Error(c.error || '点击失败');
-          ex.deterministic = true; // 页面给了结构化明确回执 = 结果已确定（B12：与非确定性注入异常分流）
-          throw ex;
+          // r43 R2-10①：页内固定分类码经共用转换函数换算 K6 对象（identity-changed →
+          // elem-replaced；sensitive → blocked_by_policy / sensitive-input；其余保守 ref-unknown），
+          // 循环层 catch 按五字段块文本化——不再只带 message 裸 Error（reviewer 观察到的
+          // {code:'',reason:'',message:'identity-changed'} 由此收口）
+          throw navError('click-failed', String(c.error || '点击失败'), pageRefusalK6(c.error));
         }
         // r43 E：SW uncertain 回执显式带 dispatchState='dispatch-unknown'（注入预算超时 /
         // 撞文档销毁窗口）——点没点上不知道（B12）：不声明「已点击」，点击后的子步骤
@@ -2241,23 +2262,29 @@ export const BROWSER_TOOLS = [
       const bind = decision.target && typeof decision.target === 'object'
         && decision.target.tabId != null && decision.target.docId != null ? decision.target : null;
       if (!bind) {
+        // r43 R2-10②：复核 1 的三种固定文案各带 K6 块（跨页 → tab-changed；过期 → doc-changed；
+        // 探针失败 / 无载荷 → probe-failed），文案头原样保留
         return {
-          text: decision.probeError === 'refForeignTab' ? REF_FOREIGN_TAB
-            : decision.probeError === 'refStale' ? TYPE_TEXT_MESSAGES.refStale
-              : TYPE_TEXT_MESSAGES.probeFailed,
+          text: decision.probeError === 'refForeignTab' ? refusalText(REF_FOREIGN_TAB, { k6Code: 'stale_ref', k6Reason: 'tab-changed', messageKey: 'err-identity' })
+            : decision.probeError === 'refStale' ? refusalText(TYPE_TEXT_MESSAGES.refStale, { k6Code: 'stale_ref', k6Reason: 'doc-changed', messageKey: 'err-identity' })
+              : refusalText(TYPE_TEXT_MESSAGES.probeFailed, { k6Code: 'stale_ref', k6Reason: 'probe-failed', messageKey: 'err-identity' }),
           isError: true,
         };
       }
       // 复核 2：目标标签页还在不在（tabs.get 复核在扩展调用端执行，R3 #05-③）
       let tabNow = null;
       try { tabNow = await chrome.tabs.get(bind.tabId); } catch { tabNow = null; }
-      if (!tabNow) return { text: TYPE_TEXT_MESSAGES.identityChanged, isError: true };
+      if (!tabNow) return { text: refusalText(TYPE_TEXT_MESSAGES.identityChanged, { k6Code: 'stale_ref', k6Reason: 'tab-gone', messageKey: 'err-identity' }), isError: true };
       // 复核 3：代次 / 文档 / 元素标识三重一致（快照重编号、文档切换、元素替换都拒；
-      // E2：ref 还在映射里但代次不匹配同样按 refStale 拒）
+      // E2：ref 还在映射里但代次不匹配同样按 refStale 拒）。
+      // r43 R2-10②：拒绝文本带 K6 块，理由细分——代次 / 文档漂移 → doc-changed；
+      // 元素标识漂移 → elem-replaced（元素被同 ref 换新，理由不说谎）
       const snap = typeof nav?.snapshotOf === 'function' ? nav.snapshotOf(bind.tabId) : null;
-      if (!snap || snap.gen !== bind.gen || snap.docId !== bind.docId
-        || !(snap.refIdentity instanceof Map) || snap.refIdentity.get(ref) !== bind.elemToken) {
-        return { text: TYPE_TEXT_MESSAGES.refStale, isError: true };
+      if (!snap || snap.gen !== bind.gen || snap.docId !== bind.docId || !(snap.refIdentity instanceof Map)) {
+        return { text: refusalText(TYPE_TEXT_MESSAGES.refStale, { k6Code: 'stale_ref', k6Reason: 'doc-changed', messageKey: 'err-identity' }), isError: true };
+      }
+      if (snap.refIdentity.get(ref) !== bind.elemToken) {
+        return { text: refusalText(TYPE_TEXT_MESSAGES.refStale, { k6Code: 'stale_ref', k6Reason: 'elem-replaced', messageKey: 'err-identity' }), isError: true };
       }
       // r43 C（K4）执行前权威复核：na 模式下写入注入前经 SW na.delivery.verify 复核交付集
       //（SW 已换代 / 编号不在权威集 / 编号属于别的标签页 → 拒绝，fail-closed）。放在动作实例
@@ -2302,10 +2329,12 @@ export const BROWSER_TOOLS = [
           : await runIn(bind.tabId, injected.typeByRef, writeArgs);
       } catch (e) {
         if (e && e.deterministic === true) {
-          // 结构化明确失败（真输入前的身份 / 协议拒绝）：未分发证明——hold 解除、按普通失败记账
+          // 结构化明确失败（真输入前的身份 / 协议拒绝）：未分发证明——hold 解除、按普通失败记账。
+          // r43 R2-10②：文案头后接错误自带的 K6 块（navError 带 navCode/reason 时原样进块；
+          // 无 K6 字段的确定性错误给保留原码块——code/reason 空缺）
           holdClear(nav, holdRec);
           if (ledgerKey) nav.recordAttempt(ledgerKey, true, bind.tabId, typeArmed && typeArmed.actionId);
-          return { text: TYPE_TEXT_MESSAGES.identityChanged, isError: true };
+          return { text: `${TYPE_TEXT_MESSAGES.identityChanged}\n${formatNavErrorText(navErrorBlock(e))}`, isError: true };
         }
         // r43 B12（PRD P0-4）：注入超时 / 撞文档销毁窗口（非确定性）= 结果未知——注入可能已把
         // 字符写上。不声明「本次输入未执行」（identityChanged 只留给分发前的确定拒绝）、不计普通
@@ -2321,14 +2350,25 @@ export const BROWSER_TOOLS = [
       if (!r || r.ok !== true) {
         // r43 E：页内结构化回执（ref-stale / identity-changed / sensitive / write-failed）=
         // 结果已确定（未写入或写入明确失败）→ 解除；无回执形状（!r）保持
-        if (r && typeof r.error === 'string') holdClear(nav, holdRec);
-        const code = r && typeof r.error === 'string' ? r.error : 'write-failed';
+        const code = r && typeof r.error === 'string' ? r.error : null;
+        if (code != null) holdClear(nav, holdRec);
         if (code !== 'sensitive' && ledgerKey) nav.recordAttempt(ledgerKey, true, bind.tabId, typeArmed && typeArmed.actionId);
+        // r43 R2-10③：结构化回执文本化——文案头 + K6 五字段块（pageRefusalK6 换算，与 SW do
+        // 同源单一映射）；write-failed 不是页内身份分类，走保留原码出口（code/reason 空缺，
+        // 不冒充 ref-unknown）。无回执形状（!r / error 缺失）维持纯文案不加块——没拿到回执
+        // 就不声明 deterministic（结果未知面归 R2-11）
+        if (code == null) return { text: TYPE_TEXT_MESSAGES.writeFailed, isError: true };
         const msg = code === 'ref-stale' ? TYPE_TEXT_MESSAGES.refStale
           : code === 'identity-changed' ? TYPE_TEXT_MESSAGES.identityChanged
             : code === 'sensitive' ? TYPE_TEXT_MESSAGES.sensitive
               : TYPE_TEXT_MESSAGES.writeFailed;
-        return { text: msg, isError: true };
+        if (code === 'write-failed') {
+          return {
+            text: `${msg}\n${formatNavErrorText({ code: '', reason: '', message: msg, deterministic: true, dispatchState: 'not-dispatched' })}`,
+            isError: true,
+          };
+        }
+        return { text: refusalText(msg, pageRefusalK6(code)), isError: true };
       }
       // 成功：非提交路径即时清重试键；提交路径推迟到快照验证结算时再清（B11④）——
       // Enter 回执不作证据，此刻就记成功会把该键的历史失败洗掉，提交没生效时重试上限永不触发。

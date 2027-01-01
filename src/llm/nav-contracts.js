@@ -287,6 +287,19 @@ export function navErrorBlock(e) {
   return { code: '', reason: '', message, deterministic: false, dispatchState: 'dispatch-unknown' };
 }
 
+// pageRefusalK6：页内固定分类码 → K6 对象（r43 R2-10 共用转换函数）。页内核（clickByRef /
+// typeByRef）在真输入前拒绝时回 {ok:false, error:'<分类码>'}——LLM 侧与 SW 侧把这份回执
+// 文本化时共用本函数，映射只留一份（防两处各写一份漂移）。identity-changed → elem-replaced
+//（元素被同 ref 换新）；sensitive → blocked_by_policy / sensitive-input（敏感框硬拒）；
+// 其余（ref-stale / write-failed / 未知页内码）保守当编号失效算（ref-unknown）——兜底偏
+// 保守不偏放开。messageKey 沿出口映射词表（err-identity / err-sensitive）。
+export function pageRefusalK6(pageCode) {
+  const c = String(pageCode || '');
+  if (c === 'identity-changed') return { k6Code: 'stale_ref', k6Reason: 'elem-replaced', messageKey: 'err-identity' };
+  if (c === 'sensitive') return { k6Code: 'blocked_by_policy', k6Reason: 'sensitive-input', messageKey: 'err-sensitive' };
+  return { k6Code: 'stale_ref', k6Reason: 'ref-unknown', messageKey: 'err-identity' };
+}
+
 // 传输帧加法载荷（SW / client 入口用）：旧 code/message 字段原样保留（无码错误 fallbackCode
 // 兜底，形状与旧接线一致），结构化错误追加 K6 字段——下游据 deterministic 判定，传输兼容面
 // 零破坏。K6 四码装 navCode（code 槽留旧码）；「保留原码」出口只有 deterministic/dispatchState。

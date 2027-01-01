@@ -34,6 +34,14 @@ const MANUAL_TOOL = BROWSER_TOOLS.find((t) => t.name === 'manual_step_required')
 assert.ok(TYPE_TOOL, '工具表里有 type_text');
 assert.ok(MANUAL_TOOL, '工具表里有 manual_step_required');
 
+// R2-10：isError 文本 = 中文文案头 + 单行 K6 五字段块（VELA_NAV_ERROR code=… reason=…）——
+// 逐行断言字段用（code/reason/deterministic/dispatchState 均为无空格 token）
+const k6Field = (t, k) => {
+  const line = String(t).split('\n').find((l) => l.startsWith('VELA_NAV_ERROR ')) || '';
+  const m = line.match(new RegExp(`(?:^| )${k}=(\\S*)`));
+  return m ? m[1] : null;
+};
+
 let tick = 0;
 // r43 修复 B05 后：守卫带交付账本即契约任务（na 全程激活，引用必须经交付集解析）——本套件
 // 钉的是 legacy 写入机械（noteSnapshot 直种账 / omxRef 复核 / 回执与账本键），统一剥掉交付
@@ -111,23 +119,36 @@ const injectCalls = (calls) => calls.filter((c) => c[0] === 'inject');
 
 // ---------- type_text 身份与复核 ----------
 
-test('type_text 执行链：复核 1 绑定缺失——探针失败分类给固定文案，chrome 一次都不碰', async () => {
+test('type_text 执行链：复核 1 绑定缺失——探针失败分类给固定文案 + K6 身份块（R2-10），chrome 一次都不碰', async () => {
   const env = fakeChromeForRun({});
   const r1 = await withChrome(env, () => TYPE_TOOL.run({ ref: 3, text: '张三' }, { state: {}, decision: { action: 'ask', probeError: 'refStale' } }));
-  assert.deepEqual(r1, { text: TYPE_TEXT_MESSAGES.refStale, isError: true });
+  assert.equal(r1.isError, true);
+  assert.ok(r1.text.startsWith(TYPE_TEXT_MESSAGES.refStale), 'refStale 文案头仍在；实际：' + r1.text.slice(0, 120));
+  assert.equal(k6Field(r1.text, 'code'), 'stale_ref', 'R2-10：K6 code=stale_ref');
+  assert.equal(k6Field(r1.text, 'reason'), 'doc-changed', '探针判过期 → doc-changed');
+  assert.equal(k6Field(r1.text, 'deterministic'), 'true');
+  assert.equal(k6Field(r1.text, 'dispatchState'), 'not-dispatched');
   const r2 = await withChrome(env, () => TYPE_TOOL.run({ ref: 3, text: '张三' }, { state: {}, decision: { action: 'ask', probeError: 'probeFailed' } }));
-  assert.deepEqual(r2, { text: TYPE_TEXT_MESSAGES.probeFailed, isError: true });
+  assert.equal(r2.isError, true);
+  assert.ok(r2.text.startsWith(TYPE_TEXT_MESSAGES.probeFailed), 'probeFailed 文案头仍在');
+  assert.equal(k6Field(r2.text, 'reason'), 'probe-failed', 'R2-10：探针失败给 probe-failed');
   const r3 = await withChrome(env, () => TYPE_TOOL.run({ ref: 3, text: '张三' }, { state: {}, decision: {} }));
-  assert.deepEqual(r3, { text: TYPE_TEXT_MESSAGES.probeFailed, isError: true });
+  assert.equal(r3.isError, true);
+  assert.ok(r3.text.startsWith(TYPE_TEXT_MESSAGES.probeFailed));
+  assert.equal(k6Field(r3.text, 'reason'), 'probe-failed');
   assert.equal(env.calls.length, 0, '绑定缺失在复核 1 就拒绝，不碰 chrome');
 });
 
-test('type_text 执行链：复核 2 标签页没了——identityChanged，不注入；复核 3 代次 / 文档 / 元素标识任一漂移——refStale，不注入', async () => {
+test('type_text 执行链：复核 2 标签页没了——identityChanged + K6 tab-gone（R2-10），不注入；复核 3 代次 / 文档漂移 → doc-changed、元素标识漂移 → elem-replaced，不注入', async () => {
   // tabs.get 失败
   let env = fakeChromeForRun({ kernel: { ok: true, typedLen: 2 }, tabPresent: false });
   const { nav, ctx } = setup();
   let r = await withChrome(env, () => TYPE_TOOL.run({ ref: 3, text: '张三' }, ctx));
-  assert.deepEqual(r, { text: TYPE_TEXT_MESSAGES.identityChanged, isError: true });
+  assert.equal(r.isError, true);
+  assert.ok(r.text.startsWith(TYPE_TEXT_MESSAGES.identityChanged), 'identityChanged 文案头仍在');
+  assert.equal(k6Field(r.text, 'code'), 'stale_ref', 'R2-10：K6 code=stale_ref');
+  assert.equal(k6Field(r.text, 'reason'), 'tab-gone', '标签页不存在 → tab-gone');
+  assert.equal(k6Field(r.text, 'dispatchState'), 'not-dispatched');
   assert.equal(injectCalls(env.calls).length, 0, '标签页没了不注入');
 
   // 代次漂移：同一 tab 再快照一次 → gen +1 ≠ bind.gen
@@ -135,7 +156,9 @@ test('type_text 执行链：复核 2 标签页没了——identityChanged，不�
   const s2 = setup();
   s2.nav.noteSnapshot({ tabId: 7, docId: 'doc-A', refIdentity: new Map([['omx-3', 'tok-1']]) });
   r = await withChrome(env, () => TYPE_TOOL.run({ ref: 3, text: '张三' }, s2.ctx));
-  assert.deepEqual(r, { text: TYPE_TEXT_MESSAGES.refStale, isError: true });
+  assert.equal(r.isError, true);
+  assert.ok(r.text.startsWith(TYPE_TEXT_MESSAGES.refStale), 'refStale 文案头仍在');
+  assert.equal(k6Field(r.text, 'reason'), 'doc-changed', 'R2-10：代次漂移 → doc-changed');
   assert.equal(injectCalls(env.calls).length, 0);
 
   // 文档漂移：快照 docId 换了
@@ -143,14 +166,18 @@ test('type_text 执行链：复核 2 标签页没了——identityChanged，不�
   const s3 = setup();
   s3.nav.noteSnapshot({ tabId: 7, docId: 'doc-B', refIdentity: new Map([['omx-3', 'tok-1']]) });
   r = await withChrome(env, () => TYPE_TOOL.run({ ref: 3, text: '张三' }, s3.ctx));
-  assert.deepEqual(r, { text: TYPE_TEXT_MESSAGES.refStale, isError: true });
+  assert.equal(r.isError, true);
+  assert.ok(r.text.startsWith(TYPE_TEXT_MESSAGES.refStale));
+  assert.equal(k6Field(r.text, 'reason'), 'doc-changed', 'R2-10：文档漂移 → doc-changed');
 
   // 元素标识漂移：同一代次下 bind 里的 token 与快照映射对不上（元素被同 ref 换新）
   env = fakeChromeForRun({});
   const s4 = setup();
   const badBind = { ...s4.bind, elemToken: 'tok-OTHER' };
   r = await withChrome(env, () => TYPE_TOOL.run({ ref: 3, text: '张三' }, { state: s4.ctx.state, decision: { action: 'run', target: badBind } }));
-  assert.deepEqual(r, { text: TYPE_TEXT_MESSAGES.refStale, isError: true });
+  assert.equal(r.isError, true);
+  assert.ok(r.text.startsWith(TYPE_TEXT_MESSAGES.refStale));
+  assert.equal(k6Field(r.text, 'reason'), 'elem-replaced', 'R2-10：元素被替换 → elem-replaced');
   assert.equal(injectCalls(env.calls).length, 0, '三重复核失败都不注入');
 });
 
@@ -182,17 +209,21 @@ test('type_text 执行链：写入成功——回执只回字符数（零回显�
   assert.deepEqual(s2.nav.attempts.get(s2.nav.typeTextKey({ desc: '<input「收件人」>', text: '张三的收货备注' })), { count: 0, lastFailed: false }, '非提交成功即时清重试键');
 });
 
-test('type_text 执行链：内核错误分类码换算——sensitive 不记重试账本（不算失败动作），其余三类记一次失败', async () => {
-  for (const [code, want, counted] of [
-    ['ref-stale', TYPE_TEXT_MESSAGES.refStale, true],
-    ['identity-changed', TYPE_TEXT_MESSAGES.identityChanged, true],
-    ['sensitive', TYPE_TEXT_MESSAGES.sensitive, false],
-    ['write-failed', TYPE_TEXT_MESSAGES.writeFailed, true],
+test('type_text 执行链：内核错误分类码换算（R2-10：isError 文本 = 文案头 + K6 块）——sensitive 不记重试账本（不算失败动作），其余三类记一次失败', async () => {
+  for (const [code, want, wantReason, counted] of [
+    ['ref-stale', TYPE_TEXT_MESSAGES.refStale, 'ref-unknown', true],
+    ['identity-changed', TYPE_TEXT_MESSAGES.identityChanged, 'elem-replaced', true],
+    ['sensitive', TYPE_TEXT_MESSAGES.sensitive, 'sensitive-input', false],
+    ['write-failed', TYPE_TEXT_MESSAGES.writeFailed, '', true], // 保留原码：K6 块 code/reason 留空（页内未给分类）
   ]) {
     const env = fakeChromeForRun({ kernel: { ok: false, error: code } });
     const { nav, ctx } = setup();
     const r = await withChrome(env, () => TYPE_TOOL.run({ ref: 3, text: '张三' }, ctx));
-    assert.deepEqual(r, { text: want, isError: true }, code);
+    assert.equal(r.isError, true, code);
+    assert.ok(r.text.startsWith(want), `${code}：文案头仍在；实际：${r.text.slice(0, 80)}`);
+    assert.equal(k6Field(r.text, 'reason'), wantReason, `${code}：K6 reason`);
+    assert.equal(k6Field(r.text, 'deterministic'), 'true', `${code}：执行前已知拒绝 → deterministic=true`);
+    assert.equal(k6Field(r.text, 'dispatchState'), 'not-dispatched', `${code}：未注入 → not-dispatched`);
     const key = nav.typeTextKey({ desc: '<input「收件人」>', text: '张三' });
     if (counted) assert.equal(nav.attempts.get(key).count, 1, `${code} 记一次失败`);
     else assert.equal(nav.attempts.get(key), undefined, 'sensitive 不进重试账本');
@@ -250,11 +281,14 @@ test('type_text 执行链（修复轮 4 ② B10 + r43 B12）：submit=true 的�
   const inst1 = [...s1.nav.actions.values()].find((e) => e.kind === 'type');
   assert.equal(inst1 && inst1.status, 'dispatched-unknown', '实例进独立未知态（修复前 pending_settle）');
 
-  // 内核 ok:false（write-failed）：同样记 submit 身份
+  // 内核 ok:false（write-failed）：同样记 submit 身份（R2-10：文本带保留原码 K6 块）
   env = fakeChromeForRun({ kernel: { ok: false, error: 'write-failed' } });
   const s2 = setup();
   const r2 = await withChrome(env, () => TYPE_TOOL.run({ ...args }, s2.ctx));
-  assert.deepEqual(r2, { text: TYPE_TEXT_MESSAGES.writeFailed, isError: true });
+  assert.equal(r2.isError, true);
+  assert.ok(r2.text.startsWith(TYPE_TEXT_MESSAGES.writeFailed));
+  assert.equal(k6Field(r2.text, 'code'), '', '保留原码出口：code 空缺');
+  assert.equal(k6Field(r2.text, 'reason'), '');
   const plain2 = s2.nav.typeTextKey({ desc: '<input「收件人」>', text: '张三' });
   assert.equal(s2.nav.attempts.get(plain2), undefined, 'plain 键无残留');
   assert.equal(s2.nav.attempts.get(`submit ${plain2}`).count, 1, '失败记在 submit 身份下');
@@ -277,12 +311,13 @@ test('type_text 执行链（修复轮 4 ② B10 + r43 B12）：submit=true 的�
   assert.equal(s3.nav.settle('end').terminal, 'completed', '提交结算后收尾不交还');
 });
 
-test('type_text 执行链（修复轮 4 ② B10）：submit=false 失败仍记 plain 键（语义不回归），sensitive 两种身份都不记', async () => {
+test('type_text 执行链（修复轮 4 ② B10 + R2-10）：submit=false 失败仍记 plain 键（语义不回归），sensitive 两种身份都不记', async () => {
   // 非提交写失败：plain 键（既有语义），submit 身份不被触碰
   let env = fakeChromeForRun({ kernel: { ok: false, error: 'write-failed' } });
   const s1 = setup();
   const r1 = await withChrome(env, () => TYPE_TOOL.run({ ref: 3, text: '张三' }, s1.ctx));
-  assert.deepEqual(r1, { text: TYPE_TEXT_MESSAGES.writeFailed, isError: true });
+  assert.equal(r1.isError, true);
+  assert.ok(r1.text.startsWith(TYPE_TEXT_MESSAGES.writeFailed), 'R2-10：文案头 + 保留原码块');
   const plain1 = s1.nav.typeTextKey({ desc: '<input「收件人」>', text: '张三' });
   assert.equal(s1.nav.attempts.get(plain1).count, 1, '非提交失败记 plain 键');
   assert.equal(s1.nav.attempts.get(`submit ${plain1}`), undefined, '非提交不碰 submit 身份');
@@ -291,7 +326,10 @@ test('type_text 执行链（修复轮 4 ② B10）：submit=false 失败仍记 p
   env = fakeChromeForRun({ kernel: { ok: false, error: 'sensitive' } });
   const s2 = setup();
   const r2 = await withChrome(env, () => TYPE_TOOL.run({ ref: 3, text: '张三', submit: true }, s2.ctx));
-  assert.deepEqual(r2, { text: TYPE_TEXT_MESSAGES.sensitive, isError: true });
+  assert.equal(r2.isError, true);
+  assert.ok(r2.text.startsWith(TYPE_TEXT_MESSAGES.sensitive), '敏感文案头不变（R2-10：后接 K6 块）');
+  assert.equal(k6Field(r2.text, 'code'), 'blocked_by_policy');
+  assert.equal(k6Field(r2.text, 'reason'), 'sensitive-input');
   const plain2 = s2.nav.typeTextKey({ desc: '<input「收件人」>', text: '张三' });
   assert.equal(s2.nav.attempts.get(plain2), undefined);
   assert.equal(s2.nav.attempts.get(`submit ${plain2}`), undefined, '敏感拒绝两种身份都不记');
@@ -502,7 +540,9 @@ test('tool-loop §9C-3：执行前复核失败 {text,isError:true}——按 fail
   assert.equal(r.stopReason, 'end');
   const toolRow = r.messages.find((m) => m.role === 'tool');
   assert.equal(toolRow.isError, true);
-  assert.equal(toolRow.content, TYPE_TEXT_MESSAGES.refStale);
+  assert.ok(toolRow.content.startsWith(TYPE_TEXT_MESSAGES.refStale), 'R2-10：文案头仍在，后面接 K6 块');
+  assert.equal(k6Field(toolRow.content, 'code'), 'stale_ref');
+  assert.equal(k6Field(toolRow.content, 'reason'), 'ref-unknown');
   const last = r.messages[r.messages.length - 1];
   assert.equal(last.role, 'assistant');
   assert.equal(last.content, '改用其他方式完成', '失败落库后循环照常继续');

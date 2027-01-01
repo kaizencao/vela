@@ -24,10 +24,10 @@ import {
   GRANT_TTL_MS, GRANT_FIELDS, TURN_CONTEXT_FIELDS,
   PERM_RECOVERY_OP, PERM_RECOVERY_REQUEST_FIELDS, PERM_RECOVERY_RESPONSE_FIELDS,
   PERM_RECOVERY_REQUEST_ITEM_FIELDS, PERM_RECOVERY_UNSUPPORTED,
-  NAV_ERROR_CODES, NAV_ERROR_REASONS, DISPATCH_STATES, NAV_ERROR_EXIT_MAP,
+  NAV_ERROR_CODES, NAV_ERROR_REASONS, DISPATCH_STATES, NAV_ERROR_EXIT_MAP, NAV_ERROR_CODE_VALUES,
   NAV_ERROR_FIELDS, NAV_ERROR_JSON_FIELDS, NAV_ERROR_TEXT_FIELDS, NAV_ERROR_TEXT_PREFIX, formatNavErrorText,
   HOLD_RECORD_FIELDS, HOLD_SOURCES, HOLD_REFUSE_TEXT, HOLD_CARD_LINE,
-  semanticKeyOf, createHoldStore,
+  semanticKeyOf, createHoldStore, pageRefusalK6,
 } from '../src/llm/nav-contracts.js';
 import * as extContracts from '../src/llm/nav-contracts.js';
 import { createDeliveryLedger } from '../src/llm/nav-guard.js';
@@ -72,6 +72,30 @@ test('nav-contracts：refStale 沿 typeByRef 既有文案（injected.js 内嵌�
   assert.ok(!runtime.includes('当前导航目标命中红线规则'), 'runtime.js 不另写字面量（单一源）');
   const decideSrc = read('../src/perm/decide.js');
   assert.ok(!decideSrc.includes('当前导航目标命中红线规则'), 'decide.js 不另写字面量（单一源）');
+});
+
+// ---------- r43 R2-10：执行前拒绝转换函数 pageRefusalK6 ----------
+
+test('pageRefusalK6：页内固定分类 → K6 对象（identity-changed / sensitive / 兜底 ref-unknown），与 SW do 映射逐字段一致', () => {
+  // 元素被同 ref 换新（页内身份拒绝）
+  assert.deepEqual(pageRefusalK6('identity-changed'), { k6Code: 'stale_ref', k6Reason: 'elem-replaced', messageKey: 'err-identity' });
+  // 敏感输入框硬拒
+  assert.deepEqual(pageRefusalK6('sensitive'), { k6Code: 'blocked_by_policy', k6Reason: 'sensitive-input', messageKey: 'err-sensitive' });
+  // 兜底：ref-stale / write-failed / 未知页内码——保守当编号失效算
+  assert.deepEqual(pageRefusalK6('ref-stale'), { k6Code: 'stale_ref', k6Reason: 'ref-unknown', messageKey: 'err-identity' });
+  assert.deepEqual(pageRefusalK6('write-failed'), { k6Code: 'stale_ref', k6Reason: 'ref-unknown', messageKey: 'err-identity' });
+  assert.deepEqual(pageRefusalK6(''), { k6Code: 'stale_ref', k6Reason: 'ref-unknown', messageKey: 'err-identity' });
+  assert.deepEqual(pageRefusalK6(undefined), { k6Code: 'stale_ref', k6Reason: 'ref-unknown', messageKey: 'err-identity' });
+  // 换算产物只落在既有词汇表内（不扩 NAV_ERROR_CODE_VALUES / NAV_ERROR_REASONS / messageKey 词表）
+  assert.ok(['stale_ref', 'blocked_by_policy'].every((k) => NAV_ERROR_CODE_VALUES.includes(k)), 'k6Code 都在既有码表里');
+  assert.ok(['elem-replaced', 'sensitive-input', 'ref-unknown'].every((k) => k in NAV_ERROR_REASONS), 'k6Reason 都在既有 reason 表里');
+  // SW do 的 c.ok===false 映射与 pageRefusalK6 逐字段一致（单一源，防止两处各写一份漂移）
+  const sw = read('../src/background/service-worker.js');
+  for (const m of sw.matchAll(/pageRefusalK6\(([^)]*)\)/g)) {
+    assert.ok(m[0].length > 0, `SW 使用点在场：${m[0]}`);
+  }
+  assert.ok(sw.includes("pageRefusalK6('sensitive')"), 'SW 敏感分支走共用转换函数');
+  assert.ok(!sw.includes("? 'elem-replaced' : 'ref-unknown'"), 'SW 不再内联身份拒绝映射三元式（单一源防漂移）');
 });
 
 // ---------- mainDomain 四类用例 ----------
@@ -435,7 +459,7 @@ test('r43 镜像一致性：bridge/agents/contracts.js 与扩展权威源逐导�
   //（按行为面比对）；EXT_ONLY / BRIDGE_ONLY = 单端独有（运行时文案上限 / 桥链 helper，无共享
   // 常量面，各自列明——新独有导出必须登记进对应清单才许过闸）
   const FUNCS_NAMES = ['createHoldStore', 'deriveAttempts', 'formatNavErrorText', 'navError', 'navErrorBlock', 'navErrorPayload', 'semanticKeyOf', 'semanticNormText', 'semanticNormUrl', 'semanticTextHash'];
-  const EXT_ONLY = ['NAV_DETOUR_LIMIT', 'NAV_MESSAGES', 'NAV_QUIET_MS', 'NAV_REDLINE_MESSAGE', 'NAV_TIMEOUT_MS', 'RETRY_LIMIT', 'RETURN_SCHEMA_KEYS', 'TERMINAL_STATES', 'TYPE_TEXT_MESSAGES'];
+  const EXT_ONLY = ['NAV_DETOUR_LIMIT', 'NAV_MESSAGES', 'NAV_QUIET_MS', 'NAV_REDLINE_MESSAGE', 'NAV_TIMEOUT_MS', 'RETRY_LIMIT', 'RETURN_SCHEMA_KEYS', 'TERMINAL_STATES', 'TYPE_TEXT_MESSAGES', 'pageRefusalK6'];
   const BRIDGE_ONLY = ['APPROVAL_OUTCOME_EXITS', 'approvalRefusalText', 'createDeliverySlot', 'navApprovalBlock'];
   const sortedNames = (a) => [...a].sort();
   assert.deepEqual(Object.keys(extContracts).sort(), sortedNames([...MIRROR_EXPORTS, ...FUNCS_NAMES, ...EXT_ONLY]),

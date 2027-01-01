@@ -16,6 +16,9 @@
 //      turn_end / finally 幂等兜底。
 //   ④ permLog：发过的审批逐条留档（state / settledOutcome），server 的 perm.recovery
 //      op 据此给前端权威状态（断线重连 / 视图重载后核验旧卡）。
+//   ⑤ R2-08：撤销不可逆——abortAllPermissions 在 session.revokedTurns 落 turnId 标记，
+//      注册 / 出队 / 激活 / 核销统一检查：该轮之后迟到的请求一律按中止收场，不重建
+//      开放队列、票据不可核销（hook 中止不改原 turn 的 signal，ctxLive 挡不住迟到 meta）。
 // 契约常量（GRANT_TTL_MS 等）在 agents/contracts.js（K5，镜像测试钉两端一致）。
 
 import { randomUUID } from 'node:crypto';
@@ -56,6 +59,7 @@ export function createHub() {
       pending: new Map(), // requestId -> 审批条目（对象形状，见 registerApproval）
       grants: new Map(), // grantId -> 执行授权票据（allow 才建；消费 / 作废 / 过期即失效）
       turnQueues: new Map(), // turnId -> { closed, items: [审批条目] }
+      revokedTurns: new Set(), // R2-08：已整轮撤销的 turnId（不可逆；按 turnId 记，下一轮不受影响）
       permLog: new Map(), // requestId -> 发过的审批登记（perm.recovery 的状态源，上限 PERM_LOG_LIMIT）
       seq: 0,
       buffer: [], // 最近 BUFFER_LIMIT 条 {seq, event}
@@ -117,6 +121,7 @@ export function createHub() {
   // 出队推进：活审批位空了就把队首还没收场的条目激活发卡。封闭的队列不再激活（D5⑥）。
   function drainQueue(session, turnId) {
     if (turnId == null) return;
+    if (session.revokedTurns.has(turnId)) return; // R2-08：撤销轮不再出队激活（防御性兜底）
     const q = session.turnQueues.get(turnId);
     if (!q || q.closed) return;
     while (q.items.length > 0 && !hasLiveApproval(session, turnId)) {
@@ -130,6 +135,11 @@ export function createHub() {
 
   // 激活：分配 requestId、挂 pending、发 permission_request（带 issuedTs/expiresTs）、留恢复登记
   function activate(session, entry) {
+    // R2-08：撤销轮的激活一律按中止收场（queued → open 之间被撤销，或注册后转交前的兜底）
+    if (entry.session && entry.session.revokedTurns.has(entry.turnId)) {
+      settleEntry(entry, 'aborted', null);
+      return;
+    }
     session.permSeq += 1;
     entry.requestId = `p${session.permSeq}`;
     entry.state = 'open';
@@ -253,6 +263,12 @@ export function createHub() {
         resolve(needsGrant ? { ok: false, outcome: 'aborted' } : 'aborted');
         return;
       }
+      // R2-08：该轮已整轮撤销（不可逆标记）→ 迟到请求一律按中止收场——不挂 pending、
+      // 不入队、不弹卡、零事件（hook 中止后同轮迟到的 meta 不会再重建开放队列）
+      if (sessionCtx && session.revokedTurns.has(turnId)) {
+        resolve(needsGrant ? { ok: false, outcome: 'aborted' } : 'aborted');
+        return;
+      }
       const timeoutMs = opts.timeoutMs ?? (req.redLine ? REDLINE_TIMEOUT_MS : PERMISSION_TIMEOUT_MS);
       const entry = {
         requestId: '', // 激活时分配
@@ -339,6 +355,8 @@ export function createHub() {
       return false;
     }
     if (!ctxLive(sessionCtx) || g.turnId !== sessionCtx.turnId) return false;
+    // R2-08：撤销轮（不可逆标记）的核销一律拒绝——不依赖票据表状态（三处统一检查之核销）
+    if (session.revokedTurns.has(sessionCtx.turnId)) return false;
     if (expected.actionRef !== undefined && g.actionRef !== expected.actionRef) return false;
     if (expected.tabId !== undefined && (g.tabId ?? null) !== (expected.tabId ?? null)) return false;
     g.consumed = true;
@@ -365,6 +383,10 @@ export function createHub() {
   function abortAllPermissions(sessionCtx) {
     const session = sessionCtx ? sessions.get(sessionCtx.sessionId) : null;
     if (!session) return;
+    // R2-08：落不可逆撤销标记——abortQueued 删队列不留痕、ctxLive 在轮未结束时仍真，
+    // 没有标记时迟到的 meta 会重建开放队列、grant 可再核销（评审复现）。标记按 turnId 记
+    // （turnSeq 每轮自增，唯一），下一轮新上下文不受影响。
+    session.revokedTurns.add(sessionCtx.turnId);
     abortQueued(sessionCtx);
     for (const entry of [...session.pending.values()]) {
       if (entry.turnId === sessionCtx.turnId) {

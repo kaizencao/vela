@@ -425,7 +425,7 @@ section('B09④ perm.recovery 覆盖当前有效审批：open 不受 sinceSeq �
   await p2.catch(() => {});
 }
 
-section('B10① hook 独立中止进整轮撤销：排队卡收场 + 票据作废 + 后续审批照常激活');
+section('B10①/R2-08 hook 独立中止进整轮撤销：排队卡收场 + 票据作废 + 后续审批按中止收场');
 {
   const hub = createHub();
   const { s, ctx } = makeTurn(hub);
@@ -448,11 +448,41 @@ section('B10① hook 独立中止进整轮撤销：排队卡收场 + 票据作�
   ok(hub.consumeGrant(ctx, rGrant.grantTicket, { actionRef: 'a1', tabId: 1 }) === false,
     'B10：hook 中止作废该轮票据——原 grant 不能再核销');
   eq(s.grants.size, 0, 'B10：票据从表中移除');
-  // 中止只撤当时挂起的：轮还活着，之后的新审批照常激活（不卡在已撤销的旧状态上）
-  const pLate = hub.requestPermission(s, { title: '后来的审批' }, { sessionCtx: ctx });
-  eq(s.pending.size, 1, 'B10：中止后的新审批照常激活（队列已清，不被旧票据卡住）');
-  hub.respondPermission(s, [...s.pending.keys()][0], 'deny');
-  eq(await pLate, 'deny', '清场');
+  // R2-08 评审：撤销必须是轮次级不可逆状态——abortQueued 删队列不留痕、ctxLive 在轮未结束时
+  // 仍真，迟到的 meta 请求会重建开放队列、grant 可再核销（旧行为「照常激活」正是漏洞面）
+  eq(await hub.requestPermission(s, { title: '后来的审批' }, { sessionCtx: ctx }), 'aborted',
+    'R2-08：hook 中止撤销该轮后，迟到的新审批一律按中止收场（不重建开放队列）');
+  eq(s.pending.size, 0, 'R2-08：零 pending（零审批）');
+}
+
+section('R2-08 撤销不可逆：hook 中止后同轮迟到 grant 请求零审批零事件、核销拒绝、下一轮不受影响');
+{
+  const hub = createHub();
+  const { s, ctx } = makeTurn(hub);
+  const hookAc = new AbortController();
+  const p1 = hub.requestPermissionWithGrant(ctx, { title: '第一张' }, { actionRef: 'a1', tabId: 1, abortSignal: hookAc.signal });
+  ok(s.pending.size === 1, '第一张激活');
+  hookAc.abort(); // hook 独立中止 → 整轮撤销（撤卡 + 作废票据 + 封闭队列 + 落不可逆标记）
+  eq(await p1, { ok: false, outcome: 'aborted' }, '活审批按中止收场');
+  const seqAtRevoke = s.seq;
+  // 评审复现链：hook 中止不改原 turn 的 signal，ctxLive 仍真——迟到 meta 在旧实现里会
+  // 重建开放队列并把 grant 变成可消费；R2-08 后注册检查按撤销标记直接收场
+  const pLate = hub.requestPermissionWithGrant(ctx, { title: '迟到的 meta' }, { actionRef: 'a2', tabId: 1 });
+  eq(await pLate, { ok: false, outcome: 'aborted' }, 'R2-08：迟到 grant 请求按中止收场（零审批零 do）');
+  ok(s.pending.size === 0, 'R2-08：零 pending');
+  ok(s.seq === seqAtRevoke, 'R2-08：零事件（不发卡、不发 settled——注册前检查静默收场）');
+  ok(s.turnQueues.get(ctx.turnId) === undefined, 'R2-08：不重建开放队列');
+  ok(s.grants.size === 0, 'R2-08：零票据');
+  ok(hub.consumeGrant(ctx, 'g-forge', { actionRef: 'a2', tabId: 1 }) === false,
+    'R2-08：撤销轮的核销一律拒绝（标记检查不依赖票据表状态）');
+  // 标记按 turnId 记：下一轮（新 turnId）不受上一轮撤销影响
+  s.turnSeq += 1;
+  const ctx2 = { sessionId: s.id, turnId: s.turnSeq, signal: new AbortController().signal };
+  s.turnCtx = ctx2;
+  const p2 = hub.requestPermissionWithGrant(ctx2, { title: '下一轮' }, { actionRef: 'a', tabId: 1 });
+  ok(s.pending.size === 1, 'R2-08：下一轮（新 turnId）照常激活');
+  hub.abortAllPermissions(ctx2); // 清场
+  eq(await p2, { ok: false, outcome: 'aborted' }, '清场');
 }
 
 section('B10② 过期票据核销失败立即推进队列');
@@ -794,6 +824,21 @@ section('R2-07 恢复链收严：sent 不被恢复释放 / unsupported 禁用 / 
   const rpAt = cuSeg.indexOf('async function recoverPermissions');
   const rpSeg = cuSeg.slice(rpAt);
   ok(rpSeg.includes("req.state === 'settled'"), 'R2-07②：对账按 requestId 逐条处理——settled 是权威结算，逐条释放对应锁');
+}
+
+section('R2-08 撤销不可逆：turn.js 撤销标记结构钉（落一处、查四处）');
+{
+  const src = readFileSync(join(dirname(fileURLToPath(import.meta.url)), '..', 'bridge', 'turn.js'), 'utf8');
+  ok(src.includes('revokedTurns: new Set()'), 'R2-08：session 建轮次级撤销标记容器');
+  ok((src.match(/revokedTurns\.add\(/g) || []).length === 1
+    && /abortAllPermissions[\s\S]*?revokedTurns\.add\(sessionCtx\.turnId\)/.test(src),
+    'R2-08：标记只在 abortAllPermissions 落（唯一撤销路径：cancel / hook 中止 / finally 同入口）');
+  ok((src.match(/revokedTurns\.has\(turnId\)/g) || []).length === 2,
+    'R2-08：注册（registerApproval）与出队（drainQueue）两处按 turnId 查标记');
+  ok((src.match(/revokedTurns\.has\(entry\.turnId\)/g) || []).length === 1,
+    'R2-08：激活（activate）查标记——queued → open 之间撤销也收场');
+  ok((src.match(/revokedTurns\.has\(sessionCtx\.turnId\)/g) || []).length === 1,
+    'R2-08：核销（consumeGrant）查标记——三处统一检查之核销');
 }
 
 section('恢复链：契约常量两端一致（扩展权威源 = 桥侧镜像）');

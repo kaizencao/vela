@@ -62,14 +62,15 @@ test('桥侧常量钉值：op / 超时 / 完整工具名 / server 名副本与�
   assert.equal(PAGE_ACT_SERVER_VERSION, '1.3.0', 'server 版本 1.3.0（r43 确定性控制层）');
 });
 
-test('page-type.js 单向依赖：import page-act 复用 omxRefOf，不回头引 page-tool / page-act 不引 page-type', () => {
+test('page-type.js 单向依赖：import page-act 复用 omxRefOf / originOnlyAddress，不回头引 page-tool / page-act 不引 page-type', () => {
   const pt = read('bridge/agents/page-type.js');
-  // r43 B 包：同一条 import 带上 PAGE_ACT_GRANT_STALE_TEXT（票据失效文案），单向性不变——
-  // 结构钉逐字更新（申报表未列此行，记偏差表）
-  assert.ok(pt.includes("import { omxRefOf, PAGE_ACT_SERVER_NAME, PAGE_ACT_GRANT_STALE_TEXT } from './page-act.js'"), '单向 import page-act');
+  // r43 B 包：同一条 import 带上 PAGE_ACT_GRANT_STALE_TEXT（票据失效文案）；r43 R2-12 再带
+  // originOnlyAddress（地址脱敏共用函数，两条动作链单点）——单向性不变，结构钉逐字更新
+  assert.ok(pt.includes("import { omxRefOf, PAGE_ACT_SERVER_NAME, PAGE_ACT_GRANT_STALE_TEXT, originOnlyAddress } from './page-act.js'"), '单向 import page-act');
   assert.ok(!pt.includes("from './page-tool.js'"), 'page-type 不 import page-tool（防环）');
   const pa = read('bridge/agents/page-act.js');
   assert.ok(!pa.includes("from './page-type.js'"), 'page-act 不回头 import page-type（防环）');
+  assert.ok(pa.includes('export function originOnlyAddress'), '地址脱敏共用函数住 page-act（依赖方向的下游侧）');
 });
 
 // ---- handler 全路径（假依赖，与 test-page-act-unit.mjs 的 makeDeps 同形）----
@@ -248,12 +249,14 @@ test('输入 handler：meta 失败 → 页面输入失败：前缀；结构化�
   assert.ok(resultText(b).includes('ref 已过期'));
   assert.ok(resultText(b).includes('VELA_NAV_ERROR code=stale_ref reason=ref-unknown'), resultText(b));
   assert.ok(resultText(b).includes('deterministic=true dispatchState=not-dispatched'), resultText(b));
-  // 旧码在但不确定（注入超时 / SW 侧未走 navError 的错误）：原样转述，不冒充明确失败
+  // 旧码在但不确定（注入超时 / SW 侧未走 navError 的错误）：本体转述 + K6 未知块（r43 R2-12
+  // 反转：此前裸文本无块），不冒充明确失败
   const timedOut = Object.assign(new Error(PAGE_TYPE_UNCERTAIN_TEXT), { code: 'exec-timeout' });
   const c2 = await pageTypeHandler(makeDeps({ doErr: timedOut }).deps, { ref: '#1', text: 'x' });
-  assert.equal(resultText(c2), PAGE_TYPE_UNCERTAIN_TEXT, '带旧码但无 deterministic → 原样转述（e?.code 分流已废除）');
+  assert.ok(resultText(c2).startsWith(PAGE_TYPE_UNCERTAIN_TEXT), '带旧码但无 deterministic → 本体转述（e?.code 分流已废除）');
+  assert.ok(resultText(c2).includes('VELA_NAV_ERROR code= reason= message=') && resultText(c2).includes('deterministic=false dispatchState=dispatch-unknown'), 'R2-12：带 K6 未知块');
   const c = await pageTypeHandler(makeDeps({ doErr: new Error(PAGE_TYPE_UNCERTAIN_TEXT) }).deps, { ref: '#1', text: 'x' });
-  assert.equal(resultText(c), PAGE_TYPE_UNCERTAIN_TEXT, '无 code → 原样转述不确定措辞（不写「输入执行失败」）');
+  assert.ok(resultText(c).startsWith(PAGE_TYPE_UNCERTAIN_TEXT) && resultText(c).includes('VELA_NAV_ERROR'), '无 code → 本体转述 + 未知块（不写「输入执行失败」）');
   assert.ok(PAGE_TYPE_UNCERTAIN_TEXT.includes('不要假定输入已发生或提交已发生'), '不确定措辞带叮嘱');
 });
 

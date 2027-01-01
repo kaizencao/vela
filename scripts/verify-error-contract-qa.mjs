@@ -780,12 +780,15 @@ test('验收 6·桥侧文本化①（page_click do）：结构化 SW 回执 → 
     + 'VELA_NAV_ERROR code=stale_ref reason=tab-gone message=目标标签页已关闭或不存在 deterministic=true dispatchState=not-dispatched');
 });
 
-test('验收 6·桥侧文本化②（page_click do）：注入超时（无 deterministic）→ 不确定措辞原样——不降格 stale_ref、无块行、无前缀改写、不自动重发', async () => {
+test('验收 6·桥侧文本化②（page_click do）：注入超时（无 deterministic）→ 不确定措辞 + K6 未知块——不降格 stale_ref、无前缀改写、不自动重发（r43 R2-12 反转：此前裸文本无块）', async () => {
   const err = errFromPayload({ code: 'exec-timeout', message: PAGE_CLICK_UNCERTAIN_TEXT });
   const { deps, calls } = mkClickDeps({ doErr: err });
   const r = await pageClickHandler(deps, { ref: '#1' });
-  assert.equal(resultText(r), PAGE_CLICK_UNCERTAIN_TEXT, '桥侧超时 / 已发未观察按不确定措辞原样转述');
-  assert.ok(!resultText(r).includes(NAV_ERROR_TEXT_PREFIX), '无 K6 块行');
+  assert.ok(resultText(r).startsWith(PAGE_CLICK_UNCERTAIN_TEXT), '桥侧超时 / 已发未观察按不确定措辞转述（本体保留）');
+  const f6b = parseNavErrorLine(resultText(r));
+  assert.ok(f6b, 'R2-12：带 K6 未知块行（修复前无块行）');
+  assert.equal(f6b.deterministic, 'false', '未知结果不判确定性');
+  assert.equal(f6b.dispatchState, 'dispatch-unknown');
   assert.ok(!resultText(r).includes('stale_ref'), '不降格 stale_ref');
   assert.ok(!resultText(r).includes('点击执行失败'), '不走明确失败前缀');
   assert.equal(calls[PAGE_CLICK_OP].filter((c) => c.params.mode === 'do').length, 1, '未知执行结果不自动重发：恰好一次 do');
@@ -801,7 +804,12 @@ test('验收 6·桥侧文本化③（page_type do）：结构化 → 「输入�
   const err2 = errFromPayload({ code: 'exec-timeout', message: PAGE_TYPE_UNCERTAIN_TEXT });
   const { deps: deps2 } = mkTypeDeps({ doErr: err2 });
   const r2 = await pageTypeHandler(deps2, { ref: '#1', text: '内容' });
-  assert.equal(resultText(r2), PAGE_TYPE_UNCERTAIN_TEXT);
+  // r43 R2-12 反转：注入超时不再只回裸文本——本体 + K6 未知块
+  assert.ok(resultText(r2).startsWith(PAGE_TYPE_UNCERTAIN_TEXT), '不确定措辞本体保留');
+  const f6t = parseNavErrorLine(resultText(r2));
+  assert.ok(f6t, 'R2-12：带 K6 未知块行');
+  assert.equal(f6t.deterministic, 'false');
+  assert.equal(f6t.dispatchState, 'dispatch-unknown');
   assert.ok(!resultText(r2).includes('stale_ref'), '输入链同样不降格 stale_ref');
 });
 
@@ -1141,7 +1149,12 @@ test('r43 E·六负例④（桥链）：桥超时 / 扩展 uncertain 回执—�
   // refContract 不开（na 编号域全关，SW 未登记任何交付条目）：桥超时仍留限制
   const t1 = mkClickDeps({ holds, doErr: errFromPayload({ code: 'exec-timeout', message: PAGE_CLICK_UNCERTAIN_TEXT }) });
   const r1 = await pageClickHandler(t1.deps, { ref: '#1' });
-  assert.equal(resultText(r1), PAGE_CLICK_UNCERTAIN_TEXT);
+  // r43 R2-12 反转：桥超时不再只回裸文本——不确定措辞 + K6 未知结果块（isError，此前裸文本无块）
+  assert.ok(resultText(r1).startsWith(PAGE_CLICK_UNCERTAIN_TEXT), '桥超时不确定措辞仍在；实际：' + resultText(r1).slice(0, 120));
+  const f1r12 = parseNavErrorLine(resultText(r1));
+  assert.ok(f1r12, '桥超时带 K6 未知块');
+  assert.equal(f1r12.deterministic, 'false');
+  assert.equal(f1r12.dispatchState, 'dispatch-unknown');
   assert.equal(store.holdsForTask('sess-hold-4').length, 1, '桥超时（无 deterministic）记录保持——不依赖 SW 登记');
   // 扩展 uncertain 回执（显式 dispatchState，SW do 注入预算兜底加法）同样保持
   const t2 = mkClickDeps({ holds, click: { ok: true, clicked: 'omx-1', url: 'https://vela.test/list', uncertain: true, dispatchState: 'dispatch-unknown' } });
@@ -2084,6 +2097,66 @@ test('r43 R2-11 回执统一分类：未知错误分类不判确定性失败（L
     SWENV.snapDocId = null;
     await drain();
   }
+});
+
+// ---------- r43 R2-12：桥侧未知回执 isError + K6 未知块；动态地址脱敏两条动作链统一 ----------
+
+test('r43 R2-12 桥侧未知回执统一收口：page_click / page_type 的 uncertain 回执与非确定性异常都带 isError + K6 未知块（此前成功形状 / 裸文本）；点击未知回执动态地址只留 origin', async () => {
+  // A. page_click uncertain 回执：isError:true + K6 未知块（此前普通成功形状，isError 缺失）；
+  // navTo / newTabs.closed 动态地址只留 origin（查询串不回显，page_type B14③ 同口径统一）
+  const tA = mkClickDeps({
+    click: {
+      ok: true, clicked: 'omx-1', url: 'https://vela.test/list', before: 'https://vela.test/list',
+      uncertain: true, dispatchState: 'dispatch-unknown',
+      navChanged: true, navTo: 'https://pay.test/next?q=机密查询值',
+      newTabs: { closed: ['https://pay.test/popup?token=机密弹窗值'], extra: 0 },
+    },
+  });
+  const rA = await pageClickHandler(tA.deps, { ref: '#1' });
+  assert.equal(rA.isError, true, 'uncertain 回执不再以成功形状返回（修复前 isError 缺失）');
+  assert.ok(resultText(rA).includes('点击已发出'), '不确定措辞仍在');
+  const fA = parseNavErrorLine(resultText(rA));
+  assert.ok(fA, 'uncertain 回执带 K6 五字段块（修复前无块）');
+  assert.equal(fA.deterministic, 'false', '未知结果不判确定性');
+  assert.equal(fA.dispatchState, 'dispatch-unknown');
+  assert.ok(!resultText(rA).includes('机密查询值') && !resultText(rA).includes('机密弹窗值'), '未知回执动态地址查询串零回显（修复前完整输出）');
+  assert.ok(resultText(rA).includes('导航到了 https://pay.test'), '导航事实保留（地址只留 origin）');
+  assert.ok(resultText(rA).includes('已拦截并关闭新标签页：https://pay.test'), '拦截事实保留（地址只留 origin）');
+
+  // B. page_click 非确定性异常（桥超时 / 断连）：裸文本追加 K6 未知块（此前只有原始文本）
+  const tB = mkClickDeps({ doErr: errFromPayload({ code: 'exec-timeout', message: PAGE_CLICK_UNCERTAIN_TEXT }) });
+  const rB = await pageClickHandler(tB.deps, { ref: '#1' });
+  assert.ok(resultText(rB).includes('不能确认点击是否已经发生'), '桥超时不确定措辞仍在');
+  const fB = parseNavErrorLine(resultText(rB));
+  assert.ok(fB, '非确定性异常带 K6 未知块');
+  assert.equal(fB.deterministic, 'false');
+  assert.equal(fB.dispatchState, 'dispatch-unknown');
+
+  // C. page_type uncertain 回执：isError:true + K6 未知块（此前成功形状无块）
+  const tC = mkTypeDeps({
+    typed: {
+      ok: true, url: 'https://vela.test/list', typedLen: 2,
+      uncertain: true, dispatchState: 'dispatch-unknown',
+      navChanged: true, navTo: 'https://pay.test/search?q=机密写入值',
+      newTabs: { closed: [], extra: 0 },
+    },
+  });
+  const rC = await pageTypeHandler(tC.deps, { ref: '#3', text: '内容' });
+  assert.equal(rC.isError, true, 'page_type uncertain 回执 isError（此前缺失）');
+  const fC = parseNavErrorLine(resultText(rC));
+  assert.ok(fC, 'page_type uncertain 带 K6 未知块');
+  assert.equal(fC.deterministic, 'false');
+  assert.equal(fC.dispatchState, 'dispatch-unknown');
+  assert.ok(!resultText(rC).includes('机密写入值'), '输入未知回执查询串零回显（B14③ 既有口径，一并钉住）');
+
+  // D. page_type 非确定性异常：裸文本追加 K6 未知块
+  const tD = mkTypeDeps({ doErr: errFromPayload({ code: 'exec-timeout', message: PAGE_TYPE_UNCERTAIN_TEXT }) });
+  const rD = await pageTypeHandler(tD.deps, { ref: '#3', text: '内容' });
+  assert.ok(resultText(rD).includes('不能确认输入是否已经发生'), '桥超时不确定措辞仍在');
+  const fD = parseNavErrorLine(resultText(rD));
+  assert.ok(fD, 'page_type 非确定性异常带 K6 未知块');
+  assert.equal(fD.deterministic, 'false');
+  assert.equal(fD.dispatchState, 'dispatch-unknown');
 });
 
 // 兜底：清干净未决定时器，不给同进程后续测试组留悬挂回调

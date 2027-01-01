@@ -164,10 +164,26 @@ export function clickDetail({ ref, element, waitText = '', waitSelector = '', on
   return `点击页面元素 ${ref}\n${lines.join('\n')}`;
 }
 
+// originOnlyAddress：地址脱敏共用函数（r43 R2-12 从 page-type 的 formatPageTypeResult 提出）：
+// 只留 origin（协议+主机+端口），path / query / hash 全去。解析失败 / 不透明 origin 返回空串
+//（调用侧给占位文案）——绝不退回原文。两条动作链的「未知回执不输出动态地址」（D8）与
+// page_type 的敏感合并信号（B14③）都走这一份
+export function originOnlyAddress(u) {
+  try {
+    const o = new URL(String(u ?? '')).origin;
+    return o && o !== 'null' ? o : '';
+  } catch { return ''; }
+}
+
 // 点击结果的文本形态（镜像 browser-tools.js click_element 的 run note 组装；差异：
 // 拦下的同页链接不代读内容，只注明地址）。入参是扩展 page.click do 的结构化回执 + ref
 export function formatPageClickResult(r = {}) {
   const ref = r.ref || '';
+  // r43 R2-12（D8 两条动作链统一）：未知回执的动态地址一律只留 origin——navTo /
+  // newTabs.closed 是「页面可能正在跳转」的实证 outlet，查询串可能带着敏感值回显
+  //（page_type B14③ 复现同款：uncertain 回执完整输出跳转地址）。确定回执照旧完整地址
+  const unknown = r.uncertain === true || r.dispatchState === 'dispatch-unknown';
+  const addr = (u) => (unknown ? originOnlyAddress(u) : String(u ?? ''));
   let note;
   if (r.uncertain) {
     // 点击注入预算超时 / 撞文档销毁窗口：点没点上不知道，叮嘱模型先重新快照（导航检测照跑，
@@ -194,11 +210,11 @@ export function formatPageClickResult(r = {}) {
     }
   }
   if (r.navChanged && r.navTo) {
-    note += `\n注意：本次点击把当前页导航到了 ${r.navTo}。若是整页跳转，旧快照序号已失效，要操作新页面先重新 page_snapshot_interactive`;
+    note += `\n注意：本次点击把当前页导航到了 ${addr(r.navTo) || '（地址不展示）'}。若是整页跳转，旧快照序号已失效，要操作新页面先重新 page_snapshot_interactive`;
   }
   const tabs = r.newTabs && typeof r.newTabs === 'object' ? r.newTabs : null;
   if (tabs && Array.isArray(tabs.closed)) {
-    for (const u of tabs.closed) note += `\n已拦截并关闭新标签页：${u}`;
+    for (const u of tabs.closed) note += `\n已拦截并关闭新标签页：${addr(u) || '（地址不展示）'}`;
     if (tabs.extra) note += `\n另有 ${tabs.extra} 个新标签页多开超上限，已直接关闭`;
   }
   return note;
@@ -417,13 +433,23 @@ export async function pageClickHandler(deps = {}, input = {}) {
       if (holdTask && holdRec) holdTask.store.settle(holdTask.taskId, holdRec.holdId, 'cleared'); // 未分发证明
       return textResult(`点击执行失败：${e?.message || e}\n${formatNavErrorText(navErrorBlock(e))}`);
     }
-    // 桥侧超时 / 断开：不确定措辞已含叮嘱；hold 记录保持（下次同目标先吃明示卡）
-    return textResult(String(e?.message || e));
+    // r43 R2-12：桥侧超时 / 断连 = 结果未知（点击可能已发生）——与 uncertain 回执同出口：
+    // isError + K6 未知结果块（此前裸文本无块）；hold 记录保持（下次同目标先吃明示卡）
+    const text = String(e?.message || e);
+    const msgLine = text.replace(/\s+/g, ' ').trim(); // K6 块 message 必须单行（行式解析）
+    return textResult(`${text}\n${formatNavErrorText({ code: '', reason: '', message: msgLine, deterministic: false, dispatchState: 'dispatch-unknown' })}`);
   }
   // r43 E：回执证据结算——正常回执 = 结果已确定 → 解除本条；uncertain 回执
   //（扩展显式 dispatchState='dispatch-unknown'）= 点没点上不知道 → 记录保持
-  if (holdTask && holdRec && !(r.uncertain === true || r.dispatchState === 'dispatch-unknown')) {
+  const unknownReceipt = r.uncertain === true || r.dispatchState === 'dispatch-unknown';
+  if (holdTask && holdRec && !unknownReceipt) {
     holdTask.store.settle(holdTask.taskId, holdRec.holdId, 'cleared');
+  }
+  // r43 R2-12：未知回执不再以成功形状返回——isError + K6 未知结果块（模型据
+  // deterministic=false 知道：未知结果不计普通失败、不要假定点击成功）；hold 保持
+  if (unknownReceipt) {
+    const text = formatPageClickResult({ ...r, ref });
+    return textResult(`${text}\n${formatNavErrorText({ code: '', reason: '', message: PAGE_CLICK_UNCERTAIN_TEXT, deterministic: false, dispatchState: 'dispatch-unknown' })}`);
   }
   return { content: [{ type: 'text', text: formatPageClickResult({ ...r, ref }) }] };
 }

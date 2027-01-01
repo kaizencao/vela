@@ -38,7 +38,7 @@ import { tool } from '@anthropic-ai/claude-agent-sdk';
 
 // omxRefOf 沿 page-act.js 复用（同文件单向 import 不成环）；server 名留同值副本 + 单测钉相等。
 // r43 B 包：执行授权票据失效文案同源复用（page_type 与 click 同一授权通道）
-import { omxRefOf, PAGE_ACT_SERVER_NAME, PAGE_ACT_GRANT_STALE_TEXT } from './page-act.js';
+import { omxRefOf, PAGE_ACT_SERVER_NAME, PAGE_ACT_GRANT_STALE_TEXT, originOnlyAddress } from './page-act.js';
 import { formatNavErrorText, navErrorBlock, approvalRefusalText, semanticKeyOf, HOLD_CARD_LINE } from './contracts.js';
 
 // 与 page-tool.js 的 PAGE_SERVER_NAME 同值（import page-tool 会成环，留同值副本 + 单测钉相等）
@@ -146,15 +146,10 @@ export function formatPageTypeResult(r = {}) {
   // 参数，r.url / r.navTo / newTabs.closed 三个地址出口原样拼进结果文本=回显敏感原文（含
   // 查询参数值）。sensitive 为真只保留 origin（协议+主机+端口），path / query / hash 全去；
   // 「导航发生了 / 旧序号失效 / 新标签已拦截关闭」这些事实照常注明。解析失败 / 不透明 origin
-  // 返回空串（调用侧给占位文案）——绝不退回原文。非敏感照旧完整地址（SW 侧不动，单点脱敏）
-  const addr = (u) => {
-    const s = String(u ?? '');
-    if (!sensitive) return s;
-    try {
-      const o = new URL(s).origin;
-      return o && o !== 'null' ? o : '';
-    } catch { return ''; }
-  };
+  // 返回空串（调用侧给占位文案）——绝不退回原文。非敏感照旧完整地址。r43 R2-12：脱敏本体
+  // 提为 page-act 的 originOnlyAddress 共用函数（page_click 的未知回执同走这份，两条动作链
+  // 「未知回执不输出动态地址」单点防漂移）
+  const addr = (u) => (sensitive ? originOnlyAddress(u) : String(u ?? ''));
   let note;
   if (r.uncertain) {
     // 写入注入预算超时 / 撞文档销毁窗口：写没写上不知道，叮嘱模型先重新快照（导航检测照跑，
@@ -339,13 +334,23 @@ export async function pageTypeHandler(deps = {}, input = {}) {
       if (holdTask && holdRec) holdTask.store.settle(holdTask.taskId, holdRec.holdId, 'cleared'); // 未分发证明
       return textResult(`输入执行失败：${e?.message || e}\n${formatNavErrorText(navErrorBlock(e))}`);
     }
-    // 桥侧超时 / 断开：不确定措辞已含叮嘱；hold 记录保持（下次同目标先吃明示卡）
-    return textResult(String(e?.message || e));
+    // r43 R2-12：桥侧超时 / 断连 = 结果未知（写入可能已发生）——与 uncertain 回执同出口：
+    // isError + K6 未知结果块（此前裸文本无块）；hold 记录保持（下次同目标先吃明示卡）
+    const text = String(e?.message || e);
+    const msgLine = text.replace(/\s+/g, ' ').trim(); // K6 块 message 必须单行（行式解析）
+    return textResult(`${text}\n${formatNavErrorText({ code: '', reason: '', message: msgLine, deterministic: false, dispatchState: 'dispatch-unknown' })}`);
   }
   // r43 E：回执证据结算——正常回执 = 结果已确定 → 解除本条；uncertain 回执
   //（扩展显式 dispatchState='dispatch-unknown'）= 写没写上不知道 → 记录保持
-  if (holdTask && holdRec && !(r.uncertain === true || r.dispatchState === 'dispatch-unknown')) {
+  const unknownReceipt = r.uncertain === true || r.dispatchState === 'dispatch-unknown';
+  if (holdTask && holdRec && !unknownReceipt) {
     holdTask.store.settle(holdTask.taskId, holdRec.holdId, 'cleared');
+  }
+  // r43 R2-12：未知回执不再以成功形状返回——isError + K6 未知结果块（模型据
+  // deterministic=false 知道：未知结果不计普通失败、不要假定输入或提交已发生）；hold 保持
+  if (unknownReceipt) {
+    const text = formatPageTypeResult({ ...r, ref, element: meta?.element ?? null });
+    return textResult(`${text}\n${formatNavErrorText({ code: '', reason: '', message: PAGE_TYPE_UNCERTAIN_TEXT, deterministic: false, dispatchState: 'dispatch-unknown' })}`);
   }
   return { content: [{ type: 'text', text: formatPageTypeResult({ ...r, ref, element: meta?.element ?? null }) }] };
 }

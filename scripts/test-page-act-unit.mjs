@@ -361,13 +361,14 @@ test('点击 handler：结构化明确回执（deterministic）→ 失败文案+
   assert.ok(resultText(a).includes('ref 已过期'));
   assert.ok(resultText(a).includes('VELA_NAV_ERROR code=stale_ref reason=ref-unknown'), resultText(a));
   assert.ok(resultText(a).includes('deterministic=true dispatchState=not-dispatched'), resultText(a));
-  // 旧码在但不确定（注入超时 / SW 侧未走 navError 的错误）：按已发未观察收口——原样转述，
-  // 不加「点击执行失败：」前缀、不冒充明确失败
+  // 旧码在但不确定（注入超时 / SW 侧未走 navError 的错误）：按已发未观察收口——本体转述 +
+  // K6 未知块（r43 R2-12 反转：此前裸文本无块），不加「点击执行失败：」前缀、不冒充明确失败
   const timedOut = Object.assign(new Error(PAGE_CLICK_UNCERTAIN_TEXT), { code: 'exec-timeout' });
   const b = await pageClickHandler(makeDeps({ doErr: timedOut }).deps, { ref: '#1' });
-  assert.equal(resultText(b), PAGE_CLICK_UNCERTAIN_TEXT, '带旧码但无 deterministic → 原样转述（e?.code 分流已废除）');
+  assert.ok(resultText(b).startsWith(PAGE_CLICK_UNCERTAIN_TEXT), '带旧码但无 deterministic → 本体转述（e?.code 分流已废除）');
+  assert.ok(resultText(b).includes('VELA_NAV_ERROR code= reason= message=') && resultText(b).includes('deterministic=false dispatchState=dispatch-unknown'), 'R2-12：带 K6 未知块');
   const plain = await pageClickHandler(makeDeps({ doErr: new Error(PAGE_CLICK_UNCERTAIN_TEXT) }).deps, { ref: '#1' });
-  assert.equal(resultText(plain), PAGE_CLICK_UNCERTAIN_TEXT, '无 code → 原样转述不确定措辞（不写「点击执行失败」）');
+  assert.ok(resultText(plain).startsWith(PAGE_CLICK_UNCERTAIN_TEXT) && resultText(plain).includes('VELA_NAV_ERROR'), '无 code → 本体转述 + 未知块（不写「点击执行失败」）');
   const metaErr = Object.assign(new Error('页面不允许扩展访问：https://vela.test/pay'), { code: 'restricted-page' });
   const c = await pageClickHandler(makeDeps({ metaErr }).deps, { ref: '#1' });
   assert.ok(c.isError && resultText(c).startsWith('页面点击失败：'), resultText(c));

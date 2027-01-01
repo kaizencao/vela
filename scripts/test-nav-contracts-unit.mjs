@@ -726,12 +726,12 @@ test('r43 K3 行为转移：主链 stage→mark→commitPending→resolve 成功
   const staged = ledger.stageSnapshot(T, 1, 'conv:c1:1', { tabId: 7 }, [mk(1, 'tok-1'), mk(2, 'tok-2')]);
   assert.equal(staged.stagingId, 'conv:c1:1#1');
   assert.equal(staged.entries.size, 2, '加法带回 entries Map');
-  assert.equal(ledger.taskEntryCount(T), 2, 'staging 计入 taskEntryCount（naActive 判据）');
+  assert.equal(ledger.taskEntryCount(T), 2, 'staging 计入 taskEntryCount（计数助手；naActive 自 B05 起只看账本在场）');
   // 未 markBatchSent：commitPending 一条不提交（没发过的号不进交付集），槽位照常消费
   assert.deepEqual(ledger.commitPending(T), { committed: 0, mirrored: [] });
   assert.equal(ledger.deliveredCount(T), 0);
   assert.equal(ledger.stagingCount(T), 0, '未提交槽位也被消费（staging 清空）');
-  // 清掉后引用旧编号：not-delivered / ref-unknown（naActive 场景下 browser-tools 据此拒绝）
+  // 清掉后引用旧编号：not-delivered / ref-unknown（契约任务里 browser-tools 据此结构化拒绝——B05）
   const miss = ledger.resolveDeliveredRef(T, 1, { tabId: 7 });
   assert.deepEqual({ ok: miss.ok, code: miss.code, reason: miss.reason }, { ok: false, code: 'not-delivered', reason: 'ref-unknown' });
   // 同 snapshotId 复用重新 stage；markBatchSent 只标记子集 → commitPending 只提交子集
@@ -852,7 +852,7 @@ test('r43 K3 行为转移：dup-stage 拒绝与 snapshotId 复用；commitDelive
   assert.equal(ledger.invalidateDelivery(T, 'task', {}).invalidated, 2);
   assert.equal(ledger.deliveredCount(T), 0);
   assert.equal(ledger.stagingCount(T), 0);
-  assert.equal(ledger.taskEntryCount(T), 0, '全清后 naActive 判据归零');
+  assert.equal(ledger.taskEntryCount(T), 0, '全清后计数归零（naActive 自 B05 起不再以此判活——账本在场即契约任务）');
   // no-staging：commit/discard 未知批
   assert.deepEqual({ ok: ledger.commitDelivery(T, 99, ['x'], null).ok, code: ledger.commitDelivery(T, 99, ['x'], null).code }, { ok: false, code: 'no-staging' });
   assert.deepEqual(ledger.discardStaging(T, 99), { discarded: 0 });
@@ -993,4 +993,46 @@ test('r43 E hold 文案：HOLD_REFUSE_TEXT / HOLD_CARD_LINE 逐字钉定且零�
   const SENTINEL = 'Psw0rd!敏感哨兵值';
   const key = semanticKeyOf({ kind: 'page_type', tag: 'input', text: SENTINEL });
   assert.ok(!key.includes(SENTINEL) && !key.includes('敏感哨兵'), '哨兵原文不进键面');
+});
+
+// ---------- r43 修复 B05：契约任务账本清空后引用旧编号必须拒绝 ----------
+// 复现（Codex R1 B05）：max_steps 非 end 收尾 discardPending 清掉未提交 staging（本地 0 /
+// SW 权威 0）后，naActive 以「账本条目在场」判活 → 判旧世界 → click_element('#1') 回落
+// legacy DOM 查找直接执行，全程零 na.delivery.verify——绕过 KnownSet 与 SW 权威授权。
+// 修复后：守卫带交付账本 = 契约任务（naActive 判据改为「账本在场」），空交付集一律结构化
+// 拒绝（facts 早退，页面零接触），无 legacy 回落。
+test('r43 修复 B05：契约任务（守卫带交付账本）账本清空后引用旧编号——click/type facts 结构化拒绝早退，不回落 legacy 注入', async (t) => {
+  const { BROWSER_TOOLS } = await import('../src/llm/browser-tools.js');
+  const ledger = createDeliveryLedger();
+  const T = 't-b05';
+  const batch = ledger.assignBatch(T);
+  const snapId = ledger.assignSnapshotId(T);
+  const staged = ledger.stageSnapshot(T, batch, snapId, { tabId: 7, url: 'https://vela.test/p' }, [
+    { tabId: 7, docGen: null, documentId: null, snapGen: null, innerN: 1, token: 'omx-1' },
+    { tabId: 7, docGen: null, documentId: null, snapGen: null, innerN: 2, token: 'omx-2' },
+  ]);
+  assert.ok(staged && staged.ok !== false, '快照 staging 成立（两候选）');
+  ledger.discardPending(T); // max_steps 非 end 收尾同款（tool-loop.js）——未提交候选全部作废
+  assert.equal(ledger.taskEntryCount(T), 0, '收尾后任务条目归零（staging + delivered）');
+  assert.equal(ledger.resolveDeliveredRef(T, 1, { tabId: 7 }).ok, false, '清空后 #1 解析必失败（not-delivered）');
+
+  // 契约任务 nav：守卫带交付账本（createNavGuard 出厂即有）+ taskId；此刻账本为空
+  const nav = { taskId: T, delivery: ledger };
+  const ctx = { nav, target: { tabId: 7 } };
+  const fakeTab = { id: 7, windowId: 1, active: true, url: 'https://vela.test/p', title: 'p' };
+  let injected = 0; // legacy 回落会向页面注入 pageFacts——契约任务里这本身就是越权（先拒后注）
+  const prevChrome = globalThis.chrome;
+  globalThis.chrome = {
+    tabs: { get: async () => fakeTab, query: async () => [fakeTab] },
+    scripting: { executeScript: async () => { injected += 1; return [{ result: { ok: true, url: 'https://vela.test/p', signals: {}, target: { kind: 'element', ok: false, text: 'x' } } }]; } },
+  };
+  t.after(() => { globalThis.chrome = prevChrome; });
+  const click = BROWSER_TOOLS.find((x) => x.name === 'click_element');
+  const cf = await click.facts({ ref: '#1' }, ctx);
+  assert.equal(cf.probeError, 'refStale', 'click facts：清空后的编号结构化拒绝早退（not-delivered → refStale）');
+  assert.equal(injected, 0, '拒绝早退零注入（页面零接触）');
+  const type = BROWSER_TOOLS.find((x) => x.name === 'type_text');
+  const tf = await type.facts({ ref: 1, text: 'hi' }, ctx);
+  assert.equal(tf.probeError, 'refStale', 'type facts：同款拒绝早退');
+  assert.equal(injected, 0, 'type 同样零注入');
 });

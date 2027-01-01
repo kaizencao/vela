@@ -221,7 +221,7 @@ test('截断边界：劈切行不进 markBatchSent → 不进交付集；隐藏�
 
 // ---------- TRD：正文整数负例 + 旧世界回落 ----------
 
-test('正文整数负例：na 激活时非正整数 / 未交付整数引用全部结构化拒绝零注入；旧世界（账本空）格式错误照旧 throw', async () => {
+test('正文整数负例：na 激活时非正整数 / 未交付整数引用全部结构化拒绝零注入；账本在场零条目也是契约任务（B05 收严）；旧世界（没接守卫）格式错误照旧 throw', async () => {
   const sw = mkHub();
   const nav = mkNav();
   seedDelivered(nav, sw, [{ tabId: TAB.id, docGen: null, documentId: 'doc-A', snapGen: null, innerN: 3, token: 'omx-3' }]);
@@ -238,14 +238,21 @@ test('正文整数负例：na 激活时非正整数 / 未交付整数引用全�
   assert.ok(rX.text.includes('编号无效') && rX.text.includes('请先对目标标签页 snapshot_interactive'), '已交付域外的正整数按 NA_RE_SNAP 拒');
   assert.equal(envX.calls.click.length, 0);
 
-  // 旧世界（guard 在场但账本零条目 = 任务从未 na 快照过）：na 不激活，回落 omxRef 既有机械
-  //——非数字格式在这里仍按旧文案 throw（r42 旧世界权威口径不被 na 抢）
-  const navOld = mkNav();
+  // r43 修复 B05：na 激活只看「守卫带交付账本」——账本在场但零条目（任务从未 na 快照过 /
+  // 收尾清空）也是契约任务，格式错误按 na 结构化拒绝，不再回落 legacy DOM 查找（那条路就是
+  // B05 复现的绕过路径）。真·旧世界 = 没接守卫（navGuard 缺位），格式错误仍按旧文案 throw
+  //（r42 旧世界权威口径不被 na 抢）
+  const navEmpty = mkNav(); // 账本在场、零条目
+  const envE = fakeChrome(sw, {});
+  const rE = await withChrome(envE, () => CLICK_TOOL.run({ ref: '#abc' }, mkCtx(navEmpty)));
+  assert.equal(rE.isError, true, '契约任务（账本在场零条目）格式错误结构化拒绝');
+  assert.ok(rE.text.includes('编号要用 snapshot_interactive 返回的序号数字'), 'na 文案接管（不回落旧 throw）');
+  assert.equal(envE.calls.click.length, 0, '零注入');
   const envOld = fakeChrome(sw, {});
   await assert.rejects(
-    () => withChrome(envOld, () => CLICK_TOOL.run({ ref: '#abc' }, mkCtx(navOld))),
+    () => withChrome(envOld, () => CLICK_TOOL.run({ ref: '#abc' }, mkCtx(null))),
     /ref 要用 snapshot_interactive 返回的序号/,
-    '旧世界格式错误照旧 throw',
+    '旧世界（没接守卫）格式错误照旧 throw',
   );
   assert.equal(envOld.calls.click.length, 0);
 });

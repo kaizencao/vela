@@ -17,7 +17,14 @@ const WAIT_TOOL = BROWSER_TOOLS.find((t) => t.name === 'wait_for');
 assert.ok(CLICK_TOOL && WAIT_TOOL, '工具表里有 click_element / wait_for');
 
 let tick = 0;
-const mkNav = () => createNavGuard({ now: () => 1000 + tick++ });
+// r43 修复 B05 后：守卫带交付账本即契约任务（na 全程激活，引用必须经交付集解析）——本套件
+// 钉的是 legacy 点击账本机械（noteSnapshot 直种账 / omxRef 前置），统一剥掉交付账本
+//（na 世界由 verify-ref-contract-qa 与 test-nav-contracts-unit 的 B05 组盖）
+const mkNav = () => {
+  const nav = createNavGuard({ now: () => 1000 + tick++ });
+  delete nav.delivery;
+  return nav;
+};
 const TAB = { id: 7, url: 'https://vela.test/list' };
 
 // R1-F2（Codex R1）之后守卫在场时的点击前置：任务里 snapshot_interactive 成功过、ref 在

@@ -35,7 +35,14 @@ assert.ok(TYPE_TOOL, '工具表里有 type_text');
 assert.ok(MANUAL_TOOL, '工具表里有 manual_step_required');
 
 let tick = 0;
-const mkNav = () => createNavGuard({ now: () => 1000 + tick++ });
+// r43 修复 B05 后：守卫带交付账本即契约任务（na 全程激活，引用必须经交付集解析）——本套件
+// 钉的是 legacy 写入机械（noteSnapshot 直种账 / omxRef 复核 / 回执与账本键），统一剥掉交付
+// 账本（na 世界由 verify-ref-contract-qa 与 test-nav-contracts-unit 的 B05 组盖）
+const mkNav = () => {
+  const nav = createNavGuard({ now: () => 1000 + tick++ });
+  delete nav.delivery;
+  return nav;
+};
 const TAB = { id: 7, url: 'https://vela.test/form', active: true, lastAccessed: 1 };
 const CLEAR_SIGNALS = { password: false, otpInputs: 0, oneCharInputs: 0, cardNumber: false };
 // 审批时闸门带回的探针绑定（复核链用这五元组钉住目标）

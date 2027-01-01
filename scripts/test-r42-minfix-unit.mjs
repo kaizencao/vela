@@ -28,7 +28,14 @@ assert.ok(CLICK_TOOL && TYPE_TOOL && SNAP_TOOL && OPEN_TOOL && READ_TOOL, '工�
 const REF_FOREIGN_TAB = '该元素引用来自另一标签页的快照，请先对目标标签页 snapshot_interactive 后再操作';
 
 let tick = 0;
-const mkNav = () => createNavGuard({ now: () => 1000 + tick++ });
+// r43 修复 B05 后：守卫带交付账本即契约任务（na 全程激活，引用必须经交付集解析）——本套件
+// 钉的是 r42 legacy 机械（noteSnapshot 直种账 / omxRef 归属 / 目标页锁定），统一剥掉交付
+// 账本（na 世界由 verify-ref-contract-qa 与 test-nav-contracts-unit 的 B05 组盖）
+const mkNav = () => {
+  const nav = createNavGuard({ now: () => 1000 + tick++ });
+  delete nav.delivery;
+  return nav;
+};
 const TAB = { id: 7, url: 'https://vela.test/list' };
 const OTHER = { id: 8, url: 'https://other.test/page' };
 

@@ -490,7 +490,7 @@ const clickFacts = async (spec, ctx = {}) => {
   // 不向页面注入任何东西（含探针）。没接守卫 / 没有最近快照（兼容路径）或配方式采集
   //（spec.ref 空，extract_click_collect 不按 ref 点）照旧注入
   // r43 C：na 模式（守卫带交付账本）下模型引用的是任务内外部整数——先经交付集解析换出真实
-  // 页内 token 再走既有归属预检；na 激活（账本有条目 / 镜像降级）时解析失败按原因映射
+  // 页内 token 再走既有归属预检；na 激活（守卫带交付账本，契约任务全程激活——B05）时解析失败按原因映射
   // probeError 早退，不向页面注入任何东西；未激活（旧世界）回落 omxRef 走既有预检。
   // 旧接线（无账本）维持 omxRef 原样
   let refTok = null;
@@ -534,9 +534,9 @@ async function typeFacts(a, ctx = {}) {
   const text = typeof a.text === 'string' && a.text ? a.text : '';
   const cueTarget = text ? { kind: 'element', ok: false, cues: [text] } : undefined;
   const out = { ...noFacts(), url, ...(cueTarget ? { target: cueTarget } : {}) };
-  // r43 C：na 模式下先把模型引用的任务内外部整数换出页内 token——na 激活（账本有条目 /
-  // 镜像降级）时解析失败映射 probeError 早退、不注入探针；未激活（旧世界）回落 omxRef 走
-  // 既有机械。之后的归属预检 / 探针 / 绑定全部按 token 走既有机械
+  // r43 C：na 模式下先把模型引用的任务内外部整数换出页内 token——na 激活（守卫带交付账本，
+  // 契约任务全程激活——B05）时解析失败映射 probeError 早退、不注入探针；未激活（旧世界）
+  // 回落 omxRef 走既有机械。之后的归属预检 / 探针 / 绑定全部按 token 走既有机械
   let ref;
   let naOk = false;
   if (a.ref == null) {
@@ -672,16 +672,14 @@ function refOwnerTabId(nav, ref) {
 // 账本不在 = 旧接线（含没接守卫的旧测试）：omxRef 直通，行为不变
 const naLedgerOf = (nav) => (nav && nav.taskId && nav.delivery && typeof nav.delivery.resolveDeliveredRef === 'function' ? nav.delivery : null);
 
-// na 链是否处于「激活」状态：账本里已有条目（stage/commit 过）或镜像曾失败降级。激活时
-// 引用解析失败按结构化拒绝收口（猜号 / 猜没交付的编号无路可走）；都不是 = 旧世界（单测直种
-// 快照账、任务从未快照过）：解析失败回落旧接线 omxRef 既有机械——r42 的三样拒绝文案
-//（指路先快照 / 已过期 / 跨页）在无账本场景仍是权威口径，不被 na 抢
-const naActive = (nav) => {
-  const ledger = naLedgerOf(nav);
-  if (!ledger) return false;
-  if (nav.naDegraded === true) return true;
-  try { return typeof ledger.taskEntryCount === 'function' && ledger.taskEntryCount(nav.taskId) > 0; } catch { return true; }
-};
+// na 链是否处于「激活」状态：守卫带交付账本（createNavGuard 出厂的都有）= 契约任务，全程
+// 激活。激活时引用解析失败按结构化拒绝收口（猜号 / 猜没交付的编号无路可走）。不再以「账本
+// 条目在场」判活（B05）：max_steps 收尾 discardPending / 交付失败丢弃 / 新快照失效旧交付都会
+// 把条目清成 0——按条目判活会把清空后的契约任务误判成旧世界，click_element('#1') 回落 legacy
+// DOM 查找直接执行，绕过 KnownSet 与 SW 权威授权。账本不在 = 旧接线（含没接守卫的旧测试）：
+// omxRef 直通，行为不变；r42 的三样拒绝文案（指路先快照 / 已过期 / 跨页）在无账本场景仍是
+// 权威口径，不被 na 抢
+const naActive = (nav) => naLedgerOf(nav) != null;
 
 // 模型引用 → 交付集解析。null = 非 na 模式（调用方走 omxRef 旧路径）；
 // { ok:false, code, reason, message } = 结构化拒绝；其余 = 解析记录（token 换出成功）
@@ -1747,12 +1745,12 @@ export const BROWSER_TOOLS = [
             }));
             const ok = await naStageMirror(nav, { taskId, batchId, snapshotId, identity, entries: mirror });
             if (ok) {
-              nav.naDegraded = false; // 镜像恢复：降级标记撤销（naActive 回归账本条目判定）
+              // 镜像成功：staging 提交后编号可用；镜像失败也无须降级标记——naActive 只看账本
+              // 在场（B05），失败批已 discardStaging，解析失败照样结构化拒绝，不回落 legacy
               stagedBatchId = batchId;
               stagedEntries = staged.entries;
               extByN = new Map([...staged.entries.values()].map((e) => [e.innerN, e.externalRef]));
             } else {
-              nav.naDegraded = true; // 镜像失败降级：后续引用解析失败按 na 硬拒绝（回落会放行未复核编号）
               try { ledger.discardStaging(taskId, batchId); } catch { /* 本地候选一并作废 */ }
             }
           } else if (staged && staged.ok !== false) {
@@ -1847,9 +1845,10 @@ export const BROWSER_TOOLS = [
       const nav = ctx?.state?.navGuard;
       const tab = await targetTabOf(ctx, () => implicitTabOf(ctx));
       if (!tab) return { text: NAV_MESSAGES.tabChanged, isError: true }; // 目标已关：拒绝不回退（B04）
-      // r43 C：na 模式先经交付集解析换出真实页内 token——na 激活（账本有条目 / 镜像降级）时
-      // 解析失败给结构化拒绝（猜号 / 引用未交付编号无路可走），页面零接触；未激活（旧世界）
-      // 回落 omxRef 走既有机械。解析成功则 na 归属判定已含 tabId 复核，下方旧锚硬检查跳过
+      // r43 C：na 模式先经交付集解析换出真实页内 token——na 激活（守卫带交付账本，契约任务
+      // 全程激活——B05）时解析失败给结构化拒绝（猜号 / 引用未交付编号无路可走），页面零接触；
+      // 未激活（旧世界）回落 omxRef 走既有机械。解析成功则 na 归属判定已含 tabId 复核，
+      // 下方旧锚硬检查跳过
       const naRes = naRefOf(nav, args.ref, tab.id);
       if (naRes && naRes.ok === false && naActive(nav)) return { text: naRefuseText(naRes), isError: true };
       const citedRef = String(args.ref ?? '').replace(/^#?(omx-)?/, '').trim();
@@ -2093,8 +2092,8 @@ export const BROWSER_TOOLS = [
     run: async (args, ctx = {}) => {
       const nav = ctx?.state?.navGuard;
       const decision = ctx?.decision && typeof ctx.decision === 'object' ? ctx.decision : {};
-      // r43 C：na 模式先经交付集解析换出真实页内 token——na 激活（账本有条目 / 镜像降级）时
-      // 解析失败给结构化拒绝；未激活（旧世界）回落 omxRef 走既有机械
+      // r43 C：na 模式先经交付集解析换出真实页内 token——na 激活（守卫带交付账本，契约任务
+      // 全程激活——B05）时解析失败给结构化拒绝；未激活（旧世界）回落 omxRef 走既有机械
       const naRes = naRefOf(nav, args.ref, decision.target?.tabId ?? null);
       if (naRes && naRes.ok === false && naActive(nav)) return { text: naRefuseText(naRes), isError: true };
       const naOk = !!naRes && naRes.ok !== false;

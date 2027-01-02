@@ -1239,9 +1239,17 @@ export function guardNewTabs(sourceTabId, mode, allowedLocal = '', sourceUrl = '
       //（注入虚拟钟冻结且 tabs 事件再不来的单测夹具环境），再等也等不到窗口截止——按
       // 「恒定自终止」契约收摊。生产真实钟下 hold 每拍都在变，此阈永不触发；QA 的迟到
       // 事件（>9s 真实睡眠后释放）也在阈内到达。
+      // r43 R5-02b：「变化」按轮询步长计（hold 分档入 sig，一档 = NAV_OBS_POLL_MS）——
+      // 生产真实钟 / QA 推进拍下 hold 每拍递减整一档，档位每拍都变，阈照旧永不触发；
+      // 调用计数钟这类慢钟域（QA 夹具 now 每次询问 +1）hold 每拍只微减 2~3，原始值会把
+      // sig 每拍都撬动、阈永不触发，观察真跑满归属期限（小时级真实时长）才收摊——按档
+      // 位算与常量同形，60 拍无推进照常收摊。
       let idleWallMs = 0;
       let lastSig = '';
-      const sig = () => JSON.stringify([nav.observationHoldMs(), seen.length, seen.filter((t) => t.done).length]);
+      const sig = () => JSON.stringify([
+        Math.ceil(nav.observationHoldMs() / NAV_OBS_POLL_MS),
+        seen.length, seen.filter((t) => t.done).length,
+      ]);
       lastSig = sig();
       for (;;) {
         const hold = nav.observationHoldMs();

@@ -2435,6 +2435,41 @@ test('验收 R5-02：窗口未开的观察按剩余归属期限存活——15 �
   assert.equal(res.terminal, 'completed', '正常收尾');
 });
 
+// ---------- 验收 R5-02b：慢钟域（调用计数钟）的观察仍按收摊阈自终止 ----------
+// R5-02 交付车道回放暴露的回归：test-type-text-unit 的 mkNav 钟是调用计数式（now 每次
+// +1），R5-02 后 hold ≈ 20000 量级、每拍（真实 250ms）只递减 2~3——收摊阈的 sig 若拿
+// hold 原始值，每拍都在变，15 秒无变化收摊永不触发，观察循环真跑 ~4 万拍（小时级真实
+// 时长）才等到 hold≤0（该套件 type_text submit 用例把 finishAwait 挂成后台探针，整个
+// offline 车道 300s 超时截断的根因）。契约口径：收摊阈认的是「按轮询步长计的推进」——
+// hold 每拍递减不足一个 NAV_OBS_POLL_MS 时与常量同形，60 拍无推进必须照常收摊。
+// 本测试用真实计时器（不接管 setTimeout）：红 = 22s 真实时长仍没收摊；绿 = 15s 阈收摊。
+
+test('验收 R5-02b：慢钟域（调用计数钟）的观察仍按收摊阈自终止——hold 每拍微减不构成推进', async () => {
+  let n = 0;
+  const clk = { now: () => 1000 + n++ }; // 调用计数钟：每次询问 +1，无 advance（同 test-type-text-unit mkNav 域）
+  const fb = fakeBrowser({
+    orderUrl: 'https://vela.test/order?no=5b', orderTitle: '订单详情',
+    orderText: '您的下一步操作已成功处理，订单已生成，预计 3 天送达。',
+  });
+  const g = mkGuard(clk, async (id) => {
+    try { return await globalThis.chrome.tabs.get(id); } catch { return null; }
+  });
+  const a1 = clickInst(g, { key: 'click_element #1b', tabId: 1 }); // dispatched 实例：hold ≈ 20000，窗口未开
+  const obs = guardNewTabs(1, 'allow', '', 'https://vela.test/app/cart', { nav: g, submitWord: '下一步' });
+  assert.ok(obs, '前置：allow 观察护栏挂上（导出测试缝）');
+  const t0 = Date.now();
+  await Promise.race([
+    obs.finishAwait(),
+    new Promise((_res, rej) => setTimeout(() => rej(new Error(
+      `观察护栏未按收摊阈自终止（${Math.round(Date.now() - t0)}ms 仍在观察）——hold 每拍微减把 sig 每拍都撬动，收摊阈失效`,
+    )), 22000)),
+  ]);
+  const wall = Date.now() - t0;
+  assert.ok(wall >= 14000, `收摊走的是 15s 无变化阈而不是提前退出（实测 ${wall}ms）`);
+  assert.ok(fb.listeners.created.length === 0, 'onCreated 监听器零残留');
+  assert.ok(fb.listeners.updated.length === 0, 'onUpdated 监听器零残留');
+});
+
 // ---------- 验收 R5-03：关联截止时间是成功证据消费的硬边界 ----------
 // R5 评审复现：窗口内创建、归属明确的新标签页迟迟不送 complete（模型在途），过截止后
 // 613ms 才到——登记按创建时刻归属照收、探针回填照冲销，pending_settle 被洗成 cleared、

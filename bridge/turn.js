@@ -390,7 +390,14 @@ export function createHub() {
     // R2-08：落不可逆撤销标记——abortQueued 删队列不留痕、ctxLive 在轮未结束时仍真，
     // 没有标记时迟到的 meta 会重建开放队列、grant 可再核销（评审复现）。标记按 turnId 记
     // （turnSeq 每轮自增，唯一），下一轮新上下文不受影响。
-    session.revokedTurns.add(sessionCtx.turnId);
+    // S01：标记只对「本轮还活着」的撤销有意义——四个读点都在 ctxLive 门后，
+    // session.turnCtx 已置 null / 换人的调用（runTurn finally 幂等兜底）永远读不到；
+    // finally 每轮无条件追加曾让标记只增不减，长会话随累计轮数线性膨胀。turnCtx
+    // 引用相等才落：cancel / hook 独立中止时轮还活着照落，同轮不可逆语义不变；
+    // 正常收尾的幂等兜底不再追加。
+    if (session.turnCtx === sessionCtx) {
+      session.revokedTurns.add(sessionCtx.turnId);
+    }
     abortQueued(sessionCtx);
     for (const entry of [...session.pending.values()]) {
       if (entry.turnId === sessionCtx.turnId) {
@@ -399,6 +406,13 @@ export function createHub() {
     }
     for (const g of [...session.grants.values()]) {
       if (g.turnId === sessionCtx.turnId) session.grants.delete(g.grantId);
+    }
+    // S01：处理完顺手回收——标记的唯一消费窗口是「该轮仍是当前轮」（ctxLive 门后），
+    // 轮收尾（turnCtx 置 null）或换人后旧标记不可达，只保留当前轮的标记即可
+    //（评审建议方向「在旧 turnCtx 已失去活性后回收对应标记」）。
+    const liveTurnId = session.turnCtx ? session.turnCtx.turnId : null;
+    for (const id of [...session.revokedTurns]) {
+      if (id !== liveTurnId) session.revokedTurns.delete(id);
     }
   }
 

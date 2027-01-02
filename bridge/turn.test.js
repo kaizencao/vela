@@ -232,6 +232,46 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   assert('恢复：完整有效审批集合与 sinceSeq 无关（R3-06）', since.length === 2 && since.every((r) => r.state === 'settled'));
 }
 
+// ---------- S01：撤销标记生命周期收编——正常收尾兜底不再追加；处理完顺手回收只留当前轮 ----------
+// 评审证据：server.runTurn.finally 每轮调 abortAllPermissions 幂等兜底，曾无条件往
+// revokedTurns 追加且无清理路径，长会话标记集合随累计轮数线性膨胀（O(轮数)）。
+// 消费面事实：标记的四个读点（drainQueue / activate / registerApproval / consumeGrant）
+// 都在 ctxLive 门之后，session.turnCtx 已置 null / 换人的旧轮标记永远读不到。
+{
+  const s13 = hub.create({ agentId: 'claude-code' });
+  // 长会话泄漏形状：三轮全部正常收尾（finally：turnCtx 置 null → abortAllPermissions 幂等兜底）
+  for (let i = 0; i < 3; i++) {
+    const tc = beginTurn(hub, s13);
+    s13.turnCtx = null; // runTurn.finally 清 turnCtx = 轮已正常结束
+    hub.abortAllPermissions(tc);
+  }
+  assert('S01 正常收尾兜底不追加标记（不再随累计轮数膨胀）', s13.revokedTurns.size === 0,
+    `size=${s13.revokedTurns.size}`);
+}
+{
+  // hook / cancel 独立中止形状：轮还活着（signal 未 aborted、turnCtx 引用相等）时整轮撤销
+  const s14 = hub.create({ agentId: 'claude-code' });
+  const tc = beginTurn(hub, s14);
+  hub.abortAllPermissions(tc);
+  assert('S01 撤销活轮标记在场（hook 中止后同轮不可逆语义不变）',
+    s14.revokedTurns.size === 1 && s14.revokedTurns.has(tc.turnId));
+  const late = hub.requestPermission(s14, { title: 'Bash', detail: '迟到' }, { sessionCtx: tc });
+  assert('R2-08 保持：同轮迟到注册按中止收场（不挂卡不入队零事件）',
+    (await late) === 'aborted' && framesAt(s14).requestId === null);
+  // 下一轮新上下文不受旧标记影响；turn2 被撤销时旧轮标记被回收，只留当前轮
+  const tc2 = beginTurn(hub, s14);
+  const p2 = hub.requestPermission(s14, { title: 'Bash', detail: '新一轮' }, { sessionCtx: tc2 });
+  hub.respondPermission(s14, framesAt(s14).requestId, 'allow');
+  assert('下一轮新上下文不受旧标记影响', (await p2) === 'allow');
+  hub.abortAllPermissions(tc2);
+  assert('S01 回收后只留当前轮标记', s14.revokedTurns.size === 1 && s14.revokedTurns.has(tc2.turnId),
+    `size=${s14.revokedTurns.size}`);
+  // turn2 正常收尾（finally：turnCtx 置 null → 幂等兜底）：不追加，标记回收干净
+  s14.turnCtx = null;
+  hub.abortAllPermissions(tc2);
+  assert('S01 轮收尾兜底后标记回收干净', s14.revokedTurns.size === 0, `size=${s14.revokedTurns.size}`);
+}
+
 // 发事件帧的辅助：取该会话最后一帧的 event（无帧返回 requestId:null 的空壳）
 function framesAt(session) {
   for (let i = frames.length - 1; i >= 0; i--) {

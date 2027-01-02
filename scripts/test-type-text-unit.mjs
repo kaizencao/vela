@@ -4,7 +4,8 @@
 //                          §9C 终局落库、manual_step_required 交还接线
 //   type_text 脱敏矩阵     展示面单点（buildDisplayArgs / 审批卡 / 步骤行）零回显、红线卡换分类名、
 //                          内核与探针的源码结构钉（四参旧路径逐字节行为、敏感复核二段、token 账本）
-// 内核（injected.js）是页内自包含函数，Node 里跑不了 DOM——结构用源码钉，真实行为走浏览器车道。
+// 内核（injected.js）是页内自包含函数——结构用源码钉；R3-04 起动态类型变化回归用最小 DOM
+// 桩在 Node 里真跑 typeByRef（withKernelDom），其余真实行为走浏览器车道。
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -783,8 +784,23 @@ test('内核结构钉（typeByRef）：七参签名 + hardened 三段次序—�
   // ⑤段：复核二段——重新查询 + 对象同一 + 成对一致 + 完整敏感复核（含 email / tel）
   assert.ok(KERNEL.includes('hits2.length !== 1 || hits2[0] !== el'));
   assert.ok(KERNEL.includes('rec2.token !== rec.token || rec2.ref !== rec.ref'));
+  // R3-04 演进：sensitive 分类码的入集点从一处变三处（meta / 复核二段 / 回读段）——
+  // 首个在 meta 区（focus 之前收口），复核二段仍有自己的（旧路径不触发不变）
   const iSensitive = KERNEL.indexOf("return { ok: false, error: 'sensitive' };");
-  assert.ok(iSensitive > marks[1] && iSensitive < marks[2], 'sensitive 分类码只在复核二段（旧路径不触发）');
+  assert.ok(iSensitive > marks[0] && iSensitive < marks[1], 'sensitive 首个入集点在 meta 区（⑤段之前、focus 前收口）');
+  assert.ok(KERNEL.indexOf("return { ok: false, error: 'sensitive' };", iSensitive + 10) > marks[1] && KERNEL.indexOf("return { ok: false, error: 'sensitive' };", iSensitive + 10) < marks[2], '复核二段与回读段的入集点在⑤段之后');
+  // r43 R3-04：敏感信号单调累积——meta（focus 前）命中即刻入集，实际回读值入集；后续阶段
+  // 只能置位不能清除。三处入集点：meta（⑤段之前、focus 之前收口）、复核二段、回读段
+  assert.ok(SOURCE.includes('敏感信号单调累积'), 'R3-04 并集契约写在文档注释里');
+  const iMetaHit = KERNEL.indexOf('if (view && hardened) {');
+  const iFocus = KERNEL.indexOf('el.focus()');
+  assert.ok(iMetaHit > marks[0] && iMetaHit < marks[1] && iMetaHit < iFocus, 'meta 命中入集在⑤段之前、focus 之前');
+  assert.ok(KERNEL.includes("if (sensitiveHardReject === true) return { ok: false, error: 'sensitive' }; // 回执形状与复核二段硬拒一致（R2-05 钉死）"), 'meta 硬拒回执形状与复核二段一致');
+  assert.ok(KERNEL.includes('sensNote = view.note || \'这是敏感输入框\';'), 'meta 桥路径命中记注记不拒写');
+  const iBack = KERNEL.indexOf("isSensitiveInput({ ...attrs2, type: backType, value: backValue })");
+  const iWrote0 = KERNEL.indexOf(')) wrote = false;');
+  assert.ok(iBack > iWrote0 && iBack < KERNEL.indexOf("if (hardened && !wrote) {"), '回读值入集在写后回读之后、write-failed 早退之前');
+  assert.ok(!KERNEL.includes('sensNote = \'\'') || KERNEL.indexOf("let sensNote = '';") < KERNEL.indexOf('if (view && hardened) {'), 'sensNote 只在声明处初始化（单调：无清除路径）');
   assert.ok(KERNEL.includes('isSensitiveInput(attrs2)'));
   assert.ok(KERNEL.includes("type2 === 'email'") && KERNEL.includes("type2 === 'tel'"));
   // 修复轮 2 B01：现值同样查敏——预置值本身像验证码 / 卡号的框，最终值表达式在 clear_first
@@ -819,6 +835,123 @@ test('内核结构钉（typeByRef）：七参签名 + hardened 三段次序—�
   assert.ok(legacyFace.includes("url: location.href.split('#')[0]"));
   assert.ok(legacyFace.includes('submit: submit || undefined'));
   assert.ok(SOURCE.includes('expect 为空（旧四参调用）保持既有行为逐字节不变'), '四参旧路径兼容契约写在文档注释里');
+});
+
+// ---------- R3-04：敏感信号单调累积（动态类型变化回归，TRD §3.5 D8） ----------
+// 内核是 executeScript 注入的页内自包含函数；这里立一个只给 typeByRef 用的最小 DOM 桩在
+// Node 里真跑它（document / Event / KeyboardEvent / HTMLInputElement 空原型——value 描述符
+// 不存在 → setter 走直赋，正好落进测试元素的自定义 value 存取器）。结构仍用上面的源码钉，
+// 动态类型变化这类行为回归用本桩
+
+// 最小输入框元素：属性面 + 动态 type（focus 处理器可在回调里翻转型别）+ 可选的写值变换
+//（模拟页面 setter 归一化——写进去和读回来的内容可以不一样）
+const mkFieldEl = ({ type = 'text', value = '', attrs = {}, onFocus = null, transform = null } = {}) => {
+  let stored = value;
+  const el = {
+    tagName: 'INPUT',
+    isConnected: true,
+    labels: [],
+    maxLength: -1,
+    _type: type,
+    getAttribute: (n) => (attrs[n] != null ? String(attrs[n]) : null),
+    focus() { if (onFocus) onFocus(el); },
+    get type() { return el._type; },
+    set type(v) { el._type = v; },
+  };
+  Object.defineProperty(el, 'value', {
+    get: () => stored,
+    set: (v) => { stored = transform ? transform(String(v == null ? '' : v)) : String(v == null ? '' : v); },
+  });
+  return el;
+};
+
+// DOM 桩：替换全局 document / Event / KeyboardEvent，跑完恢复。dispatchEvent 记账进 events
+const withKernelDom = (el, fn) => {
+  const g = globalThis;
+  const saved = { d: g.document, E: g.Event, K: g.KeyboardEvent, H: g.HTMLInputElement, HT: g.HTMLTextAreaElement };
+  const events = [];
+  g.HTMLInputElement = g.HTMLInputElement || class {};
+  g.HTMLTextAreaElement = g.HTMLTextAreaElement || class {};
+  g.Event = class { constructor(t) { this.type = t; } };
+  g.KeyboardEvent = class { constructor(t, o) { this.type = t; this.key = o && o.key; } };
+  g.document = {
+    title: '搜索页',
+    body: { innerText: '正文', children: [] },
+    querySelectorAll: (sel) => (sel === '*' ? [] : el ? [el] : []),
+    getElementById: () => null,
+  };
+  el.dispatchEvent = (e) => { events.push(String(e && e.type)); return true; };
+  try {
+    return { events, out: fn() };
+  } finally {
+    g.document = saved.d; g.Event = saved.E; g.KeyboardEvent = saved.K;
+    g.HTMLInputElement = saved.H; g.HTMLTextAreaElement = saved.HT;
+  }
+};
+
+// 把元素注册进内核的成对身份账本（token/ref 与 expect 载荷一致）
+const registerEl = (el) => {
+  globalThis.__omState = { elems: new WeakMap() };
+  globalThis.__omState.elems.set(el, { token: 'tok-1', ref: 'omx-3' });
+};
+
+// D8①（评审复现场景，桥路径）：快照时是普通框、执行那一刻已变 password、focus 处理器又把
+// 它翻回 text。focus 前的敏感命中必须计入并集且不被后续阶段清除——桥回执带注记（page_type
+// 的结果格式化据此把全部地址出口只留 origin；注记丢失时 submit 跳转地址原样回显写入值）
+test('内核（R3-04 D8①桥路径）：执行时变 password、focus 后翻回 text——focus 前命中不清除，注记随回执带回', () => {
+  const el = mkFieldEl({
+    attrs: { name: 'note', placeholder: '备注' },
+    onFocus: (e) => { e._type = 'text'; }, // focus 处理器把 password 翻回 text
+  });
+  el._type = 'password'; // 快照后、执行前：普通框已换成密码框
+  registerEl(el);
+  const { events, out } = withKernelDom(el, () =>
+    injected.typeByRef('omx-3', '普通备注', true, false, { token: 'tok-1', ref: 'omx-3' }, true, false));
+  assert.equal(out.ok, true, '桥路径（sensitiveHardReject=false）审批后照写入');
+  assert.equal(out.note, '这是敏感输入框', 'focus 前的敏感命中不清除：注记随回执带回（实际：' + JSON.stringify(out.note) + '）');
+  assert.ok(events.includes('input') && events.includes('change'), '写入照常派发');
+});
+
+// D8②（同场景 LLM 路径）：sensitiveHardReject=true 维持硬拒——focus 前命中在 focus 与写入
+// 之前就收口，不碰不写不派发
+test('内核（R3-04 D8②LLM 路径）：执行时变 password、focus 后翻回 text——硬拒在 focus 之前收口', () => {
+  const el = mkFieldEl({
+    attrs: { name: 'note', placeholder: '备注' },
+    onFocus: (e) => { e._type = 'text'; },
+  });
+  el._type = 'password';
+  registerEl(el);
+  const { events, out } = withKernelDom(el, () =>
+    injected.typeByRef('omx-3', '普通备注', true, false, { token: 'tok-1', ref: 'omx-3' }, true, true));
+  assert.equal(out.ok, false, 'LLM 路径维持硬拒（实际：' + JSON.stringify(out) + '）');
+  assert.equal(out.error, 'sensitive', '敏感分类码');
+  assert.deepEqual(events, [], '硬拒在任何派发之前（focus 前收口，零事件）');
+  assert.equal(el.value, '', '值未写入');
+});
+
+// D8③（回读值并入集）：页面 setter 归一化把写入值变形成卡号形态——12 位写入（形态规则
+// 13-19 位才算卡号，写入时不算敏感），存值补一位后回读 13 位命中。回读命中按同一开关分流
+test('内核（R3-04 D8③回读值）：页面归一化把写入值变成卡号形态——回读命中按同一开关分流', () => {
+  const mk = () => mkFieldEl({
+    attrs: { name: 'loyalty', placeholder: '会员号' },
+    transform: (v) => `${v}0`, // 页面 setter 存值时补一位（归一化变形）
+  });
+  // 桥路径：写入照常收场，注记带回
+  const el1 = mk();
+  registerEl(el1);
+  const bridge = withKernelDom(el1, () =>
+    injected.typeByRef('omx-3', '411111111111', true, false, { token: 'tok-1', ref: 'omx-3' }, true, false));
+  assert.equal(bridge.out.ok, true, '桥路径写入照常收场');
+  assert.equal(bridge.out.note, '这是敏感输入框', '回读命中：注记随回执带回（实际：' + JSON.stringify(bridge.out.note) + '）');
+  assert.ok(bridge.events.includes('input'), '桥路径事件照常派发');
+  // LLM 路径：硬拒，不再派发任何事件（值已落框、页面未被告知——与 write-failed 同一姿势）
+  const el2 = mk();
+  registerEl(el2);
+  const llm = withKernelDom(el2, () =>
+    injected.typeByRef('omx-3', '411111111111', true, false, { token: 'tok-1', ref: 'omx-3' }, true, true));
+  assert.equal(llm.out.ok, false, 'LLM 路径按敏感硬拒（实际：' + JSON.stringify(llm.out) + '）');
+  assert.equal(llm.out.error, 'sensitive', '敏感分类码');
+  assert.deepEqual(llm.events, [], '回读命中不再派发事件');
 });
 
 test('内核结构钉（pageFacts 探针）：omx 序号白名单、三种分类码、机器载荷字段、describe 的 value 不进 desc', () => {

@@ -765,14 +765,21 @@ export function clickByRef(ref, suppressNav, expect, identityStrict, sensitiveHa
 // 敏感硬拒（{ok:false,error:'sensitive'}，真输入前收口）；false（桥 page_type，方案 A：
 // 掩码+审批+零回显）审批后照写入，敏感信号转脱敏注记随回执带回（note:'这是敏感输入框'，
 // 桥侧据此把全部地址出口只留 origin）。expect 为空（旧四参调用）保持既有行为逐字节不变：
-// write 失败仍回 ok:true、敏感复核不触发
+// write 失败仍回 ok:true、敏感复核不触发。
+// r43 R3-04：敏感信号单调累积——meta（focus 前）、复核二段（focus 后）、当前值、预计写入值、
+// 实际回读值各阶段任一命中即置位，后续阶段只能置位不能清除（页面在快照后把普通框换成密码框、
+// focus 处理器又翻回去的动态类型变化，focus 前的命中不再丢失）。回执层的 uncertain（写入
+// 注入没有按时返回）本就按敏感收口（桥侧结果格式化 r.uncertain 直接入集），内核无此阶段
 export function typeByRef(ref, text, clearFirst, submit, expect, identityStrict, sensitiveHardReject) {
   const hardened = expect != null && typeof expect === 'object' && identityStrict === true;
   let el = null;
   let S = null;
   let rec = null;
-  // r43 R2-05：脱敏注记——复核二段命中敏感时置位（sensitiveHardReject=false 不拒写），随硬化回执带回
+  // r43 R2-05：脱敏注记——任一敏感阶段命中时置位（sensitiveHardReject=false 不拒写），随硬化
+  // 回执带回。单调：置位后不被任何后续阶段清除
   let sensNote = '';
+  // R3-04：复核二段的 attrs 提到函数级——实际回读值复判复用同一份属性面（只换 type / value）
+  let attrs2 = null;
   if (hardened) {
     // ①ref 查询：全量唯一命中——多个同 ref（重打编号撞车）与没有都按过期拒
     const hits = document.querySelectorAll(`[data-om-ref="${ref}"]`);
@@ -905,6 +912,14 @@ export function typeByRef(ref, text, clearFirst, submit, expect, identityStrict,
     return { value: '（已隐藏）', note: '这是敏感输入框' };
   }
   const view = sensitiveFieldView(el);
+  // R3-04：meta（focus 前）命中即刻入集——硬化路径按开关分流：硬拒在 focus 与写入之前收口
+  //（执行那一刻它是敏感框，不碰不写；页面把普通框换成密码框、focus 处理器又翻回去的动态
+  // 类型变化，旧世界在这条路径上丢掉命中）；桥路径（方案 A）记注记不拒写。非硬化旧路径
+  // 行为不变（view 原样进旧回执）
+  if (view && hardened) {
+    if (sensitiveHardReject === true) return { ok: false, error: 'sensitive' }; // 回执形状与复核二段硬拒一致（R2-05 钉死）
+    sensNote = view.note || '这是敏感输入框';
+  }
   const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
   const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
   // ④focus（既有行为）：触发可能的友重渲染，复核二段在它之后
@@ -935,7 +950,7 @@ export function typeByRef(ref, text, clearFirst, submit, expect, identityStrict,
     // 判敏取「本次写入后的最终值」（B01）：只看现有值时，写之前为空的验证码框首写六位
     // 数字会漏判；密码框掩码口径不变（仍按空算）。与下方写入用的是同一个表达式
     const nextValue = (clearFirst === false ? String(el.value || '') : '') + String(text == null ? '' : text);
-    const attrs2 = {
+    attrs2 = {
       type: type2,
       autocomplete: el.getAttribute('autocomplete'),
       name: el.getAttribute('name'),
@@ -976,6 +991,18 @@ export function typeByRef(ref, text, clearFirst, submit, expect, identityStrict,
   // 只以 setter 异常判成功会把「写了但页面没收」当 ok 回执还派发提交事件。回读按空 / 非空比对
   //（不比精确值：原生归一化差异不算失败）；不符按写失败收口，不派发任何事件。仅 hardened 路径
   if (hardened && (next ? String(el.value || '') === '' : String(el.value || '') !== '')) wrote = false;
+  // R3-04：实际回读值入集——写进去的最终内容（页面 setter 可能归一化变形，与预计写入值不同）
+  // 再过一遍判敏，命中按同一开关分流：硬拒路径到此不再派发任何事件（值已落框、页面未被告知，
+  // 与 write-failed 同一姿势）；桥路径注记照带、写入照常收场。没写进去时回读的是旧值，旧值
+  // 已在复核二段的现值检查里查过，不重复
+  if (hardened && wrote) {
+    const backValue = String(el.value || '');
+    const backType = String(el.type || '').toLowerCase();
+    if (backValue && backType !== 'password' && attrs2 && isSensitiveInput({ ...attrs2, type: backType, value: backValue })) {
+      if (sensitiveHardReject === true) return { ok: false, error: 'sensitive' };
+      sensNote = '这是敏感输入框';
+    }
+  }
   if (hardened && !wrote) {
     // B02③：写入已失败还派发 input/change/Enter，会把半失败状态当提交推给页面——
     // hardened 路径立即按 write-failed 返回，不再派发任何事件；旧路径行为不变（照常回执）

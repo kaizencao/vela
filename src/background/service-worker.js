@@ -798,9 +798,9 @@ async function pageClickForAgent(params = {}) {
       if (cls.verdict === 'refusal') {
         // 已知未分发拒绝（ref-stale / identity-changed / sensitive…）：确定性错误，交桥侧转述。
         // D6 出口映射「注入明确身份错误（真输入前）」行：stale_ref——r43 R2-10 起走共用转换
-        // 函数 pageRefusalK6（与 LLM 侧单一映射，防两处漂移）：identity-changed → elem-replaced
-        //（目标元素已被页面替换）、sensitive → blocked_by_policy / sensitive-input（敏感框硬拒）、
-        // 其余（ref-stale / write-failed / 内核文案拒绝）保守 ref-unknown 兜底；具体原委在
+        // 函数 pageRefusalK6（与 LLM 侧单一映射，防两处漂移）。S02 三组口径：identity-changed →
+        // elem-replaced（目标元素已被页面替换）、sensitive → blocked_by_policy / sensitive-input
+        //（敏感框硬拒）、其余（ref-stale / 内核文案拒绝）保守 ref-unknown 兜底；具体原委在
         // message 原样保留
         throw navError('click-failed', cls.code, pageRefusalK6(cls.code));
       } else if (cls.verdict !== 'success') {
@@ -1091,9 +1091,11 @@ async function pageTypeForAgent(params = {}) {
       if (cls.verdict === 'refusal') {
         // 已知未分发拒绝（ref-stale / identity-changed / sensitive / 不是输入框…）：确定性错误，
         // 交桥侧转述。D6 出口映射「注入明确身份错误（真输入前）」行：stale_ref——r43 R2-10 起走
-        // 共用转换函数 pageRefusalK6（与 LLM 侧单一映射，防两处漂移）：identity-changed →
-        // elem-replaced、sensitive → blocked_by_policy / sensitive-input，其余（ref-stale /
-        // write-failed / 内核文案拒绝）保守 ref-unknown 兜底；具体原委在 message 原样保留。
+        // 共用转换函数 pageRefusalK6（与 LLM 侧单一映射，防两处漂移）。S02 三组口径：
+        // identity-changed → elem-replaced、sensitive → blocked_by_policy / sensitive-input、
+        // write-failed 与「不是文本输入框」走保留原码出口（k6Code/k6Reason 空缺——重新快照
+        // 解决不了写入失败 / 类型不对，不再冒充 ref-unknown），其余（ref-stale / ref 过期文案）
+        // 保守 ref-unknown 兜底；具体原委在 message 原样保留。
         const code0 = cls.code;
         if (code0 === 'sensitive') {
           // r43 R2-05 方案 A 拆分后桥路径 sensitiveHardReject=false，内核不再回 sensitive——

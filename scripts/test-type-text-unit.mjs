@@ -290,12 +290,12 @@ test('type_text 执行链（R2-11 回执统一分类）：空回执 / 未知标�
   k = s.nav.typeTextKey({ desc: '<input「收件人」>', text: '张三' });
   assert.equal(s.nav.attempts.get(k), undefined, '未知分类不计普通失败次数');
 
-  // ④ 防过度降格：内核两条已知文案拒绝仍判确定性失败（hold 解除、按普通失败记账、K6 走
-  // ref-unknown 兜底）——词表收窄不许把真拒绝吞进未知面
-  for (const txt of [
-    'ref 已过期（页面可能已重渲染或已跳转），请重新 snapshot_interactive',
-    '该元素不是文本输入框（page_type 只支持 input 与 textarea）',
-  ]) {
+  // ④ 防过度降格：内核两条已知文案拒绝仍判确定性失败（hold 解除、按普通失败记账）——
+  // 词表收窄不许把真拒绝吞进未知面。S02 三组口径：ref 过期是身份失效（K6 走 ref-unknown
+  // 兜底，重新快照可解）；目标不是文本输入框是参数错误（编号本身没失效，保留原码出口
+  // code/reason 空缺，不再误导模型往「编号失效」方向重读页面）
+  {
+    const txt = 'ref 已过期（页面可能已重渲染或已跳转），请重新 snapshot_interactive';
     env = fakeChromeForRun({ kernel: { ok: false, error: txt } });
     s = setup();
     r = await withChrome(env, () => TYPE_TOOL.run({ ref: 3, text: '张三' }, s.ctx));
@@ -303,9 +303,22 @@ test('type_text 执行链（R2-11 回执统一分类）：空回执 / 未知标�
     assert.equal(k6Field(r.text, 'deterministic'), 'true', '已知文案拒绝是确定性失败');
     assert.equal(k6Field(r.text, 'dispatchState'), 'not-dispatched');
     assert.equal(k6Field(r.text, 'code'), 'stale_ref');
-    assert.equal(k6Field(r.text, 'reason'), 'ref-unknown', '文案拒绝换算保守 ref-unknown 兜底');
+    assert.equal(k6Field(r.text, 'reason'), 'ref-unknown', '身份失效文案换算保守 ref-unknown 兜底');
     k = s.nav.typeTextKey({ desc: '<input「收件人」>', text: '张三' });
     assert.equal(s.nav.attempts.get(k) && s.nav.attempts.get(k).count, 1, '已知文案拒绝记一次失败');
+  }
+  {
+    const txt = '该元素不是文本输入框（page_type 只支持 input 与 textarea）';
+    env = fakeChromeForRun({ kernel: { ok: false, error: txt } });
+    s = setup();
+    r = await withChrome(env, () => TYPE_TOOL.run({ ref: 3, text: '张三' }, s.ctx));
+    assert.equal(r.isError, true, txt.slice(0, 12));
+    assert.equal(k6Field(r.text, 'deterministic'), 'true', '已知文案拒绝是确定性失败（S02 不降格未知面）');
+    assert.equal(k6Field(r.text, 'dispatchState'), 'not-dispatched');
+    assert.equal(k6Field(r.text, 'code'), '', 'S02 参数错误走保留原码出口（不再冒充 stale_ref）');
+    assert.equal(k6Field(r.text, 'reason'), '', 'S02 参数错误不再误导 ref-unknown');
+    k = s.nav.typeTextKey({ desc: '<input「收件人」>', text: '张三' });
+    assert.equal(s.nav.attempts.get(k) && s.nav.attempts.get(k).count, 1, '参数错误拒绝照旧记一次失败');
   }
 });
 

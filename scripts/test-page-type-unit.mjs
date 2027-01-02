@@ -303,13 +303,15 @@ test('B06 输入 handler：缺任一身份要素（refContract 能力位 / taskI
 });
 
 test('输入 handler：not-editable（页面报非输入框）走明确失败前缀，错误原文透传', async () => {
-  // SW 侧 typeByRef 明确失败经 navError 到达（stale_ref/ref-unknown，真输入前）
+  // SW 侧 typeByRef 明确失败经 navError 到达（S02：参数错误组走保留原码出口——
+  // pageRefusalK6 不给 navCode/reason，code/reason 槽空缺；deterministic + not-dispatched 不变）
   const notEditable = Object.assign(new Error('该元素不是文本输入框（page_type 只支持 input 与 textarea）'), {
-    code: 'type-failed', navCode: 'stale_ref', reason: 'ref-unknown', deterministic: true, dispatchState: 'not-dispatched',
+    code: 'type-failed', deterministic: true, dispatchState: 'not-dispatched',
   });
   const r = await pageTypeHandler(makeDeps({ doErr: notEditable }).deps, { ref: '#2', text: 'x' });
   assert.ok(r.isError && resultText(r).includes('page_type 只支持 input 与 textarea'), resultText(r));
-  assert.ok(resultText(r).includes('VELA_NAV_ERROR code=stale_ref'), resultText(r));
+  assert.ok(resultText(r).includes('VELA_NAV_ERROR code= reason='), resultText(r));
+  assert.ok(!resultText(r).includes('ref-unknown'), 'S02 参数错误不再误导编号失效归因');
 });
 
 // ---- 格式化纯函数（给模型看的文本形态）----

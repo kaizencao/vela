@@ -295,14 +295,21 @@ export function navErrorBlock(e) {
 
 // pageRefusalK6：页内固定分类码 → K6 对象（r43 R2-10 共用转换函数）。页内核（clickByRef /
 // typeByRef）在真输入前拒绝时回 {ok:false, error:'<分类码>'}——LLM 侧与 SW 侧把这份回执
-// 文本化时共用本函数，映射只留一份（防两处各写一份漂移）。identity-changed → elem-replaced
-//（元素被同 ref 换新）；sensitive → blocked_by_policy / sensitive-input（敏感框硬拒）；
-// 其余（ref-stale / write-failed / 未知页内码）保守当编号失效算（ref-unknown）——兜底偏
-// 保守不偏放开。messageKey 沿出口映射词表（err-identity / err-sensitive）。
+// 文本化时共用本函数，映射只留一份（防两处各写一份漂移）。S02 起按三组收窄，不再把
+// 明确写入失败 / 参数错误保守归到编号失效：
+//   身份失效（重新快照可解）→ stale_ref：identity-changed → elem-replaced（元素被同 ref
+//     换新）；ref-stale /「ref 已过期…」/ 未知页内码 → ref-unknown 兜底——兜底偏保守不偏放开。
+//   参数错误（目标不是文本输入框，编号本身没失效）→ 保留原码出口（k6Code/k6Reason 空缺 →
+//     navError 不装四码槽）：stale_ref/ref-unknown 会把模型引向重读页面，解决不了类型不对。
+//   明确写入失败（write-failed，原生 setter 失败 / 输入类型不支持）→ 同走保留原码出口：
+//     重新快照解决不了写入失败，不再冒充编号失效。message 原样保留原委。
+// messageKey 沿出口映射词表（err-identity / err-sensitive；保留原码出口无 messageKey）。
 export function pageRefusalK6(pageCode) {
   const c = String(pageCode || '');
   if (c === 'identity-changed') return { k6Code: 'stale_ref', k6Reason: 'elem-replaced', messageKey: 'err-identity' };
   if (c === 'sensitive') return { k6Code: 'blocked_by_policy', k6Reason: 'sensitive-input', messageKey: 'err-sensitive' };
+  if (c === 'write-failed') return { k6Code: '', k6Reason: '', messageKey: null };
+  if (c.startsWith('该元素不是文本输入框')) return { k6Code: '', k6Reason: '', messageKey: null };
   return { k6Code: 'stale_ref', k6Reason: 'ref-unknown', messageKey: 'err-identity' };
 }
 

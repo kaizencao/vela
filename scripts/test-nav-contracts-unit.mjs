@@ -77,14 +77,20 @@ test('nav-contracts：refStale 沿 typeByRef 既有文案（injected.js 内嵌�
 
 // ---------- r43 R2-10：执行前拒绝转换函数 pageRefusalK6 ----------
 
-test('pageRefusalK6：页内固定分类 → K6 对象（identity-changed / sensitive / 兜底 ref-unknown），与 SW do 映射逐字段一致', () => {
+test('pageRefusalK6：页内固定分类 → K6 对象（身份失效 / 参数错误 / 明确写入失败三组 + 兜底 ref-unknown），与 SW do 映射逐字段一致', () => {
   // 元素被同 ref 换新（页内身份拒绝）
   assert.deepEqual(pageRefusalK6('identity-changed'), { k6Code: 'stale_ref', k6Reason: 'elem-replaced', messageKey: 'err-identity' });
   // 敏感输入框硬拒
   assert.deepEqual(pageRefusalK6('sensitive'), { k6Code: 'blocked_by_policy', k6Reason: 'sensitive-input', messageKey: 'err-sensitive' });
-  // 兜底：ref-stale / write-failed / 未知页内码——保守当编号失效算
+  // S02：明确写入失败——独立组，不再保守映射 ref-unknown（重新快照解决不了原生 setter
+  // 失败）；走保留原码出口（k6Code/k6Reason 空缺 → navError 不装四码槽）
+  assert.deepEqual(pageRefusalK6('write-failed'), { k6Code: '', k6Reason: '', messageKey: null });
+  // S02：参数错误——目标不是文本输入框（page_type 只支持 input 与 textarea），编号本身
+  // 没有失效（元素找到了、类型不对），同走保留原码出口（内核文案前缀原样到达）
+  assert.deepEqual(pageRefusalK6('该元素不是文本输入框（page_type 只支持 input 与 textarea）'), { k6Code: '', k6Reason: '', messageKey: null });
+  // 兜底：ref-stale / 「ref 已过期…」 / 未知页内码——保守当编号失效算（身份失效组，重新快照可解）
   assert.deepEqual(pageRefusalK6('ref-stale'), { k6Code: 'stale_ref', k6Reason: 'ref-unknown', messageKey: 'err-identity' });
-  assert.deepEqual(pageRefusalK6('write-failed'), { k6Code: 'stale_ref', k6Reason: 'ref-unknown', messageKey: 'err-identity' });
+  assert.deepEqual(pageRefusalK6('ref 已过期（页面可能已重渲染或已跳转），请重新 snapshot_interactive'), { k6Code: 'stale_ref', k6Reason: 'ref-unknown', messageKey: 'err-identity' });
   assert.deepEqual(pageRefusalK6(''), { k6Code: 'stale_ref', k6Reason: 'ref-unknown', messageKey: 'err-identity' });
   assert.deepEqual(pageRefusalK6(undefined), { k6Code: 'stale_ref', k6Reason: 'ref-unknown', messageKey: 'err-identity' });
   // 换算产物只落在既有词汇表内（不扩 NAV_ERROR_CODE_VALUES / NAV_ERROR_REASONS / messageKey 词表）

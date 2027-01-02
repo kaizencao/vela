@@ -2512,18 +2512,12 @@ export const BROWSER_TOOLS = [
           nav.recordAttempt(ledgerKey, true, bind.tabId, typeArmed && typeArmed.actionId);
         }
         // r43 R2-10③：结构化回执文本化——文案头 + K6 五字段块（pageRefusalK6 换算，与 SW do
-        // 同源单一映射）；write-failed 不是页内身份分类，走保留原码出口（code/reason 空缺，
-        // 不冒充 ref-unknown）
+        // 同源单一映射）。S02 起 write-failed / 非文本输入框的保留原码出口也由共用转换函数
+        // 给出（k6Code/k6Reason 空缺 → code= reason= 空槽），不再两处各写一份
         const msg = code === 'ref-stale' ? TYPE_TEXT_MESSAGES.refStale
           : code === 'identity-changed' ? TYPE_TEXT_MESSAGES.identityChanged
             : code === 'sensitive' ? TYPE_TEXT_MESSAGES.sensitive
               : TYPE_TEXT_MESSAGES.writeFailed;
-        if (code === 'write-failed') {
-          return {
-            text: `${msg}\n${formatNavErrorText({ code: '', reason: '', message: msg, deterministic: true, dispatchState: 'not-dispatched' })}`,
-            isError: true,
-          };
-        }
         return { text: refusalText(msg, pageRefusalK6(code)), isError: true };
       }
       // 成功：非提交路径即时清重试键；提交路径推迟到快照验证结算时再清（B11④）——

@@ -854,13 +854,15 @@ export async function createChatView() {
   // 按 TRD §3.3 保守禁用并提示，不再开放））。
   async function catchUpAgentTurn() {
     if (!agentTurn) return;
-    const captured = { sessionId: agentTurn.sessionId, at: agentTurn };
     const gen = ++permRecoveryGen; // R3-06：本操作的恢复代次
+    // r43 S04-01：代次随捕获传给对账——recoverPermissions 里每个异步返回的状态写入前都核
+    const captured = { sessionId: agentTurn.sessionId, at: agentTurn, gen };
     let recoveryResult = null; // B09：对账结果对象 {status, currentOpen}，finally 按它分流开放/保持禁用
     permRecoveryVerifying = true; // 核验开始：这之后新画的卡一律禁用（S12 先渲染后权威）
     try {
       const { events } = await agentClient.replay(captured.sessionId, captured.at.lastSeq);
-      if (!agentTurn || agentTurn !== captured.at || agentTurn.sessionId !== captured.sessionId) return; // await 后核对（含轮次引用）
+      if (!agentTurn || agentTurn !== captured.at || agentTurn.sessionId !== captured.sessionId
+        || captured.gen !== permRecoveryGen) return; // await 后核对（含轮次引用；S04-01：换代后旧补帧不再落地）
       for (const e of events) {
         if (Number.isFinite(e.seq) && e.seq <= agentTurn.lastSeq) continue; // 拒过期帧
         agentTurn.lastSeq = e.seq;
@@ -887,9 +889,12 @@ export async function createChatView() {
       // 仍 open」不洗掉它——评审复现 finally 无条件 release 后同一请求可再次发送）。
       // 并强制下一帧重建过程块（没补到事件时 changed 标志是干净的，不置位就不会重画，
       // 禁用态会一直留在屏上）
-      if (agentTurn === captured.at && agentTurn?.sessionId === captured.sessionId && agentTurn.state.permission) {
+      if (gen === permRecoveryGen && agentTurn === captured.at && agentTurn?.sessionId === captured.sessionId && agentTurn.state.permission) {
         const curReq = agentTurn.state.permission.requestId;
-        if (permRespond.stateOf(curReq) !== 'sent') {
+        // r43 S04-01：分流只属于当前代次——旧恢复的收尾不得在新恢复核验期动卡（旧快照 +
+        // verifying 遮蔽下的 stateOf 会把已 sent 的锁误 release）。sent 判定走原始查询，
+        // 不受核验遮蔽（R2-07②：sent 只能由权威结算或轮收尾释放）。
+        if (!permRespond.sentRaw(curReq)) {
           // R3-06：只有对账 ok 且权威快照明确把当前请求列为 open 才自动开放——快照里缺席
           //（已结算无事件帧 / 登记被挤出 / 属别的轮次）不算确认，保持锁定（验收 7d）
           if (recoveryResult?.status === 'ok' && recoveryResult.currentOpen === true) {
@@ -921,27 +926,35 @@ export async function createChatView() {
       const r = await agentClient.permRecovery(captured.sessionId, null, captured.at.lastSeq);
       // R2-07③：await 后核对轮次引用——同会话换轮的新轮不受旧恢复结果影响
       if (!agentTurn || agentTurn !== captured.at || agentTurn.sessionId !== captured.sessionId) return { status: 'failed', currentOpen: false };
+      // r43 S04-01：代次核对——已有新恢复在跑（换代）时，旧对账不再落任何状态写入
+      //（release / 补卡 / openIds 收集），交给新恢复自己的对账；failed 按核验未完成收口
+      if (captured.gen !== permRecoveryGen) return { status: 'failed', currentOpen: false };
       if (r === PERM_RECOVERY_UNSUPPORTED) return { status: 'unsupported', currentOpen: false }; // 旧桥：无权威状态源，保守不补
       if (!isValidRecoveryResponse(r)) return { status: 'failed', currentOpen: false }; // 形状不齐：整体丢弃（保守）
       if (recoveryResponseIsStale(r, agentTurn.lastSeq)) return { status: 'failed', currentOpen: false }; // 过期帧：丢弃
       const curReq = agentTurn.state.permission?.requestId || '';
-      let currentOpen = false;
+      const openIds = new Set(); // r43 R4-05：权威 open 集合——开放判定推迟到补卡落地之后
       for (const req of r.requests) {
         if (!req || typeof req !== 'object' || typeof req.requestId !== 'string' || req.requestId === '') continue;
         if (req.state === 'settled') {
           permRespond.release(req.requestId); // R2-07②：权威结算逐条释放（open/sent 均释）
-          // R3-06：当前卡被权威结算 → 合成收场事件经真实 applyEvent 撤下（禁替身 UI 状态）
+          // R3-06：当前卡被权威结算 → 合成收场事件经真实 applyEvent 撤下（禁替身 UI 状态；
+          // 对照冻结的进门前当前请求——补卡落地后才出现的卡不在画上，无需撤）
           if (req.requestId === curReq) {
             applyEvent(agentTurn.state, { kind: 'permission_settled', requestId: req.requestId, outcome: req.settledOutcome ?? 'deny' });
           }
-        } else if (req.state === 'open' && req.requestId === curReq) {
-          currentOpen = true; // R3-06：权威快照明确确认当前卡还开着
+        } else if (req.state === 'open') {
+          openIds.add(req.requestId);
         }
       }
       for (const ev of recoveryApplyEvents(r.requests, agentTurn.state.permission?.requestId)) {
         applyEvent(agentTurn.state, ev);
       }
-      return { status: 'ok', currentOpen };
+      // r43 R4-05：补卡之后再判开放——发卡帧被挤出 replay 缓冲时本地无卡，进门前 curReq
+      // 是空串，提前判会把权威确认的 open 漏成 false，finally 反把补回来的卡 lock 死
+      //（首次恢复无法响应，第二次恢复才解锁）。按补卡落地的最终当前请求对照权威 open 集合。
+      const finalReq = agentTurn.state.permission?.requestId || '';
+      return { status: 'ok', currentOpen: openIds.has(finalReq) };
     } catch {
       // 恢复查询失败（瞬断 / 超时）：核验没完成——返回 failed，保持禁用等下次对账
       return { status: 'failed', currentOpen: false };

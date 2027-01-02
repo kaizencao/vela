@@ -32,6 +32,10 @@ function eq(actual, expected, msg) { assert.deepEqual(actual, expected, msg); pa
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+// 门控挂起：agentClient 的 replay / permRecovery 返回挂在这类 deferred 上，测试按序放行，
+// 精确编排多个恢复操作的交错时序（S04-01 同轮恢复交错用）
+const deferGate = () => { let go; const p = new Promise((r) => { go = r; }); return { p, go: () => go() }; };
+
 // hub 的审批计时器 unref'd（防挂死惯例）：裸 top-level await 时事件循环没有别的活计，
 // unref'd setTimeout 到点不触发——保活一个 ref'd 空转 interval，收尾再清
 const keepAlive = setInterval(() => {}, 1000);
@@ -836,11 +840,11 @@ section('R2-07 恢复链收严：sent 不被恢复释放 / unsupported 禁用 / 
   ok(cuAt > 0, 'catchUpAgentTurn 存在');
   const cuEnd = src.indexOf('\n  // ---- 设置页', cuAt);
   const cuSeg = src.slice(cuAt, cuEnd);
-  ok(cuSeg.includes("at: agentTurn }"), 'R2-07③：catchUp 捕获轮次引用 at（不只 sessionId）');
+  ok(cuSeg.includes('at: agentTurn, gen }'), 'R2-07③：catchUp 捕获轮次引用 at（不只 sessionId；S04-01：代次随捕获传给对账）');
   ok((cuSeg.match(/agentTurn !== captured\.at/g) || []).length >= 2, 'R2-07③：每个 await 后核对轮次引用（replay 与 recovery 两处）');
   ok(cuSeg.includes('agentTurn === captured.at && agentTurn?.sessionId === captured.sessionId'), 'R2-07③：finally 收尾按轮次引用核对（同会话换轮的新轮不被旧恢复收尾误伤）');
   ok(!/recoveryResult === 'ok' \|\| recoveryResult === 'unsupported'/.test(cuSeg), 'R2-07③：unsupported 不再进开放分支（TRD §3.3 保守禁用，旧桥无权威状态源不放开）');
-  ok(cuSeg.includes("permRespond.stateOf(curReq) !== 'sent'"), 'R2-07②：恢复收尾不释放 sent 锁（sent 只能由权威结算或轮收尾释放，桥侧仍 open 不洗掉已发送未知）');
+  ok(cuSeg.includes('!permRespond.sentRaw(curReq)'), 'R2-07②：恢复收尾不释放 sent 锁（sent 只能由权威结算或轮收尾释放，桥侧仍 open 不洗掉已发送未知；S04-01：sent 判定走不受 verifying 遮蔽的原始查询）');
   const rpAt = cuSeg.indexOf('async function recoverPermissions');
   const rpSeg = cuSeg.slice(rpAt);
   ok(rpSeg.includes("req.state === 'settled'"), 'R2-07②：对账按 requestId 逐条处理——settled 是权威结算，逐条释放对应锁');
@@ -899,7 +903,145 @@ section('R3-06：chat-ui 恢复对账结构钉——当前卡权威结算经真�
     'R3-06：当前卡被权威结算 → 合成真实收场事件（respond 收场无事件帧，replay 永远只有发卡帧）');
   ok((rpSeg.match(/applyEvent\(agentTurn\.state/g) || []).length >= 2,
     'R3-06：收场事件与补卡事件都经真实 applyEvent 落地（禁替身 UI 状态）');
-  ok(rpSeg.includes('currentOpen = true'), 'R3-06：open 确认来自权威快照逐条判定');
+  ok(rpSeg.includes('openIds.add(req.requestId)') && rpSeg.includes('openIds.has(finalReq)'),
+    'R3-06：open 确认来自权威快照逐条判定（R4-05 起：收权威 open 集合，补卡落地后按最终当前请求判定）');
+}
+
+// R4-05 / S04-01 共用的真实组合夹具：catchUpAgentTurn / recoverPermissions 生产函数体切片 +
+// 真 hub + 真响应锁 + 真 applyEvent（禁替身 UI 状态）。
+// 评审 R4-05 复现：recoverPermissions 在补卡之前读 agentTurn.state.permission.requestId——
+// 发卡帧被挤出 500 帧 replay 缓冲时本地无卡（curReq 空串），权威快照的 open 条目匹配不上，
+// currentOpen 恒 false，catchUp 的 finally 把补回来的卡 lock 死（第一次恢复无法响应，
+// 第二次恢复才解锁）。修法：从权威应答收集 open 集合，settled 释放与补卡事件全部落地后，
+// 按最终 agentTurn.state.permission.requestId 判定开放；sent 不被自动解锁的约束不动。
+// 提取方式：两个生产函数体原样切片，闭包自由变量经参数注入（全部真件或真 hub 代理）。
+const uiSrc = readFileSync(join(dirname(fileURLToPath(import.meta.url)), '..', 'src', 'ui', 'chat-ui.js'), 'utf8');
+const cutUi = (startMark, endMark) => {
+  const a = uiSrc.indexOf(startMark);
+  const b = a > 0 ? uiSrc.indexOf(endMark, a) : -1;
+  ok(a > 0 && b > a, `提取生产函数体：${startMark} → ${endMark.trim()}（切片标记在位）`);
+  return uiSrc.slice(a, b);
+};
+const catchUpSrc = cutUi('async function catchUpAgentTurn', '\n  // 审批恢复对账');
+const recoverSrc = cutUi('async function recoverPermissions', '\n  // ---- 设置页');
+const makeWorld = async (title, opts = {}) => {
+    // evict：真桥复现挤出（发卡 → 501 个填充事件把发卡帧推出 500 环形缓冲 → 权威快照仍返回 open）；
+    // gates：replay / permRecovery 返回挂在 deferred 队列上待放行（S04-01 交错时序编排用）
+    const evict = opts.evict !== false;
+    const gates = opts.gates || null;
+    if (gates) { gates.replay = []; gates.perm = []; }
+    const hub = createHub();
+    const { s, ctx } = makeTurn(hub);
+    const cardPromise = hub.requestPermission(s, { title }, { sessionCtx: ctx });
+    const cardReqId = [...s.pending.keys()][0];
+    if (evict) {
+      for (let i = 0; i < 501; i++) hub.emit(s, { kind: 'message_chunk', text: `填充 ${i}` });
+      ok(hub.replay(s, 0).some((f) => f.event.kind === 'permission_request') === false,
+        `「${title}」发卡帧已被挤出 replay 缓冲（本地无卡的前提成立）`);
+      eq(hub.recoveryRequests(s, ctx.turnId, s.seq).map((r) => r.state), ['open'],
+        `「${title}」权威快照仍确认该审批 open（桥侧真挂着）`);
+    }
+    // UI 侧起点：视图刚重载，已 replay 到最新但没有审批卡（evict=发卡帧在 replay 窗口之前
+    // 就被挤出；gates=从头 replay，卡帧还在缓冲里，由第一次恢复的补帧落地）
+    const agentTurn = {
+      sessionId: s.id, lastSeq: evict ? s.seq : 0,
+      state: createTurnState(), changed: {}, done: null, interrupt: null,
+    };
+    const agentClient = {
+      replay: async (sessionId, fromSeq) => {
+        if (gates) { const d = deferGate(); gates.replay.push(d); await d.p; }
+        return { events: hub.replay(s, fromSeq) };
+      },
+      permRecovery: async (sessionId, _x, sinceSeq) => {
+        if (gates) { const d = deferGate(); gates.perm.push(d); await d.p; }
+        return {
+          seq: s.seq,
+          requests: hub.recoveryRequests(s, ctx.turnId, sinceSeq),
+        };
+      },
+    };
+    let flushes = 0;
+    const factoryBody = [
+      'const { agentClient, applyEvent, PERM_RECOVERY_UNSUPPORTED, isValidRecoveryResponse,',
+      '  recoveryResponseIsStale, recoveryApplyEvents, createPermRespondTable } = deps;',
+      'let agentTurn = deps.agentTurn;',
+      'let permRecoveryGen = 0;',
+      'let permRecoveryVerifying = false;',
+      // 与 chat-ui.js:2339 同款接线：verifying 闭包读工厂内本地开关（核验期全锁）
+      'const permRespond = createPermRespondTable({ verifying: () => permRecoveryVerifying });',
+      catchUpSrc,
+      recoverSrc,
+      'return { run: catchUpAgentTurn, table: permRespond };',
+    ].join('\n');
+    const world = new Function('deps', 'scheduleAgentFlush', factoryBody)(
+      {
+        agentClient, applyEvent, PERM_RECOVERY_UNSUPPORTED,
+        isValidRecoveryResponse, recoveryResponseIsStale, recoveryApplyEvents, createPermRespondTable,
+        agentTurn,
+      },
+      () => { flushes += 1; },
+    );
+    if (!gates) await world.run(); // gates 模式由调用方按门控次序驱动（首跑内部自跑会死等没人放的门）
+    return { s, cardReqId, cardPromise, permRespond: world.table, agentTurn, run: world.run, flushes, gates };
+  };
+
+  section('R4-05 发卡帧被挤出、首次恢复立即可响应（catchUpAgentTurn / recoverPermissions 生产函数体 × 真 hub × 真响应锁 × 真 applyEvent）');
+  {
+  for (const title of ['普通审批：点击「发布」按钮', '红线审批：在登录页点击「登录」']) {
+    const w = await makeWorld(title);
+    ok(w.agentTurn.state.permission?.requestId === w.cardReqId,
+      `「${title}」恢复补卡落地——本地当前卡回到该审批（经真实 applyEvent）`);
+    ok(w.permRespond.stateOf(w.cardReqId) === 'open',
+      `「${title}」首次恢复即开放（修复前：finally 按 currentOpen=false 把补回的卡 lock，第二次恢复才解锁）`);
+    ok(canSendResponse(w.permRespond, { sessionId: w.s.id, requestId: w.cardReqId, at: w.agentTurn }, w.agentTurn) === true,
+      `「${title}」canSendResponse===true——恢复完成立即可应答（会话 / 轮次 / 请求三重身份在位）`);
+    ok(w.s.pending.has(w.cardReqId) === true, `「${title}」桥侧审批仍挂起（补的是真 open 卡，不是替身）`);
+    ok(w.flushes >= 2, `「${title}」对账与 finally 都调度了重渲染`);
+    // 第二次对账：已发送的请求不被恢复流程复活（R2-07②不变量在挤出场景同样成立）
+    await w.run();
+    ok(w.permRespond.stateOf(w.cardReqId) === 'sent',
+      `「${title}」第二次恢复不复活已发送的锁（sent 只能由权威结算释放）`);
+  }
+}
+
+section('S04-01 同轮恢复交错：旧代次收尾不得在核验期动已 sent 的锁（真实组合 × 门控放行）');
+{
+  // 评审 S04-01 复现：gen 只护全局核验开关，release/lock 与 recoverPermissions 的状态写入
+  // 不核代次。时序（门控精确编排）：#0 完整跑完（补帧落卡→对账→finally 开放）→
+  // canSendResponse 建 sent 锁（UI 已发送、桥侧仍 open）→ #1（gen2）挂起在 permRecovery 门
+  // → #2（gen3）启动即开核验（verifying=true，replay 门不放）→ 旧代次 #1 在核验期醒来收尾：
+  // finally 分流不核代次、stateOf 被 verifying 遮蔽成 'locked'（读不出 sent）→ 按旧快照
+  // currentOpen=true 把 sent 锁 release 掉 → #2 收尾后同一 p1 再次通过 canSendResponse。
+  // 修法（评审建议三件套）：gen 入 captured、每个异步返回的状态写入前核代次、响应表提供
+  // 不受 verifying 遮蔽的原始 sent 查询（sentRaw）。
+  const g = await makeWorld('普通审批：点击「发布」按钮', { gates: {}, evict: false });
+  const capture = () => ({ sessionId: g.s.id, requestId: g.cardReqId, at: g.agentTurn });
+  // #0（gen1）：全链放行 → 补帧落卡 → 对账 → finally 开放
+  const run0 = g.run(); await sleep(0); // #0 停在 replay 门
+  g.gates.replay[0].go(); await sleep(0); // 补帧落地 → #0 停在 perm 门
+  g.gates.perm[0].go(); await run0; // 对账 + finally 开放
+  ok(g.agentTurn.state.permission?.requestId === g.cardReqId, 'S04-01：#0 补帧落卡——当前卡在位');
+  eq(g.permRespond.stateOf(g.cardReqId), 'open', 'S04-01：#0 对账后开放');
+  ok(canSendResponse(g.permRespond, capture(), g.agentTurn) === true,
+    'S04-01：sent 锁建立（UI 已发送、桥侧仍 open）');
+  eq(g.permRespond.stateOf(g.cardReqId), 'sent', 'S04-01：stateOf 确认 sent 在位');
+  // #1（gen2）：挂起——先 replay 门（空帧：lastSeq 已到）再 perm 门
+  const run1 = g.run(); await sleep(0);
+  g.gates.replay[1].go(); await sleep(0);
+  // #2（gen3）：启动即开核验窗口（同步段置 verifying=true），replay 门暂不放
+  const run2 = g.run(); await sleep(0);
+  ok(g.gates.replay.length === 3 && g.gates.perm.length === 2,
+    'S04-01：门控队列按启动次序排队（#0 已走完、#1 停在 perm 门、#2 停在 replay 门）');
+  // 旧代次 #1 在 #2 核验期醒来：
+  g.gates.perm[1].go(); await run1;
+  // 收尾 #2：放行全链（核验结束、当前代次的分流落地）
+  g.gates.replay[2].go(); await sleep(0);
+  g.gates.perm[2].go(); await run2;
+  ok(canSendResponse(g.permRespond, capture(), g.agentTurn) === false,
+    'S04-01：同一 p1 不能再次通过 canSendResponse（修复前：旧收尾在核验期把 sent 锁 release，#2 收尾后二次发送得手）');
+  ok(g.permRespond.sentRaw(g.cardReqId) === true,
+    'S04-01：原始 sent 查询不受 verifying 遮蔽——sent 锁全程在位');
+  ok(g.s.pending.has(g.cardReqId) === true, 'S04-01：桥侧审批仍挂起（交错全程无 respond）');
 }
 
 section('R2-08 撤销不可逆：turn.js 撤销标记结构钉（落一处、查四处）');

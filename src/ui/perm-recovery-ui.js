@@ -15,6 +15,12 @@ export function createPermRespondTable({ verifying = () => false } = {}) {
     stateOf(requestId) {
       return verifying() ? 'locked' : (map.get(requestId) ?? 'open');
     },
+    // 原始 sent 查询（r43 S04-01）：不经 verifying 遮蔽——核验期 stateOf 把一切读成
+    // 'locked'，「sent 只能由权威结算或轮次结束释放」的守卫会失明；恢复对账/收尾判断
+    // 「本地已 sent」必须走这条
+    sentRaw(requestId) {
+      return map.get(requestId) === 'sent';
+    },
     actionable(requestId) {
       return this.stateOf(requestId) === 'open';
     },

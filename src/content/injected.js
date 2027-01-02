@@ -539,21 +539,45 @@ export function navLinkProbe(word) {
     if (!w) return { hit: false, navOnly: false };
     let navHit = false;
     let bodyHit = false;
+    // 隐藏容器判定（script/style/template/noscript）——主循环与链接聚合共用同一可见范围
+    const hiddenFrom = (from) => {
+      for (let e = from; e && e.nodeType === 1; e = e.parentElement) {
+        const tag = e.tagName;
+        if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'TEMPLATE' || tag === 'NOSCRIPT') return true;
+      }
+      return false;
+    };
     const walker = document.createTreeWalker(document.body || document.documentElement, 4); // 4 = SHOW_TEXT
+    const seenLinks = new Set(); // 已聚合过的最近 <a> 祖先（每条链接只聚合一次）
     for (let n = walker.nextNode(); n; n = walker.nextNode()) {
-      const s = String(n.nodeValue || '').toLowerCase();
-      if (!s || !s.includes(w)) continue;
-      let inLink = false;
+      let linkEl = null;
       let hidden = false;
       for (let e = n.parentElement; e && e.nodeType === 1; e = e.parentElement) {
         const tag = e.tagName;
         if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'TEMPLATE' || tag === 'NOSCRIPT') { hidden = true; break; }
-        if (tag === 'A') inLink = true;
+        if (!linkEl && tag === 'A') linkEl = e;
       }
       if (hidden) continue;
-      if (inLink) navHit = true;
-      else bodyHit = true;
-      if (bodyHit) break; // 正文命中即定 navOnly=false，无需扫完
+      if (linkEl) {
+        // r43 R4-07：按链接祖先聚合可见文本——词跨内联节点拆分（<a>Ve<b>la</b></a>）时逐
+        // 节点匹配两头都不完整（无单节点完整命中），而 extractArticle 的聚合读面（innerText）
+        // 拼得出完整词，纯链接命中会被误当正文成功证据。整词只活在链接里就算导航命中：对
+        // 最近 <a> 祖先聚合全部可见文本判一次；聚合是逐节点匹配的超集，单节点完整命中的
+        // 旧形状不受影响；聚合仍排除隐藏容器（与正文采集一致的可见范围）
+        if (!seenLinks.has(linkEl)) {
+          seenLinks.add(linkEl);
+          let agg = '';
+          const lw = document.createTreeWalker(linkEl, 4);
+          for (let t = lw.nextNode(); t; t = lw.nextNode()) {
+            if (!hiddenFrom(t.parentElement)) agg += String(t.nodeValue || '').toLowerCase();
+          }
+          if (agg.includes(w)) navHit = true;
+        }
+      } else {
+        const s = String(n.nodeValue || '').toLowerCase();
+        if (s && s.includes(w)) { bodyHit = true; break; } // 正文命中即定 navOnly=false，无需扫完
+      }
+      if (bodyHit) break;
     }
     const hit = navHit || bodyHit;
     const title = String(document.title || '').toLowerCase();

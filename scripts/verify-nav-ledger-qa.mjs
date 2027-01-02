@@ -2327,3 +2327,68 @@ test('S03 navLinkProbe 内核：按文本节点祖先判定命中位置——正
     globalThis.document = savedDoc;
   }
 });
+
+// ---------- R4-07 内核测试：词跨内联节点的纯链接命中不再漏判——按链接祖先聚合可见文本 ----------
+// 引入提交 fed9433（S03 逐文本节点独立匹配）的反方向误判：链接整体可见文本 Vela，但拆成
+// Ve + <b>la</b> 两个文本节点，没有任何单节点完整命中 → probe {hit:false,navOnly:false} →
+// hitIsNavLink=false → extractArticle 聚合读面（innerText）拼出完整词 → bodyHit=true →
+// 纯链接误获成功资格（评审复现页 <a href="/menu">Ve<b>la</b></a>）。修法：对最近 <a> 祖先
+// 聚合全部可见文本判一次（聚合是逐节点匹配的超集，单节点完整命中的旧形状不受影响）。
+
+test('R4-07 navLinkProbe 内核：词跨内联节点的纯链接命中按链接祖先聚合判位——不再漏报 navOnly', () => {
+  const { T, E, doc } = mkProbeHelpers();
+  const savedDoc = globalThis.document;
+  const mount = (kids, title) => {
+    const d = doc(kids, title);
+    globalThis.document = d;
+    return d;
+  };
+  try {
+    // 评审复现页：词只活在链接里且跨内联节点拆分（Ve + <b>la</b>）——聚合后应判导航专属
+    mount([E('a', [T('Ve'), E('b', [T('la')])])], 'Shop');
+    let r = injected.navLinkProbe('Vela');
+    assert.deepEqual(r, { hit: true, navOnly: true }, `拆分文本节点纯链接命中判导航专属（评审复现）：${JSON.stringify(r)}`);
+    // 反例一（评审要求维护）：导航链接和普通正文均含完整提交词——正文证据仍允许（navOnly=false）。
+    // 链接侧同样拆分：聚合判位不得把正文同文词吃掉（S03 修复保持）
+    mount([E('a', [T('Ve'), E('b', [T('la')])]), E('p', [T('Article about Vela')])], 'Shop');
+    r = injected.navLinkProbe('Vela');
+    assert.deepEqual(r, { hit: true, navOnly: false }, `拆分链接 + 正文同文词仍允许正文证据：${JSON.stringify(r)}`);
+    // 聚合仍守可见范围：链接里拆出的另一半藏在 script 里不算——可见文本拼不出完整词就未命中
+    mount([E('a', [T('Ve'), E('script', [T('la')])])], 'Shop');
+    r = injected.navLinkProbe('Vela');
+    assert.deepEqual(r, { hit: false, navOnly: false }, `链接内隐藏容器不进聚合：${JSON.stringify(r)}`);
+    // 单节点完整命中的旧形状（S03 既有钉）不受聚合改写影响
+    mount([E('nav', [E('a', [T('取消订单')])]), E('p', [T('订单已确认，感谢购买')])], 'Shop');
+    r = injected.navLinkProbe('取消订单');
+    assert.deepEqual(r, { hit: true, navOnly: true }, `单节点完整命中形状保持：${JSON.stringify(r)}`);
+  } finally {
+    globalThis.document = savedDoc;
+  }
+});
+
+test('R4-07 判定贯通：真实探针 + 生产 classifyContentEvidence——拆分纯链接命中不再误获成功资格', () => {
+  const { T, E, doc } = mkProbeHelpers();
+  const savedDoc = globalThis.document;
+  try {
+    // 评审观察到的误判终态：probe {hit:false,navOnly:false} → 接线层 hitIsNavLink=false →
+    // 正文命中（extractArticle 聚合读面）→ positive=true → ok=true。这里按 browser-tools.js
+    // 接线同款派生（hitIsNavLink = !!(hit && navOnly)）直驱真实分类器，钉终态翻转。
+    const d = doc([E('a', [T('Ve'), E('b', [T('la')])])], 'Shop');
+    globalThis.document = d;
+    const link = injected.navLinkProbe('Vela');
+    const g = mkGuard(mkClock());
+    const c = candidate(g, { tabId: 2, submitWord: 'Vela' });
+    const ev = g.classifyContentEvidence({
+      candidate: g.candidates.find((x) => x.candidateId === c.candidateId),
+      probe: {
+        url: 'https://vela.test/menu', title: '站内导航', text: 'Vela',
+        hitIsNavLink: !!(link.hit === true && link.navOnly === true),
+      },
+    });
+    assert.equal(ev.bodyHit, true, '前置：正文聚合读面确有命中（评审 bodyHit=true）');
+    assert.equal(ev.ok, false, `拆分纯链接命中不得误获成功资格：${JSON.stringify(ev)}`);
+    assert.equal(ev.positive, false, `正向证据应为 false（navBlocked 拦下）：${JSON.stringify(ev)}`);
+  } finally {
+    globalThis.document = savedDoc;
+  }
+});

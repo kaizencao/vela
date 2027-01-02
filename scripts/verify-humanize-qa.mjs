@@ -930,7 +930,9 @@ try {
     // 快照工具结果里拿 {ref: token} 映射与 items。探针保持 tabId 注入（生产 typeFacts 同款：
     // ref-stale / identity-changed 都要在当前文档里真探出来，定点旧文档只会注入失败）
     const snap = async () => ex('snapInteractive', [80]);
-    const typeInto = async (ref, token, text) => ex('typeByRef', [ref, text, true, false, { token, ref }], exDocId ? [exDocId] : null);
+    // r43 R2-05 拆分：硬化需显式 identityStrict；本套件钉的是 LLM 引擎语义（敏感硬拒开），
+    // 与生产 type_text 调用（browser-tools.js writeArgs）同形状
+    const typeInto = async (ref, token, text) => ex('typeByRef', [ref, text, true, false, { token, ref }, true, true], exDocId ? [exDocId] : null);
     const probe = async (ref) => ex('pageFacts', [{ probe: { ref } }]);
 
     console.log('  §8— 初始快照');
@@ -971,6 +973,34 @@ try {
     const aRef2 = `omx-${s2.items.find((it) => it.path.includes('#lab-a'))?.n || 0}`;
     const c2b = await typeInto(aRef2, s2.tokens[aRef2], 'tx2b');
     check('8② 重新快照拿到新身份后可写', c2b && c2b.ok === true, c2b);
+
+    // r43 B04：点击的五参硬化（真实浏览器、真实 clickByRef）——复制属性替换节点对 type_text
+    // 已有身份复核，对 click 此前是裸 DOM 属性查找（审查复现：真实 click_element 对克隆派发完整
+    // 五个鼠标事件并回「已点击」）。这里钉：硬化注入（expect 身份载荷 + identityStrict）对替换
+    // 节点 identity-changed 零派发；legacy 两参照常派发（兼容基线）；重新快照拿到新身份后放行。
+    // 点击计数挂在元素监听上——「零派发」不看回执自述，看页面真实收到的事件数
+    console.log('  §8—②c 点击身份（B04 五参硬化）');
+    const clickOn = async (ref, token) => ex('clickByRef', [ref, false, { token, ref }, true, false], exDocId ? [exDocId] : null);
+    // 计数挂 document 捕获层（元素监听会随 replaceWith 一起被扔掉，克隆上的点击也要数得到）
+    await tab.evaluate(`(() => {
+      window.__b04clicks = 0;
+      document.addEventListener('click', (e) => {
+        const el = e.target && e.target.closest ? e.target.closest('#lab-a') : null;
+        if (el) window.__b04clicks++;
+      }, true);
+      return true;
+    })()`);
+    const b04clicks = async () => tab.evaluate('window.__b04clicks || 0');
+    await tab.evaluate(`(() => { const a = document.getElementById('lab-a'); const c = a.cloneNode(true); a.replaceWith(c); return true; })()`);
+    const k1 = await clickOn(aRef2, s2.tokens[aRef2]);
+    check('8②c 替换节点硬化点击 → identity-changed（修复前 ok:true）', k1 && k1.ok === false && k1.error === 'identity-changed', k1);
+    check('8②c 拒绝路径零点击派发（页面实测事件数不变）', (await b04clicks()) === 0, { clicks: await b04clicks() });
+    const k2 = await ex('clickByRef', [aRef2, false]);
+    check('8②c legacy 两参照常派发（兼容基线，修复前后都绿）', k2 && k2.ok === true && (await b04clicks()) === 1, { r: k2, clicks: await b04clicks() });
+    const s3 = await snap();
+    const aRef3 = `omx-${s3.items.find((it) => it.path.includes('#lab-a'))?.n || 0}`;
+    const k3 = await clickOn(aRef3, s3.tokens[aRef3]);
+    check('8②c 重新快照拿到新身份后硬化点击放行', k3 && k3.ok === true && (await b04clicks()) === 2, { r: k3, clicks: await b04clicks() });
 
     // ③ 刷新：隔离世界与 ref 属性全部随文档销毁 → ref-stale
     console.log('  §8—③ 刷新清零');

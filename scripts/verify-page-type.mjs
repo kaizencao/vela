@@ -103,27 +103,43 @@ function askExt(op, params, timeoutMs = 12000, failText = null) {
   });
 }
 
-// 真桥的 DI 装配（caps / requestExt / onPermission——连接级闭包，与 bridge/server.js 同构）
+// 真桥的 DI 装配（caps / requestExt / 执行授权通道 / 身份关联——连接级闭包，与 bridge/server.js
+// + claude.js 同构）。r43 修复 B06 身份严格：mock 桥同真桥一样带全身份链（refContract 能力位 +
+// taskId + toolUseId + swGen 代次），快照 staging 经 deliveryRecord 落账、tool_result 落定后
+// 提交进 SW 权威交付集（na.delivery.commit，失败轮 ok:false 丢弃）
+const stagingByToolUse = new Map(); // toolUseId → 快照 staging 关联（deliveryRecord.record 落）
+let swGenCur = ''; // 桥侧当前代次（快照回执带回）
+let curToolUseId = ''; // 当前 turn 的 tool_use_id（deliveryCtx 读）
 function depsFor(over = {}) {
   return {
-    caps: { pageRead: true, shot: true, act: true, type: true, ...over.caps },
+    caps: { pageRead: true, shot: true, act: true, type: true, refContract: true, ...over.caps },
     requestExt: (op, params, timeoutMs, failText) => askExt(op, params, timeoutMs, failText),
-    onPermission: ({ title, detail }) => new Promise((resolve) => {
+    naTaskId: 'e2t',
+    deliveryCtx: () => curToolUseId,
+    deliverySwGen: () => swGenCur,
+    deliveryRecord: { record: (id, rec) => { stagingByToolUse.set(id, rec); if (rec?.swGen) swGenCur = String(rec.swGen); } },
+    onPermissionWithGrant: ({ title, detail }) => new Promise((resolve) => {
       emit({ kind: 'permission_request', requestId: `p${++permSeq}`, title, detail });
       onRespond = resolve;
-      setTimeout(() => resolve('timeout'), 30000);
+      setTimeout(() => resolve({ ok: false, outcome: 'timeout' }), 30000);
     }),
-    ...over.rest,
+    consumeGrant: () => true,
   };
 }
 
 // 一轮工具 turn：真 handler → tool_call_update 上屏 → turn_end
 async function runToolTurn(toolId, title, run) {
   rec.turns += 1;
+  curToolUseId = toolId;
   try {
     emit({ kind: 'session_info', agentSessionId: 'mock-as-1' });
     emit({ kind: 'tool_call', id: toolId, title, ts: Date.now(), parentId: '' });
     const r = await run();
+    // 与真桥 claude.js 同款：tool_result 落定后把本轮快照 staging 提交（或失败丢弃）
+    const st = stagingByToolUse.get(toolId);
+    if (st) {
+      try { await askExt('na.delivery.commit', { taskId: st.taskId, toolUseId: toolId, ok: !!(r && !r.isError), swGen: st.swGen }); } catch {}
+    }
     emit({ kind: 'tool_call_update', id: toolId, status: r.isError ? 'failed' : 'completed', result: resultText(r) });
     emit({ kind: 'message_chunk', text: r.isError ? '这一步没做成，就按上面的说明来。' : '已按你的要求操作页面，详情看上面的步骤结果。' });
     emit({ kind: 'turn_end', stopReason: r.isError ? 'error' : 'end' });
@@ -146,13 +162,26 @@ wss.on('connection', (ws) => {
       clearTimeout(p.timer);
       rec.extReplies.push({ id: m.id, ok: m.ok, result: m.result, error: m.error });
       if (m.ok) p.resolve(m.result ?? {});
-      else { const e = new Error(m.error?.message || '扩展错误'); e.code = m.error?.code; p.reject(e); }
+      else {
+        const e = new Error(m.error?.message || '扩展错误');
+        e.code = m.error?.code;
+        // 与真桥 server.js 同形：D6 错误协议字段挂上 Error（handler 据 e.deterministic === true
+        // 判「扩展结构化明确回执」；缺这些字段会误走桥侧超时分支）
+        if (m.error?.deterministic === true) {
+          e.reason = m.error.reason;
+          e.deterministic = true;
+          e.dispatchState = m.error.dispatchState;
+          if (m.error.navCode) e.navCode = m.error.navCode;
+        }
+        p.reject(e);
+      }
       return;
     }
     switch (m.op) {
       case 'hello':
         rec.hellos.push(m.params ?? {});
-        reply({ v: 2, token: 'mock-token' });
+        // 与真桥 server.js 同形：hello 应答带 refContractV1 能力位（扩展侧 _bridgeCaps 四象限判定）
+        reply({ v: 2, token: 'mock-token', caps: { refContractV1: true } });
         break;
       case 'agents.list':
         reply({ agents: [{ id: 'claude-code', name: 'Claude Code', authed: true, version: 'mock', defaultModel: 'claude-def' }] });
@@ -172,6 +201,19 @@ wss.on('connection', (ws) => {
           const r = await evalIn(pageSess, `document.getElementById('${id}')?.getAttribute('data-om-ref')`);
           return r ? `#${String(r).replace(/^omx-/, '')}` : '';
         };
+        // r43 B04：模型面引用的是任务级 external 整数（快照回执 na.entries 换算行），不是页内
+        // data-om-ref（omx-<innerN>）——首个快照两者巧合相等，同任务第二个快照起分叉（external
+        // 任务内永不复用，innerN 每批从 1 重编）。按真桥同源规则换算：读元素 data-om-ref 拿
+        // innerN，再从最近一次快照 do 回执的 na.entries 取该 innerN 的 external。引用旧 external
+        // 会解析到旧批条目、被主帧文档复核确定性拒绝（场景⑩钉的就是这个）
+        const refForExt = async (id) => {
+          const r = await evalIn(pageSess, `document.getElementById('${id}')?.getAttribute('data-om-ref')`);
+          const innerN = Number(String(r || '').replace(/^omx-/, '')) || 0;
+          const snaps = rec.extReplies.filter((x) => x.ok && x.result?.na?.entries);
+          const last = snaps[snaps.length - 1];
+          const ext = last?.result?.na?.entries?.find((e) => Number(e?.n) === innerN)?.external;
+          return Number.isInteger(ext) && ext > 0 ? `#${ext}` : '';
+        };
         if (text.includes('旧扩展也输入')) {
           // 旧扩展路径：真 handler + 缺 type 位 → 升级提示（UNSUPPORTED 先例），零反向请求零确认
           await runToolTurn('tu-old', 'page_type', () => pageTypeHandler(depsFor({ caps: { type: false } }), { ref: '#1', text: 'x' }));
@@ -182,9 +224,11 @@ wss.on('connection', (ws) => {
         } else if (text.includes('输入追加')) {
           await runToolTurn('tu-app', 'page_type', async () => pageTypeHandler(depsFor(), { ref: await refFor('q'), text: TYPE_APPEND, clear_first: false }));
         } else if (text.includes('敏感提交')) {
-          // B4 实链：敏感框 submit 的 GET 跳转把写入值带进查询参数——桥侧 formatPageTypeResult
-          // 的地址脱敏是真链路最后一道（SW 只去 hash，查询参数原样回传，r41 复审第 2 轮）
-          await runToolTurn('tu-sens-submit', 'page_type', async () => pageTypeHandler(depsFor(), { ref: await refFor('code2'), text: SECRET, submit: true }));
+          // R2-05 方案 A 实链：敏感写入审批后照执行、Enter → GET /typed.html?code=<值>，地址
+          // 出口只留 origin（回显链由内核 note 驱动的 formatter 截断）。本 turn 同时钉「落点页
+          // 第二次快照后引用 external 编号」的证据链：refForExt 按模型面换算行取号（refFor 会
+          // 错引旧批 #1、落 doc-changed 拒绝——mock 一度踩过这个坑）
+          await runToolTurn('tu-sens-submit', 'page_type', async () => pageTypeHandler(depsFor(), { ref: await refForExt('code2'), text: SECRET, submit: true }));
         } else if (text.includes('敏感')) {
           await runToolTurn('tu-sens', 'page_type', async () => pageTypeHandler(depsFor(), { ref: await refFor('code'), text: SECRET }));
         } else if (text.includes('输入到按钮')) {
@@ -209,7 +253,8 @@ wss.on('connection', (ws) => {
       case 'permission.respond':
         rec.responds.push(m.params ?? {});
         reply({ ok: true });
-        if (onRespond) { const f = onRespond; onRespond = null; f(m.params?.outcome); }
+        // r43 B 包 grant 分路：allow 回执行授权形状（{ok, grantTicket}），其余按拒绝收口
+        if (onRespond) { const f = onRespond; onRespond = null; f(String(m.params?.outcome || '') === 'allow' ? { ok: true, grantTicket: `g-${++permSeq}` } : { ok: false, outcome: m.params?.outcome }); }
         break;
       case 'session.cancel':
         reply({ ok: true });
@@ -368,18 +413,24 @@ try {
   const refCode = await evalIn(pageSess, `document.getElementById('code')?.getAttribute('data-om-ref')`);
   const refGo = await evalIn(pageSess, `document.getElementById('go')?.getAttribute('data-om-ref')`);
   check('快照给三个目标都种了 ref', !!refQ && !!refCode && !!refGo, JSON.stringify({ refQ, refCode, refGo }));
+  // r43 C 包 + B06：快照轮 tool_result 落定后有交付提交（na.delivery.commit，成功回执）——
+  // 后续写入轮的身份核对全靠这份权威交付集
+  check('快照轮 tool_result 后交付提交（tu-snap，成功回执）',
+    rec.extRequests.some((r) => r.op === 'na.delivery.commit' && r.params?.toolUseId === 'tu-snap' && r.params?.ok === true),
+    JSON.stringify(rec.extRequests.filter((r) => r.op === 'na.delivery.commit').map((r) => r.params)));
 
-  // ---- 场景 ②：覆盖写入（审批卡显示明文）----
+  // ---- 场景 ②：覆盖写入（审批卡只给字符数，B14 写入预览全量掩码）----
   const mark2 = rec.responds.length;
   const reqMark2 = rec.extRequests.length;
   await sendMsg('输入覆盖搜索框');
   const cards2 = await waitFor(permCards, '覆盖写入审批卡出现');
   const c2 = cards2[cards2.length - 1];
   check('写入审批卡 title=请求执行：page_type', c2.title === '请求执行：page_type', JSON.stringify(cards2));
-  check('审批卡带反查到的目标元素与明文（非敏感框用户必须看得见要写什么）',
+  check('审批卡带反查到的目标元素与字符数，不回显写入原文（B14）',
     c2.detail.includes(`向页面输入框写入 ${refQ}`)
     && c2.detail.includes('目标元素：<input>「站内搜索」')
-    && c2.detail.includes(`将写入：「${TYPE_PLAIN}」`), c2.detail);
+    && c2.detail.includes(`将写入 ${TYPE_PLAIN.length} 个字符（内容不展示）`)
+    && !c2.detail.includes(TYPE_PLAIN), c2.detail);
   await shot(chat, 'r41-type-card.png');
   await clickCard('.om-perm-allow');
   const reply2 = await waitFor(async () => {
@@ -389,7 +440,9 @@ try {
   check('页上真的写进去了（覆盖式）', (await qValue()) === TYPE_PLAIN, await qValue());
   check('结果注明当前页地址', reply2.includes(`（页面：${PAGE_URL}）`), reply2.slice(-200));
   const reqs2 = rec.extRequests.slice(reqMark2);
-  check('meta→do 两步反向请求，do 钉 meta 的 tabId 且 ref 归一',
+  // 写入轮不 stage 快照（真桥 claude.js 只对带 staging 关联的快照轮提交）——meta → do 两步，
+  // 没有交付提交
+  check('meta→do 两步反向请求，do 钉 meta 的 tabId 且 ref 归一（写入轮无交付提交）',
     reqs2.length === 2 && reqs2[0].op === 'page.type' && reqs2[0].params.mode === 'meta'
     && reqs2[1].params.mode === 'do' && reqs2[1].params.ref === String(refQ).replace('#', 'omx-')
     && reqs2[1].params.tabId != null
@@ -421,24 +474,26 @@ try {
     c4.detail.includes('目标元素：<textarea>（这是敏感输入框）') && !c4.detail.includes('「'), c4.detail);
   await shot(chat, 'r41-sensitive-card.png');
   await clickCard('.om-perm-allow');
+  // r43 R2-05（方案 A 拆分）：敏感框审批后照写入（掩码 + 审批 + 零回显）——桥路径
+  // sensitiveHardReject=false，内核不再注入层硬拒；敏感信号转脱敏注记随回执带回，结果文本
+  // 只给字符数与敏感标注（修复前 B04 曾把敏感硬拒带给桥路径：写入在注入层被拒、
+  // blocked_by_policy 上屏——违反方案 A，本轮恢复写入链）
+  const WROTE_LINE = `已写入 ${SECRET.length} 个字符到 <textarea>（这是敏感输入框）`;
   const reply4 = await waitFor(async () => {
     const t = await domText();
-    return t.includes(`已写入 ${SECRET.length} 个字符到 <textarea>（这是敏感输入框）`) ? t : '';
+    return t.includes(WROTE_LINE) ? t.slice(t.lastIndexOf(WROTE_LINE)) : '';
   }, '敏感框写入结果上屏');
-  check('结果文本零原文', !reply4.includes(SECRET), reply4.slice(-200));
-  // B4（复审第 2 轮）：敏感框结果的页面地址只留 origin——path/query 不回显。切片从敏感结果
-  // 自身起算：整屏对话里场景 ② 的非敏感结果带完整页地址，不能拿整屏断负
-  const sIdx4 = reply4.lastIndexOf(`已写入 ${SECRET.length} 个字符到 <textarea>（这是敏感输入框）`);
-  const sensTail = sIdx4 >= 0 ? reply4.slice(sIdx4) : '';
-  check('敏感框结果地址只留 origin（B4：path 不出现在本结果段）',
-    sensTail.includes(`（页面：http://vela.test:${pagePort}）`) && !sensTail.includes('/r41.html'), sensTail.slice(-200));
-  check('SECRET 全 DOM 零出现（textarea 值不进文本节点）', !(await allDom()).includes(SECRET));
+  check('敏感写入照执行（方案 A：审批后可写），结果只给字符数与敏感标注',
+    reply4.includes(WROTE_LINE), reply4.slice(-300));
+  check('结果文本零原文（展示面掩码不变）', !reply4.includes(SECRET), reply4.slice(-200));
+  check('页上敏感框真的写进去了', (await evalIn(pageSess, `document.getElementById('code').value`)) === SECRET, await evalIn(pageSess, `document.getElementById('code').value`));
+  check('SECRET 全 DOM 零出现（写入值在 textarea value，不进文本节点；展示面零回显）', !(await allDom()).includes(SECRET));
   check('敏感框轮恰好一次 permission.respond', roundResponds(mark4).length === 1 && roundResponds(mark4)[0].outcome === 'allow', JSON.stringify(roundResponds(mark4)));
 
   // ---- 场景 ⑤：非 input 元素明确报 not-editable（页上不被误写）----
   await sendMsg('输入到按钮上');
   await waitFor(permCards, '按钮写入审批卡出现');
-  check('按钮卡显示目标元素与明文（审批照常，执行才拦）', (await lastCard()).detail.includes('目标元素：<button>「普通按钮」') && (await lastCard()).detail.includes('将写入：「abc」'), (await lastCard()).detail);
+  check('按钮卡显示目标元素与字符数（审批照常，执行才拦；B14 写入行只给字符数）', (await lastCard()).detail.includes('目标元素：<button>「普通按钮」') && (await lastCard()).detail.includes(`将写入 ${'abc'.length} 个字符（内容不展示）`) && !(await lastCard()).detail.includes('将写入：「abc」'), (await lastCard()).detail);
   await clickCard('.om-perm-allow');
   const reply5 = await waitFor(async () => {
     const t = await domText();
@@ -538,9 +593,11 @@ try {
   }, '旧序号审批卡出现');
   check('旧序号卡注明找不到对应元素（反查失败不拦审批）', c10.detail.includes('快照序号已找不到对应元素'), c10.detail);
   await clickCard('.om-perm-allow');
+  // r43 B04：do 在真输入前做主帧换代复核——换文档后的旧序号走确定性 stale-generation
+  //（doc-changed），不再落旧路径注入后的「ref 已过期」（与 verify-page-act 场景④续同口径）
   const reply10 = await waitFor(async () => {
     const t = await domText();
-    return t.includes('输入执行失败') && t.includes('ref 已过期') ? t : '';
+    return t.includes('输入执行失败') && t.includes('页面已跳转或已更换文档') ? t : '';
   }, '旧序号失败上屏');
   check('旧序号明确报错（会话未挂）', reply10.includes('输入执行失败'), reply10.slice(-200));
 
@@ -555,10 +612,9 @@ try {
   check('升级提示上屏（UNSUPPORTED 文案）', reply11.includes(PAGE_TYPE_UNSUPPORTED_TEXT.slice(0, 30)), reply11.slice(-200));
   check('旧扩展路径零反向请求零确认', rec.extRequests.length === reqMark11 && rec.responds.length === mark11);
 
-  // ---- 场景 ⑨b：敏感框 submit 的 GET 跳转——地址出口只留 origin，查询参数零回显（B4 实链）----
-  // 落点页有自己的敏感验证码框（Enter → /typed.html?code=<写入值>，Codex B4 复现链）：先重新
-  // 快照种 ref，再敏感提交，验证真 SW 回执（只去 hash、查询参数原样）过真 handler 后零回显。
-  // 等待判定一律钉「最后一张卡 / 最后一段结果」且特征唯一（此前场景已有同文案卡，防拿旧卡断言）
+  // ---- 场景 ⑨b：敏感框 submit 实链（R2-05 方案 A 恢复：写入 + Enter → 真实 GET 导航）----
+  // 桥路径敏感写入审批后照执行；查询串回显链由「内核 note → 全地址只留 origin」截断：落点
+  // 地址带 ?code=<SECRET>，结果文本只给 origin。先重新快照种 ref（落点页自己的敏感验证码框）。
   await sendMsg('快照一下这页');
   await waitFor(async () => {
     const c = await lastCard();
@@ -569,6 +625,7 @@ try {
     const t = await domText();
     return t.split('（可交互元素共').length - 1 >= 2 ? t : '';
   }, '落点页快照结果上屏');
+  const urlBefore9b = await activeUrl();
   await sendMsg('敏感提交落点验证码');
   const c9b = await waitFor(async () => {
     const c = await lastCard();
@@ -576,25 +633,28 @@ try {
       && c.detail.includes(`将写入 ${SECRET.length} 个字符（内容不展示）`)
       && c.detail.includes('写入后将按 Enter 提交') ? c : '';
   }, '敏感提交审批卡出现');
-  check('敏感提交卡只给字符数零原文（红线）',
+  check('敏感提交卡只给字符数零原文（红线，审批面不变）',
     c9b.detail.includes(`将写入 ${SECRET.length} 个字符（内容不展示）`) && !c9b.detail.includes(SECRET), c9b.detail);
   await clickCard('.om-perm-allow');
+  const WROTE_LINE9B = `已写入 ${SECRET.length} 个字符到 <textarea>（这是敏感输入框）`;
   const reply9b = await waitFor(async () => {
     const t = await domText();
-    const mark = `已写入 ${SECRET.length} 个字符到 <textarea>（这是敏感输入框）`;
-    return t.split(mark).length >= 3 ? t.slice(t.lastIndexOf(mark)) : '';
-  }, '敏感提交结果上屏');
-  check('敏感提交：Enter + 导航 + 旧序号失效事实照常注明',
-    reply9b.includes('；已派发 Enter 提交') && reply9b.includes('旧快照序号已失效'), reply9b.slice(-300));
-  check('敏感提交地址只留 origin（B4 硬线：查询参数值与 path 零回显）',
-    reply9b.includes(`（页面：http://vela.test:${pagePort}）`)
-    && reply9b.includes(`导航到了 http://vela.test:${pagePort}`)
-    && !reply9b.includes('code=')
-    && !reply9b.includes('/typed.html'), reply9b.slice(-300));
-  check('敏感提交结果段零原文', !reply9b.includes(SECRET), reply9b.slice(-300));
+    // 锚定到本轮消息之后取尾段——④ 的写入行在 DOM 里渲染两份（步骤行 + 结果块），按全局
+    // 次数等会在本轮还没回执时就误匹配
+    const tail = t.slice(t.lastIndexOf('敏感提交落点验证码'));
+    return tail.includes(WROTE_LINE9B) ? tail.slice(tail.lastIndexOf(WROTE_LINE9B)) : '';
+  }, '敏感提交写入结果上屏');
+  check('敏感提交照执行（方案 A）：已写入 + Enter + 导航注明',
+    reply9b.includes(WROTE_LINE9B)
+    && reply9b.includes('已派发 Enter 提交')
+    && reply9b.includes(`导航到了 http://vela.test:${pagePort}。若是整页跳转`), reply9b.slice(-400));
+  check('查询串零回显：结果文本只有 origin、零 SECRET 零查询参数',
+    !reply9b.includes(SECRET) && !reply9b.includes('?code='), reply9b.slice(-300));
   const after9b = await activeUrl();
-  check('页面真的带查询参数跳了（证明脱敏不是没发生）',
-    after9b.startsWith(`http://vela.test:${pagePort}/typed.html?`), after9b.split('?')[0]);
+  check('Enter 真的派发：落点页整页跳转到带查询串的地址（页面自己的 GET 链）',
+    after9b === `http://vela.test:${pagePort}/typed.html?code=${encodeURIComponent(SECRET)}`, `${urlBefore9b} -> ${after9b}`);
+  const doReply9b = rec.extReplies.filter((x) => x.ok && x.result?.navChanged !== undefined).pop();
+  check('do 回执带 navChanged=true 与 typedLen', doReply9b?.result?.navChanged === true && doReply9b?.result?.typedLen === SECRET.length, JSON.stringify(doReply9b?.result));
 
   // ---- 协商对账：真实扩展端 hello 上报 type 位 ----
   check('真实扩展端 hello 上报 caps.pageTypeV1=true', rec.hellos.some((h) => h?.caps?.pageTypeV1 === true), JSON.stringify(rec.hellos[0]));

@@ -234,7 +234,8 @@ export function collectAnchors() {
 
 // 可交互元素快照：编号 + 打 data-om-ref。只列可见元素，本扩展自己的浮层跳过
 // 第 2 参 verifies（r42 B11①）：扩展侧从 nav.pendingFor 带进来的待验证探针
-// [{ key, kind: 'submit'|'overlay', baseline }]——在页内就地对照后置条件，结果随回执带回：
+// [{ actionId?, key, kind: 'submit'|'overlay', baseline }]——在页内就地对照后置条件，结果随回执带回：
+// [{ actionId, key, ok, evidence? }]（r43 D2：快照验证按 actionId 回填；key 兜底旧口径）
 //   submit  结构变化 + 内容增长 + 无错误页线索 = 提交生效（修复轮 2 B03；旧基线无 sig ≈ 旧行为）
 //   overlay 遮罩清零 + 目标落点成立 + 目标中心点不被遮罩盖住 = 点击生效（修复轮 2 B04；
 //           旧基线无 target ≈ 只看计数）
@@ -435,7 +436,10 @@ export function snapInteractive(maxItems, verifies) {
     const nowMask = maskCount();
     verifyOut = [];
     for (const v of verifies) {
-      if (!v || typeof v !== 'object' || typeof v.key !== 'string') continue;
+      if (!v || typeof v !== 'object') continue;
+      // r43 D2：身份按 actionId（实例账本）；旧口径仅 key 也收（扩展侧按键匹配兜底）
+      if (typeof v.actionId !== 'string' && typeof v.key !== 'string') continue;
+      const vid = typeof v.actionId === 'string' ? v.actionId : null;
       const b = v.baseline && typeof v.baseline === 'object' ? v.baseline : {};
       if (v.kind === 'submit' && typeof b.chars === 'number') {
         const struct = nowNodes !== b.nodes || bodySig() !== b.sig;
@@ -446,7 +450,7 @@ export function snapInteractive(maxItems, verifies) {
           }
           return false;
         })();
-        verifyOut.push({ key: v.key, ok: struct && grew && !errClue });
+        verifyOut.push({ ...(vid ? { actionId: vid } : {}), key: v.key, ok: struct && grew && !errClue });
       } else if (v.kind === 'overlay' && typeof b.maskCount === 'number') {
         const t = b.target && typeof b.target === 'object' && b.target.sel ? document.querySelector(b.target.sel) : null;
         let targetOk;
@@ -468,7 +472,7 @@ export function snapInteractive(maxItems, verifies) {
           if (!p || typeof p.closest !== 'function') return false;
           try { return !!p.closest(MASK_SEL); } catch { return false; }
         })();
-        verifyOut.push({ key: v.key, ok: nowMask === 0 && targetOk && !hitMask });
+        verifyOut.push({ ...(vid ? { actionId: vid } : {}), key: v.key, ok: nowMask === 0 && targetOk && !hitMask });
       }
     }
   }
@@ -520,6 +524,119 @@ export function overlayProbe(ref) {
   return out;
 }
 
+// R2-03 S03：提交词命中位置探针——候选内容证据的真实采集端。判定一个词（提交词）在活
+// DOM 里是否【只】出现在导航链接（<a> 文本）里：hit=活内容里找得到（链接文本或正文）；
+// navOnly=找得到且正文（链接祖先之外的文本节点）与 document.title 都不再包含它。正文 /
+// 标题命中若全部来自导航链接（页面菜单恰好列着提交词），不算「提交结果页」的证据。
+// S03 内核改按文本节点 + 祖先元素判定命中位置——修复前「把每条链接文本从 body.textContent
+// 里删掉」会连同正文里的同文词一并删掉（导航链接 Vela + 正文 Article about Vela 误判
+// navOnly:true）。script/style/template/noscript 里的文本不采（与正文采集一致的可见范围：
+// 不可见代码里的同文词不是页面内容）。自包含：executeScript func 注入（只序列化函数本体，
+// 不引外部辅助）
+export function navLinkProbe(word) {
+  try {
+    // r43 R5-04：浏览器空白折叠——跨内联节点的文本在渲染时折叠连续空白（"Vela <b> Pro</b>"
+    // 渲染成 "Vela Pro"），聚合串原样拼接会多出空格判不中；聚合与词统一折叠后比对
+    const fold = (s) => String(s || '').toLowerCase().replace(/\s+/g, ' ');
+    const w = fold(word).trim();
+    if (!w) return { hit: false, navOnly: false };
+    let navHit = false;
+    let bodyHit = false;
+    // 隐藏容器判定（script/style/template/noscript）——主循环与链接聚合共用同一可见范围
+    const hiddenFrom = (from) => {
+      for (let e = from; e && e.nodeType === 1; e = e.parentElement) {
+        const tag = e.tagName;
+        if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'TEMPLATE' || tag === 'NOSCRIPT') return true;
+      }
+      return false;
+    };
+    // r43 R5-04：渲染层面的隐藏判定（hidden 属性 / display:none / visibility:hidden）——
+    // 与正文采集（innerText 读面）统一的可见文本规则：不在渲染树里的文本不是页面内容。
+    // 链接聚合读到隐藏后代会把可见词拼错（<a>Ve<span display:none>x</span>la</a> 聚合成
+    // Vexla，可见的 Vela 判不出命中位置——评审 R5-04）；正文侧读到它会造成隐藏内容的假
+    // 命中。判定链：hidden 属性 → checkVisibility（Chromium，祖先 display:none 一并算）→
+    // getComputedStyle 降级（只看元素自身；Node 测试环境无此全局自动跳过）。判不了的按可见算。
+    // visCache：同一元素的判定只做一次（祖先链逐节点都要问）
+    const visCache = new Map();
+    const isHiddenEl = (el) => {
+      if (visCache.has(el)) return visCache.get(el);
+      let v = false;
+      try { if (el.hidden === true) v = true; } catch { /* 判不了按可见 */ }
+      if (!v) {
+        try {
+          if (typeof el.checkVisibility === 'function' && !el.checkVisibility({ checkVisibilityCSS: true })) v = true;
+        } catch { /* 判不了按可见 */ }
+      }
+      if (!v) {
+        try {
+          const cs = typeof getComputedStyle === 'function' ? getComputedStyle(el) : null;
+          if (cs && (cs.display === 'none' || cs.visibility === 'hidden')) v = true;
+        } catch { /* 判不了按可见 */ }
+      }
+      visCache.set(el, v);
+      return v;
+    };
+    const walker = document.createTreeWalker(document.body || document.documentElement, 4); // 4 = SHOW_TEXT
+    const linkAgg = new Map(); // 最近 <a> 祖先 → 聚合串（r43 R5-04：随主遍历逐可见节点累加）
+    // r43 R5-05：正文分支与链接分支一致的跨内联节点匹配——无链接祖先的文本节点按最近
+    // 块级祖先分桶累加（相邻文本节点块级祖先不同则不拼接，跨块边界不误拼）。逐节点匹配
+    // 在词被 inline 标签拆分（Article about Ve+<em>la</em>）时两头都不完整，链接命中会
+    // 整体否决真实正文证据（评审 R5-05：navOnly:true → insufficient → returned，8870202
+    // 的 verified-success 行为回归）。块级标签清单与正文采集（htmlToText 的 BLOCK）同口径
+    const BODY_BLOCK_TAGS = ['P', 'DIV', 'SECTION', 'ARTICLE', 'LI', 'TR', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6',
+      'PRE', 'BLOCKQUOTE', 'DD', 'DT', 'TABLE', 'UL', 'OL', 'HEADER', 'FOOTER', 'MAIN'];
+    const bodyAgg = new Map(); // 最近块级祖先（null = 直挂 body 的裸文本哨兵桶）→ 聚合串
+    for (let n = walker.nextNode(); n; n = walker.nextNode()) {
+      let linkEl = null;
+      let blk = null;
+      let hidden = false;
+      for (let e = n.parentElement; e && e.nodeType === 1; e = e.parentElement) {
+        const tag = e.tagName;
+        if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'TEMPLATE' || tag === 'NOSCRIPT') { hidden = true; break; }
+        if (!linkEl && tag === 'A') linkEl = e;
+        if (!blk && BODY_BLOCK_TAGS.indexOf(tag) !== -1) blk = e;
+        if (isHiddenEl(e)) { hidden = true; break; }
+      }
+      if (hidden) continue;
+      if (linkEl) {
+        // r43 R4-07：按链接祖先聚合可见文本——词跨内联节点拆分（<a>Ve<b>la</b></a>）时逐
+        // 节点匹配两头都不完整（无单节点完整命中），而 extractArticle 的聚合读面（innerText）
+        // 拼得出完整词，纯链接命中会被误当正文成功证据。整词只活在链接里就算导航命中。
+        // r43 R5-04：聚合随主遍历逐可见节点累加（隐藏后代节点在祖先链检查处已跳过，天然
+        // 不进串），不再对 linkEl 单独开 walker——隐藏 span 夹在拆分文本之间的评审复现页
+        // （Ve<span display:none>x</span>la）不再拼出 Vexla；位置归属（最近 <a> 祖先）不变
+        linkAgg.set(linkEl, (linkAgg.get(linkEl) || '') + String(n.nodeValue || '').toLowerCase());
+      } else if (String(n.nodeValue || '').trim()) {
+        // r43 R5-05：正文节点按最近块级祖先累加（保留命中所属位置：正文命中记正文、
+        // 链接命中记链接，两桶互不混）；纯空白节点不进桶（无行盒的折叠空白不构成内容）
+        const key = blk;
+        bodyAgg.set(key, (bodyAgg.get(key) || '') + String(n.nodeValue || '').toLowerCase());
+      }
+    }
+    // r43 R4-07：聚合是逐节点匹配的超集，单节点完整命中的旧形状不受影响；
+    // r43 R5-04：聚合串与词统一过空白折叠再比对
+    for (const agg of linkAgg.values()) {
+      if (fold(agg).includes(w)) { navHit = true; break; }
+    }
+    // r43 R5-05：正文聚合判定——同块内 inline 拆分（含词侧空白折叠）拼得完整词即正文命中
+    for (const agg of bodyAgg.values()) {
+      if (fold(agg).includes(w)) { bodyHit = true; break; }
+    }
+    const hit = navHit || bodyHit;
+    const title = String(document.title || '').toLowerCase();
+    return { hit, navOnly: hit && !bodyHit && !title.includes(w) };
+  } catch { return { hit: false, navOnly: false }; }
+}
+
+// R3-02：读取凭据探针——同一次注入带回【本帧自己的地址】与【注入命中的文档 id】
+//（documentId 由注入框架附在返回行上，函数本体只回 URL）。读取凭据 = url + documentId
+// 成对：权限判定针对 cred.url 所代表的文档，之后的一切读取以 cred.documentId 定点注入
+//（身份失配注入框架直接报错 = 结构性强迫零读取）。自包含：executeScript func 注入
+//（只序列化函数本体，不引外部辅助）
+export function credProbe() {
+  return { url: location.href };
+}
+
 // 按 ref 真实点击：完整鼠标事件序列（pointer/mouse down-up-click，中心点坐标，事件冒泡穿透
 // shadow 边界），比 el.click() 兼容 React 合成事件与 mousedown/mouseup 分步监听的站点。
 // 合成事件 isTrusted=false，行为检测严格的站点可能不响应——已知边界。
@@ -528,9 +645,47 @@ export function overlayProbe(ref) {
 // 调用方拿到 href 后就地读内容，原页面保持不动。只拦会整页跳转的 http(s) 链接（排除
 // target=_blank 与 download）；页面 JS 处理器里的跳转（location.href=）拦不住，由调用方
 // 的 tabs API 地址比对兜底告知
-export function clickByRef(ref, suppressNav) {
-  const el = document.querySelector(`[data-om-ref="${ref}"]`);
-  if (!el) return { ok: false, error: 'ref 已过期（页面可能已重渲染或已跳转），请重新 snapshot_interactive' };
+// r43 B04：第 3~5 参为契约注入载荷（五参拆分，TRD：identityStrict / sensitiveHardReject 独立布尔）。
+// expect 非 null 且 identityStrict=true = 契约硬化路径（LLM click_element / 桥 page_click 的 do）：
+// 副作用发生前按固定次序复核——①ref 全量唯一命中（多个同 ref 重打编号撞车都算过期）②对象身份
+// （isConnected + 隔离世界 __omState.elems 的 (token, ref) 成对校验，复制属性替换节点拿不到原对象
+// 的在册记录）③sensitiveHardReject=true 时敏感输入框硬拒（不派发不点击，回执 error:'sensitive'；
+// =false 保留遮罩回执语义：点击照常、回执脱敏）④focus 触发可能的友重渲染 ⑤复核二段（重新唯一
+// 命中 + 对象同一 + 成对一致——过不了在挂同页拦截与派发之前收口，拒绝路径不泄漏 once 监听）。
+// 身份拒绝回执独立 code：ref-stale / identity-changed / sensitive，都在任何鼠标事件派发之前返回。
+// 两参旧调用（无 expect）保持既有行为逐字节不变：只按 DOM 属性查找，缺属性给过期报错
+export function clickByRef(ref, suppressNav, expect, identityStrict, sensitiveHardReject) {
+  const hardened = expect != null && typeof expect === 'object' && identityStrict === true;
+  let el = null;
+  let S = null;
+  let rec = null;
+  if (hardened) {
+    // ①ref 查询：全量唯一命中——多个同 ref（重打编号撞车）与没有都按过期拒
+    const hits = document.querySelectorAll(`[data-om-ref="${ref}"]`);
+    if (hits.length !== 1) return { ok: false, error: 'ref-stale' };
+    el = hits[0];
+    if (!el || !el.isConnected) return { ok: false, error: 'ref-stale' };
+    // ②身份：对象同一（WeakMap 按元素对象记，换新对象就没有记录）+ token/ref 成对一致
+    S = (globalThis.__omState ||= { elems: new WeakMap() });
+    rec = S.elems.get(el);
+    if (!rec || rec.token !== expect.token || rec.ref !== expect.ref) return { ok: false, error: 'identity-changed' };
+    // ③敏感硬拒（sensitiveHardReject 独立布尔）：密码 / 验证码 / 卡号框即便身份一致也不点
+    if (sensitiveHardReject === true
+      && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA')) {
+      const hitView = sensitiveFieldView(el);
+      if (hitView) return { ok: false, error: 'sensitive', ...(hitView.note ? { note: hitView.note } : {}) };
+    }
+    // ④focus 提前：触发页面可能的友重渲染，复核二段在同页拦截挂载与派发之前收口
+    try { if (typeof el.focus === 'function') el.focus(); } catch { /* 不可聚焦元素 */ }
+    // ⑤复核二段：focus 重渲染后重新唯一命中 + 对象同一 + 成对一致
+    const hits2 = document.querySelectorAll(`[data-om-ref="${ref}"]`);
+    if (hits2.length !== 1 || hits2[0] !== el || !el.isConnected) return { ok: false, error: 'ref-stale' };
+    const rec2 = S.elems.get(el);
+    if (!rec2 || rec2.token !== rec.token || rec2.ref !== rec.ref) return { ok: false, error: 'identity-changed' };
+  } else {
+    el = document.querySelector(`[data-om-ref="${ref}"]`);
+    if (!el) return { ok: false, error: 'ref 已过期（页面可能已重渲染或已跳转），请重新 snapshot_interactive' };
+  }
   // 下面两个函数是 src/perm/sensitive-input.js 与 src/perm/sensitive-view.js 的源码原样嵌入
   //（规则只留一份：那边改了，单测会比较五个出口嵌入的文字，不一致就红）。除此之外完全自包含
 
@@ -682,18 +837,31 @@ export function clickByRef(ref, suppressNav) {
 // 写了什么不出扩展页这条链；敏感框另带遮罩标注）。clearFirst=false 保留原值追加。
 // 下面两个函数是 src/perm/sensitive-input.js 与 src/perm/sensitive-view.js 的源码原样嵌入
 //（规则只留一份：那边改了，单测会比较五个出口嵌入的文字，不一致就红）。除此之外完全自包含
-// r42 type_text：第 5 参 expect（{ token, ref } 写前复核载荷）非空 = LLM 工具路径——写前复核
-// 按固定次序走：①ref 全量唯一命中（多个 / 没有都算过期）②身份（isConnected + 隔离世界
-// __omState.elems 的 (token, ref) 成对校验，防互换属性）④focus ⑤复核二段（focus 重渲染后重新
-// 按 ref 查询：对象同一 + 成对一致 + 完整敏感复核——inputType∈{password,email,tel} 与
-// isSensitiveInput 全规则重算）⑥写入（失败 = write-failed）。失败一律 { ok:false, error:分类码 }，
-// 零写入零回显；回执只回字符数（URL 不回执）。expect 为空（桥 page_type / SW om:page-type 的
-// 四参旧路径）保持既有行为逐字节不变：write 失败仍回 ok:true、敏感复核不触发
-export function typeByRef(ref, text, clearFirst, submit, expect) {
-  const hardened = expect != null && typeof expect === 'object';
+// r42 type_text：expect（{ token, ref } 写前复核载荷）非空且 identityStrict === true = 硬化
+// 路径——写前复核按固定次序走：①ref 全量唯一命中（多个 / 没有都算过期）②身份（isConnected +
+// 隔离世界 __omState.elems 的 (token, ref) 成对校验，防互换属性）④focus ⑤复核二段（focus 重
+// 渲染后重新按 ref 查询：对象同一 + 成对一致 + 完整敏感复核——inputType∈{password,email,tel}
+// 与 isSensitiveInput 全规则重算）⑥写入（失败 = write-failed）。身份失败一律
+// { ok:false, error:分类码 }，零写入零回显；回执只回字符数（URL 不回执）。
+// r43 R2-05 仿 clickByRef 拆分两开关：sensitiveHardReject 独立布尔——true（LLM type_text）维持
+// 敏感硬拒（{ok:false,error:'sensitive'}，真输入前收口）；false（桥 page_type，方案 A：
+// 掩码+审批+零回显）审批后照写入，敏感信号转脱敏注记随回执带回（note:'这是敏感输入框'，
+// 桥侧据此把全部地址出口只留 origin）。expect 为空（旧四参调用）保持既有行为逐字节不变：
+// write 失败仍回 ok:true、敏感复核不触发。
+// r43 R3-04：敏感信号单调累积——meta（focus 前）、复核二段（focus 后）、当前值、预计写入值、
+// 实际回读值各阶段任一命中即置位，后续阶段只能置位不能清除（页面在快照后把普通框换成密码框、
+// focus 处理器又翻回去的动态类型变化，focus 前的命中不再丢失）。回执层的 uncertain（写入
+// 注入没有按时返回）本就按敏感收口（桥侧结果格式化 r.uncertain 直接入集），内核无此阶段
+export function typeByRef(ref, text, clearFirst, submit, expect, identityStrict, sensitiveHardReject) {
+  const hardened = expect != null && typeof expect === 'object' && identityStrict === true;
   let el = null;
   let S = null;
   let rec = null;
+  // r43 R2-05：脱敏注记——任一敏感阶段命中时置位（sensitiveHardReject=false 不拒写），随硬化
+  // 回执带回。单调：置位后不被任何后续阶段清除
+  let sensNote = '';
+  // R3-04：复核二段的 attrs 提到函数级——实际回读值复判复用同一份属性面（只换 type / value）
+  let attrs2 = null;
   if (hardened) {
     // ①ref 查询：全量唯一命中——多个同 ref（重打编号撞车）与没有都按过期拒
     const hits = document.querySelectorAll(`[data-om-ref="${ref}"]`);
@@ -826,6 +994,18 @@ export function typeByRef(ref, text, clearFirst, submit, expect) {
     return { value: '（已隐藏）', note: '这是敏感输入框' };
   }
   const view = sensitiveFieldView(el);
+  // r43 R4-04：meta（focus 前）判敏与预检 / focus 后复核统一成同一把尺子（全规则 + 裸
+  // password/email/tel 类型，同 pageFacts 预检与复核二段）——只按 view（isSensitiveInput
+  // 全规则）判时，快照后、执行前被换成 email / tel 的框漏判（裸 email/tel 不在全规则里，
+  // focus 处理器再翻回 text 后复核二段的显式类型检查同样落空）→ 桥侧 submit 跳转地址
+  // 原样回显写入值、LLM 侧不硬拒。命中照旧单调累积：硬拒在 focus 与写入之前收口（硬化
+  // 路径按开关分流，R3-04 口径），桥路径记注记不拒写。非硬化旧路径行为不变
+  const metaType = String(el.type || '').toLowerCase();
+  const metaHit = view || metaType === 'password' || metaType === 'email' || metaType === 'tel';
+  if (metaHit && hardened) {
+    if (sensitiveHardReject === true) return { ok: false, error: 'sensitive' }; // 回执形状与复核二段硬拒一致（R2-05 钉死）
+    sensNote = (view && view.note) || '这是敏感输入框';
+  }
   const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
   const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
   // ④focus（既有行为）：触发可能的友重渲染，复核二段在它之后
@@ -856,7 +1036,7 @@ export function typeByRef(ref, text, clearFirst, submit, expect) {
     // 判敏取「本次写入后的最终值」（B01）：只看现有值时，写之前为空的验证码框首写六位
     // 数字会漏判；密码框掩码口径不变（仍按空算）。与下方写入用的是同一个表达式
     const nextValue = (clearFirst === false ? String(el.value || '') : '') + String(text == null ? '' : text);
-    const attrs2 = {
+    attrs2 = {
       type: type2,
       autocomplete: el.getAttribute('autocomplete'),
       name: el.getAttribute('name'),
@@ -869,17 +1049,24 @@ export function typeByRef(ref, text, clearFirst, submit, expect) {
       inputmode: el.getAttribute('inputmode'),
       pattern: el.getAttribute('pattern'),
     };
+    // r43 R2-05：敏感复核的处置按 sensitiveHardReject 分流——true（LLM type_text）维持硬拒
+    //（{ok:false,error:'sensitive'}，真输入前收口）；false（桥 page_type，方案 A）不拒写，
+    // 敏感信号转脱敏注记（sensNote）随回执带回。判定口径本身不变：全规则 + password/email/tel
     if (isSensitiveInput(attrs2) || type2 === 'password' || type2 === 'email' || type2 === 'tel') {
-      return { ok: false, error: 'sensitive' };
+      if (sensitiveHardReject === true) return { ok: false, error: 'sensitive' };
+      sensNote = '这是敏感输入框';
     }
     // 现值同样查敏（修复轮 2 B01）：预置值本身像验证码 / 卡号的框，最终值表达式在
-    // clear_first 缺省清空时把预置值洗掉会漏判——现值与最终值任一命中即硬拒绝（保守侧）。
-    // 值只进判定不出页面：回执零回显，语义与上方敏感拒绝一致
+    // clear_first 缺省清空时把预置值洗掉会漏判——现值与最终值任一命中即按敏感处置（保守侧）。
+    // 值只进判定不出页面：回执零回显，处置与上方敏感分流一致
     if (type2 !== 'password') {
       const curValue = String(el.value || '');
       if (curValue) {
         const attrsNow = { ...attrs2, value: curValue };
-        if (isSensitiveInput(attrsNow)) return { ok: false, error: 'sensitive' };
+        if (isSensitiveInput(attrsNow)) {
+          if (sensitiveHardReject === true) return { ok: false, error: 'sensitive' };
+          sensNote = '这是敏感输入框';
+        }
       }
     }
   }
@@ -890,6 +1077,18 @@ export function typeByRef(ref, text, clearFirst, submit, expect) {
   // 只以 setter 异常判成功会把「写了但页面没收」当 ok 回执还派发提交事件。回读按空 / 非空比对
   //（不比精确值：原生归一化差异不算失败）；不符按写失败收口，不派发任何事件。仅 hardened 路径
   if (hardened && (next ? String(el.value || '') === '' : String(el.value || '') !== '')) wrote = false;
+  // R3-04：实际回读值入集——写进去的最终内容（页面 setter 可能归一化变形，与预计写入值不同）
+  // 再过一遍判敏，命中按同一开关分流：硬拒路径到此不再派发任何事件（值已落框、页面未被告知，
+  // 与 write-failed 同一姿势）；桥路径注记照带、写入照常收场。没写进去时回读的是旧值，旧值
+  // 已在复核二段的现值检查里查过，不重复
+  if (hardened && wrote) {
+    const backValue = String(el.value || '');
+    const backType = String(el.type || '').toLowerCase();
+    if (backValue && backType !== 'password' && attrs2 && isSensitiveInput({ ...attrs2, type: backType, value: backValue })) {
+      if (sensitiveHardReject === true) return { ok: false, error: 'sensitive' };
+      sensNote = '这是敏感输入框';
+    }
+  }
   if (hardened && !wrote) {
     // B02③：写入已失败还派发 input/change/Enter，会把半失败状态当提交推给页面——
     // hardened 路径立即按 write-failed 返回，不再派发任何事件；旧路径行为不变（照常回执）
@@ -918,11 +1117,13 @@ export function typeByRef(ref, text, clearFirst, submit, expect) {
   }
   if (hardened) {
     // ⑥expect 路径回执：只回字符数 + 提交标记 + 提交前基线（标题 / 全文字符数 / 节点数，
-    // 后置条件对照用，机器消费不出扩展；URL 不回执——路径段也可能含搜索文本）
+    // 后置条件对照用，机器消费不出扩展；URL 不回执——路径段也可能含搜索文本）。
+    // R2-05：桥路径敏感命中带脱敏注记（桥侧据此全地址只留 origin、目标行加敏感标注）
     return {
       ok: true,
       typedLen: String(text == null ? '' : text).length,
       ...(submit ? { submit: true } : {}),
+      ...(sensNote ? { note: sensNote } : {}),
       baseline,
     };
   }

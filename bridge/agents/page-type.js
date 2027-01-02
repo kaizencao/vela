@@ -36,8 +36,10 @@
 // 这里只借 SDK 的 tool() 定义工具
 import { tool } from '@anthropic-ai/claude-agent-sdk';
 
-// omxRefOf 沿 page-act.js 复用（同文件单向 import 不成环）；server 名留同值副本 + 单测钉相等
-import { omxRefOf, PAGE_ACT_SERVER_NAME } from './page-act.js';
+// omxRefOf 沿 page-act.js 复用（同文件单向 import 不成环）；server 名留同值副本 + 单测钉相等。
+// r43 B 包：执行授权票据失效文案同源复用（page_type 与 click 同一授权通道）
+import { omxRefOf, PAGE_ACT_SERVER_NAME, PAGE_ACT_GRANT_STALE_TEXT, originOnlyAddress } from './page-act.js';
+import { formatNavErrorText, navErrorBlock, approvalRefusalText, semanticKeyOf, HOLD_CARD_LINE, classifyWireReceipt } from './contracts.js';
 
 // 与 page-tool.js 的 PAGE_SERVER_NAME 同值（import page-tool 会成环，留同值副本 + 单测钉相等）
 export const PAGE_TYPE_SERVER_NAME = 'vela-page';
@@ -77,15 +79,28 @@ export const PAGE_TYPE_UNSUPPORTED_TEXT =
 export const PAGE_TYPE_DENIED_TEXT =
   '用户在 Vela 中拒绝了这次页面输入。不要重复尝试输入，向用户说明你想做什么，或改用其他方式。';
 
+// r43 修复 B06 身份严格（四态交叉表第 4 行收严为全场景，双向拒绝桥侧半边）：新桥 + 旧扩展
+// （caps 无 refContractV1）的输入写入一律结构化拒绝——没有交付契约，执行前无法经 SW 权威
+// 登记复核「审批过的那个输入框」还是不是同一个（审批与执行之间被页面换掉无法察觉；敏感框
+// 零回显防线依赖这份复核），拒绝并注明升级路径。错误码 cap-missing 写进文案供测试钉住
+export const PAGE_TYPE_CAP_MISSING_TEXT =
+  '当前连接的 Vela 扩展缺少身份契约能力（refContractV1，扩展版本过旧），对输入框的写入'
+  + '无法在执行前复核目标身份（错误码 cap-missing）。请让用户在浏览器里更新 Vela 扩展后重试；'
+  + '在此之前不要对本页输入框发起写入。';
+
+// B06 身份要素缺失（桥接组件没把关联带到：taskId / toolUseId / swGen 任一）——同收 cap-missing
+export const PAGE_TYPE_IDENTITY_TEXT =
+  '这次页面输入缺少身份关联（taskId / toolUseId / swGen 任一缺失，错误码 cap-missing）：'
+  + '没有交付证据的写入不执行。请更新 Vela 桥接组件后重试。';
+
 function textResult(text) {
   return { content: [{ type: 'text', text }], isError: true };
 }
 
 // page_type 审批卡 detail：把 meta 反查到的目标输入框与要写入的内容翻成一行行文字（镜像
-// clickDetail——#3 是什么用户判断不了）。红线：敏感输入框（meta 回执 note === '这是敏感输入框'，
-// 防回执形状变化兼容 element.sensitive === true）只给字符数、目标行只给标签与标注（不引用
-// 任何 text/aria/value 引号文本——textarea 的 text 是已有内容，r41 复审第 2 条），绝不回显
-// 要写的内容；非敏感框显示明文——用户必须看得见要写什么才能批准。反查失败不拦审批（沿 click 文案）
+// clickDetail——#3 是什么用户判断不了）。红线（TRD §3.5 冻结口径，r43 修复轮 B14 收口）：
+// 写入预览一律只给字符数、绝不回显要写的内容；目标行只给标签与无障碍名（字段的「名字」），
+// 不引任何 text/value 内容文本。反查失败不拦审批（沿 click 文案）
 export function typeDetail({ ref, element, text, clearFirst, submit }) {
   const lines = [];
   const d = element && typeof element === 'object' ? element : null;
@@ -95,16 +110,20 @@ export function typeDetail({ ref, element, text, clearFirst, submit }) {
   } else if (d.ok === false) {
     lines.push('（快照序号已找不到对应元素——页面可能刷新或重渲染过；执行时同样找不到会失败，不会误写别的元素）');
   } else {
+    // r43 修复轮 B14（TRD §3.5 冻结口径）：写入预览一律只给字符数、绝不回显原文——不再按
+    // meta 敏感标注分流（meta 未识别的敏感框 / 普通框里已有的内容都会从旧明文分支漏出去）。
+    // 目标行：字段（input/textarea）只引无障碍名（aria-label/title/placeholder，是字段的
+    // 「名字」不是「内容」），已有内容（text = textarea 的 innerText、value = 现值）不进卡面；
+    // 非字段元素（page_type 写不了，防御面）照旧给自身文本帮助辨认
     const sensitive = d.note === '这是敏感输入框' || d.sensitive === true;
-    if (sensitive) {
-      // 敏感输入框：目标行只给标签与行内标注，不引用任何 text/aria/value 引号文本——
-      // textarea 的 text 是 innerText（已有内容），只掩 value 救不了别的字段（r41 复审第 2 条）
-      lines.push(`目标元素：<${d.tag}>（这是敏感输入框）`);
-      lines.push(`将写入 ${content.length} 个字符（内容不展示）`);
-    } else {
-      lines.push(`目标元素：<${d.tag}${d.role ? ` role=${d.role}` : ''}>「${d.text || d.aria || d.value || '（无文本）'}」`);
-      lines.push(`将写入：「${content}」`);
-    }
+    const isField = d.tag === 'input' || d.tag === 'textarea';
+    const label = isField
+      ? String(d.aria || '').trim()
+      : String(d.text || d.aria || d.value || '').replace(/\s+/g, ' ').trim();
+    lines.push(sensitive
+      ? `目标元素：<${d.tag}>（这是敏感输入框）`
+      : `目标元素：<${d.tag}${d.role ? ` role=${d.role}` : ''}>${label ? `「${label}」` : '（无文本）'}`);
+    lines.push(`将写入 ${content.length} 个字符（内容不展示）`);
     if (d.disabled) lines.push('（该元素当前是禁用状态）');
   }
   if (clearFirst === false) lines.push('保留输入框已有内容，追加写入');
@@ -116,25 +135,26 @@ export function typeDetail({ ref, element, text, clearFirst, submit }) {
 // 回执 + ref + meta 反查的目标元素（handler 并进去，给「写到哪了」一个名字）。回执不含写入
 // 内容原文，这里也翻不出来
 export function formatPageTypeResult(r = {}) {
-  // 敏感合并两阶段信号（r41 复审第 2 轮 B3）：meta 反查（element.note / element.sensitive）
-  // 与 do 回执（r.note）分别执行敏感判定，间隙字段可变——任一阶段命中即按敏感收口
+  // 敏感合并全阶段信号（r41 复审第 2 轮 B3 + r43 修复轮 B14②）：meta 反查
+  //（element.note / element.sensitive）、do 回执（r.note）、回执不可信（R3-08 classifyWireReceipt
+  // 判非 success：未知标志 / 形状违约 / 空对象）——任一命中即按敏感收口。未知并入：未知回执
+  // 往往伴随 submit 跳转，navTo / newTabs 带着写入值的查询串回显=泄漏（B14③ 复现：uncertain
+  // 回执完整输出跳转地址）；未知回执的动态地址一律只留 origin（「未知回执不输出动态地址」）。
+  // r43 R3-08：未知判定与 handler / hold 结算同一分类源——单标志 dispatch-unknown 回执
+  // 不再从展示层漏成成功文案与完整地址
   const d = r.element && typeof r.element === 'object' && r.element.ok !== false ? r.element : null;
-  const sensitive = r.note === '这是敏感输入框' || d?.note === '这是敏感输入框' || d?.sensitive === true;
+  const unknown = classifyWireReceipt(r).verdict !== 'success';
+  const sensitive = unknown || r.note === '这是敏感输入框' || d?.note === '这是敏感输入框' || d?.sensitive === true;
   // 敏感时的地址脱敏（r41 复审第 2 轮 B4）：submit 的表单 GET 跳转会把写入值带进 URL 查询
   // 参数，r.url / r.navTo / newTabs.closed 三个地址出口原样拼进结果文本=回显敏感原文（含
   // 查询参数值）。sensitive 为真只保留 origin（协议+主机+端口），path / query / hash 全去；
   // 「导航发生了 / 旧序号失效 / 新标签已拦截关闭」这些事实照常注明。解析失败 / 不透明 origin
-  // 返回空串（调用侧给占位文案）——绝不退回原文。非敏感照旧完整地址（SW 侧不动，单点脱敏）
-  const addr = (u) => {
-    const s = String(u ?? '');
-    if (!sensitive) return s;
-    try {
-      const o = new URL(s).origin;
-      return o && o !== 'null' ? o : '';
-    } catch { return ''; }
-  };
+  // 返回空串（调用侧给占位文案）——绝不退回原文。非敏感照旧完整地址。r43 R2-12：脱敏本体
+  // 提为 page-act 的 originOnlyAddress 共用函数（page_click 的未知回执同走这份，两条动作链
+  // 「未知回执不输出动态地址」单点防漂移）
+  const addr = (u) => (sensitive ? originOnlyAddress(u) : String(u ?? ''));
   let note;
-  if (r.uncertain) {
+  if (unknown) {
     // 写入注入预算超时 / 撞文档销毁窗口：写没写上不知道，叮嘱模型先重新快照（导航检测照跑，
     // 页面去了哪仍会注明——那是「页面可能正在跳转」的实证；地址出口同过 addr 脱敏）
     note = '输入已发出，但页面没有按时返回写入结果（页面可能正在跳转或没有响应），不能确认输入是否已经生效；不要假定输入已发生或提交已发生，请重新 page_snapshot_interactive 确认页面状态后再决定下一步';
@@ -143,7 +163,14 @@ export function formatPageTypeResult(r = {}) {
       ? (sensitive
         // 敏感框目标不带引号文本（textarea 的 text 是已有内容，r41 复审第 2 条）：只给标签与标注
         ? `到 <${d.tag}>（这是敏感输入框）`
-        : `到 <${d.tag}${d.role ? ` role=${d.role}` : ''}>「${d.text || d.aria || d.value || '（无文本）'}」`)
+        // 非敏感目标（B14 同口径）：字段只引无障碍名（字段「名字」），不引 text/value 内容文本
+        : `到 <${d.tag}${d.role ? ` role=${d.role}` : ''}>${(() => {
+          const isField = d.tag === 'input' || d.tag === 'textarea';
+          const label = isField
+            ? String(d.aria || '').trim()
+            : String(d.text || d.aria || d.value || '').replace(/\s+/g, ' ').trim();
+          return label ? `「${label}」` : '（无文本）';
+        })()}`)
       : '';
     note = `已写入 ${Number(r.typedLen) || 0} 个字符${where}`;
     // 回执注记去重（B3）：敏感标注已在目标行里时不重复追加；element 缺失（meta 反查失败）
@@ -220,10 +247,17 @@ const PAGE_TYPE_INPUT_SCHEMA = typeToolSchema();
 // 工具执行体（依赖注入便于单测；caps 缺失 / ref 不成形 / text 非空串不符时直接报错，
 // 不发起反向请求也不弹确认——注定失败的调用不该打扰用户）。requestExt(op, params,
 // timeoutMs?, failText?) 返回 Promise（server.js 注入，超时 / 连接断开时 reject）；
-// onPermission({title, detail}) 返回 Promise<'allow'|'deny'|…>。每次调用恰好一次确认（红线）
+// r43 B 包起确认走执行授权通道：onPermissionWithGrant({title, detail}, {actionRef, tabId})
+// 返回 Promise<{ok, grantTicket?|outcome?}>（server.runTurn 注入，绑本轮不可变上下文），
+// allow 后 consumeGrant(grantTicket, expected) 同步核销——票据失效 / 身份不符 / 任务已取消
+// → 这次输入不发生。每次调用恰好一次确认（红线）
 export async function pageTypeHandler(deps = {}, input = {}) {
-  const { caps, requestExt, onPermission } = deps;
+  const { caps, requestExt, onPermissionWithGrant, consumeGrant, naTaskId, deliveryCtx, deliverySwGen, holds } = deps;
+  // R3-05：本次 tool_use 关联在任何提前返回前先领取（无效 ref / 空 text / caps 缺位等
+  // 提前返回都算本次调用消费或作废自己的关联，上次遗留的未消费关联不得黏给下一次调用）
+  const toolUseId = typeof deliveryCtx === 'function' ? String(deliveryCtx() || '') : '';
   if (!caps?.type) return textResult(PAGE_TYPE_UNSUPPORTED_TEXT);
+  if (typeof onPermissionWithGrant !== 'function') return textResult(PAGE_TYPE_DENIED_TEXT);
   const ref = omxRefOf(input?.ref);
   // ref 不成形直接报错，不发起反向请求也不弹确认（同 page_click 对注定失败调用的口径）
   if (!/^omx-\d+$/.test(ref)) {
@@ -239,30 +273,90 @@ export async function pageTypeHandler(deps = {}, input = {}) {
   const waitSelector = String(input?.wait_selector || '');
   const waitMs = input?.wait_ms;
   const gone = input?.gone === true;
+  // r43 C 包：refContractV1 生效 → meta/do 都带 na，扩展侧先经 SW 权威登记解析外部整数
+  //（meta 反查预览、do 执行前复核），解析失败结构化报错不注入。
+  // B07③：na 携带 swGen（同 page_click——快照回执绑定的桥侧当前代次，SW do 前核换代）。
+  // B06 身份严格（双向拒绝桥侧半边）：写入不再退旧协议——身份链四要素缺任一 → 结构化拒绝
+  //（cap-missing），零请求零审批（覆盖原「敏感框 + 缺 refContractV1」分支：全场景收严）
+  const swGen = String(deliverySwGen?.() ?? '');
+  if (caps?.refContract !== true) return textResult(PAGE_TYPE_CAP_MISSING_TEXT);
+  if (!naTaskId || !toolUseId || !swGen) return textResult(PAGE_TYPE_IDENTITY_TEXT);
+  const naParam = { na: { taskId: naTaskId, toolUseId, swGen } };
   let meta;
   try {
-    meta = await requestExt(PAGE_TYPE_OP, { mode: 'meta', ref }, PAGE_TYPE_META_TIMEOUT_MS, PAGE_TYPE_META_TIMEOUT_TEXT);
+    meta = await requestExt(PAGE_TYPE_OP, { mode: 'meta', ref, ...naParam }, PAGE_TYPE_META_TIMEOUT_MS, PAGE_TYPE_META_TIMEOUT_TEXT);
   } catch (e) {
-    return textResult(`页面输入失败：${e?.message || e}`);
+    // B11：deterministic 错误（扩展结构化明确回执）保五字段块，不再只留 message；桥侧超时 /
+    // 断开（非 deterministic）维持旧文案（与 do 阶段 catch 同款分流）
+    const head = `页面输入失败：${e?.message || e}`;
+    return textResult(e?.deterministic === true ? `${head}\n${formatNavErrorText(navErrorBlock(e))}` : head);
   }
   // 恰好一次确认：detail=反查到的目标输入框 + 要写入什么（敏感框只给字符数，零回显——红线；
-  // 反查失败不拦审批——执行时同款查找会明确失败，不会误写别的元素）
-  const outcome = await onPermission({
+  // 反查失败不拦审批——执行时同款查找会明确失败，不会误写别的元素）。actionRef=ref、
+  // tabId=meta 带回的那页：票据核销时逐字比对，审批与写入之间目标被换掉就不写
+  const actionRef = ref;
+  const tabId = meta?.tabId ?? null;
+  // r43 E（D7）：executionHold 查限——同稳定目标（元素指纹，键不含写入文本原文）上次操作
+  // 结果未知 → 审批卡明示。卡上「允许」= 用户明示重新执行（解除路径②，只解除本次匹配到的
+  // 具体记录）；拒绝不解除。键面即使拿到元素 value（敏感框是掩码占位）也只进哈希不进卡面
+  const holdTask = holds && holds.store ? holds : null;
+  const holdEl = meta?.element && typeof meta.element === 'object' ? meta.element : null;
+  const holdKey = holdTask ? semanticKeyOf({
+    kind: 'page_type',
+    tag: holdEl?.tag, role: holdEl?.role,
+    text: holdEl ? String(holdEl.text || holdEl.aria || holdEl.value || '') : '',
+  }) : '';
+  const holdHits = holdTask ? holdTask.store.match(holdTask.taskId, holdKey) : [];
+  // 审批绑定具体 holdId（B13）：卡面那行明示对应的是这一条记录；一次允许只解除一条，
+  // 其余记录（同目标多次 unknown / 整任务限制）继续限制
+  const holdBound = holdHits[0] || null;
+  const grant = await onPermissionWithGrant({
     title: PAGE_TYPE_TOOL_NAME,
-    detail: typeDetail({ ref, element: meta?.element ?? null, text, clearFirst, submit }),
-  });
-  if (outcome !== 'allow') return textResult(PAGE_TYPE_DENIED_TEXT);
+    detail: typeDetail({ ref, element: meta?.element ?? null, text, clearFirst, submit })
+      + (holdHits.length ? `\n${HOLD_CARD_LINE}` : ''),
+  }, { actionRef, tabId });
+  // B11（D6 行 17-19）：拒绝 / 超时 / 中止按 outcome 差异化 + 五字段块
+  if (!grant?.ok) return textResult(approvalRefusalText(PAGE_TYPE_DENIED_TEXT, grant));
+  if (!consumeGrant?.(grant.grantTicket, { actionRef, tabId })) return textResult(PAGE_ACT_GRANT_STALE_TEXT);
+  // 用户明示重新执行：只解除绑定到这次审批的那一条（其他记录不动）
+  if (holdTask && holdBound) holdTask.store.release(holdTask.taskId, holdBound.holdId);
+  // armed 即登记在途未知记录；回执确定才解除（超时 / uncertain 保持限制）
+  const holdRec = holdTask ? holdTask.store.arm({ taskId: holdTask.taskId, semanticKey: holdKey, expectedTarget: ref, source: 'bridge' }) : null;
   let r;
   try {
     // tabId：确认时看到的那页（meta 带回），扩展侧 do 还会核对它仍是活动标签，防确认间隙切走写错页。
     // failText：桥侧超时 / 断开时写没写上不确定（pageTypeHandler 的 catch 按 code 区分两类失败）
     r = await requestExt(PAGE_TYPE_OP, {
       mode: 'do', ref, tabId: meta?.tabId, text, clearFirst, submit,
-      waitText, waitSelector, waitMs, gone,
+      waitText, waitSelector, waitMs, gone, ...naParam,
     }, PAGE_TYPE_DO_TIMEOUT_MS, PAGE_TYPE_UNCERTAIN_TEXT);
   } catch (e) {
-    if (e?.code) return textResult(`输入执行失败：${e?.message || e}`); // 扩展明确报错：输入结果已知
-    return textResult(String(e?.message || e)); // 桥侧超时 / 断开：不确定措辞已含叮嘱
+    // D6 deterministic 贯通（TRD §3.4，与 page_click 同款）：仅 e.deterministic === true 判
+    // 「扩展结构化明确回执」（真输入前拒绝，结果已知）——旧文案后追加单行 K6 错误块；其余
+    //（桥侧超时 / 断开 / 注入超时等已发未观察）保持不确定措辞原样——不再按 e?.code 存在
+    // 与否分流，注入超时携带的旧码不再误判成明确失败，也不得降格成 stale_ref
+    if (e?.deterministic === true) {
+      if (holdTask && holdRec) holdTask.store.settle(holdTask.taskId, holdRec.holdId, 'cleared'); // 未分发证明
+      return textResult(`输入执行失败：${e?.message || e}\n${formatNavErrorText(navErrorBlock(e))}`);
+    }
+    // r43 R2-12：桥侧超时 / 断连 = 结果未知（写入可能已发生）——与 uncertain 回执同出口：
+    // isError + K6 未知结果块（此前裸文本无块）；hold 记录保持（下次同目标先吃明示卡）
+    const text = String(e?.message || e);
+    const msgLine = text.replace(/\s+/g, ' ').trim(); // K6 块 message 必须单行（行式解析）
+    return textResult(`${text}\n${formatNavErrorText({ code: '', reason: '', message: msgLine, deterministic: false, dispatchState: 'dispatch-unknown' })}`);
+  }
+  // r43 E：回执证据结算——确定回执 = 结果已定 → 解除本条；未知回执（未知标志 / 形状违约 /
+  // 空对象等证明不了成功的形状，R3-08 统一走 classifyWireReceipt）= 写没写上不知道 → 记录保持。
+  // 空回执 {}（传输层 result ?? {} 兜底）证明不了成功，不再走「正常回执」分支解除 hold
+  const unknownReceipt = classifyWireReceipt(r).verdict !== 'success';
+  if (holdTask && holdRec && !unknownReceipt) {
+    holdTask.store.settle(holdTask.taskId, holdRec.holdId, 'cleared');
+  }
+  // r43 R2-12：未知回执不再以成功形状返回——isError + K6 未知结果块（模型据
+  // deterministic=false 知道：未知结果不计普通失败、不要假定输入或提交已发生）；hold 保持
+  if (unknownReceipt) {
+    const text = formatPageTypeResult({ ...r, ref, element: meta?.element ?? null });
+    return textResult(`${text}\n${formatNavErrorText({ code: '', reason: '', message: PAGE_TYPE_UNCERTAIN_TEXT, deterministic: false, dispatchState: 'dispatch-unknown' })}`);
   }
   return { content: [{ type: 'text', text: formatPageTypeResult({ ...r, ref, element: meta?.element ?? null }) }] };
 }

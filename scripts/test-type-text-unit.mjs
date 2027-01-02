@@ -4,7 +4,8 @@
 //                          §9C 终局落库、manual_step_required 交还接线
 //   type_text 脱敏矩阵     展示面单点（buildDisplayArgs / 审批卡 / 步骤行）零回显、红线卡换分类名、
 //                          内核与探针的源码结构钉（四参旧路径逐字节行为、敏感复核二段、token 账本）
-// 内核（injected.js）是页内自包含函数，Node 里跑不了 DOM——结构用源码钉，真实行为走浏览器车道。
+// 内核（injected.js）是页内自包含函数——结构用源码钉；R3-04 起动态类型变化回归用最小 DOM
+// 桩在 Node 里真跑 typeByRef（withKernelDom），其余真实行为走浏览器车道。
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -14,6 +15,7 @@ import { judge } from '../src/perm/runtime.js';
 import { createNavGuard } from '../src/llm/nav-guard.js';
 import { NAV_MESSAGES, RETURN_SCHEMA_KEYS, TYPE_TEXT_MESSAGES } from '../src/llm/nav-contracts.js';
 import * as injected from '../src/content/injected.js';
+import { formatPageTypeResult } from '../bridge/agents/page-type.js';
 
 const read = (p) => readFileSync(new URL(p, import.meta.url), 'utf8');
 const SOURCE = read('../src/content/injected.js');
@@ -34,8 +36,23 @@ const MANUAL_TOOL = BROWSER_TOOLS.find((t) => t.name === 'manual_step_required')
 assert.ok(TYPE_TOOL, '工具表里有 type_text');
 assert.ok(MANUAL_TOOL, '工具表里有 manual_step_required');
 
+// R2-10：isError 文本 = 中文文案头 + 单行 K6 五字段块（VELA_NAV_ERROR code=… reason=…）——
+// 逐行断言字段用（code/reason/deterministic/dispatchState 均为无空格 token）
+const k6Field = (t, k) => {
+  const line = String(t).split('\n').find((l) => l.startsWith('VELA_NAV_ERROR ')) || '';
+  const m = line.match(new RegExp(`(?:^| )${k}=(\\S*)`));
+  return m ? m[1] : null;
+};
+
 let tick = 0;
-const mkNav = () => createNavGuard({ now: () => 1000 + tick++ });
+// r43 修复 B05 后：守卫带交付账本即契约任务（na 全程激活，引用必须经交付集解析）——本套件
+// 钉的是 legacy 写入机械（noteSnapshot 直种账 / omxRef 复核 / 回执与账本键），统一剥掉交付
+// 账本（na 世界由 verify-ref-contract-qa 与 test-nav-contracts-unit 的 B05 组盖）
+const mkNav = () => {
+  const nav = createNavGuard({ now: () => 1000 + tick++ });
+  delete nav.delivery;
+  return nav;
+};
 const TAB = { id: 7, url: 'https://vela.test/form', active: true, lastAccessed: 1 };
 const CLEAR_SIGNALS = { password: false, otpInputs: 0, oneCharInputs: 0, cardNumber: false };
 // 审批时闸门带回的探针绑定（复核链用这五元组钉住目标）
@@ -68,6 +85,10 @@ function fakeChromeForRun({ kernel = null, tabPresent = true, tabUrl = TAB.url }
           if (!tabPresent) throw new Error(`No tab with id: ${id}`);
           return { id, url: tabUrl };
         },
+        // R2-01：submit=true 执行端挂候选观察护栏（guardNewTabs 需要事件面）——本套件不测
+        // tabs 事件链（verify-nav-ledger-qa R2-01d 盖），给哑监听让护栏挂上即可
+        onCreated: { addListener: () => {}, removeListener: () => {} },
+        onUpdated: { addListener: () => {}, removeListener: () => {} },
       },
       scripting: {
         executeScript: async (o) => {
@@ -104,23 +125,36 @@ const injectCalls = (calls) => calls.filter((c) => c[0] === 'inject');
 
 // ---------- type_text 身份与复核 ----------
 
-test('type_text 执行链：复核 1 绑定缺失——探针失败分类给固定文案，chrome 一次都不碰', async () => {
+test('type_text 执行链：复核 1 绑定缺失——探针失败分类给固定文案 + K6 身份块（R2-10），chrome 一次都不碰', async () => {
   const env = fakeChromeForRun({});
   const r1 = await withChrome(env, () => TYPE_TOOL.run({ ref: 3, text: '张三' }, { state: {}, decision: { action: 'ask', probeError: 'refStale' } }));
-  assert.deepEqual(r1, { text: TYPE_TEXT_MESSAGES.refStale, isError: true });
+  assert.equal(r1.isError, true);
+  assert.ok(r1.text.startsWith(TYPE_TEXT_MESSAGES.refStale), 'refStale 文案头仍在；实际：' + r1.text.slice(0, 120));
+  assert.equal(k6Field(r1.text, 'code'), 'stale_ref', 'R2-10：K6 code=stale_ref');
+  assert.equal(k6Field(r1.text, 'reason'), 'doc-changed', '探针判过期 → doc-changed');
+  assert.equal(k6Field(r1.text, 'deterministic'), 'true');
+  assert.equal(k6Field(r1.text, 'dispatchState'), 'not-dispatched');
   const r2 = await withChrome(env, () => TYPE_TOOL.run({ ref: 3, text: '张三' }, { state: {}, decision: { action: 'ask', probeError: 'probeFailed' } }));
-  assert.deepEqual(r2, { text: TYPE_TEXT_MESSAGES.probeFailed, isError: true });
+  assert.equal(r2.isError, true);
+  assert.ok(r2.text.startsWith(TYPE_TEXT_MESSAGES.probeFailed), 'probeFailed 文案头仍在');
+  assert.equal(k6Field(r2.text, 'reason'), 'probe-failed', 'R2-10：探针失败给 probe-failed');
   const r3 = await withChrome(env, () => TYPE_TOOL.run({ ref: 3, text: '张三' }, { state: {}, decision: {} }));
-  assert.deepEqual(r3, { text: TYPE_TEXT_MESSAGES.probeFailed, isError: true });
+  assert.equal(r3.isError, true);
+  assert.ok(r3.text.startsWith(TYPE_TEXT_MESSAGES.probeFailed));
+  assert.equal(k6Field(r3.text, 'reason'), 'probe-failed');
   assert.equal(env.calls.length, 0, '绑定缺失在复核 1 就拒绝，不碰 chrome');
 });
 
-test('type_text 执行链：复核 2 标签页没了——identityChanged，不注入；复核 3 代次 / 文档 / 元素标识任一漂移——refStale，不注入', async () => {
+test('type_text 执行链：复核 2 标签页没了——identityChanged + K6 tab-gone（R2-10），不注入；复核 3 代次 / 文档漂移 → doc-changed、元素标识漂移 → elem-replaced，不注入', async () => {
   // tabs.get 失败
   let env = fakeChromeForRun({ kernel: { ok: true, typedLen: 2 }, tabPresent: false });
   const { nav, ctx } = setup();
   let r = await withChrome(env, () => TYPE_TOOL.run({ ref: 3, text: '张三' }, ctx));
-  assert.deepEqual(r, { text: TYPE_TEXT_MESSAGES.identityChanged, isError: true });
+  assert.equal(r.isError, true);
+  assert.ok(r.text.startsWith(TYPE_TEXT_MESSAGES.identityChanged), 'identityChanged 文案头仍在');
+  assert.equal(k6Field(r.text, 'code'), 'stale_ref', 'R2-10：K6 code=stale_ref');
+  assert.equal(k6Field(r.text, 'reason'), 'tab-gone', '标签页不存在 → tab-gone');
+  assert.equal(k6Field(r.text, 'dispatchState'), 'not-dispatched');
   assert.equal(injectCalls(env.calls).length, 0, '标签页没了不注入');
 
   // 代次漂移：同一 tab 再快照一次 → gen +1 ≠ bind.gen
@@ -128,7 +162,9 @@ test('type_text 执行链：复核 2 标签页没了——identityChanged，不�
   const s2 = setup();
   s2.nav.noteSnapshot({ tabId: 7, docId: 'doc-A', refIdentity: new Map([['omx-3', 'tok-1']]) });
   r = await withChrome(env, () => TYPE_TOOL.run({ ref: 3, text: '张三' }, s2.ctx));
-  assert.deepEqual(r, { text: TYPE_TEXT_MESSAGES.refStale, isError: true });
+  assert.equal(r.isError, true);
+  assert.ok(r.text.startsWith(TYPE_TEXT_MESSAGES.refStale), 'refStale 文案头仍在');
+  assert.equal(k6Field(r.text, 'reason'), 'doc-changed', 'R2-10：代次漂移 → doc-changed');
   assert.equal(injectCalls(env.calls).length, 0);
 
   // 文档漂移：快照 docId 换了
@@ -136,14 +172,18 @@ test('type_text 执行链：复核 2 标签页没了——identityChanged，不�
   const s3 = setup();
   s3.nav.noteSnapshot({ tabId: 7, docId: 'doc-B', refIdentity: new Map([['omx-3', 'tok-1']]) });
   r = await withChrome(env, () => TYPE_TOOL.run({ ref: 3, text: '张三' }, s3.ctx));
-  assert.deepEqual(r, { text: TYPE_TEXT_MESSAGES.refStale, isError: true });
+  assert.equal(r.isError, true);
+  assert.ok(r.text.startsWith(TYPE_TEXT_MESSAGES.refStale));
+  assert.equal(k6Field(r.text, 'reason'), 'doc-changed', 'R2-10：文档漂移 → doc-changed');
 
   // 元素标识漂移：同一代次下 bind 里的 token 与快照映射对不上（元素被同 ref 换新）
   env = fakeChromeForRun({});
   const s4 = setup();
   const badBind = { ...s4.bind, elemToken: 'tok-OTHER' };
   r = await withChrome(env, () => TYPE_TOOL.run({ ref: 3, text: '张三' }, { state: s4.ctx.state, decision: { action: 'run', target: badBind } }));
-  assert.deepEqual(r, { text: TYPE_TEXT_MESSAGES.refStale, isError: true });
+  assert.equal(r.isError, true);
+  assert.ok(r.text.startsWith(TYPE_TEXT_MESSAGES.refStale));
+  assert.equal(k6Field(r.text, 'reason'), 'elem-replaced', 'R2-10：元素被替换 → elem-replaced');
   assert.equal(injectCalls(env.calls).length, 0, '三重复核失败都不注入');
 });
 
@@ -156,12 +196,13 @@ test('type_text 执行链：写入成功——回执只回字符数（零回显�
   assert.ok(!out.includes('张三的收货备注') && !out.includes('vela.test'), '回执零回显：无原文、无 URL');
   const inj = injectCalls(env.calls)[0];
   assert.equal(inj[1].target.tabId, 7, '注入目标只有 tabId（文档身份靠复核 3 的 docId 比对钉）');
-  assert.deepEqual(inj[1].args, ['omx-3', '张三的收货备注', true, true, { token: 'tok-1', ref: 'omx-3' }], '写入载荷：归一 ref / 原文 / 清空 / 回车 / expect');
+  // r43 R2-05 拆分：LLM 引擎路径载荷带双开关 true,true（身份复核 + 敏感硬拒都显式开）
+  assert.deepEqual(inj[1].args, ['omx-3', '张三的收货备注', true, true, { token: 'tok-1', ref: 'omx-3' }, true, true], '写入载荷：归一 ref / 原文 / 清空 / 回车 / expect / identityStrict / sensitiveHardReject');
   assert.equal(nav.lastObserved.get(7) && nav.lastObserved.get(7).url, TAB.url, '成功后最近观察回写（{url, ts} 形态）');
   const pend = nav.pendingFor(7);
   assert.equal(pend.length, 1, 'submit=true 登记「提交待验证」');
   assert.equal(pend[0].kind, 'submit');
-  assert.deepEqual(pend[0].baseline, { title: '结算', chars: 40, nodes: 120 }, '提交前基线来自内核回执');
+  assert.deepEqual(pend[0].baseline, { submitWord: '张三的收货备注', title: '结算', chars: 40, nodes: 120 }, '提交前基线来自内核回执（r43 D2②：扩提交词文本字段，供候选内容证据比对）');
   const key = nav.typeTextKey({ desc: '<input「收件人」>', text: '张三的收货备注' });
   assert.equal(nav.attempts.get(key), undefined, 'B11④：submit=true 不即时清重试键——等快照验证结算再清（Enter 回执不算证据）');
 
@@ -174,28 +215,170 @@ test('type_text 执行链：写入成功——回执只回字符数（零回显�
   assert.deepEqual(s2.nav.attempts.get(s2.nav.typeTextKey({ desc: '<input「收件人」>', text: '张三的收货备注' })), { count: 0, lastFailed: false }, '非提交成功即时清重试键');
 });
 
-test('type_text 执行链：内核错误分类码换算——sensitive 不记重试账本（不算失败动作），其余三类记一次失败', async () => {
-  for (const [code, want, counted] of [
-    ['ref-stale', TYPE_TEXT_MESSAGES.refStale, true],
-    ['identity-changed', TYPE_TEXT_MESSAGES.identityChanged, true],
-    ['sensitive', TYPE_TEXT_MESSAGES.sensitive, false],
-    ['write-failed', TYPE_TEXT_MESSAGES.writeFailed, true],
+test('type_text 执行链：内核错误分类码换算（R2-10：isError 文本 = 文案头 + K6 块）——sensitive 不记重试账本（不算失败动作），其余三类记一次失败', async () => {
+  for (const [code, want, wantReason, counted] of [
+    ['ref-stale', TYPE_TEXT_MESSAGES.refStale, 'ref-unknown', true],
+    ['identity-changed', TYPE_TEXT_MESSAGES.identityChanged, 'elem-replaced', true],
+    ['sensitive', TYPE_TEXT_MESSAGES.sensitive, 'sensitive-input', false],
+    ['write-failed', TYPE_TEXT_MESSAGES.writeFailed, '', true], // 保留原码：K6 块 code/reason 留空（页内未给分类）
   ]) {
     const env = fakeChromeForRun({ kernel: { ok: false, error: code } });
     const { nav, ctx } = setup();
     const r = await withChrome(env, () => TYPE_TOOL.run({ ref: 3, text: '张三' }, ctx));
-    assert.deepEqual(r, { text: want, isError: true }, code);
+    assert.equal(r.isError, true, code);
+    assert.ok(r.text.startsWith(want), `${code}：文案头仍在；实际：${r.text.slice(0, 80)}`);
+    assert.equal(k6Field(r.text, 'reason'), wantReason, `${code}：K6 reason`);
+    assert.equal(k6Field(r.text, 'deterministic'), 'true', `${code}：执行前已知拒绝 → deterministic=true`);
+    assert.equal(k6Field(r.text, 'dispatchState'), 'not-dispatched', `${code}：未注入 → not-dispatched`);
     const key = nav.typeTextKey({ desc: '<input「收件人」>', text: '张三' });
     if (counted) assert.equal(nav.attempts.get(key).count, 1, `${code} 记一次失败`);
     else assert.equal(nav.attempts.get(key), undefined, 'sensitive 不进重试账本');
   }
-  // 注入本身抛错（文档销毁窗口等）：identityChanged + 记一次失败
+  // r43 B12 反例（PRD P0-4）：注入本身抛错（注入超时 / 撞文档销毁窗口）= 结果未知——写入
+  // 可能已生效。不得声明「本次输入未执行」（修复前在这里返回 identityChanged）、不计普通
+  // 失败次数（修复前 count=1）；实例进独立未知态 dispatched-unknown（修复前 pending_settle），
+  // 回执带 K6 五字段块（deterministic:false / dispatchState:dispatch-unknown）
   const env = fakeChromeForRun({ kernel: 'throw' });
   const { nav, ctx } = setup();
   const r = await withChrome(env, () => TYPE_TOOL.run({ ref: 3, text: '张三' }, ctx));
-  assert.deepEqual(r, { text: TYPE_TEXT_MESSAGES.identityChanged, isError: true });
+  assert.equal(r.isError, true);
+  assert.ok(!r.text.includes('本次输入未执行'), `未知结果不得声明未执行；实际：${r.text}`);
+  assert.ok(r.text.includes('VELA_NAV_ERROR'), '回执带 K6 五字段块');
+  assert.ok(r.text.includes('deterministic=false') && r.text.includes('dispatchState=dispatch-unknown'), '未知结果五字段：deterministic:false / dispatch-unknown');
   const key = nav.typeTextKey({ desc: '<input「收件人」>', text: '张三' });
-  assert.equal(nav.attempts.get(key).count, 1);
+  assert.equal(nav.attempts.get(key), undefined, '未知结果不计普通失败次数（修复前 count=1）');
+  const inst = [...nav.actions.values()].find((e) => e.kind === 'type');
+  assert.ok(inst, 'type 实例已入账');
+  assert.equal(inst.status, 'dispatched-unknown', '实例进独立未知态（修复前 pending_settle）');
+});
+
+test('type_text 执行链（R2-11 回执统一分类）：空回执 / 未知标志与成功并存 / 未知错误分类一律按未知结果收口；内核已知文案拒绝仍判确定性失败', async () => {
+  // ① 空回执（注入返回 null）：按未知结果收口——不判普通失败、不记账、实例进未知态
+  let env = fakeChromeForRun({});
+  let s = setup();
+  let r = await withChrome(env, () => TYPE_TOOL.run({ ref: 3, text: '张三' }, s.ctx));
+  assert.equal(r.isError, true);
+  assert.ok(String(r.text).includes(TYPE_TEXT_MESSAGES.uncertain), `空回执带不确定文案；实际：${String(r.text).slice(0, 120)}`);
+  assert.equal(k6Field(r.text, 'deterministic'), 'false', '空回执不判确定性');
+  assert.equal(k6Field(r.text, 'dispatchState'), 'dispatch-unknown');
+  let k = s.nav.typeTextKey({ desc: '<input「收件人」>', text: '张三' });
+  assert.equal(s.nav.attempts.get(k), undefined, '空回执不计普通失败次数（修复前按 writeFailed 普通失败）');
+  let inst = [...s.nav.actions.values()].find((e) => e.kind === 'type');
+  assert.equal(inst && inst.status, 'dispatched-unknown', '空回执实例进未知态（修复前 pending_settle）');
+
+  // ② ok:true 与 dispatch-unknown 并存：不给成功回执（评审复现第二反例——修复前 settled-success
+  // 且解除 hold，允许后续自动重发）；成功要求明确成功回执且无未知标志
+  env = fakeChromeForRun({ kernel: { ok: true, typedLen: 5, dispatchState: 'dispatch-unknown' } });
+  s = setup();
+  r = await withChrome(env, () => TYPE_TOOL.run({ ref: 3, text: '张三' }, s.ctx));
+  assert.equal(r.isError, true);
+  assert.ok(String(r.text).includes(TYPE_TEXT_MESSAGES.uncertain), '成功字段与未知标志并存 → 未知收口');
+  assert.equal(k6Field(r.text, 'deterministic'), 'false');
+  assert.equal(k6Field(r.text, 'dispatchState'), 'dispatch-unknown');
+  k = s.nav.typeTextKey({ desc: '<input「收件人」>', text: '张三' });
+  assert.equal(s.nav.attempts.get(k), undefined, '未知并存不记成功清键也不记失败');
+  assert.equal(s.nav.pendingFor(7).length, 0, '未知并存不登记提交待验证');
+  inst = [...s.nav.actions.values()].find((e) => e.kind === 'type');
+  assert.equal(inst && inst.status, 'dispatched-unknown');
+
+  // ③ 未知错误分类：ok:false 但错误不在已知拒绝集合——不判确定性失败（可信边界）
+  env = fakeChromeForRun({ kernel: { ok: false, error: 'kernel-junk-unknown' } });
+  s = setup();
+  r = await withChrome(env, () => TYPE_TOOL.run({ ref: 3, text: '张三' }, s.ctx));
+  assert.equal(r.isError, true);
+  assert.equal(k6Field(r.text, 'deterministic'), 'false', '未知分类不判确定性失败（修复前按 writeFailed 普通失败）');
+  assert.equal(k6Field(r.text, 'dispatchState'), 'dispatch-unknown');
+  k = s.nav.typeTextKey({ desc: '<input「收件人」>', text: '张三' });
+  assert.equal(s.nav.attempts.get(k), undefined, '未知分类不计普通失败次数');
+
+  // ④ 防过度降格：内核两条已知文案拒绝仍判确定性失败（hold 解除、按普通失败记账）——
+  // 词表收窄不许把真拒绝吞进未知面。S02 三组口径：ref 过期是身份失效（K6 走 ref-unknown
+  // 兜底，重新快照可解）；目标不是文本输入框是参数错误（编号本身没失效，保留原码出口
+  // code/reason 空缺，不再误导模型往「编号失效」方向重读页面）
+  {
+    const txt = 'ref 已过期（页面可能已重渲染或已跳转），请重新 snapshot_interactive';
+    env = fakeChromeForRun({ kernel: { ok: false, error: txt } });
+    s = setup();
+    r = await withChrome(env, () => TYPE_TOOL.run({ ref: 3, text: '张三' }, s.ctx));
+    assert.equal(r.isError, true, txt.slice(0, 12));
+    assert.equal(k6Field(r.text, 'deterministic'), 'true', '已知文案拒绝是确定性失败');
+    assert.equal(k6Field(r.text, 'dispatchState'), 'not-dispatched');
+    assert.equal(k6Field(r.text, 'code'), 'stale_ref');
+    assert.equal(k6Field(r.text, 'reason'), 'ref-unknown', '身份失效文案换算保守 ref-unknown 兜底');
+    k = s.nav.typeTextKey({ desc: '<input「收件人」>', text: '张三' });
+    assert.equal(s.nav.attempts.get(k) && s.nav.attempts.get(k).count, 1, '已知文案拒绝记一次失败');
+  }
+  {
+    const txt = '该元素不是文本输入框（page_type 只支持 input 与 textarea）';
+    env = fakeChromeForRun({ kernel: { ok: false, error: txt } });
+    s = setup();
+    r = await withChrome(env, () => TYPE_TOOL.run({ ref: 3, text: '张三' }, s.ctx));
+    assert.equal(r.isError, true, txt.slice(0, 12));
+    assert.equal(k6Field(r.text, 'deterministic'), 'true', '已知文案拒绝是确定性失败（S02 不降格未知面）');
+    assert.equal(k6Field(r.text, 'dispatchState'), 'not-dispatched');
+    assert.equal(k6Field(r.text, 'code'), '', 'S02 参数错误走保留原码出口（不再冒充 stale_ref）');
+    assert.equal(k6Field(r.text, 'reason'), '', 'S02 参数错误不再误导 ref-unknown');
+    k = s.nav.typeTextKey({ desc: '<input「收件人」>', text: '张三' });
+    assert.equal(s.nav.attempts.get(k) && s.nav.attempts.get(k).count, 1, '参数错误拒绝照旧记一次失败');
+  }
+});
+
+test('type_text 执行链（R3-07 ①缺 ok）：已知拒绝码但缺 ok:false——形状不可信按未知收口，不判确定性失败', async () => {
+  // 点击 / SW 路径本来要求 ok===false 才判确定性；type 路径此前只看错误串命中词表（r.ok !== true
+  // && isKnownPageRefusal）——缺 ok:false 的回执也判确定性失败：hold 解除 + 记一次普通失败 +
+  // 实例 pending_settle，两端分类出现差异。统一后按未知结果收口
+  const env = fakeChromeForRun({ kernel: { error: 'identity-changed' } });
+  const s = setup();
+  const r = await withChrome(env, () => TYPE_TOOL.run({ ref: 3, text: '张三' }, s.ctx));
+  assert.equal(r.isError, true, '缺 ok:false 的回执按未知收口（修复前判确定性 identityChanged 失败）');
+  assert.ok(!String(r.text).includes('本次输入未执行'), '未知收口不声明未执行；实际：' + String(r.text).slice(0, 120));
+  assert.equal(k6Field(r.text, 'deterministic'), 'false', '形状不可信不判确定性（修复前 true）');
+  assert.equal(k6Field(r.text, 'dispatchState'), 'dispatch-unknown');
+  const k = s.nav.typeTextKey({ desc: '<input「收件人」>', text: '张三' });
+  assert.equal(s.nav.attempts.get(k), undefined, '不计普通失败次数（修复前 count=1）');
+  const inst = [...s.nav.actions.values()].find((e) => e.kind === 'type');
+  assert.equal(inst && inst.status, 'dispatched-unknown', '实例进未知态（修复前 pending_settle）');
+});
+
+test('type_text 执行链（R3-07 ②uncertain 单标志）：与成功并存——不给成功回执，按未知收口', async () => {
+  const env = fakeChromeForRun({ kernel: { ok: true, typedLen: 5, uncertain: true } });
+  const s = setup();
+  const r = await withChrome(env, () => TYPE_TOOL.run({ ref: 3, text: '张三' }, s.ctx));
+  assert.equal(r.isError, true, 'uncertain 单标志 → 未知收口（修复前按成功回执「已输入 5 个字符」）');
+  assert.ok(String(r.text).includes(TYPE_TEXT_MESSAGES.uncertain), '带不确定文案；实际：' + String(r.text).slice(0, 120));
+  assert.equal(k6Field(r.text, 'deterministic'), 'false');
+  assert.equal(k6Field(r.text, 'dispatchState'), 'dispatch-unknown');
+  const k = s.nav.typeTextKey({ desc: '<input「收件人」>', text: '张三' });
+  assert.equal(s.nav.attempts.get(k), undefined, '不记成功清键也不记失败');
+  assert.equal(s.nav.pendingFor(7).length, 0, '不登记提交待验证');
+  const inst = [...s.nav.actions.values()].find((e) => e.kind === 'type');
+  assert.equal(inst && inst.status, 'dispatched-unknown', '实例进未知态（修复前 settled-success）');
+});
+
+test('type_text 执行链（R3-07 ③矛盾字段）：成功回执携带 error——不给成功面，按未知收口', async () => {
+  const env = fakeChromeForRun({ kernel: { ok: true, typedLen: 5, error: 'identity-changed' } });
+  const s = setup();
+  const r = await withChrome(env, () => TYPE_TOOL.run({ ref: 3, text: '张三' }, s.ctx));
+  assert.equal(r.isError, true, '成功带 error → 未知收口（修复前按成功回执）');
+  assert.ok(String(r.text).includes(TYPE_TEXT_MESSAGES.uncertain), '带不确定文案；实际：' + String(r.text).slice(0, 120));
+  const inst = [...s.nav.actions.values()].find((e) => e.kind === 'type');
+  assert.equal(inst && inst.status, 'dispatched-unknown', '实例进未知态（修复前 settled-success）');
+});
+
+test('type_text 执行链（R3-07 ④敏感实例收场）：sensitive 硬拒回执文本口径不变，实例显式 cancelled', async () => {
+  // 明确 ok:false 的已知拒绝仍是确定性失败（deterministic=true / not-dispatched、不进重试账本）；
+  // 实例此前滞留 dispatched 占未决额度（Codex 复现表第三行）——显式转 cancelled
+  const env = fakeChromeForRun({ kernel: { ok: false, error: 'sensitive' } });
+  const s = setup();
+  const r = await withChrome(env, () => TYPE_TOOL.run({ ref: 3, text: '张三' }, s.ctx));
+  assert.equal(r.isError, true);
+  assert.ok(String(r.text).startsWith(TYPE_TEXT_MESSAGES.sensitive), '敏感硬拒文案不变；实际：' + String(r.text).slice(0, 80));
+  assert.equal(k6Field(r.text, 'deterministic'), 'true', '明确 ok:false 的已知拒绝仍是确定性失败');
+  assert.equal(k6Field(r.text, 'dispatchState'), 'not-dispatched');
+  const k = s.nav.typeTextKey({ desc: '<input「收件人」>', text: '张三' });
+  assert.equal(s.nav.attempts.get(k), undefined, 'sensitive 不进重试账本（既有口径）');
+  const inst = [...s.nav.actions.values()].find((e) => e.kind === 'type');
+  assert.equal(inst && inst.status, 'cancelled', '敏感硬拒实例显式 cancelled（修复前滞留 dispatched）');
 });
 
 test('type_text 执行链：同动作原样重试 ≤1——两次失败后第三次在重试预检就被拦，返回五字段 JSON', async () => {
@@ -203,32 +386,47 @@ test('type_text 执行链：同动作原样重试 ≤1——两次失败后第�
   const { nav, ctx } = setup();
   await withChrome(env, () => TYPE_TOOL.run({ ref: 3, text: '张三' }, ctx));
   await withChrome(env, () => TYPE_TOOL.run({ ref: 3, text: '张三' }, ctx));
-  assert.equal(nav.state, 'returned', '第二次失败即终态交还');
+  // r43 A（D1 任务终态分离 / 验收 1j「不提前进入重试超限终态」）：实例背书的失败在关联
+  // 窗口内各入可恢复实例（pending_settle），任务级终局不在此刻触发——重试纪律改由第三次
+  // 原样重试的预检 enforce（下方断言：非 terminal 拒绝 + 零注入），用户可见的「重试 ≤1」不变。
+  // R2-04：窗口开着时拒绝不再带终局五字段 JSON（旧世界把可冲销的账打成 returned 不可逆），
+  // 改为「拒绝继续分发但保留可恢复状态」的非 terminal 阻断；窗口收敛后的终判由 settleAsync /
+  // checkRetry 到期口径驱动（钉在 test-nav-guard-unit R2-04 组）
+  assert.equal(nav.state, 'normal', '窗口内第二次失败不提前终局（1j）');
+  const key = nav.typeTextKey({ desc: '<input「收件人」>', text: '张三' });
+  const insts = [...nav.actions.values()].filter((e) => e.retryKey === key);
+  assert.ok(insts.length >= 2 && insts.every((e) => e.status === 'pending_settle'), '两次失败各入可恢复实例（D1①）');
   const env3 = fakeChromeForRun({ kernel: { ok: false, error: 'write-failed' } });
   const third = await withChrome(env3, () => TYPE_TOOL.run({ ref: 3, text: '张三' }, ctx));
   assert.equal(third.isError, true);
-  const obj = JSON.parse(third.text);
-  assert.deepEqual(Object.keys(obj), [...RETURN_SCHEMA_KEYS], '重试超限返回五字段 JSON');
+  assert.equal(third.text, NAV_MESSAGES.retryWindowOpen, 'R2-04：窗口开着拒绝分发但不终局（旧世界五字段 JSON terminal）');
+  assert.equal(nav.state, 'normal', '拒绝后任务状态保持可恢复');
   assert.equal(injectCalls(env3.calls).length, 0, '重试预检在注入前拦下');
 });
 
-test('type_text 执行链（修复轮 4 ② B10）：submit=true 的失败记录点统一 `submit ${key}`——无 plain 残留，提交结算后收尾不交还', async () => {
-  // 写入注入抛错：失败记在 submit 身份下，plain 键零残留（旧实现记 plain 键 → 收尾被残留带进误交还）
+test('type_text 执行链（修复轮 4 ② B10 + r43 B12）：submit=true 的确定失败记录点统一 `submit ${key}`——无 plain 残留；注入异常 = 结果未知按 K6 未知块收口，两种身份都不记失败', async () => {
+  // 写入注入抛错（B12）：结果未知——不声明「本次输入未执行」、plain / submit 两种身份都不计
+  // 失败次数（修复前 submit 身份记 count=1），实例进 dispatched-unknown；hold 记录保持
   let env = fakeChromeForRun({ kernel: 'throw' });
   const s1 = setup();
   const args = { ref: 3, text: '张三', submit: true };
   const r1 = await withChrome(env, () => TYPE_TOOL.run({ ...args }, s1.ctx));
-  assert.deepEqual(r1, { text: TYPE_TEXT_MESSAGES.identityChanged, isError: true });
+  assert.equal(r1.isError, true);
+  assert.ok(!r1.text.includes('本次输入未执行') && r1.text.includes('dispatchState=dispatch-unknown'), '未知结果按 K6 未知块回执（修复前 identityChanged 在这里）');
   const plain1 = s1.nav.typeTextKey({ desc: '<input「收件人」>', text: '张三' });
-  assert.equal(s1.nav.attempts.get(plain1), undefined, 'plain 键无残留（旧实现在这里记了失败）');
-  assert.deepEqual(s1.nav.attempts.get(`submit ${plain1}`), { count: 1, lastFailed: true }, '失败记在 submit 身份下');
-  assert.ok(s1.nav.openFailures.has(`submit ${plain1}`), '未闭环失败与结算键同身份');
+  assert.equal(s1.nav.attempts.get(plain1), undefined, 'plain 键无残留');
+  assert.equal(s1.nav.attempts.get(`submit ${plain1}`), undefined, '未知结果不计普通失败次数（修复前 submit 身份 count=1）');
+  const inst1 = [...s1.nav.actions.values()].find((e) => e.kind === 'type');
+  assert.equal(inst1 && inst1.status, 'dispatched-unknown', '实例进独立未知态（修复前 pending_settle）');
 
-  // 内核 ok:false（write-failed）：同样记 submit 身份
+  // 内核 ok:false（write-failed）：同样记 submit 身份（R2-10：文本带保留原码 K6 块）
   env = fakeChromeForRun({ kernel: { ok: false, error: 'write-failed' } });
   const s2 = setup();
   const r2 = await withChrome(env, () => TYPE_TOOL.run({ ...args }, s2.ctx));
-  assert.deepEqual(r2, { text: TYPE_TEXT_MESSAGES.writeFailed, isError: true });
+  assert.equal(r2.isError, true);
+  assert.ok(r2.text.startsWith(TYPE_TEXT_MESSAGES.writeFailed));
+  assert.equal(k6Field(r2.text, 'code'), '', '保留原码出口：code 空缺');
+  assert.equal(k6Field(r2.text, 'reason'), '');
   const plain2 = s2.nav.typeTextKey({ desc: '<input「收件人」>', text: '张三' });
   assert.equal(s2.nav.attempts.get(plain2), undefined, 'plain 键无残留');
   assert.equal(s2.nav.attempts.get(`submit ${plain2}`).count, 1, '失败记在 submit 身份下');
@@ -242,17 +440,22 @@ test('type_text 执行链（修复轮 4 ② B10）：submit=true 的失败记录
   assert.ok(out3.includes('并按回车提交'), '提交回执');
   assert.equal(s3.nav.pendingFor(7).length, 1, '登记待验证');
   assert.equal(s3.nav.pendingFor(7)[0].key, sk3, '登记身份=失败记录身份（同一把键）');
-  s3.nav.noteSnapshot({ tabId: 7, docId: 'doc-A', refIdentity: new Map([['omx-3', 'tok-1']]), verify: [{ key: sk3, kind: 'submit', ok: true, evidence: 'https://vela.test/after' }] });
-  assert.ok(!s3.nav.openFailures.has(sk3), '结算收口 submit 身份（连带先前失败）');
+  // r43 A（申报 :225-247 反转）：快照验证按 actionId 回填（实例账本语义）——登记时挂的
+  // type 实例经 noteSnapshot → noteArrival → recordAttempt 一次结算成功
+  const pendActionId = s3.nav.pendingFor(7)[0].actionId;
+  assert.equal(typeof pendActionId, 'string', '待验证带 actionId（实例账本）');
+  s3.nav.noteSnapshot({ tabId: 7, docId: 'doc-A', refIdentity: new Map([['omx-3', 'tok-1']]), verify: [{ actionId: pendActionId, key: sk3, kind: 'submit', ok: true, evidence: 'https://vela.test/after' }] });
+  assert.ok(!s3.nav.openFailures.has(sk3), '结算收口 submit 身份（连带先前失败；实例结算 + 键级收口同点）');
   assert.equal(s3.nav.settle('end').terminal, 'completed', '提交结算后收尾不交还');
 });
 
-test('type_text 执行链（修复轮 4 ② B10）：submit=false 失败仍记 plain 键（语义不回归），sensitive 两种身份都不记', async () => {
+test('type_text 执行链（修复轮 4 ② B10 + R2-10）：submit=false 失败仍记 plain 键（语义不回归），sensitive 两种身份都不记', async () => {
   // 非提交写失败：plain 键（既有语义），submit 身份不被触碰
   let env = fakeChromeForRun({ kernel: { ok: false, error: 'write-failed' } });
   const s1 = setup();
   const r1 = await withChrome(env, () => TYPE_TOOL.run({ ref: 3, text: '张三' }, s1.ctx));
-  assert.deepEqual(r1, { text: TYPE_TEXT_MESSAGES.writeFailed, isError: true });
+  assert.equal(r1.isError, true);
+  assert.ok(r1.text.startsWith(TYPE_TEXT_MESSAGES.writeFailed), 'R2-10：文案头 + 保留原码块');
   const plain1 = s1.nav.typeTextKey({ desc: '<input「收件人」>', text: '张三' });
   assert.equal(s1.nav.attempts.get(plain1).count, 1, '非提交失败记 plain 键');
   assert.equal(s1.nav.attempts.get(`submit ${plain1}`), undefined, '非提交不碰 submit 身份');
@@ -261,7 +464,10 @@ test('type_text 执行链（修复轮 4 ② B10）：submit=false 失败仍记 p
   env = fakeChromeForRun({ kernel: { ok: false, error: 'sensitive' } });
   const s2 = setup();
   const r2 = await withChrome(env, () => TYPE_TOOL.run({ ref: 3, text: '张三', submit: true }, s2.ctx));
-  assert.deepEqual(r2, { text: TYPE_TEXT_MESSAGES.sensitive, isError: true });
+  assert.equal(r2.isError, true);
+  assert.ok(r2.text.startsWith(TYPE_TEXT_MESSAGES.sensitive), '敏感文案头不变（R2-10：后接 K6 块）');
+  assert.equal(k6Field(r2.text, 'code'), 'blocked_by_policy');
+  assert.equal(k6Field(r2.text, 'reason'), 'sensitive-input');
   const plain2 = s2.nav.typeTextKey({ desc: '<input「收件人」>', text: '张三' });
   assert.equal(s2.nav.attempts.get(plain2), undefined);
   assert.equal(s2.nav.attempts.get(`submit ${plain2}`), undefined, '敏感拒绝两种身份都不记');
@@ -472,7 +678,9 @@ test('tool-loop §9C-3：执行前复核失败 {text,isError:true}——按 fail
   assert.equal(r.stopReason, 'end');
   const toolRow = r.messages.find((m) => m.role === 'tool');
   assert.equal(toolRow.isError, true);
-  assert.equal(toolRow.content, TYPE_TEXT_MESSAGES.refStale);
+  assert.ok(toolRow.content.startsWith(TYPE_TEXT_MESSAGES.refStale), 'R2-10：文案头仍在，后面接 K6 块');
+  assert.equal(k6Field(toolRow.content, 'code'), 'stale_ref');
+  assert.equal(k6Field(toolRow.content, 'reason'), 'ref-unknown');
   const last = r.messages[r.messages.length - 1];
   assert.equal(last.role, 'assistant');
   assert.equal(last.content, '改用其他方式完成', '失败落库后循环照常继续');
@@ -522,7 +730,12 @@ test('tool-loop §9C：敏感硬拒绝进真循环——工具不执行、审批
   });
   assert.equal(r.stopReason, 'end');
   const toolRow = r.messages.find((m) => m.role === 'tool');
-  assert.equal(toolRow.content, TYPE_TEXT_MESSAGES.sensitive);
+  assert.ok(toolRow.content.startsWith(TYPE_TEXT_MESSAGES.sensitive), '敏感文案本体不变（recovery 交还用户，文案冻结）');
+  assert.equal(
+    toolRow.content,
+    `${TYPE_TEXT_MESSAGES.sensitive}\nVELA_NAV_ERROR code=blocked_by_policy reason=sensitive-input message=${TYPE_TEXT_MESSAGES.sensitive} deterministic=true dispatchState=not-dispatched`,
+    'D6：LLM 结果文本化——拒绝文案后接 K6 五字段错误块行（键序冻结）',
+  );
   const call = events.find((e) => e.kind === 'tool_call' && e.id === 'c1');
   assert.equal(call.title, 'type_text: 输入 #3', '步骤标题只有序号（字符数在 detail）');
   assert.ok(call.detail.includes('textLen'), 'display 走 buildDisplayArgs 单点');
@@ -568,9 +781,11 @@ test('审批卡与步骤行零回显：approvalText / approvalDetail / summarize
   assert.equal(TYPE_TOOL.approvalEffect(), 'AI 会在这个输入框里代输入内容');
 });
 
-test('内核结构钉（typeByRef）：五参签名 + hardened 三段次序——写前复核 → 复核二段（敏感）→ 写入失败分类 → 双回执分岔', () => {
-  assert.ok(KERNEL.startsWith('export function typeByRef(ref, text, clearFirst, submit, expect) {'), '五参签名（第 5 参 expect 是 r42 写前复核载荷）');
-  assert.ok(KERNEL.includes("const hardened = expect != null && typeof expect === 'object';"));
+test('内核结构钉（typeByRef）：七参签名 + hardened 三段次序——写前复核 → 复核二段（敏感分流）→ 写入失败分类 → 双回执分岔', () => {
+  // r43 R2-05（方案 A 拆分，仿 clickByRef 五参）：硬化需显式 identityStrict；sensitiveHardReject
+  // 独立布尔——桥路径 false（审批后可写，敏感转脱敏注记）/ LLM 路径 true（维持硬拒）
+  assert.ok(KERNEL.startsWith('export function typeByRef(ref, text, clearFirst, submit, expect, identityStrict, sensitiveHardReject) {'), '七参签名（expect 载荷 + 双开关）');
+  assert.ok(KERNEL.includes("const hardened = expect != null && typeof expect === 'object' && identityStrict === true;"), '硬化需显式 identityStrict（仿 clickByRef；expect 无开关回退旧路径）');
   const marks = [...KERNEL.matchAll(/if \(hardened\) \{/g)].map((m) => m.index);
   assert.equal(marks.length, 3, '三段 hardened：①写前复核 ⑤复核二段 ⑥写入回执');
   // ①段：ref 全量唯一命中 + 身份成对校验
@@ -583,14 +798,35 @@ test('内核结构钉（typeByRef）：五参签名 + hardened 三段次序—�
   // ⑤段：复核二段——重新查询 + 对象同一 + 成对一致 + 完整敏感复核（含 email / tel）
   assert.ok(KERNEL.includes('hits2.length !== 1 || hits2[0] !== el'));
   assert.ok(KERNEL.includes('rec2.token !== rec.token || rec2.ref !== rec.ref'));
+  // R3-04 演进：sensitive 分类码的入集点从一处变三处（meta / 复核二段 / 回读段）——
+  // 首个在 meta 区（focus 之前收口），复核二段仍有自己的（旧路径不触发不变）
   const iSensitive = KERNEL.indexOf("return { ok: false, error: 'sensitive' };");
-  assert.ok(iSensitive > marks[1] && iSensitive < marks[2], 'sensitive 分类码只在复核二段（旧路径不触发）');
+  assert.ok(iSensitive > marks[0] && iSensitive < marks[1], 'sensitive 首个入集点在 meta 区（⑤段之前、focus 前收口）');
+  assert.ok(KERNEL.indexOf("return { ok: false, error: 'sensitive' };", iSensitive + 10) > marks[1] && KERNEL.indexOf("return { ok: false, error: 'sensitive' };", iSensitive + 10) < marks[2], '复核二段与回读段的入集点在⑤段之后');
+  // r43 R3-04：敏感信号单调累积——meta（focus 前）命中即刻入集，实际回读值入集；后续阶段
+  // 只能置位不能清除。三处入集点：meta（⑤段之前、focus 之前收口）、复核二段、回读段
+  assert.ok(SOURCE.includes('敏感信号单调累积'), 'R3-04 并集契约写在文档注释里');
+  const iMetaHit = KERNEL.indexOf('if (metaHit && hardened) {'); // r43 R4-04：meta 判敏统一为 view（全规则）或裸 password/email/tel 类型
+  const iFocus = KERNEL.indexOf('el.focus()');
+  assert.ok(iMetaHit > marks[0] && iMetaHit < marks[1] && iMetaHit < iFocus, 'meta 命中入集在⑤段之前、focus 之前');
+  assert.ok(KERNEL.includes("if (sensitiveHardReject === true) return { ok: false, error: 'sensitive' }; // 回执形状与复核二段硬拒一致（R2-05 钉死）"), 'meta 硬拒回执形状与复核二段一致');
+  assert.ok(KERNEL.includes("sensNote = (view && view.note) || '这是敏感输入框';"), 'meta 桥路径命中记注记不拒写');
+  assert.ok(KERNEL.includes("metaType === 'password' || metaType === 'email' || metaType === 'tel'"), 'r43 R4-04：meta 判敏与预检/复核二段统一（全规则 + 裸 password/email/tel）');
+  const iBack = KERNEL.indexOf("isSensitiveInput({ ...attrs2, type: backType, value: backValue })");
+  const iWrote0 = KERNEL.indexOf(')) wrote = false;');
+  assert.ok(iBack > iWrote0 && iBack < KERNEL.indexOf("if (hardened && !wrote) {"), '回读值入集在写后回读之后、write-failed 早退之前');
+  assert.ok(!KERNEL.includes('sensNote = \'\'') || KERNEL.indexOf("let sensNote = '';") < KERNEL.indexOf('if (metaHit && hardened) {'), 'sensNote 只在声明处初始化（单调：无清除路径）');
   assert.ok(KERNEL.includes('isSensitiveInput(attrs2)'));
   assert.ok(KERNEL.includes("type2 === 'email'") && KERNEL.includes("type2 === 'tel'"));
   // 修复轮 2 B01：现值同样查敏——预置值本身像验证码 / 卡号的框，最终值表达式在 clear_first
   // 缺省清空时把预置值洗掉会漏判；现值与最终值任一命中即硬拒绝（值只进判定零回显）
   assert.ok(KERNEL.includes('const attrsNow = { ...attrs2, value: curValue };'), '现值复判用同一份 attrs 换值');
   assert.ok(KERNEL.includes("if (type2 !== 'password') {"), '现值复判跳过密码框（掩码口径不变）');
+  // r43 R2-05（方案 A 拆分）：敏感处置按 sensitiveHardReject 分流——true 硬拒；false 不拒写、
+  // sensNote 脱敏注记随硬化回执带回（桥侧据此全地址只留 origin）。判定口径本身不变
+  assert.ok(KERNEL.includes('if (sensitiveHardReject === true) return { ok: false, error: \'sensitive\' };'), '敏感硬拒收在显式开关后（桥路径 false 不再拒写）');
+  assert.ok(KERNEL.includes("sensNote = '这是敏感输入框';"), '非硬拒路径敏感信号转脱敏注记');
+  assert.ok(KERNEL.includes('...(sensNote ? { note: sensNote } : {})'), '硬化回执带脱敏注记（零原文零 URL 不变）');
   // 修复轮 2 B06：写后回读实值——number / date / time 原生 setter 静默清空不抛，
   // 空写不进（写了变空 / 清了没清）按写失败收口，不派发事件
   assert.ok(KERNEL.includes("if (hardened && (next ? String(el.value || '') === '' : String(el.value || '') !== '')) wrote = false;"), '回读按空/非空比对（原生归一化差异不算失败），仅 hardened 路径');
@@ -613,8 +849,168 @@ test('内核结构钉（typeByRef）：五参签名 + hardened 三段次序—�
   assert.ok(legacyFace.includes("...(view ? { note: view.note } : {})"));
   assert.ok(legacyFace.includes("url: location.href.split('#')[0]"));
   assert.ok(legacyFace.includes('submit: submit || undefined'));
-  assert.ok(SOURCE.includes('expect 为空（桥 page_type / SW om:page-type 的'), '四参旧路径兼容契约写在文档注释里');
+  assert.ok(SOURCE.includes('expect 为空（旧四参调用）保持既有行为逐字节不变'), '四参旧路径兼容契约写在文档注释里');
 });
+
+// ---------- R3-04：敏感信号单调累积（动态类型变化回归，TRD §3.5 D8） ----------
+// 内核是 executeScript 注入的页内自包含函数；这里立一个只给 typeByRef 用的最小 DOM 桩在
+// Node 里真跑它（document / Event / KeyboardEvent / HTMLInputElement 空原型——value 描述符
+// 不存在 → setter 走直赋，正好落进测试元素的自定义 value 存取器）。结构仍用上面的源码钉，
+// 动态类型变化这类行为回归用本桩
+
+// 最小输入框元素：属性面 + 动态 type（focus 处理器可在回调里翻转型别）+ 可选的写值变换
+//（模拟页面 setter 归一化——写进去和读回来的内容可以不一样）
+const mkFieldEl = ({ type = 'text', value = '', attrs = {}, onFocus = null, transform = null } = {}) => {
+  let stored = value;
+  const el = {
+    tagName: 'INPUT',
+    isConnected: true,
+    labels: [],
+    maxLength: -1,
+    _type: type,
+    getAttribute: (n) => (attrs[n] != null ? String(attrs[n]) : null),
+    focus() { if (onFocus) onFocus(el); },
+    get type() { return el._type; },
+    set type(v) { el._type = v; },
+  };
+  Object.defineProperty(el, 'value', {
+    get: () => stored,
+    set: (v) => { stored = transform ? transform(String(v == null ? '' : v)) : String(v == null ? '' : v); },
+  });
+  return el;
+};
+
+// DOM 桩：替换全局 document / Event / KeyboardEvent，跑完恢复。dispatchEvent 记账进 events
+const withKernelDom = (el, fn) => {
+  const g = globalThis;
+  const saved = { d: g.document, E: g.Event, K: g.KeyboardEvent, H: g.HTMLInputElement, HT: g.HTMLTextAreaElement };
+  const events = [];
+  g.HTMLInputElement = g.HTMLInputElement || class {};
+  g.HTMLTextAreaElement = g.HTMLTextAreaElement || class {};
+  g.Event = class { constructor(t) { this.type = t; } };
+  g.KeyboardEvent = class { constructor(t, o) { this.type = t; this.key = o && o.key; } };
+  g.document = {
+    title: '搜索页',
+    body: { innerText: '正文', children: [] },
+    querySelectorAll: (sel) => (sel === '*' ? [] : el ? [el] : []),
+    getElementById: () => null,
+  };
+  el.dispatchEvent = (e) => { events.push(String(e && e.type)); return true; };
+  try {
+    return { events, out: fn() };
+  } finally {
+    g.document = saved.d; g.Event = saved.E; g.KeyboardEvent = saved.K;
+    g.HTMLInputElement = saved.H; g.HTMLTextAreaElement = saved.HT;
+  }
+};
+
+// 把元素注册进内核的成对身份账本（token/ref 与 expect 载荷一致）
+const registerEl = (el) => {
+  globalThis.__omState = { elems: new WeakMap() };
+  globalThis.__omState.elems.set(el, { token: 'tok-1', ref: 'omx-3' });
+};
+
+// D8①（评审复现场景，桥路径）：快照时是普通框、执行那一刻已变 password、focus 处理器又把
+// 它翻回 text。focus 前的敏感命中必须计入并集且不被后续阶段清除——桥回执带注记（page_type
+// 的结果格式化据此把全部地址出口只留 origin；注记丢失时 submit 跳转地址原样回显写入值）
+test('内核（R3-04 D8①桥路径）：执行时变 password、focus 后翻回 text——focus 前命中不清除，注记随回执带回', () => {
+  const el = mkFieldEl({
+    attrs: { name: 'note', placeholder: '备注' },
+    onFocus: (e) => { e._type = 'text'; }, // focus 处理器把 password 翻回 text
+  });
+  el._type = 'password'; // 快照后、执行前：普通框已换成密码框
+  registerEl(el);
+  const { events, out } = withKernelDom(el, () =>
+    injected.typeByRef('omx-3', '普通备注', true, false, { token: 'tok-1', ref: 'omx-3' }, true, false));
+  assert.equal(out.ok, true, '桥路径（sensitiveHardReject=false）审批后照写入');
+  assert.equal(out.note, '这是敏感输入框', 'focus 前的敏感命中不清除：注记随回执带回（实际：' + JSON.stringify(out.note) + '）');
+  assert.ok(events.includes('input') && events.includes('change'), '写入照常派发');
+});
+
+// D8②（同场景 LLM 路径）：sensitiveHardReject=true 维持硬拒——focus 前命中在 focus 与写入
+// 之前就收口，不碰不写不派发
+test('内核（R3-04 D8②LLM 路径）：执行时变 password、focus 后翻回 text——硬拒在 focus 之前收口', () => {
+  const el = mkFieldEl({
+    attrs: { name: 'note', placeholder: '备注' },
+    onFocus: (e) => { e._type = 'text'; },
+  });
+  el._type = 'password';
+  registerEl(el);
+  const { events, out } = withKernelDom(el, () =>
+    injected.typeByRef('omx-3', '普通备注', true, false, { token: 'tok-1', ref: 'omx-3' }, true, true));
+  assert.equal(out.ok, false, 'LLM 路径维持硬拒（实际：' + JSON.stringify(out) + '）');
+  assert.equal(out.error, 'sensitive', '敏感分类码');
+  assert.deepEqual(events, [], '硬拒在任何派发之前（focus 前收口，零事件）');
+  assert.equal(el.value, '', '值未写入');
+});
+
+// D8③（回读值并入集）：页面 setter 归一化把写入值变形成卡号形态——12 位写入（形态规则
+// 13-19 位才算卡号，写入时不算敏感），存值补一位后回读 13 位命中。回读命中按同一开关分流
+test('内核（R3-04 D8③回读值）：页面归一化把写入值变成卡号形态——回读命中按同一开关分流', () => {
+  const mk = () => mkFieldEl({
+    attrs: { name: 'loyalty', placeholder: '会员号' },
+    transform: (v) => `${v}0`, // 页面 setter 存值时补一位（归一化变形）
+  });
+  // 桥路径：写入照常收场，注记带回
+  const el1 = mk();
+  registerEl(el1);
+  const bridge = withKernelDom(el1, () =>
+    injected.typeByRef('omx-3', '411111111111', true, false, { token: 'tok-1', ref: 'omx-3' }, true, false));
+  assert.equal(bridge.out.ok, true, '桥路径写入照常收场');
+  assert.equal(bridge.out.note, '这是敏感输入框', '回读命中：注记随回执带回（实际：' + JSON.stringify(bridge.out.note) + '）');
+  assert.ok(bridge.events.includes('input'), '桥路径事件照常派发');
+  // LLM 路径：硬拒，不再派发任何事件（值已落框、页面未被告知——与 write-failed 同一姿势）
+  const el2 = mk();
+  registerEl(el2);
+  const llm = withKernelDom(el2, () =>
+    injected.typeByRef('omx-3', '411111111111', true, false, { token: 'tok-1', ref: 'omx-3' }, true, true));
+  assert.equal(llm.out.ok, false, 'LLM 路径按敏感硬拒（实际：' + JSON.stringify(llm.out) + '）');
+  assert.equal(llm.out.error, 'sensitive', '敏感分类码');
+  assert.deepEqual(llm.events, [], '回读命中不再派发事件');
+});
+
+// ---------- r43 R4-04：focus 前后判据统一——email / tel 纳入单调累积 ----------
+// 评审 R4-04 复现：meta（focus 前）普通框、do 执行前变 email / tel、focus 处理器翻回 text。
+// focus 前只按 sensitiveFieldView（= isSensitiveInput 全规则）判，裸 email / tel 类型不在全
+// 规则里 → 漏判：桥侧无注记，submit 跳转地址（?q=<写入值>）原样回显；LLM 侧不硬拒。
+// password 行为 R3-04 D8①② 已闭合，这里把同一形状参数化成三种类型钉死统一判据，并串接
+// 真实 formatPageTypeResult 断言地址出口只留 origin（桥侧保留审批后写入，LLM 保留硬拒）。
+const R4_TYPE_FILL = '哨兵写入值';
+for (const t of ['password', 'email', 'tel']) {
+  test(`内核（r43 R4-04 桥路径·${t}）：执行时变 ${t}、focus 后翻回 text——注记带回且真实格式化结果不回显写入值`, () => {
+    const el = mkFieldEl({
+      attrs: { name: 'note', placeholder: '备注' },
+      onFocus: (e) => { e._type = 'text'; }, // focus 处理器把动态类型翻回 text
+    });
+    el._type = t; // 快照后、执行前：普通框已换成动态类型
+    registerEl(el);
+    const { events, out } = withKernelDom(el, () =>
+      injected.typeByRef('omx-3', R4_TYPE_FILL, true, false, { token: 'tok-1', ref: 'omx-3' }, true, false));
+    assert.equal(out.ok, true, '桥路径（sensitiveHardReject=false）审批后照写入');
+    assert.equal(out.note, '这是敏感输入框', `focus 前 ${t} 命中不清除：注记随回执带回（实际：` + JSON.stringify(out.note) + '）');
+    assert.ok(events.includes('input') && events.includes('change'), '写入照常派发');
+    // 串接真实结果格式化：submit 表单 GET 跳转把写入值带进查询串，敏感收口必须只留 origin
+    const text = formatPageTypeResult({
+      ok: true, note: out.note, typedLen: R4_TYPE_FILL.length, submit: true,
+      navChanged: true, navTo: `https://a.test/?q=${R4_TYPE_FILL}`, url: `https://a.test/?q=${R4_TYPE_FILL}`,
+    });
+    assert.ok(!text.includes(R4_TYPE_FILL), '真实格式化结果零回显写入值（地址出口只留 origin）');
+  });
+  test(`内核（r43 R4-04 LLM 路径·${t}）：执行时变 ${t}、focus 后翻回 text——硬拒在 focus 之前收口`, () => {
+    const el = mkFieldEl({
+      attrs: { name: 'note', placeholder: '备注' },
+      onFocus: (e) => { e._type = 'text'; },
+    });
+    el._type = t;
+    registerEl(el);
+    const { events, out } = withKernelDom(el, () =>
+      injected.typeByRef('omx-3', R4_TYPE_FILL, true, false, { token: 'tok-1', ref: 'omx-3' }, true, true));
+    assert.equal(out.ok, false, `LLM 路径对 ${t} 维持硬拒（实际：` + JSON.stringify(out) + '）');
+    assert.equal(out.error, 'sensitive', '敏感分类码');
+    assert.deepEqual(events, [], '硬拒在任何派发之前（focus 前收口，零事件）');
+    assert.equal(el.value, '', '值未写入');
+  });
+}
 
 test('内核结构钉（pageFacts 探针）：omx 序号白名单、三种分类码、机器载荷字段、describe 的 value 不进 desc', () => {
   assert.ok(PROBE.includes("want.probe && typeof want.probe === 'object'"));
@@ -653,4 +1049,40 @@ test('内核结构钉（snapInteractive）：隔离世界身份账本——token
   assert.ok(SNAP.includes('const grew = nowChars > b.chars;'), '内容严格增长（没多出内容不算提交生效）');
   assert.ok(SNAP.includes('ok: struct && grew && !errClue'), '三条件同时成立才算提交生效');
   assert.ok(SNAP.includes('[role="alert"],[class*="error" i],[class*="alert" i]'), '错误页线索（可见的 alert/error）直接否决');
+});
+
+// ---------- R3-03：观察护栏生命周期（finishAwait 正常完成 + 监听器零残留） ----------
+
+test('R3-03：allow 观察护栏 finishAwait 正常完成——Promise 落定空串且两个 tabs 监听器全部摘除', async () => {
+  const ns = await import('../src/llm/browser-tools.js');
+  const { guardNewTabs } = ns;
+  assert.equal(typeof guardNewTabs, 'function', '观察护栏可单测（命名导出存在；修复前未导出）');
+  const created = [];
+  const updated = [];
+  const nav = mkNav();
+  // 哑事件面：护栏挂 / 摘监听器都记账，断言归零
+  const env = {
+    chrome: {
+      tabs: {
+        onCreated: {
+          addListener: (f) => created.push(f),
+          removeListener: (f) => { const i = created.indexOf(f); if (i >= 0) created.splice(i, 1); },
+        },
+        onUpdated: {
+          addListener: (f) => updated.push(f),
+          removeListener: (f) => { const i = updated.indexOf(f); if (i >= 0) updated.splice(i, 1); },
+        },
+      },
+    },
+  };
+  await withChrome(env, async () => {
+    const guard = guardNewTabs(7, 'allow', '', TAB.url, { nav, submitWord: '下一步' });
+    assert.ok(guard, 'allow + 候选管线在场 → 观察护栏挂着');
+    // 修复前：finishAwait 词法作用域里没有 finish 绑定 → return finish() 抛 ReferenceError
+    //（被生产调用端的 .catch(() => '') 吞掉），监听器长期残留
+    const out = await guard.finishAwait();
+    assert.equal(out, '', '正常完成返回空串（allow 只观察）');
+    assert.equal(created.length, 0, 'onCreated 监听器零残留');
+    assert.equal(updated.length, 0, 'onUpdated 监听器零残留');
+  });
 });

@@ -65,7 +65,7 @@ test('helloCaps：caps 加法协商（桥 parseCaps 只认 === true 的已知字
   // r35：pageShotV1 是加法字段（helloCaps 增项，桥 parseCaps 增 shot），pageReadV1 原样
   // r40：pageActV1 再加一项（page_snapshot_interactive / page_click 的协商位）
   // r41：pageTypeV1 再加一项（page_type 的协商位）
-  assert.deepEqual(helloCaps(), { pageReadV1: true, pageShotV1: true, pageActV1: true, pageTypeV1: true });
+  assert.deepEqual(helloCaps(), { pageReadV1: true, pageShotV1: true, pageActV1: true, pageTypeV1: true, refContractV1: true }); // r43 C：refContractV1 加法
   assert.equal(PAGE_READ_CAP, 'pageReadV1');
   assert.equal(BRIDGE_CAP, PAGE_READ_CAP, '扩展与桥的 cap 拼写一致');
   // 协议版本语义不变（红线 5：hello 现有字段与 v=2 语义不动，caps 是加法字段）
@@ -104,7 +104,9 @@ test('接线结构钉：反向请求通道两端的关键串在场', () => {
   const claude = read('bridge/agents/claude.js');
   assert.ok(claude.includes('toolName === PAGE_TOOL_FULL_NAME'));
   assert.ok(claude.includes('strictMcpConfig: true'));
-  assert.ok(claude.includes('createPageReadMcpServer({ caps, requestExt, onPermission })'));
+  // r43 B 包：grant 分路接线后 MCP 依赖扩展（onPermissionWithGrant / consumeGrant / isCtxLive）；
+  // r43 C 包：交付关联依赖 ...deliveryDeps（naTaskId / naToolUseCur / naStaging）——结构钉同步，记偏差表
+  assert.ok(claude.includes('createPageReadMcpServer({ caps, requestExt, onPermission, onPermissionWithGrant, consumeGrant, isCtxLive, ...deliveryDeps })'));
 
   const pageTool = read('bridge/agents/page-tool.js');
   assert.ok(pageTool.includes("title: PAGE_TOOL_NAME"));

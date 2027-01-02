@@ -12,10 +12,11 @@ import { mergeFrameTexts, FRAME_TEXT_BUDGET_MS } from '../agent/frame-merge.js';
 import { detectRedLine } from '../perm/redline.js';
 import { isPrivateAddress } from '../perm/private-address.js';
 import { siteKey } from '../perm/decide.js';
-import { loadSiteRules } from '../perm/site-rules.js';
+import { getSiteState, loadSiteRules } from '../perm/site-rules.js';
 import { allowedLocalAddress, openTabTargetOf, pageOnlyBaseline, recheckStep, sameOrigin } from '../perm/runtime.js';
-import { NAV_MESSAGES, NAV_TIMEOUT_MS, NAV_QUIET_MS, RETURN_SCHEMA_KEYS, TYPE_TEXT_MESSAGES } from './nav-contracts.js';
+import { NAV_MESSAGES, NAV_TIMEOUT_MS, NAV_QUIET_MS, RETURN_SCHEMA_KEYS, TYPE_TEXT_MESSAGES, formatNavErrorText, navError, navErrorBlock, pageRefusalK6, classifyReceipt, NA_DELIVERY_MESSAGES, semanticKeyOf, HOLD_REFUSE_TEXT, SUBMIT_KEY_PREFIX } from './nav-contracts.js';
 import { crossMainDomain, normNavUrl } from './nav-guard.js';
+import { RESULT_LIMIT } from './tool-loop.js';
 import {
   SHOT_HINT_TEXT, buildShotAttachment, buildShotResultText, checkBinding, checkShotBudget,
   hostOfUrl, needsShotHint, validBind, validatePurpose,
@@ -33,6 +34,51 @@ const FETCH_MAX_BYTES = 3 * 1024 * 1024;
 
 const clampChars = (n) => Math.min(MAX_CHARS, Math.max(500, Number.isInteger(n) ? n : DEFAULT_CHARS));
 const cut = (s, n) => (s.length > n ? `${s.slice(0, n)}\n…（正文已截断，共 ${s.length} 字符；可调大 max_chars 再读）` : s);
+
+// ---------- executionHold（r43 E 包，TRD §3.4 D7：未知结果的执行限制） ----------
+// LLM 链持有方 = 任务守卫（state.navGuard.holds，nav-guard.js 创建；桥链持有方在 server.js）。
+// 接线三步：check 在分发前（命中 → 固定文案拒绝，页面零接触）；arm 在真分发前（armed 即登记，
+// 空稳定键 = 无法稳定识别 → 整任务保守限制）；settle 只认回执证据——结构化明确回执
+//（deterministic===true 的抛错 / 页内结构化 ok:false 回执 / 明确成功）→ cleared（解除路径①）；
+// 注入超时 / dispatch-unknown / 非确定性异常 → 不结算，记录保持（下次同目标先被 check 拦下）。
+// 键不含 token / 外部编号 / snapshotId / 写入文本原文（semanticKeyOf 契约）。
+function holdCtxOf(nav) {
+  return nav && nav.holds && nav.taskId ? { holds: nav.holds, taskId: nav.taskId } : null;
+}
+// 分发前查限：命中返回拒绝文本（isError 用），未命中返回 null
+function holdRefusal(nav, key) {
+  const hc = holdCtxOf(nav);
+  if (!hc) return null;
+  return hc.holds.match(hc.taskId, key).length ? HOLD_REFUSE_TEXT : null;
+}
+// 分发前登记（armed 即登记）；没接守卫返回 null
+function holdArm(nav, key, expectedTarget) {
+  const hc = holdCtxOf(nav);
+  if (!hc) return null;
+  return hc.holds.arm({ taskId: hc.taskId, semanticKey: key, expectedTarget: String(expectedTarget || ''), source: 'llm' });
+}
+// 按证据结算：只有「结果已确定」才解除（unknown 路径调用方直接不结算）
+function holdClear(nav, rec) {
+  if (!rec) return;
+  const hc = holdCtxOf(nav);
+  if (hc) hc.holds.settle(hc.taskId, rec.holdId, 'cleared');
+}
+// 点击目标（gate verdict 带回的 target）里的链接地址：runtime 传原 target（link 是 {href,…}
+// 对象），展示层 keep() 后是 href 字符串——两种形状都认
+function holdLinkHrefOf(t) {
+  if (!t || typeof t !== 'object') return '';
+  if (typeof t.link === 'string') return t.link;
+  return t.link && typeof t.link.href === 'string' ? String(t.link.href) : '';
+}
+// 点击目标（gate verdict 带回的 target）→ 稳定键：kind+链接地址 / kind+tag+role+文字线索哈希
+//（TRD 键公式；无 URL 无线索 → '' 整任务限制）。target 的 tag/role 是 pageFacts 原样带回的
+// 稳定特征；cues 数组 / 字符串都认
+function holdClickKeyOf(target) {
+  const t = target && typeof target === 'object' ? target : null;
+  const cues = Array.isArray(t && t.cues) ? t.cues.join(' ')
+    : typeof (t && t.cues) === 'string' ? t.cues : '';
+  return semanticKeyOf({ kind: 'click_element', url: holdLinkHrefOf(t), tag: t && t.tag, role: t && t.role, text: cues });
+}
 
 // r42 展示面脱敏单点（TRD §3.9）：stepTitle / 步骤明细 / 审批卡 / summarizeArgs 统一消费
 // 这里返回的类型安全展示副本——type_text 的写入内容只出字符数（textLen 由扩展计算，
@@ -170,6 +216,19 @@ export async function resolveTarget(tool, args, nav) {
   if (name === 'open_tab' && openTabTargetOf(args) === 'new') return { tabId: null, source: 'new' };
   if (name === 'fetch_url' || name === 'download_file' || name === 'list_tabs') return { tabId: null };
   try {
+    // 候选跟随（r43 B01，D2④⑤）：守卫带候选管线且有可提案候选（验证成功 + 权限 granted +
+    // 无阻断）时，隐式解析跟随提案目标——来源 'candidate'，带 targetGen 供执行前二次复核
+    //（D2⑤：审批等待期间换代 / 阻断使 gen 失效 → run 拒绝执行）。提案失败（无候选 /
+    // target-invalid / tab 已关）按没有提案算，回退既有口径（任务目标页 > 当前标签页）
+    if (nav && typeof nav.proposeCandidateTarget === 'function') {
+      try {
+        const prop = await nav.proposeCandidateTarget({ taskId: nav.taskId });
+        if (prop && prop.error == null && Number.isInteger(prop.tabId)) {
+          const t = await chrome.tabs.get(prop.tabId);
+          if (t && readable(t.url)) return { tabId: t.id, windowId: t.windowId, source: 'candidate', targetGen: prop.targetGen };
+        }
+      } catch { /* 候选跟随失败按没有提案算 */ }
+    }
     const t = (await taskTargetTabOf(nav)) || (await currentTab());
     return { tabId: t.id, windowId: t.windowId, source: 'implicit' };
   } catch {
@@ -443,12 +502,32 @@ const clickFacts = async (spec, ctx = {}) => {
   // 别的标签页 → refForeignTab；不在最近账（重编号后旧 ref 失效）→ refStale——两种都早退，
   // 不向页面注入任何东西（含探针）。没接守卫 / 没有最近快照（兼容路径）或配方式采集
   //（spec.ref 空，extract_click_collect 不按 ref 点）照旧注入
-  const last = spec.ref ? lastSnapRef(ctx?.nav, spec.ref) : null;
+  // r43 C：na 模式（守卫带交付账本）下模型引用的是任务内外部整数——先经交付集解析换出真实
+  // 页内 token 再走既有归属预检；na 激活（守卫带交付账本，契约任务全程激活——B05）时解析失败按原因映射
+  // probeError 早退，不向页面注入任何东西；未激活（旧世界）回落 omxRef 走既有预检。
+  // 旧接线（无账本）维持 omxRef 原样
+  let refTok = null;
+  let naOk = false;
+  if (spec.ref) {
+    const na = naRefOf(ctx?.nav, spec.ref, tab.id);
+    if (na && na.ok === false) {
+      // na 激活：结构化分类早退，页面零接触；未激活（旧世界）回落 omxRef 走既有归属预检
+      if (naActive(ctx?.nav)) return { ...noFacts(), url, probeError: naProbeErrorOf(na) };
+      refTok = omxRef(spec.ref);
+    } else if (na) {
+      // r43 B04：token 是元素身份（快照随机 token），页内只认定位编号——换出 omx-<innerN>
+      refTok = `omx-${na.innerN}`; // 解析成功：na 归属判定已含 tabId 复核，下方旧锚预检跳过
+      naOk = true;
+    } else {
+      refTok = omxRef(spec.ref);
+    }
+  }
+  const last = !naOk && refTok ? lastSnapRef(ctx?.nav, refTok) : null;
   if (last) {
     if (!last.has) return { ...noFacts(), url, probeError: 'refStale' };
     if (last.tabId !== tab.id) return { ...noFacts(), url, probeError: 'refForeignTab' };
   }
-  const facts = await pageFactsOf(tab, spec);
+  const facts = await pageFactsOf(tab, naOk ? { ...spec, ref: refTok } : spec); // na 模式换出页内定位编号再注：facts 与执行解析同一元素（页内只认 omx-<innerN>）
   // 页面读不了（注入超时、不可注入的页面）时地址也留着：网站规则和网址上的红线还判得了
   return facts.ok ? facts : { ...noFacts(), url };
 };
@@ -466,10 +545,33 @@ async function typeFacts(a, ctx = {}) {
   try { tab = await factsTabOf(ctx); } catch { return noFacts(); }
   const url = String(tab.url || '');
   const nav = ctx?.nav;
-  const ref = omxRef(a.ref);
   const text = typeof a.text === 'string' && a.text ? a.text : '';
   const cueTarget = text ? { kind: 'element', ok: false, cues: [text] } : undefined;
   const out = { ...noFacts(), url, ...(cueTarget ? { target: cueTarget } : {}) };
+  // r43 C：na 模式下先把模型引用的任务内外部整数换出页内定位编号（B04：token 是元素身份，
+  // 页内只认 omx-<innerN>）——na 激活（守卫带交付账本，契约任务全程激活——B05）时解析失败映射
+  // probeError 早退、不注入探针；未激活（旧世界）回落 omxRef 走既有机械。之后的归属预检 /
+  // 探针 / 绑定全部按定位编号走既有机械
+  let ref;
+  let naOk = false;
+  if (a.ref == null) {
+    ref = omxRef(a.ref);
+  } else {
+    const na = naRefOf(nav, a.ref, tab.id);
+    if (na && na.ok === false) {
+      if (naActive(nav)) {
+        out.probeError = naProbeErrorOf(na);
+        return out;
+      }
+      ref = omxRef(a.ref); // 旧世界：回落 omxRef，归属预检照旧
+    } else if (na) {
+      // r43 B04：token 是元素身份（快照随机 token），页内只认定位编号——换出 omx-<innerN>
+      ref = `omx-${na.innerN}`; // 解析成功：na 归属判定已含 tabId 复核，下方旧锚预检跳过
+      naOk = true;
+    } else {
+      ref = omxRef(a.ref);
+    }
+  }
   let snap = null;
   try { snap = typeof nav?.snapshotOf === 'function' ? nav.snapshotOf(tab.id) : null; } catch { snap = null; }
   // ref 最近快照归属（Codex R1 B1，与 click 同款语义）：序号每轮重编号，ref 有效性只以
@@ -477,8 +579,8 @@ async function typeFacts(a, ctx = {}) {
   // 不在最近账 = 重编号后失效（refStale）；在最近账但最近快照在别的标签页 = refForeignTab；
   // 对上 = 走原探针流程（此时目标页就是最近快照页，snap 即最近账）。无锚（没接过快照 run /
   // 单测直种账本）维持现状：目标页账里有才注入，归属在别的页判跨页，其余 refStale
-  const last = lastSnapRef(nav, ref);
-  const inMap = !!(snap && snap.refIdentity instanceof Map && snap.refIdentity.has(ref));
+  const last = naOk ? null : lastSnapRef(nav, ref);
+  const inMap = !naOk && !!(snap && snap.refIdentity instanceof Map && snap.refIdentity.has(ref));
   if (last) {
     if (!last.has) {
       out.probeError = 'refStale';
@@ -488,7 +590,7 @@ async function typeFacts(a, ctx = {}) {
       out.probeError = 'refForeignTab';
       return out;
     }
-  } else if (!inMap) {
+  } else if (!inMap && !naOk) {
     // ref 在别的标签页的快照账里（P0-1 兼容路径）：跨页引用单独分类，执行端按跨页报错指路
     // 重快照；其余（没快照过这个 tab / 没接守卫 / 真过期）维持 refStale
     out.probeError = refOwnerTabId(nav, ref) != null ? 'refForeignTab' : 'refStale';
@@ -503,7 +605,11 @@ async function typeFacts(a, ctx = {}) {
   if (!first.failed && !errored(first.rows)) {
     rows = first.rows;
   } else if (first.timedOut) {
-    return out; // probeError 不设：注入超时按「读不到」收口，闸门照常按网址判
+    // r43 E（D8，TRD §3.5）：uncertain / 注入超时按敏感处理——读不到 ≠ 没有密码框，
+    // 敏感并集补「结果不确定」一支：sensitiveHit 置真走既有硬拒绝交还用户，不再按
+    // 「读不到」放行到审批卡
+    out.sensitiveHit = true;
+    return out;
   } else {
     // 有框架注入不了：退一步只读顶层框架（快照序号与输入都只在顶层文档里执行）
     const top = await injectFacts(tab, spec, false);
@@ -574,6 +680,142 @@ function refOwnerTabId(nav, ref) {
     if (st && st.refIdentity instanceof Map && st.refIdentity.has(ref)) return tabId;
   }
   return null;
+}
+
+// ---------- r43 C（K3/K4）：任务内编号（外部整数）与 SW 权威登记 ----------
+// na 模式判定：守卫带交付账本（createNavGuard 出厂的都有）= 模型见到的快照编号是任务内
+// 外部整数，引用前必须经交付集解析换出真实页内 token（页内 omx-<n> 不暴露给模型）。
+// 账本不在 = 旧接线（含没接守卫的旧测试）：omxRef 直通，行为不变
+const naLedgerOf = (nav) => (nav && nav.taskId && nav.delivery && typeof nav.delivery.resolveDeliveredRef === 'function' ? nav.delivery : null);
+
+// na 链是否处于「激活」状态：守卫带交付账本（createNavGuard 出厂的都有）= 契约任务，全程
+// 激活。激活时引用解析失败按结构化拒绝收口（猜号 / 猜没交付的编号无路可走）。不再以「账本
+// 条目在场」判活（B05）：max_steps 收尾 discardPending / 交付失败丢弃 / 新快照失效旧交付都会
+// 把条目清成 0——按条目判活会把清空后的契约任务误判成旧世界，click_element('#1') 回落 legacy
+// DOM 查找直接执行，绕过 KnownSet 与 SW 权威授权。账本不在 = 旧接线（含没接守卫的旧测试）：
+// omxRef 直通，行为不变；r42 的三样拒绝文案（指路先快照 / 已过期 / 跨页）在无账本场景仍是
+// 权威口径，不被 na 抢
+const naActive = (nav) => naLedgerOf(nav) != null;
+
+// 模型引用 → 交付集解析。null = 非 na 模式（调用方走 omxRef 旧路径）；
+// { ok:false, code, reason, message } = 结构化拒绝；其余 = 解析记录（token 换出成功）
+function naRefOf(nav, raw, tabId) {
+  const ledger = naLedgerOf(nav);
+  if (!ledger) return null;
+  const shown = String(raw ?? '').replace(/^#?(omx-)?/, '').trim();
+  if (!/^\d+$/.test(shown) || Number(shown) <= 0) {
+    return { ok: false, code: 'not-delivered', reason: 'ref-unknown', message: `编号要用 snapshot_interactive 返回的序号数字（收到「${String(raw ?? '')}」）` };
+  }
+  return ledger.resolveDeliveredRef(nav.taskId, Number(shown), tabId != null ? { tabId } : null);
+}
+
+// facts 早退分类：解析失败映射进既有 probeError 词汇（judge / 执行端都认这两个值）——
+// 目标在别的标签页给 refForeignTab，其余（没交付 / 页面已跳转 / 元素被替换）给 refStale
+const naProbeErrorOf = (r) => (r && r.reason === 'tab-changed' ? 'refForeignTab' : 'refStale');
+
+// 结构化拒绝的模型面文案：编号无效必须给出「怎么办」（重新快照），不给内部 token。
+// B11（D6 行 8/9/22）：中文文案后追加单行 K6 五字段块——身份类拒绝按复核回执 reason 原样
+//（stale_ref / elem-replaced·doc-changed·tab-changed，行 9）、其余按行 8（stale_ref /
+// ref-unknown）、复核通道未应答（transport）按不确定出口保守收口（行 22：deterministic:false /
+// dispatch-unknown，code/reason 空缺）。只进 na 模式出口（本函数仅 naActive 路径调用），
+// 旧世界账本拒绝文案不动
+const NA_RE_SNAP = '请先对目标标签页 snapshot_interactive，再引用其返回的最新编号';
+const NA_REFUSE_FALLBACK_MSG = {
+  'ref-unknown': '编号不在当前页面或未交付',
+  'tab-changed': '目标已切换到其他标签页',
+  'doc-changed': '页面已跳转，请重新读取',
+  'elem-replaced': '目标元素已被页面替换',
+};
+function naRefuseBlock(r) {
+  if (r && r.transport) {
+    return { code: '', reason: '', message: '执行前身份复核没有完成（后台登记服务未应答），结果未知', deterministic: false, dispatchState: 'dispatch-unknown' };
+  }
+  const reason = r && r.reason;
+  const known = NA_REFUSE_FALLBACK_MSG[reason] ? reason : 'ref-unknown';
+  return {
+    code: 'stale_ref', reason: known,
+    message: String((r && r.message) || NA_REFUSE_FALLBACK_MSG[known]),
+    deterministic: true, dispatchState: 'not-dispatched',
+  };
+}
+function naRefuseText(r) {
+  const head = r && r.transport
+    ? '执行前身份复核没有完成（后台登记服务未应答），这次不执行。请重新 snapshot_interactive 后重试；仍失败请稍后再试。'
+    : (() => {
+      const reason = r && r.reason;
+      if (reason === 'tab-changed') return `编号无效：${(r && r.message) || NA_REFUSE_FALLBACK_MSG['tab-changed']}。${REF_FOREIGN_TAB}`;
+      if (reason === 'doc-changed') return `编号无效：${(r && r.message) || NA_REFUSE_FALLBACK_MSG['doc-changed']}。请重新 snapshot_interactive 后引用新编号`;
+      if (reason === 'elem-replaced') return `编号无效：${(r && r.message) || NA_REFUSE_FALLBACK_MSG['elem-replaced']}。请重新 snapshot_interactive 后引用新编号`;
+      return `编号无效：${(r && r.message) || NA_REFUSE_FALLBACK_MSG['ref-unknown']}。${NA_RE_SNAP}`;
+    })();
+  return `${head}\n${formatNavErrorText(naRefuseBlock(r))}`;
+}
+
+// r43 R2-10：执行前拒绝的 K6 结果块共用组装——isError 文本 = 中文文案头 + 单行五字段块
+//（VELA_NAV_ERROR code=… reason=… …），与 naRefuseText 同形。pageCode 是页内固定分类码
+//（identity-changed / sensitive / ref-stale…），换算走 nav-contracts 的 pageRefusalK6（单一源）。
+function refusalBlock(head, k6) {
+  return {
+    code: k6.k6Code,
+    reason: k6.k6Reason,
+    message: head,
+    deterministic: true,
+    dispatchState: 'not-dispatched',
+  };
+}
+function refusalText(head, k6) {
+  return `${head}\n${formatNavErrorText(refusalBlock(head, k6))}`;
+}
+
+// SW 消息通道（函数体内取 chrome，Node 无 chrome 跳过）：返回响应对象或 null（失败不抛）。
+// 信封 { type, params }——K4 冻结的 na.* 请求字段装在 params 里（hub.handle 按 msg.params 读；
+// 与 om:capture-visible-tab / agent client 的 SW 消息形状同款）。平铺 { type, ...payload } 是
+// E 包 QA 抓出的 C 包接线 bug：SW 端每个 stage/verify/commit 都会因读不到 params 而失败
+async function naMessage(op, payload) {
+  if (typeof chrome === 'undefined' || !chrome.runtime || typeof chrome.runtime.sendMessage !== 'function') return null;
+  try {
+    const resp = await chrome.runtime.sendMessage({ type: op, params: payload });
+    return resp && typeof resp === 'object' ? resp : null;
+  } catch { return null; }
+}
+
+// swGen 惰性捕获（K4 就绪握手）：守卫上缓存（任务跨轮继承同一实例与缓存）；捕获不到返回 ''
+async function naHello(nav) {
+  if (!nav) return '';
+  if (nav.swGen) return nav.swGen;
+  const resp = await naMessage(NA_DELIVERY_MESSAGES.hello, {});
+  if (resp && resp.ok === true && typeof resp.swGen === 'string' && resp.swGen) nav.swGen = resp.swGen;
+  return nav.swGen || '';
+}
+
+// stale-generation 重试封装（仅 stage 用）：SW 已换代 → 清缓存重 hello 重发一次。
+// verify 永不重试——执行前判定必须按当时代次严格收口。
+// 非 browser 环境（Node 单测无 chrome）：镜像通道不存在，按「镜像确认（仅本地）」收口——
+// 账本链端到端走 guard 侧实例（stage/commit/resolve 全本地，verify 跳过），编号语义不变；
+// 浏览器环境一定有 chrome.runtime，镜像失败才走整批作废（fail-closed）
+async function naStageMirror(nav, payload) {
+  if (typeof chrome === 'undefined' || !chrome.runtime || typeof chrome.runtime.sendMessage !== 'function') return { ok: true, localOnly: true };
+  let swGen = await naHello(nav);
+  let resp = await naMessage(NA_DELIVERY_MESSAGES.stage, { ...payload, swGen });
+  if (resp && resp.ok === false && resp.code === 'stale-generation') {
+    nav.swGen = '';
+    swGen = await naHello(nav);
+    if (swGen) resp = await naMessage(NA_DELIVERY_MESSAGES.stage, { ...payload, swGen });
+  }
+  return resp && resp.ok === true ? resp : null;
+}
+
+// 执行前权威复核（K4，TRD：verify 以 SW 为权威）：transport:true = 后台未应答（调用方按
+// naRefuseText 的 transport 分支给固定文案）；其余失败带 code/reason/message。
+// 非 browser 环境（Node 单测无 chrome）：没有权威侧可问，按跳过收口（guard 侧账本已解析过
+// 同一编号，两处实例共享编号域；浏览器环境不存在这个分支）
+async function naVerifyDelivered(nav, taskId, externalRef, expectedIdentity) {
+  if (typeof chrome === 'undefined' || !chrome.runtime || typeof chrome.runtime.sendMessage !== 'function') return { ok: true, skipped: true };
+  const swGen = await naHello(nav);
+  const resp = await naMessage(NA_DELIVERY_MESSAGES.verify, { taskId, externalRef, expectedIdentity, swGen });
+  if (!resp) return { ok: false, transport: true };
+  if (resp.ok === true && resp.entry && typeof resp.entry === 'object') return { ok: true, entry: resp.entry };
+  return { ok: false, code: resp.code, reason: resp.reason, message: resp.message };
 }
 // click_element 审批卡 / 红线卡标题：approvalText 与 approvalDetail 共用，两处文案保证一致
 const clickTitle = (a) => `点击页面元素 ${a.ref}${a.wait_text ? `，等「${a.wait_text}」出现` : ''}`;
@@ -681,16 +923,25 @@ async function knownPage(getTab, spec, known) {
   try { return await pageFactsOf(await getTab(), spec); } catch { return { ok: false }; }
 }
 
-async function readTab(tab, maxChars) {
+// R3-02：第三参 documentId = 读取凭据的文档身份（guardNewTabs capture 传入）。在场时注入
+// 定点到凭据代表的文档——核准之后文档换了（换站 / 换代），注入框架对失配的 documentId
+// 直接报错，读取零发生；缺省保持旧行为（无绑定，read_tab / fetch_url 类调用方不受影响）
+async function readTab(tab, maxChars, documentId = '') {
   if (!readable(tab.url)) throw new Error('浏览器内置页、扩展页与应用商店页面无法读取');
-  const a = await runIn(tab.id, injected.extractArticle);
+  const a = documentId
+    ? (await runInDoc(tab.id, injected.extractArticle, [], 8000, [documentId])).result
+    : await runIn(tab.id, injected.extractArticle);
   if (!a) throw new Error('页面没有返回内容');
   // 三十八轮：主帧正文之外的可见 iframe 里往往藏着正文（嵌入文档 / 评论区 / 内嵌页）。
   // 主帧路径（runIn 的预算、错误文案）逐字节不动；子帧只在主帧数到可见 iframe 时才独立
   // 采集一次（无子帧页零额外注入），任何失败静默降级为主帧-only（输出与改动前逐字节一致）
   const stats = a.stats && typeof a.stats === 'object' ? a.stats : {};
   const mainText = String(a.text || '（页面没有可提取的正文）');
-  const merged = (stats.iframes | 0) > 0
+  // r43 R4-02：凭据绑定路径（capture 的定点读取）专用主帧读取——凭据只证明主帧文档，主帧
+  // 读取成功后标签页可能已换站 / 换文档，此时无绑定的 allFrames 子帧采集会读到没被权限
+  // 检查过的文档（禁站 / 本机），正文跨文档泄漏。凭据在场一律跳过 captureFrameRows；
+  // 普通 read_tab（无凭据 = 调用方自己面对当前实况页）的跨帧能力不变
+  const merged = (stats.iframes | 0) > 0 && !documentId
     ? mergeFrameTexts(mainText, await captureFrameRows(tab.id), { mainUrl: String(a.url || '') })
     : { text: mainText, captured: 0, dropped: 0 };
   const body = `标题：${a.title || '（无标题）'}\n网址：${a.url}\n\n${cut(merged.text, clampChars(maxChars))}`;
@@ -728,6 +979,13 @@ const NEW_TAB_MODES = ['capture', 'block', 'allow'];
 const NEW_TAB_MAX = 3;
 const NEW_TAB_LOAD_MS = 9000;
 const NEW_TAB_GRACE_MS = 700;
+// r43 R4-03：allow 观察服从关联窗口后的轮询步长——每拍问一次守卫「观察还应活多久」
+//（observationHoldMs），活就小步睡、死就收尾。只影响清理延迟，不影响观察收到的事件
+const NAV_OBS_POLL_MS = 250;
+// r43 R4-03：无变化收摊阈——观察循环连续这么久（真实墙钟）没有任何状态变化就收尾，
+// 保「恒定自终止」在冻结虚拟钟的测试夹具里也成立。取值需盖过 QA 迟到事件的真实等待
+//（>9s 睡眠后释放，见验收 1m-R4），留 5 秒余量
+const NAV_OBS_IDLE_CAP_MS = 15000;
 // 同页导航检测的宽限：点击提交导航（含 SPA pushState 的地址变更）通常几十 ms 内
 // 反映到 tabs API，600ms 足够覆盖慢一拍的站点
 const CLICK_NAV_GRACE_MS = 600;
@@ -737,27 +995,115 @@ const tabUrlNow = async (tabId, fallback) => {
   try { return String((await chrome.tabs.get(tabId))?.url || fallback || ''); } catch { return String(fallback || ''); }
 };
 
-// 挂护栏，返回 { finish }；allow 或模式不认识返回 null。finish() 等待与处置、摘监听，
+// 挂护栏，返回 { finish }；模式不认识返回 null；allow 只在带候选管线（navCtx，r43 B01）时
+// 挂只观察候选的护栏，否则返回 null（旧行为）。finish() 等待与处置、摘监听，
 // 返回给模型看的说明（无新标签页时是空串）。必须在点击前挂上，否则 onCreated 已错过。
 // allowedLocal = 用户在红线卡上看到并允许了的那个链接地址（src/perm/runtime.js 的 allowedLocalAddress）：
 // capture 模式下新标签页落到的正是它，才照常读正文
 // sourceUrl = 源网页点击时的地址：capture 模式下新标签页落到和它同源的地址（哪怕那是本机 / 内网地址），
 // 照常读正文——与权限闸门对点击目标的同源链接不查第三类是同一条规则。调用方在点击之前取，
 // 不要在 finish() 里现取（那时源标签页可能已经跳走）
-function guardNewTabs(sourceTabId, mode, allowedLocal = '', sourceUrl = '') {
-  if (!NEW_TAB_MODES.includes(mode) || mode === 'allow') return null;
+// navCtx = { nav, submitWord }（r43 B01，可选）：导航守卫与点击目标文本（提交词基线）。
+// 在场时新标签页走 D2 候选管线：权限检查（红线 / 网站禁止不通过不登记）→ probeDocId 绑
+// 基线文档 → noteCandidate（真实 tabs 事件）→ noteCandidatePermission(granted) → 绑定探针
+//（原始读正文 + 二次 probeDocId → noteProbe）——候选归属结算 / 目标提案 / 审批后复核的
+// 生产源头。capture 在 finish() 读取正文之前登记（页面还活着）；allow 由 onUpdated status
+// complete 触发（rec.candKicked 防重），探针经守卫 registerProbe 异步存续（settleAsync 收尾
+// 等待）；block URL 一到就关、无活页可探、不登记。无 navCtx = 全部旧行为（allow 也不挂）。
+// 探针命中登录墙 / 验证码经 noteLoginWall 立即进有范围阻断（M2 生产闭环）
+// 导出仅作测试缝（test-type-text-unit R3-03 直接驱动观察护栏生命周期）；生产调用方只有
+// click_element / type_text 两处
+export function guardNewTabs(sourceTabId, mode, allowedLocal = '', sourceUrl = '', navCtx = null) {
+  if (!NEW_TAB_MODES.includes(mode)) return null;
+  const nav = navCtx && typeof navCtx.nav === 'object' ? navCtx.nav : null;
+  const candidateEnabled = !!(nav && typeof nav.noteCandidate === 'function' && typeof nav.noteProbe === 'function');
+  if (mode === 'allow' && !candidateEnabled) return null;
   const seen = []; // {id, url, title, loaded?}
   const byId = new Map();
   let extra = 0;
   const settle = (ms) => new Promise((r) => setTimeout(r, ms));
+  // R3-03：候选归属时间源 = 守卫的注入时钟（nav.now，QA 受控时钟 / 生产同一时间域）。
+  // 创建事件当场记录时刻（rec.createdTs），归属按创建时刻算——登记（allow 的 complete /
+  // capture 的 finish）迟到不再把「创建后、登记前」分发的动作错收归属
+  const navNow = () => {
+    try {
+      const t = nav && typeof nav.now === 'function' ? Number(nav.now()) : NaN;
+      return Number.isFinite(t) ? t : undefined;
+    } catch { return undefined; }
+  };
+  // R2-02：网站规则现读（与 kickCandidate 登记检查同一决策源）。存储读不出来不算禁止——
+  // 权限层口径：规则读不出，只读操作照常
+  const siteBlockedNow = async (url) => {
+    try { return (await getSiteState(url)) === 'block'; } catch { return false; }
+  };
+  // R3-02：读取凭据——同一次注入带回「本帧地址」与「注入命中的文档 id」（injected.credProbe，
+  // documentId 由注入框架附在返回行上）。url 与 documentId 成对才算身份可证明，任一缺失
+  // 返回 null（调用方按没有凭据算：不判定、不读取）。探测读不出（超时 / 页面不让注入）同样 null
+  const probeReadCredential = async (tabId, budgetMs = 4000) => {
+    try {
+      const row = (await runInDoc(tabId, injected.credProbe, [], budgetMs)) || {};
+      const url = row.result && typeof row.result.url === 'string' ? row.result.url : '';
+      const docId = row.documentId ? String(row.documentId) : '';
+      return url && docId ? { url, documentId: docId } : null;
+    } catch { return null; }
+  };
+  // 候选登记与绑定探针（D2①/②）：读取凭据（capture 传入自己核准用的那份 = 共同消费；
+  // 没传的 allow 管线自取一份）→ 权限检查针对凭据 URL → 基线 = 凭据文档 → noteCandidate
+  // → granted → 探针（原始读定点基线 + noteProbe，基线换代由 noteProbe 拒收）。
+  // R3-02 前的顺序是检查在前、probeDocId 在后：检查的 await 窗口里换文档，基线会绑到没被
+  // 检查过的新文档上、定点读取反而精确命中。凭据先于检查后，检查期间换文档 = 凭据文档
+  // 已不在，定点注入失配，零读取。任何一步失败按没有候选算（保守：实例保持原状，不误冲销）
+  const kickCandidate = async (tabId, rec = null, cred = null) => {
+    try {
+      if (!candidateEnabled) return;
+      const c = cred && typeof cred.url === 'string' && cred.documentId ? cred : await probeReadCredential(tabId);
+      if (!c) return; // 身份无法证明：不登记（登记了也探不出证据）
+      const url = c.url;
+      if (!readable(url)) return;
+      if (detectRedLine({ kind: 'open', url })) return; // 本机 / 内网等红线地址不登记（allowedLocal / 同源豁免是读取口径，不是跟随口径）
+      if ((await getSiteState(url)) === 'block') return; // 网站被禁止：不登记
+      const baseDoc = c.documentId; // 凭据代表的文档 = 基线（检查针对 cred.url，读取定点 baseDoc）
+      // R3-03：归属时间带创建时刻（创建事件当场记录；拿不到按现刻算——QA 手工路径）
+      const createdTs = rec && Number.isFinite(rec.createdTs) ? rec.createdTs : undefined;
+      const reg = nav.noteCandidate({ tabId, openerTabId: sourceTabId, source: 'tabs-event', baseline: { submitWord: String(navCtx.submitWord || ''), documentId: baseDoc }, detectedTs: createdTs });
+      if (!reg || !reg.candidateId) return;
+      if (typeof nav.noteCandidatePermission === 'function') nav.noteCandidatePermission(reg.candidateId, true);
+      const p = (async () => {
+        try {
+          // R2-02：读取定点到登记时绑定的文档（documentIds 注入）——权限检查通过后文档换了，
+          // 注入落不进新文档（Chrome 对失配的 documentId 直接报错），读取不会发生在没被检查
+          // 过的文档上（TRD §3.1 D2③ 绑定文档读取）
+          const ra = await runInDoc(tabId, injected.extractArticle, [], 4000, [baseDoc]);
+          const a = ra && ra.result;
+          // 同一次注入回包带出的 documentId 就是读取实际发生的文档身份；带不出（个别框架）
+          // 按身份无法证明算——documentId 缺省传 null，noteProbe 拒收（R2-02 三态拒收口径：
+          // 缺失 / 变化 / 无法证明都不收）
+          const doc2 = ra && ra.documentId ? String(ra.documentId) : null;
+          // r43 R2-03（S03）：提交词命中位置真实采集——不再恒 false。正文 / 标题命中若全部
+          // 来自导航链接文本（页面菜单恰好列着提交词），classifyContentEvidence 的 navBlocked
+          // 口径据此不算结果页证据。探针读不到 / 没有提交词按 false 算（维持既有保守接受口径）
+          let navLink = null;
+          const word = String(navCtx.submitWord || '').trim();
+          if (word) {
+            try {
+              const rl = await runInDoc(tabId, injected.navLinkProbe, [word], 4000, [baseDoc]);
+              navLink = rl && rl.result;
+            } catch { navLink = null; }
+          }
+          nav.noteProbe({ candidateId: reg.candidateId, documentId: doc2, probe: { url: String(a && a.url || ''), title: String(a && a.title || ''), text: String(a && a.text || ''), hitIsNavLink: !!(navLink && navLink.hit === true && navLink.navOnly === true) } });
+        } catch { /* 探针失败（含读取定点失配：文档已换代）：候选无 verified-success 证据，propose 不会选中它 */ }
+      })();
+      if (typeof nav.registerProbe === 'function') nav.registerProbe({ promise: p, abort: () => {} });
+    } catch { /* 候选登记失败不扰动点击主流程 */ }
+  };
   const onCreated = (tab) => {
     if (tab.openerTabId !== sourceTabId || tab.id === sourceTabId) return;
-    if (seen.length >= NEW_TAB_MAX) {
+    if (mode !== 'allow' && seen.length >= NEW_TAB_MAX) {
       extra++;
       chrome.tabs.remove(tab.id).catch(() => {});
       return;
     }
-    const rec = { id: tab.id, url: tab.url || '', title: tab.title || '' };
+    const rec = { id: tab.id, url: tab.url || '', title: tab.title || '', createdTs: navNow(), done: false }; // createdTs（R3-03）：创建事件当场记录时刻
     rec.loaded = new Promise((res) => { rec.resolve = res; });
     if (mode === 'block') rec.loaded.then(() => { chrome.tabs.remove(rec.id).catch(() => {}); }); // URL 一到就关，不等整轮结束
     byId.set(tab.id, rec); // onUpdated 回填真实 URL / 标题（创建事件里往往还没有）
@@ -770,15 +1116,36 @@ function guardNewTabs(sourceTabId, mode, allowedLocal = '', sourceUrl = '') {
     if (info.title) rec.title = info.title;
     // block 拿到 URL 就放行（不整页等加载）；capture 等 status complete
     if (rec.resolve && (info.status === 'complete' || (mode === 'block' && info.url))) {
+      rec.done = true; // r43 R4-03：加载完成（或 block 的 URL 到手）落标志，finishAwait 凭它判断「已见标签页是否还欠加载」
       rec.resolve();
       rec.resolve = null;
+    }
+    // 候选登记（navCtx 在场）：capture 在 finish 读取正文前登记；allow 由 status complete
+    // 触发（候选照常探针、标签页照常保留），每 tab 只登记一次
+    if (candidateEnabled && mode === 'allow' && info.status === 'complete' && !rec.candKicked) {
+      rec.candKicked = true;
+      kickCandidate(tabId, rec);
     }
   };
   chrome.tabs.onCreated.addListener(onCreated);
   chrome.tabs.onUpdated.addListener(onUpdated);
-  return {
-    async finish() {
+  // r43 R3-03：收尾逻辑提取为闭包内幂等函数——正常完成（finish / finishAwait）、异常、
+  // 取消、dispose（abort 回调走 finish）共用同一次收尾，监听器摘除在其 finally 里必然
+  // 发生。修复前 finishAwait 里 `return finish()` 引用不到对象方法绑定（词法作用域没有
+  // 这个名字），正常结束必然 ReferenceError——调用端 `.catch(() => '')` 吞掉后监听器长期
+  // 残留（旧任务持续响应新标签页事件、跨动作重复登记），探针 promise 异常落定被
+  // registerProbe 即刻摘除，dispose 再也找不到 abort 回调
+  let finishResult = null;
+  const finishImpl = () => {
+    if (finishResult) return finishResult; // 幂等：并发 / 重复收尾共用同一次
+    finishResult = (async () => {
       try {
+        if (mode === 'allow') {
+          // 只观察候选的护栏：不读结果、不关标签页（allow 语义不变）；候选登记已由
+          // onUpdated 触发，探针异步存续（守卫 registerProbe，settleAsync 收尾等待），这里
+          // 不等探针——说明恒为空串
+          return '';
+        }
         await settle(NEW_TAB_GRACE_MS); // window.open 可能晚于点击注入返回
         if (seen.some((t) => t.loaded)) {
           await Promise.race([Promise.all(seen.map((t) => t.loaded)), settle(mode === 'capture' ? NEW_TAB_LOAD_MS : 1200)]);
@@ -786,20 +1153,36 @@ function guardNewTabs(sourceTabId, mode, allowedLocal = '', sourceUrl = '') {
         const notes = [];
         for (const t of seen) {
           if (mode === 'capture') {
-            // 新标签页的最终地址（跟着跳转落定的那个）是本机 / 内网，而且不是用户在红线卡上看到并
-            // 允许的那个地址、不和源网页同源：不读正文，直接关。点击前的闸门只看得到点击目标带回来的
-            // 链接地址——页面脚本自己 window.open 开的、公网链接跟着跳转落到内网的，这个地址没给用户看过。
-            // 和源网页同源的照常读（用户正开着这个网站，没有跨到新的服务上去）。
-            // 判定用 redline.js 的 detectRedLine，与闸门同一套地址规则
-            const finalUrl = await tabUrlNow(t.id, t.url);
-            if (finalUrl && detectRedLine({ kind: 'open', url: finalUrl }) && finalUrl !== allowedLocal && !sameOrigin(finalUrl, sourceUrl)) {
-              notes.push(`点开的新标签页落到了本机 / 内网地址，没有读取，已关闭：${finalUrl}`);
+            // R3-02：读取凭据——核准 URL 与主帧 documentId 绑成同一份凭据（credProbe 同一次
+            // 注入带回），作为这次读取的全部依据：权限判定针对凭据 URL，正文读取定点凭据
+            // 文档，候选登记共同消费同一凭据。身份证明不了不读取（旧路径先按 tabs API 的
+            // 地址判定、再无绑定 readTab——两段异步窗口里换站 / 换文档，禁站 / 未核准文档的
+            // 正文会进工具结果）
+            const cred = await probeReadCredential(t.id);
+            if (!cred) {
+              notes.push('点开的新标签页身份无法确认，没有读取，已直接关闭');
             } else {
-              try {
-                const body = await readTab({ id: t.id, url: t.url }, 4000);
-                notes.push(`点开的新标签页已读取并关闭：\n${body}`);
-              } catch (e) {
-                notes.push(`点开的新标签页（${t.title || t.url || t.id}）读取失败（${e.message}），已直接关闭`);
+              // 新标签页落点（凭据代表的文档所在地址）是本机 / 内网，而且不是用户在红线卡上看到并
+              // 允许的那个地址、不和源网页同源：不读正文，直接关。点击前的闸门只看得到点击目标带回来的
+              // 链接地址——页面脚本自己 window.open 开的、公网链接跟着跳转落到内网的，这个地址没给用户看过。
+              // 和源网页同源的照常读（用户正开着这个网站，没有跨到新的服务上去）。
+              // 判定用 redline.js 的 detectRedLine，与闸门同一套地址规则
+              const finalUrl = cred.url;
+              if (finalUrl && detectRedLine({ kind: 'open', url: finalUrl }) && finalUrl !== allowedLocal && !sameOrigin(finalUrl, sourceUrl)) {
+                notes.push(`点开的新标签页落到了本机 / 内网地址，没有读取，已关闭：${finalUrl}`);
+              } else if (finalUrl && (await siteBlockedNow(finalUrl))) {
+                // R2-02：网站被禁止——与候选登记（kickCandidate 内部同款检查）统一决策，读取
+                // 与登记都不发生。此前只有 kickCandidate 查，外层独立的 readTab 照读，禁站页面
+                // 照样收到 extractArticle 注入、正文进了工具结果
+                notes.push('点开的新标签页所在网站已被禁止，没有读取，已关闭');
+              } else {
+                if (candidateEnabled) kickCandidate(t.id, t, cred); // 读取正文之前登记候选（共同消费同一凭据；探针与读取并发；R3-03 归属带创建时刻）
+                try {
+                  const body = await readTab({ id: t.id, url: finalUrl }, 4000, cred.documentId); // 定点凭据文档：核准后换文档 = 注入失配零读取
+                  notes.push(`点开的新标签页已读取并关闭：\n${body}`);
+                } catch (e) {
+                  notes.push(`点开的新标签页（${t.title || t.url || t.id}）读取失败（${e.message}），已直接关闭`);
+                }
               }
             }
           } else {
@@ -813,6 +1196,74 @@ function guardNewTabs(sourceTabId, mode, allowedLocal = '', sourceUrl = '') {
         chrome.tabs.onCreated.removeListener(onCreated);
         chrome.tabs.onUpdated.removeListener(onUpdated);
       }
+    })();
+    return finishResult;
+  };
+  return {
+    finish: () => finishImpl(),
+    // R2-01：提交语义输入的后台观察生命周期。type_text submit 的 Enter 开新页由页面 JS
+    // 自己触发（window.open / 表单提交），可能晚于工具返回数秒——allow 模式的 finish()
+    // 即返即摘监听，onCreated 已错过。finishAwait() 恒定自终止，然后走同一份收尾（allow
+    // 分支返回空串、摘监听）。
+    // r43 R4-03：观察寿命服从动作的有效关联截止时间（20s 关联窗口），不再按固定 700ms
+    // 创建宽限 / 9000ms 加载上限提前摘除——窗口内迟到的新页创建与加载完成事件照常接收
+    //（评审复现表：850ms 才创建的新页距窗口截止还有 19s+，旧宽限外监听已摘，失败实例
+    // 无人冲销）。守卫每拍被问「观察还应活多久」（observationHoldMs：无带资格可翻转实例 /
+    // 窗口截止 / 收尾终判 / dispose → 0）；另有两个本侧条件——已见标签页还没加载完继续等
+    //（有界），实例已终判成功也保留 ≈700ms 创建宽限（complete 可能仍晚于返回，R2-03a）。
+    // 问不出（旧 nav 形状）退回旧常量。
+    // r43 R3-03：走闭包内 finishImpl（修复前这里引用不到对象方法 finish，正常结束必然抛错）
+    // 调用方（type_text 成功路径）把它挂为守卫探针：settleAsync 收尾等待覆盖、dispose 中止
+    //（abort 走 finish()，监听同步摘除；重复收尾经 finishImpl 幂等共用同一次）
+    async finishAwait() {
+      if (typeof nav?.observationHoldMs !== 'function') {
+        await settle(NEW_TAB_GRACE_MS);
+        if (seen.some((t) => t.loaded)) {
+          await Promise.race([Promise.all(seen.map((t) => t.loaded)), settle(NEW_TAB_LOAD_MS)]);
+        }
+        return finishImpl();
+      }
+      // 三个独立条件都空才收尾（r43 R4-03）：
+      // ① 守卫侧窗口（observationHoldMs）：还有带证据资格的可翻转实例且关联窗口没关就继续——
+      //    迟到的创建 / 加载完成事件照常被接收并冲销实例（评审复现表 850ms 组）；
+      // ② 已见标签页还没加载完（rec.done）：纯加载等待有 loadTicks 上限（≈旧 9000ms 口径），
+      //    不因窗口开着就无限等单个标签页；
+      // ③ 创建宽限 graceTicks（≈旧 700ms）：实例已终判成功（settled-success → 守卫 hold 归 0）
+      //    但新页 complete 可能仍晚于工具返回（R2-03a：点击成功即时返回）——连宽限都不等
+      //    会在 complete 到达前摘监听、丢候选。
+      // 每拍 NAV_OBS_POLL_MS；守卫问不出（旧 nav 形状）走上面的旧常量路径。
+      let graceTicks = Math.ceil(NEW_TAB_GRACE_MS / NAV_OBS_POLL_MS);
+      let loadTicks = Math.ceil(NEW_TAB_LOAD_MS / NAV_OBS_POLL_MS);
+      // 无变化收摊阈（真实墙钟）——观察靠「变化」活着：hold 随钟走（生产真实钟下每拍都在
+      // 变小）、新页创建 / 加载完成改 seen、实例落账改 hold。连续这么久真实时间毫无变化
+      //（注入虚拟钟冻结且 tabs 事件再不来的单测夹具环境），再等也等不到窗口截止——按
+      // 「恒定自终止」契约收摊。生产真实钟下 hold 每拍都在变，此阈永不触发；QA 的迟到
+      // 事件（>9s 真实睡眠后释放）也在阈内到达。
+      // r43 R5-02b：「变化」按轮询步长计（hold 分档入 sig，一档 = NAV_OBS_POLL_MS）——
+      // 生产真实钟 / QA 推进拍下 hold 每拍递减整一档，档位每拍都变，阈照旧永不触发；
+      // 调用计数钟这类慢钟域（QA 夹具 now 每次询问 +1）hold 每拍只微减 2~3，原始值会把
+      // sig 每拍都撬动、阈永不触发，观察真跑满归属期限（小时级真实时长）才收摊——按档
+      // 位算与常量同形，60 拍无推进照常收摊。
+      let idleWallMs = 0;
+      let lastSig = '';
+      const sig = () => JSON.stringify([
+        Math.ceil(nav.observationHoldMs() / NAV_OBS_POLL_MS),
+        seen.length, seen.filter((t) => t.done).length,
+      ]);
+      lastSig = sig();
+      for (;;) {
+        const hold = nav.observationHoldMs();
+        const loadsPending = seen.some((t) => !t.done);
+        if (hold <= 0 && !loadsPending && graceTicks <= 0) break;
+        await settle(NAV_OBS_POLL_MS);
+        const nextSig = sig();
+        if (nextSig !== lastSig) { lastSig = nextSig; idleWallMs = 0; }
+        else if ((idleWallMs += NAV_OBS_POLL_MS) >= NAV_OBS_IDLE_CAP_MS) break;
+        if (graceTicks > 0) graceTicks -= 1;
+        if (hold <= 0 && loadsPending && loadTicks > 0) loadTicks -= 1;
+        if (hold <= 0 && loadsPending && loadTicks <= 0) break;
+      }
+      return finishImpl();
     },
   };
 }
@@ -913,6 +1364,28 @@ const clampWaitMs = (v, def) => Math.min(Math.max(Number(v) || def, 200), 30000)
 // 「信号真实观测到」触发：对应工具成功（wait_for / fetch_url）或带同样等待的点击成功
 const waitCondKey = (a) => `wait_for ${a && a.gone ? 'gone' : 'wait'} ${a && a.selector ? `sel ${String(a.selector)}` : `text ${String(a && a.text || '')}`}`;
 const fetchUrlKey = (u) => `fetch_url ${normNavUrl(u)}`;
+
+// ---------- r43 A：动作实例统一收口 ----------
+// arm 建 provisional 实例（未决满 MAX_UNSETTLED_ACTIONS → {error:'quota'}，调用方文本化拒绝），
+// dispatch 紧随其后（本轮请求已发出）；outcome 由各工具既有 recordAttempt 点带 actionId 一次
+// 结算（键级计数 + 实例转移表同点收口，nav-guard.recordAttempt 第 4 参）。主动作 quota 拒绝走
+// K6 错误协议文本；辅助实例（overlay / 子步骤等待 / 就地读取）quota 拒绝按没实例算，不拦主动作
+const QUOTA_ERROR_TEXT = formatNavErrorText({
+  code: 'needs_user', reason: 'quota',
+  message: '任务内未结算动作已达上限，请等待已有操作收敛或结束本轮',
+  deterministic: true, dispatchState: 'not-dispatched',
+});
+// r43 B12（PRD P0-4）：点击结果未知的 message 文案——不声明「已点击」也不声明失败（点没点上
+// 不知道），叮嘱不要假定成功、先重新快照；K6 五字段块由调用点组装（code/reason 空缺按出口映射
+// err-uncertain 两行原样空缺）
+const CLICK_UNCERTAIN_TEXT = '点击已尝试，但没有拿到页面回执：不能确认点击是否已经发生——不要假定点击成功，请重新 snapshot_interactive 确认页面状态后再决定下一步';
+const armLedger = (nav, { key, kind, tabId, gen, baseline } = {}) => {
+  if (!nav || typeof nav.armAction !== 'function' || !key) return null;
+  const armed = nav.armAction({ retryKey: key, kind, tabId, gen, baseline });
+  if (armed && armed.error === 'quota') return armed;
+  if (armed && armed.actionId && typeof nav.settleAction === 'function') nav.settleAction(armed.actionId, 'dispatched');
+  return armed;
+};
 
 // 校验配方，返回错误说明（空串 = 合法）。错误文案直接给模型看，要能指到改哪里
 export function validateExtractRecipe(r) {
@@ -1078,6 +1551,19 @@ async function targetTabOf(ctx, fallback) {
   return fallback();
 }
 
+// 执行前二次复核（r43 B01，D2⑤）：候选来源的目标带 targetGen——审批等待期间主帧换代 /
+// 登录墙阻断命中 / 重新提案都会使 gen 失效，拒绝本次执行（不改向当前页）。放在一切注入
+//（含浮层基线探针 / na 解析）之前：复核拒绝页面零接触。只有 candidate 来源的 target 带
+// targetGen——explicit / implicit 旧流程零行为变化。返回拒绝文案或 null（放行）
+const candidateTargetRecheck = async (nav, target) => {
+  if (!nav || !target || target.targetGen == null || typeof nav.resolveTarget !== 'function') return null;
+  const rt = nav.resolveTarget({ taskId: nav.taskId, targetGen: target.targetGen });
+  // r43 R2-10④：候选 targetGen 失效的拒绝也带 K6 块（stale_ref / tab-changed——候选监听
+  // 期待的那一版目标没了）
+  if (!rt || rt.error) return refusalText(NAV_MESSAGES.tabChanged, { k6Code: 'stale_ref', k6Reason: 'tab-changed', messageKey: 'err-identity' });
+  return null;
+};
+
 // 事实读取端的同款钉住（B04 / 修复轮 2 B02）：facts 与 run 共用同一个调用级 target，
 // 闸门批准的目标与实际注入点不会漂移；目标已关或闸门活跃期解析不了 → throw，
 // safeTabFacts 捕获 → noFacts（闸门按「页面读不到」保守收口）
@@ -1121,17 +1607,19 @@ export const BROWSER_TOOLS = [
       const key = nav && typeof nav.recordAttempt === 'function'
         ? (tab ? `get_current_page ${normNavUrl(tab.url)}` : 'get_current_page')
         : null;
+      const armed = armLedger(nav, { key, kind: 'read', tabId: tab ? tab.id : null });
+      if (armed && armed.error === 'quota') return { text: QUOTA_ERROR_TEXT, isError: true };
       if (!tab) {
-        if (key) nav.recordAttempt(key, true, null);
+        if (key) nav.recordAttempt(key, true, null, armed && armed.actionId);
         return { text: NAV_MESSAGES.tabChanged, isError: true }; // 目标已关：拒绝不回退（B04）
       }
       try {
         const out = await readTab(tab, args.max_chars);
-        if (key) nav.recordAttempt(key, false, tab.id);
+        if (key) nav.recordAttempt(key, false, tab.id, armed && armed.actionId);
         await noteObsBounded(nav, { tabId: tab.id, url: String(tab.url || '') });
         return out;
       } catch (e) {
-        if (key) nav.recordAttempt(key, true, tab.id);
+        if (key) nav.recordAttempt(key, true, tab.id, armed && armed.actionId);
         throw e;
       }
     },
@@ -1149,8 +1637,10 @@ export const BROWSER_TOOLS = [
       const key = nav && typeof nav.recordAttempt === 'function'
         ? (tab ? `get_selection ${normNavUrl(tab.url)}` : 'get_selection')
         : null;
+      const armed = armLedger(nav, { key, kind: 'read', tabId: tab ? tab.id : null });
+      if (armed && armed.error === 'quota') return { text: QUOTA_ERROR_TEXT, isError: true };
       if (!tab) {
-        if (key) nav.recordAttempt(key, true, null);
+        if (key) nav.recordAttempt(key, true, null, armed && armed.actionId);
         return { text: NAV_MESSAGES.tabChanged, isError: true }; // 目标已关：拒绝不回退（B04）
       }
       try {
@@ -1159,11 +1649,11 @@ export const BROWSER_TOOLS = [
         // 选中落在敏感输入框里：值已换成「（已隐藏）」，行内标注（PS-3）
         const noteLine = r?.note ? `\n（${r.note}）` : '';
         const out = text ? `网页：${r.title}（${r.url}）\n选中内容：\n${cut(text, MAX_CHARS)}${noteLine}` : '当前网页没有选中任何文字';
-        if (key) nav.recordAttempt(key, false, tab.id);
+        if (key) nav.recordAttempt(key, false, tab.id, armed && armed.actionId);
         await noteObsBounded(nav, { tabId: tab.id, url: String(tab.url || '') });
         return out;
       } catch (e) {
-        if (key) nav.recordAttempt(key, true, tab.id);
+        if (key) nav.recordAttempt(key, true, tab.id, armed && armed.actionId);
         throw e;
       }
     },
@@ -1220,17 +1710,20 @@ export const BROWSER_TOOLS = [
       // 规范化页面地址记键——注入失败 / 正文读取失败也进账，不再只有 click/wait 记
       let tab;
       try { tab = await explicitTabTargetOf(args, ctx); } catch {
-        if (nav && typeof nav.recordAttempt === 'function') nav.recordAttempt(`read_tab id:${args.tab_id}`, true, null);
+        const armedId = armLedger(nav, { key: `read_tab id:${args.tab_id}`, kind: 'read', tabId: null });
+        if (nav && typeof nav.recordAttempt === 'function') nav.recordAttempt(`read_tab id:${args.tab_id}`, true, null, armedId && armedId.actionId);
         throw new Error(`找不到 tab_id=${args.tab_id} 的标签页`);
       }
       const key = nav && typeof nav.recordAttempt === 'function' ? `read_tab ${normNavUrl(tab.url)}` : null;
+      const armed = armLedger(nav, { key, kind: 'read', tabId: tab.id });
+      if (armed && armed.error === 'quota') return { text: QUOTA_ERROR_TEXT, isError: true };
       try {
         const out = await readTab(tab, args.max_chars);
-        if (key) nav.recordAttempt(key, false, tab.id);
+        if (key) nav.recordAttempt(key, false, tab.id, armed && armed.actionId);
         await noteObsBounded(nav, { tabId: tab.id, url: String(tab.url || '') });
         return out;
       } catch (e) {
-        if (key) nav.recordAttempt(key, true, tab.id);
+        if (key) nav.recordAttempt(key, true, tab.id, armed && armed.actionId);
         throw e;
       }
     },
@@ -1255,12 +1748,14 @@ export const BROWSER_TOOLS = [
       // 两次同键失败守卫入终态交还（键与 open_tab 同构，normNavUrl 归一）
       const guard = ctx?.state?.navGuard;
       const key = guard && typeof guard.recordAttempt === 'function' ? fetchUrlKey(args.url) : null;
+      const armed = armLedger(guard, { key, kind: 'read' });
+      if (armed && armed.error === 'quota') return { text: QUOTA_ERROR_TEXT, isError: true };
       try {
         const out = await fetchUrlText(args.url, { signal: ctx.signal, maxChars: args.max_chars });
-        if (key) guard.recordAttempt(key, false);
+        if (key) guard.recordAttempt(key, false, undefined, armed && armed.actionId);
         return out;
       } catch (e) {
-        if (key) guard.recordAttempt(key, true);
+        if (key) guard.recordAttempt(key, true, undefined, armed && armed.actionId);
         throw e;
       }
     },
@@ -1364,6 +1859,16 @@ export const BROWSER_TOOLS = [
         if (rej) return { text: rej.message || NAV_MESSAGES.blockedScope, isError: true };
       }
       if (signal?.aborted) return { text: '用户已停止本轮，导航未发起。', isError: true };
+      // r43 E（D7）：分发前查 executionHold——同目标（去查询串的页身份）上次操作结果未知 →
+      // 拒绝重复执行，页面零接触；解除等结构化明确回执或用户明示
+      const holdKey = semanticKeyOf({ kind: 'open_tab', url: requestedUrl });
+      const holdRej = holdRefusal(guard, holdKey);
+      if (holdRej) return { text: holdRej, isError: true };
+      // r43 A：动作实例（kind nav）——分发即导航请求发起；quota 拒绝按 K6 文本回
+      const armed = armLedger(guard, { key: `open_tab ${normNavUrl(requestedUrl)}`, kind: 'nav', tabId: bind ? bind.tabId : null });
+      if (armed && armed.error === 'quota') return { text: QUOTA_ERROR_TEXT, isError: true };
+      // r43 E：armed 即登记在途未知记录；回执确定才解除（timeout / aborted 保持限制）
+      const holdRec = holdArm(guard, holdKey, requestedUrl);
       // 4-9) 导航管线（监听预挂 / 开始证据 / 静默窗 / timeout 待确认 / 计数提交 / 信号 A / 回写 / 重试账本）
       const r = await runNavigation({
         tabId: bind ? bind.tabId : null,
@@ -1373,6 +1878,9 @@ export const BROWSER_TOOLS = [
         create: target === 'new',
         guard,
       });
+      // r43 E：结果确定（completed / failed）→ 解除本条；timeout / aborted = 无法证明分发结果 →
+      // 记录保持（下一次同目标操作被 hold 拦下）
+      if (holdRec && r.navStatus !== 'timeout' && r.navStatus !== 'aborted') holdClear(guard, holdRec);
       if (r.navStatus === 'aborted') return { text: '用户已停止本轮，导航已中断。', isError: true };
       // timeout：一律保留待确认记录（v4：不再仅 landed===preNav 才记）——后续工具的 facts 注入前
       // guard.gateTool 先复核落地（loading 拒绝；可确认 → 主域比较结算，跨域补触发信号 A）
@@ -1381,6 +1889,7 @@ export const BROWSER_TOOLS = [
           requestedUrl, preNavUrl: bind ? bind.sourceUrl : '', tabId: r.tabId,
           gen: typeof guard.genOf === 'function' ? guard.genOf(r.tabId) : 0,
           key: `open_tab ${normNavUrl(requestedUrl)}`, ts: Date.now(), // 每条自带重试键（B07 按自身结算）
+          actionId: armed && armed.actionId ? armed.actionId : null, // B03：确认到达回填原动作实例
         });
       }
       // 7+8) 信号 A 判定与 guard 全路径回写（跨主域 → reachedOutside → 阻断态 + 永久禁试）
@@ -1393,7 +1902,7 @@ export const BROWSER_TOOLS = [
       //    到达态后置条件不符（重定向改路径）也算本事件失败——浏览器接受了请求不等于落到了
       //    想去的地方；不并进 failed 位的话，这里的成功回写会洗掉回写刚记的未闭环失败，
       //    「有未闭环失败 → 收尾交还」的保守口径对重定向永不触发
-      if (guard) guard.recordAttempt(`open_tab ${normNavUrl(requestedUrl)}`, r.navStatus !== 'completed' || postcondOk === false, r.tabId); // tabId 进归属账（修复轮 2 B14）
+      if (guard) guard.recordAttempt(`open_tab ${normNavUrl(requestedUrl)}`, r.navStatus !== 'completed' || postcondOk === false, r.tabId, armed && armed.actionId); // tabId 进归属账（修复轮 2 B14）；r43 A：实例同点结算
       // 任务目标页（r42 最小修复 P0-2）：导航确认完成后把落点标签页记为「任务目标页」——
       // 后续感知 / 操作类工具没显式指页时优先解析到它（open_tab 新开的页面不再是活动标签页
       // 也不漂移）。timeout / failed 不记（导航没有确认完成）
@@ -1436,7 +1945,7 @@ export const BROWSER_TOOLS = [
   },
   {
     name: 'snapshot_interactive',
-    description: '给当前网页的可交互元素（按钮 / 链接 / 列表项 / 输入框等）编号快照，返回序号、元素类型、可见文本和 CSS 路径。要点击页面元素（展开列表项、翻页、操作弹层）或分析页面结构时先调用它；点击用返回的 #序号。',
+    description: '给当前网页的可交互元素（按钮 / 链接 / 列表项 / 输入框等）编号快照，返回序号、元素类型、可见文本和 CSS 路径。要点击页面元素（展开列表项、翻页、操作弹层）或分析页面结构时先调用它；点击用返回的 #序号。编号在本任务内有效且永不复用；页面刷新或跳转后旧编号作废，操作前用最新一次快照的编号。',
     parameters: {
       type: 'object',
       properties: {
@@ -1467,7 +1976,8 @@ export const BROWSER_TOOLS = [
       let verifies = null;
       try {
         const pend = nav && typeof nav.pendingFor === 'function' ? nav.pendingFor(tab.id) : [];
-        if (pend.length) verifies = pend.map((p) => ({ key: p.key, kind: p.kind, baseline: p.baseline }));
+        // r43 D2：验证载荷带 actionId（快照验证按实例回填）；key 兜底旧口径
+        if (pend.length) verifies = pend.map((p) => ({ actionId: p.actionId, key: p.key, kind: p.kind, baseline: p.baseline }));
       } catch { verifies = null; }
       // r42：documentId 一并带回（守卫的快照代次要钉住「看到的那个文档」，type_text 三重复核用）
       const { result: r, documentId } = await runInDoc(tab.id, injected.snapInteractive, [max, verifies]);
@@ -1486,12 +1996,91 @@ export const BROWSER_TOOLS = [
         // 序号每轮重编号，两页账里会有同号 ref，没有这个锚就分不清该查哪一账
         nav.__lastSnapTabId = tab.id;
       } catch { /* 账本故障不影响快照输出 */ }
+      // ---------- r43 C（K3/K4）：交付登记与任务内编号 ----------
+      // 守卫带交付账本 = na 模式：本页新快照先失效该标签页旧交付（r42 语义：序号每轮重编号，
+      // 旧编号一律拒绝）→ 协调器分配 batch / snapshot → 本地 stage（协调器分配任务内永不复用
+      // 的外部整数）→ SW 权威登记镜像（条目带预分配 entryId/externalRef，SW 沿用同一编号域）。
+      // 镜像没确认就整批作废并回退旧编号显示（fail-closed：没登记上的编号执行前 verify 会拦，
+      // 干脆不让模型见到可引用的号）；文本行换外部整数，模型只见 #<外部号>
+      const ledger = naLedgerOf(nav);
+      let extByN = null; // innerN → 外部整数（镜像确认才建；null = 回退旧编号 it.n）
+      let stagedEntries = null;
+      let stagedBatchId = null;
+      if (ledger) {
+        try {
+          const taskId = nav.taskId;
+          const identity = { tabId: tab.id, url: String(r.url || tab.url || '') };
+          // 新快照先失效本 tab 旧交付（guard 侧本地 + SW 权威侧镜像，都 best-effort）
+          try { ledger.invalidateDelivery(taskId, 'tab', { tabId: tab.id }); } catch { /* 清不掉按没有算 */ }
+          await naMessage(NA_DELIVERY_MESSAGES.invalidate, { taskId, scope: 'tab', generation: { tabId: tab.id }, swGen: await naHello(nav) });
+          const batchId = ledger.assignBatch(taskId);
+          const snapshotId = ledger.assignSnapshotId(taskId);
+          const items = Array.isArray(r.items) ? r.items : [];
+          const staged = ledger.stageSnapshot(taskId, batchId, snapshotId, identity, items.map((it) => {
+            const n = Number(it?.n) || 0;
+            // r43 B04：交付项 token = 快照时页内登记的真实元素身份（随机 token，页内核 WeakMap
+            // 成对校验用），不再复用可猜的 omx-<n> 字符串——页内定位编号另存 innerN（注入时换算
+            // omx-<innerN>）。docGen 钉主帧文档身份（documentId 同源），snapGen 钉本批快照序次
+            const tok = r.tokens && typeof r.tokens === 'object' ? r.tokens[`omx-${n}`] : null;
+            return { tabId: tab.id, docGen: documentId ?? null, documentId: documentId ?? null, snapGen: snapshotId, innerN: n, token: String(tok ?? '') };
+          }));
+          if (staged && staged.ok !== false && staged.entries instanceof Map && staged.entries.size) {
+            const mirror = [...staged.entries.values()].map((e) => ({
+              entryId: e.entryId, externalRef: e.externalRef, tabId: e.tabId, docGen: e.docGen,
+              documentId: e.documentId, snapGen: e.snapGen, innerN: e.innerN, token: e.token,
+            }));
+            const ok = await naStageMirror(nav, { taskId, batchId, snapshotId, identity, entries: mirror });
+            if (ok) {
+              // 镜像成功：staging 提交后编号可用；镜像失败也无须降级标记——naActive 只看账本
+              // 在场（B05），失败批已 discardStaging，解析失败照样结构化拒绝，不回落 legacy
+              stagedBatchId = batchId;
+              stagedEntries = staged.entries;
+              extByN = new Map([...staged.entries.values()].map((e) => [e.innerN, e.externalRef]));
+            } else {
+              try { ledger.discardStaging(taskId, batchId); } catch { /* 本地候选一并作废 */ }
+            }
+          } else if (staged && staged.ok !== false) {
+            try { ledger.discardStaging(taskId, batchId); } catch { /* 空批不留槽 */ }
+          }
+        } catch { /* 登记故障按旧编号显示收口：模型见不到新编号，就没有可被猜的号 */ }
+      }
       // 敏感输入框（密码 / 验证码 / 卡号这一类）：值是「（已隐藏）」，行内标注「这是敏感输入框」（PS-3）
-      const lines = (r.items || []).map((it) => `#${it.n} <${it.tag}${it.role ? ` role=${it.role}` : ''}> ${it.text || it.aria || it.value || '（无文本）'}${it.note ? `（${it.note}）` : ''} | ${it.path}`);
+      const labelOf = (it) => {
+        const n = Number(it?.n) || 0;
+        const ext = extByN ? extByN.get(n) : null;
+        return `#${ext != null ? ext : n}`;
+      };
+      const lines = (r.items || []).map((it) => `${labelOf(it)} <${it.tag}${it.role ? ` role=${it.role}` : ''}> ${it.text || it.aria || it.value || '（无文本）'}${it.note ? `（${it.note}）` : ''} | ${it.path}`);
+      const header = `页面：${r.title || '（无标题）'}（${r.url}）`;
       const tail = r.truncated
         ? `\n（可交互元素共 ${r.total} 个，只列出前 ${r.items.length} 个；更靠后的元素没有编号，可调大 max_items）`
         : `（可交互元素共 ${r.total} 个）`;
-      return `页面：${r.title || '（无标题）'}（${r.url}）\n${lines.join('\n') || '（页面没有可见的可交互元素）'}${tail}`;
+      // RESULT_LIMIT 截断边界（TRD）：整行保留、行边界预截——超界条目不进 markBatchSent，
+      // commitPending 永不提交（模型没见过的编号不许进交付集，同批猜号无路可走）。工具循环的
+      // truncate 是裸 slice，这里先按整行截到边界内，保证模型见到的编号集合与提交集合一致
+      let body = `${header}\n${lines.join('\n') || '（页面没有可见的可交互元素）'}${tail}`;
+      if (extByN && body.length > RESULT_LIMIT && lines.length) {
+        let keepCount = 0;
+        let acc = header.length + 1;
+        for (; keepCount < lines.length; keepCount++) {
+          if (acc + lines[keepCount].length + 1 > RESULT_LIMIT - 80) break; // 80 字符余量给截断说明与编号提示行
+          acc += lines[keepCount].length + 1;
+        }
+        const shownNs = new Set((r.items || []).slice(0, keepCount).map((it) => Number(it?.n) || 0));
+        body = `${header}\n${lines.slice(0, keepCount).join('\n')}\n…（可交互元素过多，只完整列出上方 ${keepCount} 行；其余元素没有编号也不可引用）${tail}`;
+        if (stagedEntries) {
+          try {
+            ledger.markBatchSent(nav.taskId, stagedBatchId, [...stagedEntries.values()].filter((e) => shownNs.has(e.innerN)).map((e) => e.entryId));
+          } catch { /* 记账失败：commitPending 按未标记收口（一条不提交），方向安全 */ }
+        }
+      } else if (stagedEntries) {
+        try { ledger.markBatchSent(nav.taskId, stagedBatchId, [...stagedEntries.values()].map((e) => e.entryId)); } catch { /* 同上 */ }
+      }
+      const naHint = extByN ? '\n（编号在本任务内有效且永不复用；页面刷新或跳转后旧编号作废，要操作先重新 snapshot_interactive）' : '';
+      const mirrorWarn = (ledger && !extByN && (r.items || []).length)
+        ? '\n（编号登记服务暂不可用，本次快照的编号不能用于点击 / 输入；请稍后重新 snapshot_interactive）'
+        : '';
+      return `${body}${naHint}${mirrorWarn}`;
     },
   },
   {
@@ -1514,7 +2103,7 @@ export const BROWSER_TOOLS = [
     approvalText: (a) => clickTitle(a),
     approvalEffect: () => 'AI 会点击这个元素，页面可能跳转或提交内容',
     // 权限闸门用：当前页的页面信号 + 点击目标的文字线索，一次注入同时拿（见 injected.pageFacts）
-    facts: (a, ctx) => clickFacts({ signals: true, ref: omxRef(a.ref) }, ctx),
+    facts: (a, ctx) => clickFacts({ signals: true, ref: a.ref }, ctx), // r43 C：ref 原样传，clickFacts 内部按 na 模式换算（omxRef 归一在旧路径里做）
     // 卡上「目标」一栏：反查目标元素的实际文本——#3 是什么用户判断不了，翻成「<button>「删除全部」」才行。
     // 优先用闸门刚读到的（known），不再多跑一趟注入；只读不点。预检已判跨页 / 过期
     //（Codex R1 B3：decision.probeError 来自 clickFacts 早退）时说明原委，不再反查注入
@@ -1540,21 +2129,48 @@ export const BROWSER_TOOLS = [
     run: async (args, ctx = {}) => {
       const { signal } = ctx;
       const nav = ctx?.state?.navGuard;
+      // r43 B01（D2⑤）：候选目标的审批后复核——gen 已失效就拒绝，一切注入之前（页面零接触）
+      const genRej = await candidateTargetRecheck(nav, ctx.target);
+      if (genRej) return { text: genRej, isError: true };
       const tab = await targetTabOf(ctx, () => implicitTabOf(ctx));
-      if (!tab) return { text: NAV_MESSAGES.tabChanged, isError: true }; // 目标已关：拒绝不回退（B04）
-      const ref = omxRef(args.ref);
+      // r43 R2-10①：目标已关的拒绝也带 K6 块（stale_ref / tab-gone），文案头原样保留
+      if (!tab) return { text: refusalText(NAV_MESSAGES.tabChanged, { k6Code: 'stale_ref', k6Reason: 'tab-gone', messageKey: 'err-identity' }), isError: true }; // 目标已关：拒绝不回退（B04）
+      // r43 C：na 模式先经交付集解析换出真实页内 token——na 激活（守卫带交付账本，契约任务
+      // 全程激活——B05）时解析失败给结构化拒绝（猜号 / 引用未交付编号无路可走），页面零接触；
+      // 未激活（旧世界）回落 omxRef 走既有机械。解析成功则 na 归属判定已含 tabId 复核，
+      // 下方旧锚硬检查跳过
+      const naRes = naRefOf(nav, args.ref, tab.id);
+      if (naRes && naRes.ok === false && naActive(nav)) return { text: naRefuseText(naRes), isError: true };
+      const citedRef = String(args.ref ?? '').replace(/^#?(omx-)?/, '').trim();
+      const naOk = !!naRes && naRes.ok !== false;
+      // r43 B04：token 是元素身份，页内定位编号 = omx-<innerN>（交付项真 token 见快照 staging）
+      const ref = naOk ? `omx-${naRes.innerN}` : omxRef(args.ref);
       if (!/^omx-\d+$/.test(ref)) throw new Error('ref 要用 snapshot_interactive 返回的序号，如 "#3"');
       // ref 最近快照归属（Codex R1 B1/B2）：快照序号每轮重新编号，ref 有效性只以最近一次
       // 快照所在标签页为准。守卫在场时硬检查：从未快照过 → 指路先快照；ref 不在最近账 →
       // 已过期（重编号后旧 ref 一律失效）；在最近账但最近快照在别的标签页 → 跨页拒绝。
       // 三种拒绝都发生在任何注入（含浮层探针）之前，页面零接触；守卫不在场 = 旧接线照旧放行
       //（格式校验与页内身份复核照旧兜底）
-      if (nav) {
+      if (nav && !naOk) {
         const last = lastSnapRef(nav, ref);
         if (!last) return { text: CLICK_NEED_SNAPSHOT, isError: true };
         if (!last.has) return { text: TYPE_TEXT_MESSAGES.refStale, isError: true };
         if (last.tabId !== tab.id) return { text: REF_FOREIGN_TAB, isError: true };
       }
+      // r43 C（K4）执行前权威复核：na 模式下注入前经 SW na.delivery.verify 复核交付集——
+      // SW 已换代 / 编号不在权威集 / 编号属于别的标签页 → 拒绝注入（fail-closed）。放在一切
+      // 账本副作用（浮层基线、护栏、动作实例）之前：复核拒绝不留下任何待结算实例。
+      // verify 以 SW 为权威、stale-generation 不重试；镜像失败没登记上的编号在这里拦住
+      if (naOk && naRes.externalRef != null) {
+        const v = await naVerifyDelivered(nav, nav.taskId, naRes.externalRef, { tabId: tab.id });
+        if (!v.ok) return { text: naRefuseText(v), isError: true };
+      }
+      // r43 E（D7）：分发前查 executionHold——同稳定目标（链接地址页身份 / 文字线索指纹）
+      // 上次操作结果未知 → 拒绝重复执行。放在一切注入（含浮层基线探针）之前：页面零接触。
+      // 键换算失败（无 decision target）给空键 = 整任务保守限制照样拦
+      const holdKey = holdClickKeyOf(ctx.decision && typeof ctx.decision === 'object' ? ctx.decision.target : null);
+      const holdRej = holdRefusal(nav, holdKey);
+      if (holdRej) return { text: holdRej, isError: true };
       // F4 浮层基线（B11②）：点击注入前先探一次遮罩数量，>0 才登记浮层验证——点击后模型
       // 重新 snapshot_interactive 时由快照探针结算（遮罩归零=验证通过）。基线 0 的普通点击
       // 不登记、零开销；探针失败按没登记算，不拦点击
@@ -1565,10 +2181,13 @@ export const BROWSER_TOOLS = [
           const base = await runIn(tab.id, injected.overlayProbe, [ref], 4000);
           const maskCount = base && Number.isFinite(Number(base.maskCount)) ? Number(base.maskCount) : 0;
           if (maskCount > 0) {
+            // r43 A：遮罩验证独立实例（kind overlay）——快照验证按 actionId 回填结算
+            const overlayArmed = armLedger(nav, { key: `overlay ${ref}`, kind: 'overlay', tabId: tab.id });
             nav.expectOverlay({
               tabId: tab.id,
               baseline: { maskCount, ...(base && base.target && typeof base.target === 'object' ? { target: base.target } : {}) },
               key: `overlay ${ref}`,
+              actionId: overlayArmed && overlayArmed.actionId,
             });
           }
         }
@@ -1578,23 +2197,84 @@ export const BROWSER_TOOLS = [
       // 模型不带 on_new_tab（系统提示里写的就是「默认 capture，不用传参」）时按 capture 挂——
       // 此前缺省直接不挂护栏，文档和工具说明里写的默认处置从来没有生效过，新标签页一律留着不读不关。
       // 用户在红线卡上看到并允许的那个链接地址一并交给护栏：新标签页落在它上面才读正文。
-      // 源网页现在的地址（点击之前取）也交给护栏：新标签页落到和它同源的地址照常读正文
-      const guard = guardNewTabs(tab.id, args.on_new_tab || 'capture', allowedLocalAddress(ctx.decision), String(tab.url || ''));
+      // 源网页现在的地址（点击之前取）也交给护栏：新标签页落到和它同源的地址照常读正文。
+      // r43 B01：守卫在场时把候选管线一并交给护栏（navCtx；提交词取点击目标文本 / 线索，
+      // 作候选基线 submitWord）——新标签页经真实 tabs 事件登记候选并探针（D2 生产源头）
+      const submitWord = (() => {
+        const t = ctx.decision && typeof ctx.decision === 'object' ? ctx.decision.target : null;
+        if (t && typeof t === 'object') {
+          if (typeof t.text === 'string' && t.text.trim()) return t.text.trim();
+          if (Array.isArray(t.cues)) { const c = t.cues.find((x) => typeof x === 'string' && x.trim()); if (c) return c.trim(); }
+        }
+        return '';
+      })();
+      const guardMode = args.on_new_tab || 'capture';
+      const guard = guardNewTabs(tab.id, guardMode, allowedLocalAddress(ctx.decision), String(tab.url || ''), nav ? { nav, submitWord } : null);
       let note = '';
       let clickErr = null; // 重试账本用：finally 里统一按键记账，成功清键、失败记键（B10④）
+      let unknownOut = false; // r43 B12：结果未知（uncertain 回执 / 非确定性异常）——finally 按未知收口
       // 子步骤失败各自的信号键（修复轮 4 ④ B09③）：等待 / 就地读取没完成按信号身份独立进账
       //（与 wait_for / fetch_url 共键），不再折进 `click_element ${ref}` 主键——主键只记点击本身
       let waitFailKey = null;
       let readFailKey = null;
+      // r43 A：主实例（kind click）与子步骤实例（wait / read）——各自独立入账、独立结算
+      let waitArmed = null;
+      let readArmed = null;
+      const clickArmed = armLedger(nav, { key: `click_element ${ref}`, kind: 'click', tabId: tab.id, gen: nav && typeof nav.genOf === 'function' ? nav.genOf(tab.id) : null });
+      if (clickArmed && clickArmed.error === 'quota') {
+        const g = await guard?.finish(); // 护栏已挂，摘掉再回
+        if (g) note += `\n${g}`;
+        return { text: QUOTA_ERROR_TEXT, isError: true };
+      }
+      // r43 E：armed 即登记在途未知记录；结算在 finally 按回执证据（结构化明确回执 / 成功 →
+      // 解除；注入超时 / dispatch-unknown / 非确定性异常 → 保持）
+      const holdRec = holdArm(nav, holdKey, ref);
+      let holdUnknown = false; // 回执带 dispatch-unknown（点没点上不知道）→ 不解除
+      let holdKnown = false; // 页面给了结构化明确回执（ok:false 身份拒绝也算——未分发证明）
       let now = ''; // 点击后现读的地址（B13③：观察回写用它，tab.url 是点击前的陈旧值）
       try {
         // 同页链接默认拦截跳转（fetch）：原页面保持不动、链接内容就地读取——聊天卡里的
         // 任务会随宿主页跳转销毁中止，模型照字面「点击」执行也不该把用户正在看的页面跳走；
-        // navigate 是显式逃生口（翻页、多步流程），真跳
-        const c = await runIn(tab.id, injected.clickByRef, [ref, args.on_same_tab !== 'navigate']);
+        // navigate 是显式逃生口（翻页、多步流程），真跳。
+        // r43 B04：契约注入带身份复核载荷（expect { token, ref }：token=快照时页内登记的真实
+        // 元素身份，ref=页内定位编号）+ identityStrict / sensitiveHardReject 独立布尔（TRD 五参
+        // 拆分；点击保留遮罩回执语义，sensitiveHardReject=false）；documentId 在场时注入定点到
+        // 快照看到的那个主帧文档（与 type_text 同款 B02①）。旧世界（无账本）保持两参旧路径
+        const clickExpect = naOk ? { token: String(naRes.token ?? ''), ref } : null;
+        const clickArgs = clickExpect
+          ? [ref, args.on_same_tab !== 'navigate', clickExpect, true, false]
+          : [ref, args.on_same_tab !== 'navigate'];
+        const c = clickExpect && naRes.documentId
+          ? (await runInDoc(tab.id, injected.clickByRef, clickArgs, 8000, [String(naRes.documentId)])).result
+          : await runIn(tab.id, injected.clickByRef, clickArgs);
         if (!c) throw new Error('页面没有返回内容');
-        if (!c.ok) throw new Error(c.error || '点击失败');
-        note = `已点击 ${c.clicked || ref}`;
+        // r43 R2-11 回执统一分类 + R3-07 classifyReceipt 单一分类源（与 type / SW 同一次序）：
+        // 未知标志（dispatch-unknown / uncertain 单标志）、缺失结果、矛盾字段（成功带 error）、
+        // 形状不可信一律按未知结果收口；明确 ok:false 且错误属已知未分发拒绝（结构化码 + 两条
+        // 内核文案）才判确定性失败——本路径自 R2-11 起就要求 ok===false，收进同一函数防再漂移
+        const cls = classifyReceipt(c);
+        if (cls.verdict === 'refusal') {
+          holdKnown = true; // 页内结构化回执（ref-stale / identity-changed / sensitive…）：未分发证明
+          // r43 R4-01：明确未分发挂账——实例不消费迟到成功证据，其候选撤销目标提案资格
+          if (clickArmed && nav && typeof nav.markReceiptConclusion === 'function') nav.markReceiptConclusion(clickArmed.actionId, 'not-dispatched');
+          // r43 R2-10①：页内固定分类码经共用转换函数换算 K6 对象（identity-changed →
+          // elem-replaced；sensitive → blocked_by_policy / sensitive-input；其余保守 ref-unknown），
+          // 循环层 catch 按五字段块文本化——不再只带 message 裸 Error（reviewer 观察到的
+          // {code:'',reason:'',message:'identity-changed'} 由此收口）
+          throw navError('click-failed', cls.code, pageRefusalK6(cls.code));
+        }
+        if (cls.verdict !== 'success') {
+          // 未知标志 / 缺失结果 / 矛盾字段 / 形状不可信：按未知结果收口（同 uncertain 短路），
+          // 不判确定性失败
+          holdUnknown = true;
+          const u = new Error(CLICK_UNCERTAIN_TEXT);
+          u.uncertainReceipt = true;
+          throw u;
+        }
+        holdKnown = true;
+        // r43 R4-01：明确成功挂账——allow 候选证据照常消费本实例、提案资格照常（R2-01d 链路不变）
+        if (clickArmed && nav && typeof nav.markReceiptConclusion === 'function') nav.markReceiptConclusion(clickArmed.actionId, 'verify-allowed');
+        note = `已点击 ${naOk ? `#${citedRef}` : (c.clicked || ref)}`; // na 模式回显模型引用的编号（K3：页内 token 不出页），不回显 c.clicked 里的页内 token
         if (c.note) note += `（${c.note}）`; // 点的是敏感输入框：返回文本没有原值，行内标注（PS-3）
         if (c.heldNav) {
           note += '（已拦截同页跳转，当前页保持不动）';
@@ -1602,9 +2282,10 @@ export const BROWSER_TOOLS = [
             note += '；页内锚点，无内容要读';
           } else {
             try {
+              readArmed = armLedger(nav, { key: fetchUrlKey(c.heldNav), kind: 'read', tabId: tab.id }); // r43 A：就地读取独立实例
               note += `\n链接目标页内容：\n${await fetchUrlText(c.heldNav, { signal, maxChars: DEFAULT_CHARS })}`;
               // 读取成功 = 同址信号真实观测到：收口 fetch_url 身份的既有失败（修复轮 4 ④）
-              if (nav && typeof nav.recordAttempt === 'function') nav.recordAttempt(fetchUrlKey(c.heldNav), false, tab.id);
+              if (nav && typeof nav.recordAttempt === 'function') nav.recordAttempt(fetchUrlKey(c.heldNav), false, tab.id, readArmed && readArmed.actionId);
             } catch (e) {
               readFailKey = fetchUrlKey(c.heldNav); // 就地读取失败也进账（修复轮 2 B09）——键独立（修复轮 4 ④）
               note += `\n链接内容直接读取失败（${e.message}）——可用 fetch_url 读 ${c.heldNav}`;
@@ -1612,6 +2293,8 @@ export const BROWSER_TOOLS = [
           }
         } else if (args.wait_text || args.wait_selector || args.wait_ms != null) {
           const waitBudget = clampWaitMs(args.wait_ms, 8000) + INJECT_HEADROOM_MS;
+          const waitKey = waitCondKey({ gone: args.gone, text: args.wait_text, selector: args.wait_selector });
+          waitArmed = armLedger(nav, { key: waitKey, kind: 'wait', tabId: tab.id }); // r43 A：等待子步骤独立实例
           let w = null;
           try {
             w = await runIn(tab.id, injected.waitSignal, [String(args.wait_text || ''), String(args.wait_selector || ''), clampWaitMs(args.wait_ms, 8000), !!args.gone], waitBudget);
@@ -1620,9 +2303,9 @@ export const BROWSER_TOOLS = [
           // 信号真实观测到：收口同条件 wait_for 身份的既有失败（修复轮 4 ④）
           //（click 的等待参数名是 wait_text / wait_selector，映射成 wait_for 的 text / selector——
           // 两处构造必须产出同一把键，闭合才对得上）
-          if (w && w.ok === true && nav && typeof nav.recordAttempt === 'function') nav.recordAttempt(waitCondKey({ gone: args.gone, text: args.wait_text, selector: args.wait_selector }), false, tab.id);
+          if (w && w.ok === true && nav && typeof nav.recordAttempt === 'function') nav.recordAttempt(waitKey, false, tab.id, waitArmed && waitArmed.actionId);
           // 等待信号没满足也进账（修复轮 2 B09）：注入失败 / 超时同样是这次点击没走完；键独立（修复轮 4 ④）
-          if (!w || w.ok !== true) waitFailKey = waitCondKey({ gone: args.gone, text: args.wait_text, selector: args.wait_selector });
+          if (!w || w.ok !== true) waitFailKey = waitKey;
         } else {
           note += `（页面：${c.url}）`;
         }
@@ -1638,23 +2321,64 @@ export const BROWSER_TOOLS = [
           note += `\n注意：本次点击把当前页导航到了 ${now.split('#')[0]}。若是整页跳转，旧快照序号已失效，要操作新页面先重新 snapshot_interactive`;
         }
       } catch (e) {
-        clickErr = e;
-        throw e;
+        // r43 B12：未知结果收口——uncertain 回执短路信号 / 非确定性异常（注入超时 / 撞文档
+        // 销毁窗口）都不上抛、不计普通失败次数：实例进独立未知态 dispatched-unknown，hold
+        // 保持（executionHold 拦同目标重复分发），返回文本带 K6 五字段块。结构化明确失败
+        //（deterministic，分发前拒绝）维持原样上抛：K6 块由循环层文本化、按普通失败记账
+        if (e && e.uncertainReceipt === true) {
+          unknownOut = true;
+        } else {
+          clickErr = e;
+          if (!e || e.deterministic !== true) unknownOut = true;
+          else throw e;
+        }
       } finally {
+        // r43 E（D7）：按回执证据结算 hold——结构化明确回执（页内 ok:false 身份拒绝 / 正常
+        // 成功 / deterministic 抛错）解除本条；dispatch-unknown / 非确定性异常不结算，记录保持
+        if (holdRec && (holdKnown || (clickErr && clickErr.deterministic === true))) holdClear(nav, holdRec);
         // 重试账本（B10④/B09）：点击失败按键记一笔、成功按键解除（键含 ref，重编号后自然换键）；
         // 账本带 tabId（修复轮 2 B14）。子步骤失败不再折进主键（修复轮 4 ④ B09③）：主键只记
         // 点击本身成败，等待 / 就地读取的失败按信号身份（wait_for / fetch_url 同键）独立进账、
         // 由「信号真实观测到」闭合——对应工具成功，或带同样等待 / 读取的重试点击成功。
         // 点击本身失败时不补记子步骤键（因果已断，多记只会污染重试上限的口径）。
-        // 观察回写给守卫（信号 B 定位与 current_url 用），有界等待不悬空
-        if (nav && typeof nav.recordAttempt === 'function') {
-          nav.recordAttempt(`click_element ${ref}`, !!clickErr, tab.id);
-          if (!clickErr && waitFailKey) nav.recordAttempt(waitFailKey, true, tab.id);
-          if (!clickErr && readFailKey) nav.recordAttempt(readFailKey, true, tab.id);
+        // r43 B12：结果未知不计普通失败次数——实例进 dispatched-unknown，键级账本不动
+        //（重试上限不由未知结果推进）；观察回写给守卫（信号 B 定位与 current_url 用），有界等待不悬空
+        if (unknownOut) {
+          // r43 R4-01：结果未知挂账（uncertain 回执 / 非确定性异常）——资格改判以最后一次
+          // 分类为准（点击回执成功但子步骤异常的路径从 verify-allowed 覆写为 unknown）
+          if (clickArmed && nav && typeof nav.markReceiptConclusion === 'function') nav.markReceiptConclusion(clickArmed.actionId, 'unknown');
+          if (clickArmed && nav && typeof nav.settleAction === 'function') nav.settleAction(clickArmed.actionId, 'dispatched-unknown');
+        } else if (nav && typeof nav.recordAttempt === 'function') {
+          nav.recordAttempt(`click_element ${ref}`, !!clickErr, tab.id, clickArmed && clickArmed.actionId);
+          if (!clickErr && waitFailKey) nav.recordAttempt(waitFailKey, true, tab.id, waitArmed && waitArmed.actionId);
+          if (!clickErr && readFailKey) nav.recordAttempt(readFailKey, true, tab.id, readArmed && readArmed.actionId);
         }
-        if (!clickErr) await noteObsBounded(nav, { tabId: tab.id, url: now || String(tab.url || '') });
-        const g = await guard?.finish();
-        if (g) note += `\n${g}`;
+        if (!clickErr && !unknownOut) await noteObsBounded(nav, { tabId: tab.id, url: now || String(tab.url || '') });
+        // r43 R2-03（B01）：allow 的候选观察生命周期长于本工具调用——新标签页的 complete
+        // 可能晚于返回（评审复现：complete 到达时监听已摘、候选丢失，收尾等满窗口也补不回
+        // 已丢的事件）。finishAwait（宽限 → 有界等已出现标签页加载 → 摘监听）挂为守卫探针：
+        // settleAsync 收尾等待覆盖其证据结算，dispose 中止。capture / block 语义不变（要同步
+        // 等 notes 与拦截处置，finish 本身就等到加载）
+        if (guard && guardMode === 'allow') {
+          const p = guard.finishAwait().catch(() => '');
+          if (nav && typeof nav.registerProbe === 'function') {
+            try {
+              nav.registerProbe({ promise: p, abort: () => { try { guard.finish(); } catch { /* 幂等 */ } } });
+            } catch { /* 登记失败不影响回执；护栏自行收敛 */ }
+          }
+        } else {
+          const g = await guard?.finish();
+          if (g) note += `\n${g}`;
+        }
+      }
+      if (unknownOut) {
+        // r43 B12：结果未知回执——不声明成功也不声明失败，K6 五字段块明示（deterministic:false /
+        // dispatchState:dispatch-unknown）；isError 让模型把这步当没有正常收口，不要接着假设点击已生效
+        const head = note ? `${note}\n` : '';
+        return {
+          text: `${head}${formatNavErrorText({ code: '', reason: '', message: CLICK_UNCERTAIN_TEXT, deterministic: false, dispatchState: 'dispatch-unknown' })}`,
+          isError: true,
+        };
       }
       return note;
     },
@@ -1705,77 +2429,206 @@ export const BROWSER_TOOLS = [
     run: async (args, ctx = {}) => {
       const nav = ctx?.state?.navGuard;
       const decision = ctx?.decision && typeof ctx.decision === 'object' ? ctx.decision : {};
-      const ref = omxRef(args.ref);
+      // r43 B01（D2⑤）：候选目标的审批后复核——gen 已失效就拒绝，一切注入之前（页面零接触）
+      const genRej = await candidateTargetRecheck(nav, ctx.target);
+      if (genRej) return { text: genRej, isError: true };
+      // r43 C：na 模式先经交付集解析换出页内定位编号（B04：token 是元素身份，页内只认
+      // omx-<innerN>）——na 激活（守卫带交付账本，契约任务全程激活——B05）时解析失败给结构化
+      // 拒绝；未激活（旧世界）回落 omxRef 走既有机械
+      const naRes = naRefOf(nav, args.ref, decision.target?.tabId ?? null);
+      if (naRes && naRes.ok === false && naActive(nav)) return { text: naRefuseText(naRes), isError: true };
+      const naOk = !!naRes && naRes.ok !== false;
+      // r43 B04：token 是元素身份，页内定位编号 = omx-<innerN>
+      const ref = naOk ? `omx-${naRes.innerN}` : omxRef(args.ref);
       const text = String(args.text ?? '');
       // 复核 1：探针绑定（facts 探针没读到 / 分类失败时没有绑定，按分类给固定文案）
       const bind = decision.target && typeof decision.target === 'object'
         && decision.target.tabId != null && decision.target.docId != null ? decision.target : null;
       if (!bind) {
+        // r43 R2-10②：复核 1 的三种固定文案各带 K6 块（跨页 → tab-changed；过期 → doc-changed；
+        // 探针失败 / 无载荷 → probe-failed），文案头原样保留
         return {
-          text: decision.probeError === 'refForeignTab' ? REF_FOREIGN_TAB
-            : decision.probeError === 'refStale' ? TYPE_TEXT_MESSAGES.refStale
-              : TYPE_TEXT_MESSAGES.probeFailed,
+          text: decision.probeError === 'refForeignTab' ? refusalText(REF_FOREIGN_TAB, { k6Code: 'stale_ref', k6Reason: 'tab-changed', messageKey: 'err-identity' })
+            : decision.probeError === 'refStale' ? refusalText(TYPE_TEXT_MESSAGES.refStale, { k6Code: 'stale_ref', k6Reason: 'doc-changed', messageKey: 'err-identity' })
+              : refusalText(TYPE_TEXT_MESSAGES.probeFailed, { k6Code: 'stale_ref', k6Reason: 'probe-failed', messageKey: 'err-identity' }),
           isError: true,
         };
       }
       // 复核 2：目标标签页还在不在（tabs.get 复核在扩展调用端执行，R3 #05-③）
       let tabNow = null;
       try { tabNow = await chrome.tabs.get(bind.tabId); } catch { tabNow = null; }
-      if (!tabNow) return { text: TYPE_TEXT_MESSAGES.identityChanged, isError: true };
+      if (!tabNow) return { text: refusalText(TYPE_TEXT_MESSAGES.identityChanged, { k6Code: 'stale_ref', k6Reason: 'tab-gone', messageKey: 'err-identity' }), isError: true };
       // 复核 3：代次 / 文档 / 元素标识三重一致（快照重编号、文档切换、元素替换都拒；
-      // E2：ref 还在映射里但代次不匹配同样按 refStale 拒）
+      // E2：ref 还在映射里但代次不匹配同样按 refStale 拒）。
+      // r43 R2-10②：拒绝文本带 K6 块，理由细分——代次 / 文档漂移 → doc-changed；
+      // 元素标识漂移 → elem-replaced（元素被同 ref 换新，理由不说谎）
       const snap = typeof nav?.snapshotOf === 'function' ? nav.snapshotOf(bind.tabId) : null;
-      if (!snap || snap.gen !== bind.gen || snap.docId !== bind.docId
-        || !(snap.refIdentity instanceof Map) || snap.refIdentity.get(ref) !== bind.elemToken) {
-        return { text: TYPE_TEXT_MESSAGES.refStale, isError: true };
+      if (!snap || snap.gen !== bind.gen || snap.docId !== bind.docId || !(snap.refIdentity instanceof Map)) {
+        return { text: refusalText(TYPE_TEXT_MESSAGES.refStale, { k6Code: 'stale_ref', k6Reason: 'doc-changed', messageKey: 'err-identity' }), isError: true };
       }
+      if (snap.refIdentity.get(ref) !== bind.elemToken) {
+        return { text: refusalText(TYPE_TEXT_MESSAGES.refStale, { k6Code: 'stale_ref', k6Reason: 'elem-replaced', messageKey: 'err-identity' }), isError: true };
+      }
+      // r43 C（K4）执行前权威复核：na 模式下写入注入前经 SW na.delivery.verify 复核交付集
+      //（SW 已换代 / 编号不在权威集 / 编号属于别的标签页 → 拒绝，fail-closed）。放在动作实例
+      // 入账与重试键记账之前：复核拒绝不留下任何待结算实例。verify 以 SW 为权威、不重试
+      if (naOk && naRes.externalRef != null) {
+        const v = await naVerifyDelivered(nav, nav.taskId, naRes.externalRef, { tabId: bind.tabId });
+        if (!v.ok) return { text: naRefuseText(v), isError: true };
+      }
+      // r43 E（D7）：分发前查 executionHold——同稳定目标（元素描述指纹，键不含写入文本）
+      // 上次操作结果未知 → 拒绝重复执行；desc 读不到给空键 = 整任务保守限制照样拦
+      const holdKey = semanticKeyOf({ kind: 'type_text', text: String(bind.desc || '') });
+      const holdRej = holdRefusal(nav, holdKey);
+      if (holdRej) return { text: holdRej, isError: true };
       // 重试账本预检（同键失败 ≥2 → guard 已入终态，返回五字段 JSON）
       const key = typeof nav?.typeTextKey === 'function' ? nav.typeTextKey({ desc: bind.desc, text }) : null;
       // 账本身份（修复轮 4 ② B10）：submit=true 时本函数所有失败记录点都记 `submit ${key}`——
       // 与 expectSubmit 登记、快照结算（noteSnapshot → noteArrival）清除的是同一身份。
       // 旧实现写失败记 plain 键、结算只清 `submit ${key}`，plain 残留到收尾误交还；
       // 非 submit 维持 plain 语义（敏感拒绝两种身份都不记，见下方 code !== 'sensitive'）
-      const ledgerKey = key && args.submit === true ? `submit ${key}` : key;
+      const ledgerKey = key && args.submit === true ? `${SUBMIT_KEY_PREFIX}${key}` : key;
       if (ledgerKey && typeof nav.checkRetry === 'function') {
         const blocked = nav.checkRetry(ledgerKey, bind.tabId);
         if (blocked) return { text: blocked.message || TYPE_TEXT_MESSAGES.writeFailed, isError: true };
       }
+      // r43 A：type 实例——submit=true 时实例结算推迟到快照验证（与键级口径一致：Enter 回执不作
+      // 证据）；非提交路径注入成功即结算
+      const typeArmed = armLedger(nav, { key: ledgerKey, kind: 'type', tabId: bind.tabId, gen: bind.gen });
+      if (typeArmed && typeArmed.error === 'quota') return { text: QUOTA_ERROR_TEXT, isError: true };
       // 写入注入：经 documentIds 定点到快照时的那个文档（B02① / TRD §3.6——注入只落「看到的
       // 那个文档」，同 tab 重渲染出的新文档不接写）；docId 个别框架带不出时退回 tabId 注入，
-      // 文档身份仍由 expect 在页面里复核（不一致按 identity-changed 拒）。注入失败 = 拒绝
+      // 文档身份仍由 expect 在页面里复核（不一致按 identity-changed 拒）。注入失败 = 拒绝。
+      // r43 R2-05 拆分：LLM 引擎路径显式传 identityStrict=true + sensitiveHardReject=true——
+      // 敏感硬拒维持（桥路径才按方案 A 审批后可写，两路径各自显式，不靠缺省）
       const expect = { token: bind.elemToken, ref };
-      const writeArgs = [ref, text, args.clear_first !== false, args.submit === true, expect];
+      const writeArgs = [ref, text, args.clear_first !== false, args.submit === true, expect, true, true];
+      // r43 E：armed 即登记在途未知记录（写入是否生效由回执证据定）；结算按回执分类
+      const holdRec = holdArm(nav, holdKey, `#${typeof args.ref === 'number' ? args.ref : '?'}`);
+      // r43 R2-11：未知结果统一收口出口——注入异常（非确定性）、无回执形状、显式未知标志、
+      // 未知错误分类四条路共用。写入可能已发生：不声明「本次输入未执行」（identityChanged 只留
+      // 给分发前的确定拒绝）、不计普通失败次数（重试上限不由未知结果推进，同目标重复分发由
+      // executionHold 拦）；实例进独立未知态 dispatched-unknown（轮收尾终判
+      // dispatched-unknown-final），hold 保持不结算，回执带 K6 五字段块
+      const unknownOut = () => {
+        // r43 R4-01：证据资格「回执未知」——实例不消费迟到成功证据，其候选撤销目标提案资格
+        if (typeArmed && nav && typeof nav.markReceiptConclusion === 'function') nav.markReceiptConclusion(typeArmed.actionId, 'unknown');
+        guardOff(); // R2-01：结果未知不挂候选观察（保守：证据治理不给未知结果登记冲销证据）
+        if (typeArmed && nav && typeof nav.releaseSubmitStage === 'function') nav.releaseSubmitStage(typeArmed.actionId, 'unknown'); // R3-01：删预挂提交记录（未知不留幽灵待验证；暂存的候选证据一并作废）
+        if (typeArmed && nav && typeof nav.settleAction === 'function') nav.settleAction(typeArmed.actionId, 'dispatched-unknown');
+        return {
+          text: formatNavErrorText({ code: '', reason: '', message: TYPE_TEXT_MESSAGES.uncertain, deterministic: false, dispatchState: 'dispatch-unknown' }),
+          isError: true,
+        };
+      };
+      // r43 R2-01：提交语义输入的候选观察——Enter 开出的「允许存活的自发结果页」是 PRD M1
+      // 指定正例载体，此前候选管线只接在 click_element 上（allow 的观察护栏由 onCreated/
+      // onUpdated 驱动，必须在写入注入前挂上，否则 Enter 后的 onCreated 已错过）。allow +
+      // navCtx：只观察候选（不关标签页、不读正文）；提交词基线 = 待键入文本。非提交语义、
+      // 未接守卫、守卫未启用候选管线（guardNewTabs 返 null）都是旧行为
+      const typeGuard = nav && args.submit === true
+        ? guardNewTabs(bind.tabId, 'allow', '', String(tabNow.url || ''), { nav, submitWord: text })
+        : null;
+      const guardOff = () => { if (typeGuard) { try { typeGuard.finish(); } catch { /* 摘护栏不扰动回执 */ } } };
+      // r43 R3-01：提交记录在写入分发前预挂（staged，与 actionId 绑定）——修复挂在成功回执之后，
+      // 「候选探针先于回执核销」时 noteProbe 找不到待验证记录就把在途实例直接结算成功，随后
+      // expectSubmit 又无条件挂进一条幽灵待验证记录（收尾按「操作结果未得到确认」交还，与已成功
+      // 的实例矛盾）；未知回执同样无法把已被提前结算的终态实例改回未知态。回执未分类期间候选
+      // 证据暂存在预挂记录上（noteProbe 不结算），明确成功后 releaseSubmitStage 一次性核销；
+      // 未知 / 明确失败按各自规则删记录
+      if (args.submit === true && nav && typeof nav.expectSubmit === 'function') {
+        try {
+          nav.expectSubmit({ tabId: bind.tabId, key: ledgerKey, baseline: { submitWord: text }, actionId: typeArmed && typeArmed.actionId, staged: true });
+        } catch { /* 预挂失败不影响写入主流程 */ }
+      }
       let r = null;
       try {
         r = bind.docId
           ? (await runInDoc(bind.tabId, injected.typeByRef, writeArgs, 8000, [bind.docId])).result
           : await runIn(bind.tabId, injected.typeByRef, writeArgs);
-      } catch {
-        if (ledgerKey) nav.recordAttempt(ledgerKey, true, bind.tabId);
-        return { text: TYPE_TEXT_MESSAGES.identityChanged, isError: true };
+      } catch (e) {
+        if (e && e.deterministic === true) {
+          // 结构化明确失败（真输入前的身份 / 协议拒绝）：未分发证明——hold 解除、按普通失败记账。
+          // r43 R2-10②：文案头后接错误自带的 K6 块（navError 带 navCode/reason 时原样进块；
+          // 无 K6 字段的确定性错误给保留原码块——code/reason 空缺）
+          holdClear(nav, holdRec);
+          guardOff(); // R2-01：未分发（未输入未提交）——候选观察摘除
+          if (typeArmed && nav && typeof nav.markReceiptConclusion === 'function') nav.markReceiptConclusion(typeArmed.actionId, 'not-dispatched'); // r43 R4-01：结构化明确失败 = 未分发证明
+          if (typeArmed && nav && typeof nav.releaseSubmitStage === 'function') nav.releaseSubmitStage(typeArmed.actionId, 'failed'); // R3-01：删预挂提交记录
+          if (ledgerKey) nav.recordAttempt(ledgerKey, true, bind.tabId, typeArmed && typeArmed.actionId);
+          return { text: `${TYPE_TEXT_MESSAGES.identityChanged}\n${formatNavErrorText(navErrorBlock(e))}`, isError: true };
+        }
+        // r43 B12（PRD P0-4）：注入超时 / 撞文档销毁窗口（非确定性）= 结果未知——按未知结果收口
+        return unknownOut();
       }
-      if (!r || r.ok !== true) {
-        const code = r && typeof r.error === 'string' ? r.error : 'write-failed';
-        if (code !== 'sensitive' && ledgerKey) nav.recordAttempt(ledgerKey, true, bind.tabId);
+      // r43 R2-11 回执统一分类 + R3-07 classifyReceipt 单一分类源：未知标志 / 缺失结果 /
+      // 非法形状 / 矛盾字段（成功带 error）与其余形状不可信一律按未知结果收口；明确 ok:false
+      // 且错误属已知未分发拒绝才判确定性失败——与点击 / SW 路径同一次序（修复前这里只看
+      // 错误串命中词表，缺 ok:false 的回执也判确定性失败，两端分类漂移）；成功要求明确成功
+      // 回执且无冲突标志
+      const cls = classifyReceipt(r);
+      if (cls.verdict === 'unknown') {
+        return unknownOut();
+      }
+      if (cls.verdict === 'refusal') {
+        // 已知未分发拒绝（ref-stale / identity-changed / sensitive / write-failed / 内核文案）=
+        // 结果已确定（未写入或写入明确失败）→ hold 解除、按普通失败记账（sensitive 不记账，
+        // 实例显式 cancelled——不计重试的未分发动作不占未决额度）
+        const code = cls.code;
+        if (code) holdClear(nav, holdRec);
+        guardOff(); // R2-01：明确未写入或写入失败——候选观察摘除
+        if (typeArmed && nav && typeof nav.markReceiptConclusion === 'function') nav.markReceiptConclusion(typeArmed.actionId, 'not-dispatched'); // r43 R4-01：已知拒绝 = 明确未分发（证据资格与候选提案资格一并撤销）
+        if (typeArmed && nav && typeof nav.releaseSubmitStage === 'function') nav.releaseSubmitStage(typeArmed.actionId, 'failed'); // R3-01：删预挂提交记录（已知拒绝 = 未写入或明确失败，不留幽灵待验证）
+        if (code === 'sensitive') {
+          if (typeArmed && nav && typeof nav.settleAction === 'function') nav.settleAction(typeArmed.actionId, 'cancelled'); // R3-07：敏感硬拒不进重试账，实例也不滞留 dispatched 占额度
+        } else if (ledgerKey) {
+          nav.recordAttempt(ledgerKey, true, bind.tabId, typeArmed && typeArmed.actionId);
+        }
+        // r43 R2-10③：结构化回执文本化——文案头 + K6 五字段块（pageRefusalK6 换算，与 SW do
+        // 同源单一映射）。S02 起 write-failed / 非文本输入框的保留原码出口也由共用转换函数
+        // 给出（k6Code/k6Reason 空缺 → code= reason= 空槽），不再两处各写一份
         const msg = code === 'ref-stale' ? TYPE_TEXT_MESSAGES.refStale
           : code === 'identity-changed' ? TYPE_TEXT_MESSAGES.identityChanged
             : code === 'sensitive' ? TYPE_TEXT_MESSAGES.sensitive
               : TYPE_TEXT_MESSAGES.writeFailed;
-        return { text: msg, isError: true };
+        return { text: refusalText(msg, pageRefusalK6(code)), isError: true };
       }
       // 成功：非提交路径即时清重试键；提交路径推迟到快照验证结算时再清（B11④）——
       // Enter 回执不作证据，此刻就记成功会把该键的历史失败洗掉，提交没生效时重试上限永不触发。
       // 最近观察回写；回执只回字符数（URL 不回执，§3.6 零回显）
-      if (ledgerKey && args.submit !== true) nav.recordAttempt(ledgerKey, false, bind.tabId);
+      if (typeArmed && nav && typeof nav.markReceiptConclusion === 'function') nav.markReceiptConclusion(typeArmed.actionId, 'verify-allowed'); // r43 R4-01：明确成功 = 允许候选验证（R3-01 暂存证据照常核销）
+      if (ledgerKey && args.submit !== true) nav.recordAttempt(ledgerKey, false, bind.tabId, typeArmed && typeArmed.actionId);
+      holdClear(nav, holdRec); // r43 E：写入回执明确（成功）——解除（submit 的提交验证走既有 pending 账，与本条无关）
       await noteObsBounded(nav, { tabId: bind.tabId, url: String(tabNow.url || '') });
-      // submit=true：登记待验证 expect（提交前基线由内核回执带回）；Enter 回执不作证据（§3.8）。
+      // submit=true：待验证 expect 已在分发前预挂（r43 R3-01）——回执明确成功后在这里收场：
+      // 解除 staged 标记、补内核基线（提交前基线由内核回执带回，r43 D2②：基线补提交词文本
+      // 字段 submitWord 供候选内容证据比对）；候选探针先于回执到达的（证据暂存在预挂记录上）
+      // 在此一次性核销结算。Enter 回执不作证据（§3.8）。
       // 账本键加 submit 前缀（修复轮 2 B10）：提交验证与普通代输入是两条账——不分开的话，
       // 非提交成功会解除同键提交失败的历史，重试上限永不触发。登记身份与本函数失败记录点
       // 一致（修复轮 4 ②：都走 ledgerKey，不再各自拼）
-      if (args.submit === true && typeof nav?.expectSubmit === 'function') {
-        try {
-          nav.expectSubmit({ tabId: bind.tabId, key: ledgerKey, baseline: r.baseline && typeof r.baseline === 'object' ? r.baseline : {} });
-        } catch { /* 登记失败不影响本次回执 */ }
+      if (args.submit === true) {
+        if (typeof nav?.releaseSubmitStage === 'function') {
+          try {
+            nav.releaseSubmitStage(
+              typeArmed && typeArmed.actionId,
+              'success',
+              r.baseline && typeof r.baseline === 'object' ? { submitWord: text, ...r.baseline } : { submitWord: text },
+            );
+          } catch { /* 收场失败不影响本次回执 */ }
+        }
+        // R2-01：观察护栏转入后台生命周期——本工具即将带着回执返回，Enter 开新页可能晚于
+        // 返回数秒，监听不能随返回摘除。finishAwait（宽限 → 有界等已出现标签页加载 → 摘监听）
+        // 恒定自终止；接了探针管线时挂为守卫探针：settleAsync 收尾等待覆盖其证据结算，
+        // dispose 中止（摘监听）。未接探针管线（旧接线）也能自行收敛，只是收尾不等它
+        if (typeGuard) {
+          const p = typeGuard.finishAwait().catch(() => '');
+          if (nav && typeof nav.registerProbe === 'function') {
+            try {
+              nav.registerProbe({ promise: p, abort: () => { try { typeGuard.finish(); } catch { /* 幂等 */ } } });
+            } catch { /* 探针登记失败不影响回执，护栏自行收敛 */ }
+          }
+        }
       }
       const n = Number.isFinite(Number(r.typedLen)) ? Number(r.typedLen) : text.length;
       return args.submit === true
@@ -1837,16 +2690,18 @@ export const BROWSER_TOOLS = [
       // 键带模式（修复轮 2 B09）：等出现与等消失是两个相反的条件，同键会互相冲账；
       // 键也区分 text / selector 来源
       const key = nav && typeof nav.recordAttempt === 'function' ? waitCondKey(args) : null;
+      const armed = armLedger(nav, { key, kind: 'wait', tabId: tab.id });
+      if (armed && armed.error === 'quota') return { text: QUOTA_ERROR_TEXT, isError: true };
       try {
         const w = await runIn(tab.id, injected.waitSignal, [String(args.text || ''), String(args.selector || ''), clampWaitMs(args.timeout_ms, 8000), !!args.gone], clampWaitMs(args.timeout_ms, 8000) + INJECT_HEADROOM_MS);
         const ok = !!(w && w.ok);
-        if (key) nav.recordAttempt(key, !ok, tab.id);
+        if (key) nav.recordAttempt(key, !ok, tab.id, armed && armed.actionId);
         await noteObsBounded(nav, { tabId: tab.id, url: String(tab.url || '') });
         return ok
           ? `信号已${args.gone ? '消失' : '出现'}（等了 ${w.ms}ms）`
           : `超时（${w?.ms ?? '?'}ms）——条件在时限内没有${args.gone ? '满足（内容仍在）' : '出现'}`;
       } catch (e) {
-        if (key) nav.recordAttempt(key, true, tab.id);
+        if (key) nav.recordAttempt(key, true, tab.id, armed && armed.actionId);
         throw e;
       }
     },

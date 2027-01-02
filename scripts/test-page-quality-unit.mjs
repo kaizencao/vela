@@ -230,18 +230,19 @@ test('零新协商：hello caps 不变（字段存在性即协商），桥侧阈
   // r40：pageActV1 是加法字段（page_snapshot_interactive / page_click 的协商位）；page-tool.js
   // 新增同项目兄弟模块 import（page-act.js，桥内文件，仍是零扩展源码依赖）。
   // r41：pageTypeV1 再加一项（page_type 的协商位）；page-tool.js 新增兄弟模块 import（page-type.js）
-  assert.deepEqual(helloCaps(), { pageReadV1: true, pageShotV1: true, pageActV1: true, pageTypeV1: true });
+  assert.deepEqual(helloCaps(), { pageReadV1: true, pageShotV1: true, pageActV1: true, pageTypeV1: true, refContractV1: true }); // r43 C：refContractV1 加法
   const pageTool = read('bridge/agents/page-tool.js');
   const imports = pageTool.split('\n').map((l) => l.trim()).filter((l) => l.startsWith('import '));
   assert.deepEqual(imports, [
     "import { createSdkMcpServer, tool } from '@anthropic-ai/claude-agent-sdk';",
     "import { createPageActTools, PAGE_ACT_CAP, PAGE_ACT_SERVER_VERSION } from './page-act.js';",
     "import { createPageTypeTools, PAGE_TYPE_CAP } from './page-type.js';",
-  ], '桥侧 import = SDK + 桥内兄弟模块 page-act.js / page-type.js（零扩展源码依赖，阈值独立演化）');
+    "import { REF_CONTRACT_CAP } from './contracts.js';",
+  ], '桥侧 import = SDK + 桥内兄弟模块 page-act.js / page-type.js / contracts.js（零扩展源码依赖，阈值独立演化）'); // r43 C：contracts.js 是桥内字面镜像，仍零扩展源码依赖——结构钉同步，记偏差表
   assert.ok(pageTool.includes('0.65') && pageTool.includes('1200') && pageTool.includes('3000'), '阈值就地内联（viewport.js 同款）');
   // 冻结面：LLM 侧谓词文件不在本轮改动内（只读校验其关键串仍在）
   const vp = read('src/browser/viewport.js');
   assert.ok(vp.includes('export function needsShotHint'));
   const pkg = JSON.parse(read('bridge/package.json'));
-  assert.equal(pkg.version, '0.14.0');
+  assert.equal(pkg.version, '0.15.0');
 });

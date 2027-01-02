@@ -160,8 +160,11 @@ test('接线结构钉：read_tab 子帧注入与 needsShotHint 修正在场，�
   assert.ok(src.includes("target: { tabId, allFrames: true }"));
   assert.ok(src.includes('FRAME_TEXT_BUDGET_MS'));
   assert.ok(src.includes('mergeFrameTexts(mainText, await captureFrameRows(tab.id)'));
-  // 主帧路径逐字节不动：runIn(extractArticle)、错误文案、body 组装公式
-  assert.ok(src.includes('const a = await runIn(tab.id, injected.extractArticle);'));
+  // 主帧路径零回归：runIn(extractArticle)、错误文案、body 组装公式。
+  // R3-02 演进：readTab 增加凭据绑定分支（capture 传 documentId 时定点注入），无绑定缺省
+  // 路径仍是 runIn(extractArticle)——read_tab / fetch_url 类调用方行为不变
+  assert.ok(src.includes('await runIn(tab.id, injected.extractArticle)'));
+  assert.ok(src.includes('runInDoc(tab.id, injected.extractArticle, [], 8000, [documentId])'));
   assert.ok(src.includes("if (!a) throw new Error('页面没有返回内容');"));
   assert.ok(src.includes("标题：${a.title || '（无标题）'}\\n网址：${a.url}"));
   // 只在主帧数到可见 iframe 时才注入子帧（无子帧页零额外注入）
@@ -197,8 +200,8 @@ test('红线：manifest 仅版本变更、bridge 零接线（桥侧常量原样�
   const manifest = JSON.parse(read('manifest.json'));
   // r40：1.18.0 → 1.19.0（页面操作原语）；r41：1.19.0 → 1.20.0（页面输入原语）；
   // r42：1.20.0 → 1.21.0（拟人四件套）；r42 最小修复：1.21.0 → 1.22.0（ref 作用域 /
-  // 任务目标页 / 策略五要素），权限表零改动
-  assert.equal(manifest.version, '1.22.0');
+  // 任务目标页 / 策略五要素）；r43：1.22.0 → 1.23.0（确定性控制层骨架），权限表零改动
+  assert.equal(manifest.version, '1.23.0');
   assert.deepEqual(manifest.permissions, ['storage', 'sidePanel', 'contextMenus', 'scripting', 'downloads', 'offscreen']);
   const pageTool = read('bridge/agents/page-tool.js');
   assert.equal(pageTool.includes('extractFrameText'), false, '桥不接触子帧抽取');

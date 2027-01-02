@@ -11,6 +11,9 @@ import { openOrFocusChatTab, rememberChatTab } from './chat-tab.js';
 import { sendOffscreen, withOffscreenLease } from './offscreen-lease.js';
 import { initFullpage, queuedCapture } from './fullpage.js';
 import { isRestrictedPageUrl, restrictedPageMessage, truncateCodepoints, PAGE_READ_MAX_CODEPOINTS } from '../agent/page-read.js';
+import { createDeliveryLedger } from '../llm/nav-guard.js';
+import { createNaDeliveryHub } from '../llm/na-delivery.js';
+import { navError, navErrorPayload, pageRefusalK6, classifyReceipt } from '../llm/nav-contracts.js';
 
 const MENU_ROOT = 'om-root';
 const MENU_CHAT_TAB = 'om-chat-tab';
@@ -267,7 +270,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     // 页内核，敏感输入框值按 PS-3 遮罩）。tabId 钉住确认时看到的那页；受限页明确报错含地址。
     pageSnapshotForAgent(msg?.params || {})
       .then((result) => sendResponse({ ok: true, result }))
-      .catch((e) => sendResponse({ ok: false, error: { code: e?.code || 'ext-error', message: e?.message || String(e) } }));
+      // D6 错误协议入口（K6 七层映射）：K6 字段加法上抛（旧 code/message 形状与语义不动）；
+      // read / shot 两个读类 op 不在 D 包七层映射范围，保持旧形状
+      .catch((e) => sendResponse({ ok: false, error: navErrorPayload(e) }));
     return true; // 异步 sendResponse
   }
   if (msg?.type === 'om:page-click') {
@@ -278,7 +283,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     // 旧序号失效。恰一次确认在桥侧 handler，扩展侧不做任何二次确认。
     pageClickForAgent(msg?.params || {})
       .then((result) => sendResponse({ ok: true, result }))
-      .catch((e) => sendResponse({ ok: false, error: { code: e?.code || 'ext-error', message: e?.message || String(e) } }));
+      .catch((e) => sendResponse({ ok: false, error: navErrorPayload(e) })); // D6 错误协议入口
     return true; // 异步 sendResponse
   }
   if (msg?.type === 'om:page-type') {
@@ -290,8 +295,16 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     // 600ms 宽限检测导航变化注明旧序号失效。恰一次确认在桥侧 handler，扩展侧不做任何二次确认。
     pageTypeForAgent(msg?.params || {})
       .then((result) => sendResponse({ ok: true, result }))
-      .catch((e) => sendResponse({ ok: false, error: { code: e?.code || 'ext-error', message: e?.message || String(e) } }));
+      .catch((e) => sendResponse({ ok: false, error: navErrorPayload(e) })); // D6 错误协议入口
     return true; // 异步 sendResponse
+  }
+  // ---- r43 C 包：na.* 交付登记四消息 + 就绪握手（K4 冻结：消息名/字段/返回值/幂等/失败码） ----
+  // 发送方：browser-tools（LLM 链镜像）/ SW 自身（桥链）/ guard（换代失效）/ 执行前校验。
+  // 处理核心在 src/llm/na-delivery.js（纯模块：离线 QA 驱与 SW 同一份语义）；这里只接线
+  const naResp = naHub.handle(msg);
+  if (naResp) {
+    sendResponse(naResp);
+    return true;
   }
 });
 
@@ -456,6 +469,30 @@ const PAGE_ACT_HEADROOM_MS = 5000;
 const PAGE_ACT_NEW_TAB_MAX = 3;
 const PAGE_ACT_NEW_TAB_GRACE_MS = 700;
 
+// ---- r43 C 包：ref 交付集 SW 权威登记（K4，TRD §3.2 四消息表冻结） ----
+// naLedger 与 guard 侧交付协调器（nav-guard.js createDeliveryLedger）同一份语义：SW 按
+// taskId 隔离集合持有权威交付集；LLM 链 stage/commit 经 na.delivery.* 消息镜像到这里，
+// 执行前 verify（LLM 直接注入链 do 前 + SW 桥链 do 前）以本登记为权威——「仅在快照时登记
+// 无法证明执行前仍有效授权」。SW 实例重启 → 权威集清零重建，旧代次请求全部 'stale-generation'。
+const naLedger = createDeliveryLedger();
+// swGen：SW 顶层生成（每次实例启动新值）写 storage.session；UI 经 na.delivery.hello 请求-响应对
+// 确认当前代次后才消费——禁止凭 storage 旧戳判断新实例就绪（D4）
+const NA_SW_GEN = `sw-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+try { chrome.storage.session.set({ omSwGen: NA_SW_GEN }).catch(() => {}); } catch { /* storage 不可用（单测直驱） */ }
+// 桥链 tool_use_id → staging 关联（K4 前置验证①回填）：page.snapshot full 带 na.toolUseId 时
+// 记下（toolUseId → {taskId, batchId, entryIds, snapshotId, ts}）；桥侧 claude.js 在 SDK
+// tool_result（is_error=false）到达后经反向 op na.delivery.commit 关联提交，is_error=true
+// 或超时未 commit → staging 丢弃（证据不足一律拒绝授权）
+const naStageByToolUse = new Map();
+const NA_TOOLUSE_LIMIT = 64;
+// na.* 消息处理核心与桥链 do 前权威判定（naVerifyForBridge）都在 na-delivery.js 纯模块里，
+// SW 只生成代次并接线——离线 QA（verify-sw-lifecycle / verify-ref-contract）驱动同一份语义
+const naHub = createNaDeliveryHub({ ledger: naLedger, gen: NA_SW_GEN, stageByToolUse: naStageByToolUse });
+const naVerifyForBridge = (params) => naHub.verifyForBridge(params);
+// naGenOk：hub 内部同款核对（na-delivery.js）；pageSnapshotForAgent 的桥链 stage 在 SW 自身
+//（快照 op=桥链 stage 发送方），沿用同一判定——请求带旧代次 swGen 直接 'stale-generation'
+const naGenOk = (req) => !(req && req.swGen != null && String(req.swGen) !== NA_SW_GEN);
+
 // r40：按 tabId 定位标签页（确认间隙用户切走的防护，与读页同源），缺省取活动标签页。
 // 错误码与读页同族（tab-gone / no-tab）
 async function agentTargetTab(params = {}) {
@@ -463,16 +500,14 @@ async function agentTargetTab(params = {}) {
     try {
       return await chrome.tabs.get(Number(params.tabId));
     } catch {
-      const e = new Error('目标标签页已关闭或不存在');
-      e.code = 'tab-gone';
-      throw e;
+      // D6 出口映射「SW do tab-gone」行：K6 stale_ref/tab-gone（结构化明确回执，真输入前）
+      throw navError('tab-gone', '目标标签页已关闭或不存在', { k6Code: 'stale_ref', k6Reason: 'tab-gone', messageKey: 'err-tab-gone' });
     }
   }
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
   if (!tab?.id) {
-    const e = new Error('没有找到活动标签页');
-    e.code = 'no-tab';
-    throw e;
+    // D6 出口映射「SW do no-tab」行
+    throw navError('no-tab', '没有找到活动标签页', { k6Code: 'stale_ref', k6Reason: 'no-tab', messageKey: 'err-no-tab' });
   }
   return tab;
 }
@@ -485,12 +520,12 @@ async function pageSnapshotForAgent(params = {}) {
   const title = String(tab.title || '');
   if (params.mode === 'meta') return { url, title, tabId: tab.id };
   if (isRestrictedPageUrl(url)) {
-    const e = new Error(restrictedPageMessage(url));
-    e.code = 'restricted-page';
-    throw e;
+    // D6 出口映射「非副作用协议错误」行：保留原码（不入四码），结构化明确回执
+    throw navError('restricted-page', restrictedPageMessage(url));
   }
   const max = Math.min(Math.max(Number(params.maxItems) || 80, 10), 300);
   let snap = null;
+  let snapDocId = null; // r43 B04：主帧文档身份（交付项 docGen/documentId 钉住快照看到的那个文档）
   try {
     const exec = chrome.scripting.executeScript({ target: { tabId: tab.id }, args: [max], func: snapInteractive });
     const [res] = await Promise.race([
@@ -502,6 +537,7 @@ async function pageSnapshotForAgent(params = {}) {
       }, PAGE_ACT_EXEC_BUDGET_MS)),
     ]);
     snap = res?.result ?? null;
+    snapDocId = res?.documentId ?? null;
   } catch (e) {
     if (e?.code) throw e;
     const err = new Error(`无法注入页面快照（页面不允许扩展访问）：${e?.message || e}`);
@@ -509,9 +545,56 @@ async function pageSnapshotForAgent(params = {}) {
     throw err;
   }
   if (!snap || typeof snap !== 'object') {
-    const e = new Error('页面没有返回快照内容');
-    e.code = 'snap-empty';
-    throw e;
+    throw navError('snap-empty', '页面没有返回快照内容'); // D6 非副作用协议错误行（保留原码）
+  }
+  const items = Array.isArray(snap.items) ? snap.items : [];
+  // r43 C 包（K4）：refContractV1 生效（params.na 在位）→ 快照进 SW 权威登记（桥链 stage
+  // 发送方=SW 自身），模型面文本改用任务内永不复用的外部整数（页内 omx-<innerN> 不暴露给
+  // 模型）；外部映射随回执 na.entries 带回桥侧换算文本行。未交付的编号 resolve 必失败——
+  // 同批猜号无路可走（R2 C06）。
+  let na = null;
+  if (params.na && params.na.taskId != null && !naGenOk(params)) {
+    // D6：SW 权威侧真输入前拒绝（保留原码，K6 四码体系之外）
+    throw navError('stale-generation', 'SW 已换代，请重新快照');
+  }
+  if (params.na && params.na.taskId != null) {
+    const taskId = String(params.na.taskId);
+    const batchId = naLedger.assignBatch(taskId);
+    const snapshotId = naLedger.assignSnapshotId(taskId);
+    const entries = items.map((it) => {
+      const n = Number(it?.n) || 0;
+      // r43 B04：交付项 token = 快照页内登记的真实元素身份（随机 token，页内核 WeakMap 成对
+      // 校验用），不再复用可猜的 omx-<n> 字符串——页内定位编号另存 innerN。docGen 钉主帧文档
+      // 身份（documentId 同源），snapGen 钉本批快照序次
+      const tok = snap.tokens && typeof snap.tokens === 'object' ? snap.tokens[`omx-${n}`] : null;
+      return {
+        tabId: tab.id, docGen: snapDocId, documentId: snapDocId, snapGen: snapshotId,
+        innerN: n, token: String(tok ?? ''),
+      };
+    });
+    const staged = naLedger.stageSnapshot(taskId, batchId, snapshotId, { tabId: tab.id, url }, entries);
+    if (!staged || staged.ok === false) {
+      throw navError(staged?.code || 'dup-stage', '快照登记失败（重复 stage）'); // D6：保留原码
+    }
+    if (params.na.toolUseId != null) {
+      // 桥链 tool_use_id → staging 关联：等 SDK tool_result 成功写入后由桥侧反向 op 提交
+      naStageByToolUse.set(String(params.na.toolUseId), {
+        taskId, batchId, snapshotId,
+        entryIds: [...staged.entries.keys()],
+        stagedTs: Date.now(),
+      });
+      if (naStageByToolUse.size > NA_TOOLUSE_LIMIT) {
+        const first = naStageByToolUse.keys().next().value;
+        naStageByToolUse.delete(first);
+      }
+    }
+    // r43 B04：外部整数映射按 innerN 建（token 已是真随机元素身份，不再当可复用键用）
+    const extByInnerN = new Map();
+    for (const [, e] of staged.entries) extByInnerN.set(e.innerN, e.externalRef);
+    na = {
+      taskId, batchId, snapshotId, stagingId: staged.stagingId, swGen: NA_SW_GEN,
+      entries: items.map((it) => ({ n: Number(it?.n) || 0, external: extByInnerN.get(Number(it?.n) || 0) ?? null })),
+    };
   }
   return {
     url: String(snap.url || url),
@@ -519,7 +602,8 @@ async function pageSnapshotForAgent(params = {}) {
     tabId: tab.id,
     total: Number(snap.total) || 0,
     truncated: snap.truncated === true,
-    items: Array.isArray(snap.items) ? snap.items : [],
+    items,
+    ...(na ? { na } : {}),
   };
 }
 
@@ -529,22 +613,32 @@ async function pageSnapshotForAgent(params = {}) {
 async function pageClickMetaForAgent(params = {}) {
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
   if (!tab?.id) {
-    const e = new Error('没有找到活动标签页');
-    e.code = 'no-tab';
-    throw e;
+    // D6 出口映射「SW do no-tab」行
+    throw navError('no-tab', '没有找到活动标签页', { k6Code: 'stale_ref', k6Reason: 'no-tab', messageKey: 'err-no-tab' });
   }
   const url = String(tab.url || '');
   const title = String(tab.title || '');
   if (isRestrictedPageUrl(url)) {
-    const e = new Error(restrictedPageMessage(url));
-    e.code = 'restricted-page';
-    throw e;
+    throw navError('restricted-page', restrictedPageMessage(url)); // D6 非副作用协议错误行（保留原码）
   }
   const ref = String(params.ref || '');
   let element = null;
-  if (/^omx-\d+$/.test(ref)) {
+  // r43 C 包（四象限第 1 行）：refContractV1 生效（params.na 在位）→ 先经 SW 权威登记解析
+  // 外部整数（失败不拦审批——卡上注明执行时同款解析会明确失败，不会误点/误写别的元素）
+  let pageFactsRef = /^omx-\d+$/.test(ref) ? ref : '';
+  if (params.na && params.na.taskId != null) {
     try {
-      const exec = chrome.scripting.executeScript({ target: { tabId: tab.id }, args: [{ ref }], func: pageFacts });
+      // r43 B04：探针按页内定位编号查（omx-<innerN>）；token 是元素身份，不再当编号用
+      const nvMeta = await naVerifyForBridge({ ...params, tabId: tab.id });
+      pageFactsRef = `omx-${nvMeta.innerN}`;
+    } catch (e) {
+      element = { ok: false, naError: { code: String(e?.code || 'not-delivered'), reason: String(e?.reason || 'ref-unknown'), message: String(e?.message || e) } };
+      pageFactsRef = '';
+    }
+  }
+  if (pageFactsRef) {
+    try {
+      const exec = chrome.scripting.executeScript({ target: { tabId: tab.id }, args: [{ ref: pageFactsRef }], func: pageFacts });
       const [res] = await Promise.race([
         exec,
         new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), PAGE_ACT_EXEC_BUDGET_MS)),
@@ -570,6 +664,20 @@ async function pageClickMetaForAgent(params = {}) {
   return { url, title, tabId: tab.id, element };
 }
 
+// r43 B04：当前主帧文档身份探测（只读注入，click / type do 共用）——拿不到（页面无响应 /
+// 注入失败）回 null，调用方按「没探到」算：页内核身份复核兜底（新文档的隔离世界没有在册
+// 身份，硬化注入必拒 identity-changed），documentId 定点注入也照带（打不进旧文档时注入层报错）
+async function currentPageDocumentId(tabId) {
+  try {
+    const exec = chrome.scripting.executeScript({ target: { tabId }, args: [{}], func: pageFacts });
+    const [res] = await Promise.race([
+      exec,
+      new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), PAGE_ACT_EXEC_BUDGET_MS)),
+    ]);
+    return res?.documentId ?? null;
+  } catch { return null; }
+}
+
 // page.click do：核对 tabId 仍是活动标签（确认间隙用户切走宁可不点，与 r35 截图同口径）+
 // 受限页校验后 clickByRef 真点。同页 <a> 默认拦下（suppressNav=true，原页面不动、heldNav
 // 带回链接地址）；on_same_tab:'navigate' 显式真跳。点击结果不确定（注入撞上跳转的文档销毁
@@ -579,38 +687,78 @@ async function pageClickMetaForAgent(params = {}) {
 // pushState，只比去 hash 的地址）注明旧快照序号失效
 async function pageClickForAgent(params = {}) {
   if (params.mode === 'meta') return pageClickMetaForAgent(params);
-  const ref = String(params.ref || '');
-  if (!/^omx-\d+$/.test(ref)) {
-    const e = new Error('ref 要用 page_snapshot_interactive 返回的序号，如 "#3"');
-    e.code = 'bad-ref';
-    throw e;
+  // r43 C 包（K4 执行前权威判定）：refContractV1 生效 → do 前经 na.delivery.verify（SW 权威），
+  // 外部整数解析不到 / 代次不符 → 结构化错误，不注入；解析成功换真实页内 token 再点。
+  // R2-06③：身份门从只查 taskId 收严为全字段——taskId + toolUseId + swGen 缺一即证据
+  // 不足（naMode=false 走 cap-missing 结构化拒绝），不降级不注入
+  const na = params.na;
+  const naMode = !!(na && na.taskId != null && String(na.taskId) !== '' && na.toolUseId != null && String(na.toolUseId) !== '' && na.swGen != null && String(na.swGen) !== '');
+  let ref = String(params.ref || '');
+  let naExternal = null; // naMode 解析到的任务内外部整数（回执带回桥侧换算文本行）——声明必须在 naMode 复核之前（复核成功即赋值）
+  if (!naMode && !/^omx-\d+$/.test(ref)) {
+    throw navError('bad-ref', 'ref 要用 page_snapshot_interactive 返回的序号，如 "#3"'); // D6 非副作用协议错误行（保留原码）
   }
   if (params.tabId == null) {
-    const e = new Error('缺少目标标签页（meta 回执的 tabId 必须带回）');
-    e.code = 'bad-params';
-    throw e;
+    throw navError('bad-params', '缺少目标标签页（meta 回执的 tabId 必须带回）'); // D6：保留原码
   }
   let tab;
   try {
     tab = await chrome.tabs.get(Number(params.tabId));
   } catch {
-    const e = new Error('目标标签页已关闭或不存在');
-    e.code = 'tab-gone';
-    throw e;
+    // D6 出口映射「SW do tab-gone」行
+    throw navError('tab-gone', '目标标签页已关闭或不存在', { k6Code: 'stale_ref', k6Reason: 'tab-gone', messageKey: 'err-tab-gone' });
   }
   if (tab.active !== true || !tab.windowId) {
-    const e = new Error('目标标签页已不在前台（用户切走了），为免点错页放弃本次点击');
-    e.code = 'tab-inactive';
-    throw e;
+    // D6 出口映射「SW do tab-inactive」行
+    throw navError('tab-inactive', '目标标签页已不在前台（用户切走了），为免点错页放弃本次点击', { k6Code: 'stale_ref', k6Reason: 'tab-inactive', messageKey: 'err-tab-inactive' });
   }
   const url = String(tab.url || '');
   if (isRestrictedPageUrl(url)) {
-    const e = new Error(restrictedPageMessage(url));
-    e.code = 'restricted-page';
-    throw e;
+    throw navError('restricted-page', restrictedPageMessage(url)); // D6 非副作用协议错误行（保留原码）
   }
+  // r43 修复 B06 身份严格（PRD §四 P0-3 / 验收 10，双向拒绝扩展侧半边）：旧桥不带 na
+  //（没有交付登记链）的点击一律结构化拒绝，不再降级直注页内 token——缺证据链的副作用
+  // 宁可不执行。排在页面级检查之后：先报页面本身的问题（tab-gone / 切走 / 受限页），
+  // 再报版本问题；在权威判定之前：没有身份链就轮不到判定
+  if (!naMode) {
+    throw navError('cap-missing', '缺少身份关联（Vela 桥接组件版本过旧），为防无证据执行，本次点击不执行。请更新 Vela 桥接组件后重试');
+  }
+  // 执行前权威判定（na.delivery.verify 同源语义）：外部整数 → SW 交付集解析 + tabId 复核，
+  // 失败结构化错误不注入；成功换真实页内 token（omx-<innerN>）注入，外部整数随回执带回。
+  // D6：复核拒绝发生在真输入之前（页面零接触）= 结构化明确回执——reason 是 K6 词表内的
+  // 身份理由（ref-unknown / not-delivered / tab-changed——r43 R2-10⑤：跨 tab 引用拒绝
+  // 也是身份理由，不再落 plain 丢 K6）→ stale_ref 映射（出口映射「注入明确身份错误」行）；
+  // 其余失败码（stale-generation 等协议行）保留原码
+  let nv;
+  try {
+    nv = await naVerifyForBridge(params);
+  } catch (err) {
+    const rsn = err?.reason != null ? String(err.reason) : '';
+    const msg0 = String(err?.message || err);
+    throw (rsn === 'ref-unknown' || rsn === 'not-delivered' || rsn === 'tab-changed')
+      ? navError(String(err?.code || 'not-delivered'), msg0, { k6Code: 'stale_ref', k6Reason: rsn, messageKey: 'err-identity' })
+      : navError(String(err?.code || 'not-delivered'), msg0);
+  }
+  // r43 B04：主帧文档身份复核（文档与对象身份都在副作用发生前核）——探一次当前主帧
+  // documentId（只读注入），与交付项登记的快照文档不一致 = 页面已跳转 / 换文档，序号随旧文档
+  // 作废：确定性拒绝（真输入之前，页面零点击接触）。探针失败不拦（见 currentPageDocumentId）
+  if (nv.documentId) {
+    const curDocId = await currentPageDocumentId(tab.id);
+    if (curDocId && String(curDocId) !== String(nv.documentId)) {
+      throw navError('stale-generation', '页面已跳转或已更换文档，快照序号随旧文档失效，请重新 page_snapshot_interactive', { k6Code: 'stale_ref', k6Reason: 'doc-changed', messageKey: 'err-identity' });
+    }
+  }
+  // r43 B04：页内定位编号（omx-<innerN>）与元素身份（nv.token，快照随机 token）分离——
+  // 契约 do 注入带身份复核载荷 + identityStrict / sensitiveHardReject 独立布尔（TRD 五参拆分；
+  // 点击保留遮罩回执语义，sensitiveHardReject=false）；documentId 在场时注入定点到快照看到的
+  // 那个主帧文档。B06 后 do 必带 na（cap-missing 拦旧桥），无 legacy 分支
+  ref = `omx-${nv.innerN}`;
+  naExternal = nv.externalRef;
   const before = url.split('#')[0];
   const suppressNav = params.onSameTab !== 'navigate';
+  const clickExpect = { token: String(nv.token ?? ''), ref };
+  const clickArgs = [ref, suppressNav, clickExpect, true, false];
+  const clickTarget = nv.documentId ? { tabId: tab.id, documentIds: [String(nv.documentId)] } : { tabId: tab.id };
   // 护栏必须在点击前挂上，否则 onCreated 已错过；finally 里统一摘监听并处置
   const guard = guardNewTabsBlock(tab.id);
   let clicked = '';
@@ -626,8 +774,8 @@ async function pageClickForAgent(params = {}) {
     let c = null;
     try {
       const exec = chrome.scripting.executeScript({
-        target: { tabId: tab.id },
-        args: [ref, suppressNav],
+        target: clickTarget,
+        args: clickArgs,
         func: clickByRef,
       });
       const [res] = await Promise.race([
@@ -642,16 +790,29 @@ async function pageClickForAgent(params = {}) {
     }
     if (!c) {
       uncertain = true;
-    } else if (c.ok === false) {
-      // 明确失败（ref 已过期 / 页面查找不到）：确定性错误，交桥侧转述
-      const e = new Error(String(c.error || '点击失败'));
-      e.code = 'click-failed';
-      throw e;
     } else {
-      clicked = String(c.clicked || '');
-      note = String(c.note || '');
-      heldNav = typeof c.heldNav === 'string' && c.heldNav ? c.heldNav : null;
-      afterUrl = String(c.url || url);
+      // R3-07：回执统一分类（classifyReceipt 单一分类源，与 LLM 侧同一次序）——未知标志
+      //（dispatch-unknown / uncertain 单标志）、缺失结果、矛盾字段（成功带 error）、形状不可信
+      // 一律按未知收口；明确 ok:false 且错误属已知未分发拒绝才判确定性失败
+      const cls = classifyReceipt(c);
+      if (cls.verdict === 'refusal') {
+        // 已知未分发拒绝（ref-stale / identity-changed / sensitive…）：确定性错误，交桥侧转述。
+        // D6 出口映射「注入明确身份错误（真输入前）」行：stale_ref——r43 R2-10 起走共用转换
+        // 函数 pageRefusalK6（与 LLM 侧单一映射，防两处漂移）。S02 三组口径：identity-changed →
+        // elem-replaced（目标元素已被页面替换）、sensitive → blocked_by_policy / sensitive-input
+        //（敏感框硬拒）、其余（ref-stale / 内核文案拒绝）保守 ref-unknown 兜底；具体原委在
+        // message 原样保留
+        throw navError('click-failed', cls.code, pageRefusalK6(cls.code));
+      } else if (cls.verdict !== 'success') {
+        // 未知标志 / 缺失结果 / 矛盾字段 / 形状不可信——按未知结果收口（回执带 dispatchState，
+        // executionHold 保持、桥链不解除记录），不判确定性失败
+        uncertain = true;
+      } else {
+        clicked = String(c.clicked || '');
+        note = String(c.note || '');
+        heldNav = typeof c.heldNav === 'string' && c.heldNav ? c.heldNav : null;
+        afterUrl = String(c.url || url);
+      }
     }
     // 等待信号：拦下的同页链接（页面没动、本轮不代读）与不确定的点击都跳过
     if (!uncertain && !heldNav && (params.waitText || params.waitSelector || params.waitMs != null)) {
@@ -692,8 +853,12 @@ async function pageClickForAgent(params = {}) {
     heldNav,
     wait,
     uncertain: uncertain || undefined,
+    // r43 E（D8 架构图项）：不确定回执显式带 dispatchState——「已发未观察」明示给双链，
+    // executionHold 据此保持限制、桥链据此不解除记录
+    ...(uncertain ? { dispatchState: 'dispatch-unknown' } : {}),
     navChanged,
     ...(navChanged ? { navTo } : {}),
+    ...(naMode && naExternal != null ? { naExternal } : {}),
     newTabs,
   };
 }
@@ -756,22 +921,32 @@ function guardNewTabsBlock(sourceTabId) {
 async function pageTypeMetaForAgent(params = {}) {
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
   if (!tab?.id) {
-    const e = new Error('没有找到活动标签页');
-    e.code = 'no-tab';
-    throw e;
+    // D6 出口映射「SW do no-tab」行
+    throw navError('no-tab', '没有找到活动标签页', { k6Code: 'stale_ref', k6Reason: 'no-tab', messageKey: 'err-no-tab' });
   }
   const url = String(tab.url || '');
   const title = String(tab.title || '');
   if (isRestrictedPageUrl(url)) {
-    const e = new Error(restrictedPageMessage(url));
-    e.code = 'restricted-page';
-    throw e;
+    throw navError('restricted-page', restrictedPageMessage(url)); // D6 非副作用协议错误行（保留原码）
   }
   const ref = String(params.ref || '');
   let element = null;
-  if (/^omx-\d+$/.test(ref)) {
+  // r43 C 包（四象限第 1 行）：refContractV1 生效（params.na 在位）→ 先经 SW 权威登记解析
+  // 外部整数（失败不拦审批——卡上注明执行时同款解析会明确失败，不会误点/误写别的元素）
+  let pageFactsRef = /^omx-\d+$/.test(ref) ? ref : '';
+  if (params.na && params.na.taskId != null) {
     try {
-      const exec = chrome.scripting.executeScript({ target: { tabId: tab.id }, args: [{ ref }], func: pageFacts });
+      // r43 B04：探针按页内定位编号查（omx-<innerN>）；token 是元素身份，不再当编号用
+      const nvMeta = await naVerifyForBridge({ ...params, tabId: tab.id });
+      pageFactsRef = `omx-${nvMeta.innerN}`;
+    } catch (e) {
+      element = { ok: false, naError: { code: String(e?.code || 'not-delivered'), reason: String(e?.reason || 'ref-unknown'), message: String(e?.message || e) } };
+      pageFactsRef = '';
+    }
+  }
+  if (pageFactsRef) {
+    try {
+      const exec = chrome.scripting.executeScript({ target: { tabId: tab.id }, args: [{ ref: pageFactsRef }], func: pageFacts });
       const [res] = await Promise.race([
         exec,
         new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), PAGE_ACT_EXEC_BUDGET_MS)),
@@ -806,44 +981,78 @@ async function pageTypeMetaForAgent(params = {}) {
 // 时跳过；超时注明不报错。回执不含写入内容原文（敏感框连非敏感回执形状都没有原文可漏）
 async function pageTypeForAgent(params = {}) {
   if (params.mode === 'meta') return pageTypeMetaForAgent(params);
-  const ref = String(params.ref || '');
-  if (!/^omx-\d+$/.test(ref)) {
-    const e = new Error('ref 要用 page_snapshot_interactive 返回的序号，如 "#3"');
-    e.code = 'bad-ref';
-    throw e;
+  // r43 C 包（K4 执行前权威判定）：与 page.click do 同款——na 在位先权威解析换 token，
+  // 解析不到不注入（结构化错误交桥侧转述）。R2-06③：身份门同款全字段收严
+  const na = params.na;
+  const naMode = !!(na && na.taskId != null && String(na.taskId) !== '' && na.toolUseId != null && String(na.toolUseId) !== '' && na.swGen != null && String(na.swGen) !== '');
+  let ref = String(params.ref || '');
+  let naExternal = null; // naMode 解析到的任务内外部整数（回执带回桥侧换算文本行）——声明必须在 naMode 复核之前（复核成功即赋值）
+  if (!naMode && !/^omx-\d+$/.test(ref)) {
+    throw navError('bad-ref', 'ref 要用 page_snapshot_interactive 返回的序号，如 "#3"'); // D6 非副作用协议错误行（保留原码）
   }
   if (typeof params.text !== 'string' || params.text.length === 0) {
-    const e = new Error('缺少要写入的文字（text 必须是非空字符串）');
-    e.code = 'bad-params';
-    throw e;
+    throw navError('bad-params', '缺少要写入的文字（text 必须是非空字符串）'); // D6：保留原码
   }
   if (params.tabId == null) {
-    const e = new Error('缺少目标标签页（meta 回执的 tabId 必须带回）');
-    e.code = 'bad-params';
-    throw e;
+    throw navError('bad-params', '缺少目标标签页（meta 回执的 tabId 必须带回）'); // D6：保留原码
   }
   let tab;
   try {
     tab = await chrome.tabs.get(Number(params.tabId));
   } catch {
-    const e = new Error('目标标签页已关闭或不存在');
-    e.code = 'tab-gone';
-    throw e;
+    // D6 出口映射「SW do tab-gone」行
+    throw navError('tab-gone', '目标标签页已关闭或不存在', { k6Code: 'stale_ref', k6Reason: 'tab-gone', messageKey: 'err-tab-gone' });
   }
   if (tab.active !== true || !tab.windowId) {
-    const e = new Error('目标标签页已不在前台（用户切走了），为免写错页放弃本次输入');
-    e.code = 'tab-inactive';
-    throw e;
+    // D6 出口映射「SW do tab-inactive」行
+    throw navError('tab-inactive', '目标标签页已不在前台（用户切走了），为免写错页放弃本次输入', { k6Code: 'stale_ref', k6Reason: 'tab-inactive', messageKey: 'err-tab-inactive' });
   }
   const url = String(tab.url || '');
   if (isRestrictedPageUrl(url)) {
-    const e = new Error(restrictedPageMessage(url));
-    e.code = 'restricted-page';
-    throw e;
+    throw navError('restricted-page', restrictedPageMessage(url)); // D6 非副作用协议错误行（保留原码）
   }
+  // r43 修复 B06 身份严格（PRD §四 P0-3 / 验收 10，双向拒绝扩展侧半边）：旧桥不带 na
+  //（没有交付登记链）的写入一律结构化拒绝，不再降级直注页内 token——缺证据链的写入宁可
+  // 不执行（敏感框零回显防线依赖登记复核）。排在页面级检查之后、权威判定之前，与点击同序
+  if (!naMode) {
+    throw navError('cap-missing', '缺少身份关联（Vela 桥接组件版本过旧），为防无证据执行，本次输入不执行。请更新 Vela 桥接组件后重试');
+  }
+  // 执行前权威判定（na.delivery.verify 同源语义）：外部整数 → SW 交付集解析 + tabId 复核，
+  // 失败结构化错误不注入；成功换真实页内 token（omx-<innerN>）注入，外部整数随回执带回。
+  // D6：复核拒绝发生在真输入之前（页面零接触）= 结构化明确回执——reason 是 K6 词表内的
+  // 身份理由（ref-unknown / not-delivered / tab-changed——r43 R2-10⑤：跨 tab 引用拒绝
+  // 也是身份理由，不再落 plain 丢 K6）→ stale_ref 映射（出口映射「注入明确身份错误」行）；
+  // 其余失败码（stale-generation 等协议行）保留原码
+  let nv;
+  try {
+    nv = await naVerifyForBridge(params);
+  } catch (err) {
+    const rsn = err?.reason != null ? String(err.reason) : '';
+    const msg0 = String(err?.message || err);
+    throw (rsn === 'ref-unknown' || rsn === 'not-delivered' || rsn === 'tab-changed')
+      ? navError(String(err?.code || 'not-delivered'), msg0, { k6Code: 'stale_ref', k6Reason: rsn, messageKey: 'err-identity' })
+      : navError(String(err?.code || 'not-delivered'), msg0);
+  }
+  // r43 B04：主帧文档身份复核（与 click do 同款）——当前主帧 ≠ 快照文档 → 确定性拒绝不写入
+  if (nv.documentId) {
+    const curDocId = await currentPageDocumentId(tab.id);
+    if (curDocId && String(curDocId) !== String(nv.documentId)) {
+      throw navError('stale-generation', '页面已跳转或已更换文档，快照序号随旧文档失效，请重新 page_snapshot_interactive', { k6Code: 'stale_ref', k6Reason: 'doc-changed', messageKey: 'err-identity' });
+    }
+  }
+  // r43 B04：页内定位编号（omx-<innerN>）与元素身份分离；契约写入改走硬化路径——expect 身份
+  // 载荷（token=快照随机元素身份）+ identityStrict=true（写前复核 / 复核二段 / 写失败回
+  // ok:false 结构化回执，不按旧路径 ok:true 吞掉）+ sensitiveHardReject=false（r43 R2-05 方案 A
+  // 拆分：桥路径审批后可写，敏感信号不硬拒、转脱敏注记随回执带回，展示面掩码不变）；documentId
+  // 在场时注入定点到快照看到的那个主帧文档。B06 后 do 必带 na（cap-missing 拦旧桥），无 legacy 分支
+  ref = `omx-${nv.innerN}`;
+  naExternal = nv.externalRef;
   const before = url.split('#')[0];
   const clearFirst = params.clearFirst !== false;
   const submit = params.submit === true;
+  const typeExpect = { token: String(nv.token ?? ''), ref };
+  const typeArgs = [ref, params.text, clearFirst, submit, typeExpect, true, false];
+  const typeTarget = nv.documentId ? { tabId: tab.id, documentIds: [String(nv.documentId)] } : { tabId: tab.id };
   // 护栏必须在写入前挂上（submit 可能开出新标签页），否则 onCreated 已错过；finally 里统一摘监听并处置
   const guard = guardNewTabsBlock(tab.id);
   let typedLen = 0;
@@ -858,8 +1067,8 @@ async function pageTypeForAgent(params = {}) {
     let c = null;
     try {
       const exec = chrome.scripting.executeScript({
-        target: { tabId: tab.id },
-        args: [ref, params.text, clearFirst, submit],
+        target: typeTarget,
+        args: typeArgs,
         func: typeByRef,
       });
       const [res] = await Promise.race([
@@ -874,15 +1083,36 @@ async function pageTypeForAgent(params = {}) {
     }
     if (!c) {
       uncertain = true;
-    } else if (c.ok === false) {
-      // 明确失败（ref 已过期 / 不是输入框 / 页面查找不到）：确定性错误，交桥侧转述
-      const e = new Error(String(c.error || '写入失败'));
-      e.code = 'type-failed';
-      throw e;
     } else {
-      typedLen = Number(c.typedLen) || 0;
-      note = String(c.note || '');
-      afterUrl = String(c.url || url);
+      // R3-07：回执统一分类（classifyReceipt 单一分类源，与 LLM 侧同一次序）——未知标志
+      //（dispatch-unknown / uncertain 单标志）、缺失结果、矛盾字段（成功带 error）、形状不可信
+      // 一律不给成功面；明确 ok:false 且错误属已知未分发拒绝才判确定性失败
+      const cls = classifyReceipt(c);
+      if (cls.verdict === 'refusal') {
+        // 已知未分发拒绝（ref-stale / identity-changed / sensitive / 不是输入框…）：确定性错误，
+        // 交桥侧转述。D6 出口映射「注入明确身份错误（真输入前）」行：stale_ref——r43 R2-10 起走
+        // 共用转换函数 pageRefusalK6（与 LLM 侧单一映射，防两处漂移）。S02 三组口径：
+        // identity-changed → elem-replaced、sensitive → blocked_by_policy / sensitive-input、
+        // write-failed 与「不是文本输入框」走保留原码出口（k6Code/k6Reason 空缺——重新快照
+        // 解决不了写入失败 / 类型不对，不再冒充 ref-unknown），其余（ref-stale / ref 过期文案）
+        // 保守 ref-unknown 兜底；具体原委在 message 原样保留。
+        const code0 = cls.code;
+        if (code0 === 'sensitive') {
+          // r43 R2-05 方案 A 拆分后桥路径 sensitiveHardReject=false，内核不再回 sensitive——
+          // 敏感写入审批后照常执行、脱敏注记随回执走。此分支保留作开关接线的兜底防线：万一
+          // 未来改动让敏感硬拒重新到达桥路径，宁可按冻结出口拒绝（不回显），不悄悄放开
+          throw navError('type-failed', '这是敏感输入框，不能代填', pageRefusalK6('sensitive'));
+        }
+        throw navError('type-failed', code0, pageRefusalK6(code0));
+      } else if (cls.verdict !== 'success') {
+        // 未知标志 / 缺失结果 / 矛盾字段 / 形状不可信——按未知结果收口（回执带 dispatchState，
+        // executionHold 保持、桥链不解除记录），不判确定性失败
+        uncertain = true;
+      } else {
+        typedLen = Number(c.typedLen) || 0;
+        note = String(c.note || '');
+        afterUrl = String(c.url || url);
+      }
     }
     // 等待信号：不确定的写入跳过（页面可能已跳走，注入只会撞文档销毁窗口）
     if (!uncertain && (params.waitText || params.waitSelector || params.waitMs != null)) {
@@ -923,8 +1153,12 @@ async function pageTypeForAgent(params = {}) {
     submit: submit || undefined,
     wait,
     uncertain: uncertain || undefined,
+    // r43 E（D8 架构图项）：不确定回执显式带 dispatchState——「已发未观察」明示给双链，
+    // executionHold 据此保持限制、桥链据此不解除记录
+    ...(uncertain ? { dispatchState: 'dispatch-unknown' } : {}),
     navChanged,
     ...(navChanged ? { navTo } : {}),
+    ...(naMode && naExternal != null ? { naExternal } : {}),
     newTabs,
   };
 }

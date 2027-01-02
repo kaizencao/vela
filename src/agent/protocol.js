@@ -24,9 +24,15 @@ export const PAGE_ACT_CAP = 'pageActV1';
 // 拼写与桥共用这一份（bridge/agents/page-type.js 的 PAGE_TYPE_CAP；单测钉两边一致）
 export const PAGE_TYPE_CAP = 'pageTypeV1';
 
+// r43 ref 交付集契约能力（K4）：快照走 na.delivery 登记幂等、执行前 SW 权威 verify、
+// 外部整数编号域、tool_use_id→staging 关联。双向协商：扩展 hello caps 带它（桥 parseCaps 认）；
+// 桥 hello 响应 caps 也带它（扩展据此决定桥链是否走 na 参数，四象限见 TRD §3.2）。
+// 拼写与桥共用这一份（bridge/agents/contracts.js 镜像；单测钉两边一致）
+export const REF_CONTRACT_CAP = 'refContractV1';
+
 // hello 的 caps 参数：不碰 DOM / chrome.*，Node 单测直接 import
 export function helloCaps() {
-  return { [PAGE_READ_CAP]: true, [PAGE_SHOT_CAP]: true, [PAGE_ACT_CAP]: true, [PAGE_TYPE_CAP]: true };
+  return { [PAGE_READ_CAP]: true, [PAGE_SHOT_CAP]: true, [PAGE_ACT_CAP]: true, [PAGE_TYPE_CAP]: true, [REF_CONTRACT_CAP]: true };
 }
 
 // 返回错误文案（空串 = 匹配）。bridgeV 是 hello 响应里的 v 字段（可能缺失 / 非数字）。

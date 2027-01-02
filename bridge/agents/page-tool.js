@@ -38,6 +38,9 @@ import { createPageActTools, PAGE_ACT_CAP, PAGE_ACT_SERVER_VERSION } from './pag
 // r41 页面输入原语（page_type）：同挂 vela-page server，工具定义与 handler 在 ./page-type.js
 //（依赖注入形态对齐；单向 import page-act.js 复用 omxRefOf，不成环）
 import { createPageTypeTools, PAGE_TYPE_CAP } from './page-type.js';
+// r43 ref 交付集契约能力位（K4）：parseCaps 的 refContract 位；拼写与扩展共用这一份
+//（contracts.js 镜像 src/llm/nav-contracts.js，单测钉两边一致）
+import { REF_CONTRACT_CAP } from './contracts.js';
 
 // SDK MCP server 与工具名：CLI 里完整工具名为 mcp__<server>__<tool>（canUseTool 按它识别放行）
 export const PAGE_SERVER_NAME = 'vela-page';
@@ -94,6 +97,9 @@ export function parseCaps(caps) {
     shot: caps?.[PAGE_SHOT_CAP] === true,
     act: caps?.[PAGE_ACT_CAP] === true,
     type: caps?.[PAGE_TYPE_CAP] === true,
+    // r43 K4：扩展 hello caps 带 refContractV1 → 桥链走 na.delivery 交付登记路径
+    //（快照 stage / 执行前 SW verify / tool_use_id 关联提交）；缺 → legacy 旧协议（四象限）
+    refContract: caps?.[REF_CONTRACT_CAP] === true,
   };
 }
 
@@ -142,6 +148,10 @@ function textResult(text) {
 // 拒绝文案（明确中文错误，会话可继续）：给模型的转述锚点
 export const PAGE_READ_DENIED_TEXT = '用户在 Vela 中拒绝了读取当前页面。不要重复尝试读取，改用会话里已有的信息回答，或向用户说明。';
 
+// 取消后停止未分发（r43 B 包 D5④）：读页走字符串审批路径（无票据），拿到允许后、
+// 发 full 请求前核对本轮上下文还活着——任务已取消 / 轮已结束时迟到的允许不再驱动读取
+export const PAGE_READ_ABORTED_TEXT = '任务已取消或已结束，这次页面读取没有发生；如仍需要，请重新发起。';
+
 export const PAGE_READ_UNSUPPORTED_TEXT =
   '当前连接的 Vela 扩展不支持读取页面（扩展版本过旧，缺少 pageReadV1 能力）。'
   + '请让用户在浏览器里更新 Vela 扩展后重试。';
@@ -171,9 +181,11 @@ async function requestShotFallback(requestExt, tabId) {
 
 // 工具执行体（依赖注入便于单测；caps 缺失时直接报错，不发起读取也不弹确认——
 // 注定失败的调用不该打扰用户）。requestExt(op, params) 返回 Promise（server.js 注入，
-// 超时 / 连接断开时 reject）；onPermission({title, detail}) 返回 Promise<'allow'|'deny'|…>。
+// 超时 / 连接断开时 reject）；onPermission({title, detail}) 返回 Promise<'allow'|'deny'|…>
+//（字符串审批路径，r43 B 包保持不变）；isCtxLive()=本轮上下文存活性（server.runTurn 注入，
+// 发 full 前核对——取消 / 轮结束后停止未分发的请求，D5④）。
 export async function readCurrentPageHandler(deps = {}, _input = {}) {
-  const { caps, requestExt, onPermission } = deps;
+  const { caps, requestExt, onPermission, isCtxLive } = deps;
   if (!caps?.pageRead) return textResult(PAGE_READ_UNSUPPORTED_TEXT);
   let meta;
   try {
@@ -187,6 +199,9 @@ export async function readCurrentPageHandler(deps = {}, _input = {}) {
     detail: String(meta?.url || '') || '（无法取得目标标签页地址）',
   });
   if (outcome !== 'allow') return textResult(PAGE_READ_DENIED_TEXT);
+  // 取消后停止未分发（D5④）：字符串允许拿到后、真正读取前核对上下文——变了不发。
+  // isCtxLive 没接上（异常装配 / 旧测试桩）跳过核对，保持旧行为
+  if (typeof isCtxLive === 'function' && !isCtxLive()) return textResult(PAGE_READ_ABORTED_TEXT);
   let page;
   try {
     // tabId：确认时看到的那页（meta 带回），防确认间隙用户切走读错页

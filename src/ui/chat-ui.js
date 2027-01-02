@@ -25,8 +25,8 @@ import { createTurnState, applyEvent, markRendered, turnStateToMeta, stateFromMe
 import { runToolLoop, repairToolTrail } from '../llm/tool-loop.js';
 import { BROWSER_TOOLS, TOOLS_SYSTEM_PROMPT, buildDisplayArgs, resolveTarget, setNavHostProvider } from '../llm/browser-tools.js';
 import { createPermGate } from '../perm/runtime.js';
-import { createNavGuard } from '../llm/nav-guard.js';
-import { NAV_MESSAGES } from '../llm/nav-contracts.js';
+import { createNavGuard, finishNavTurn } from '../llm/nav-guard.js';
+import { NAV_MESSAGES, PERM_RECOVERY_UNSUPPORTED } from '../llm/nav-contracts.js';
 import {
   BYPASS_PREFIX, bypassKey, isBypassKey, effectivePermMode, normalizeDefaultMode, normalizeBypassEngine, engineKind,
   bypassConfirmLines, bypassEnabledToast, bypassOffToast, BYPASS_CONFIRM_TITLE, BYPASS_ERROR_TOAST, BYPASS_OFF_ERROR_TOAST,
@@ -38,6 +38,11 @@ import { shouldShowSite, shouldShowSiteAllow, settingsSiteHash, toastSiteStored,
 import { plainDetailEl, redlineCardEl } from './perm-card.js';
 import { createCommandPalette, nextOptionValue } from './command-palette.js';
 import { buildQuoteBlock, clipChipText } from './selection-ref.js';
+import { createTurnScheduler } from './turn-scheduler.js';
+import {
+  createPermRespondTable, canSendResponse, isValidRecoveryResponse,
+  recoveryResponseIsStale, recoveryApplyEvents,
+} from './perm-recovery-ui.js';
 import { compressShot, withoutStaleShots, shotFileName, fileToBase64Data, dataUrlToFile } from './screenshot-qa.js';
 import { createFsTools, discoverSkills, fsSystemPrompt } from '../llm/fs-tools.js';
 import { putHandle, putSnapshot, deleteHandle, loadRoots, ensurePermission } from '../kb/store.js';
@@ -779,9 +784,11 @@ export async function createChatView() {
     refreshAgentModels();
   });
 
-  // agent 事件帧 → 当前 turn；断线重连后补帧
+  // agent 事件帧 → 当前 turn；断线重连后补帧。
+  // 单调序号（r43 B 包）：落后于已应用 seq 的帧一律丢弃（恢复 / 补帧竞态下的过期帧）
   function handleAgentEvent(frame) {
     if (!agentTurn || frame.sessionId !== agentTurn.sessionId) return;
+    if (Number.isFinite(frame.seq) && frame.seq <= agentTurn.lastSeq) return;
     agentTurn.lastSeq = frame.seq;
     agentLastEventAt = Date.now();
     applyEvent(agentTurn.state, frame.event);
@@ -794,6 +801,7 @@ export async function createChatView() {
       else showToast(R.toast, `等待权限审批：${frame.event.title || ''}`, 'info');
     }
     if (frame.event.kind === 'permission_settled') {
+      permRespond.release(frame.event.requestId); // B09：权威结算——响应锁在这里才释放
       notifyHostTask('running');
     }
     if (frame.event.kind === 'turn_end') agentTurn.done?.();
@@ -835,19 +843,121 @@ export async function createChatView() {
     }, 5000);
   }
 
+  // 重连补帧 + 审批恢复对账（r43 B 包）。回调捕获（TRD §3.3）：await 前捕获身份
+  // {sessionId, at}，at 钉住本轮 agentTurn 对象（每轮新建，引用即轮身份）——每个 await
+  // 后核对引用未变才继续/应用（R2-07③：只捕 sessionId 时同会话换轮的新轮会被旧恢复
+  // 的收尾误伤）。补帧带单调序号拒过期帧；补帧完成后走权威 perm.recovery 对账，按
+  // requestId 逐条处理（R2-07②）：settled 是权威结算，逐条释放对应锁（sent 也释）；
+  // open 且本地已 sent 的保持锁定——sent 只能由权威结算或轮次结束释放。本地已收场的
+  // 不复活，桥侧仍挂起的把卡补回来（S12：对账期间卡先出禁用态，返回后按对账结果
+  // 分流——只有 ok 开放；failed / unsupported 保持禁用（R2-07③：旧桥无权威状态源，
+  // 按 TRD §3.3 保守禁用并提示，不再开放））。
   async function catchUpAgentTurn() {
     if (!agentTurn) return;
+    const gen = ++permRecoveryGen; // R3-06：本操作的恢复代次
+    // r43 S04-01：代次随捕获传给对账——recoverPermissions 里每个异步返回的状态写入前都核
+    const captured = { sessionId: agentTurn.sessionId, at: agentTurn, gen };
+    let recoveryResult = null; // B09：对账结果对象 {status, currentOpen}，finally 按它分流开放/保持禁用
+    permRecoveryVerifying = true; // 核验开始：这之后新画的卡一律禁用（S12 先渲染后权威）
     try {
-      const { events } = await agentClient.replay(agentTurn.sessionId, agentTurn.lastSeq);
+      const { events } = await agentClient.replay(captured.sessionId, captured.at.lastSeq);
+      if (!agentTurn || agentTurn !== captured.at || agentTurn.sessionId !== captured.sessionId
+        || captured.gen !== permRecoveryGen) return; // await 后核对（含轮次引用；S04-01：换代后旧补帧不再落地）
       for (const e of events) {
+        if (Number.isFinite(e.seq) && e.seq <= agentTurn.lastSeq) continue; // 拒过期帧
         agentTurn.lastSeq = e.seq;
         applyEvent(agentTurn.state, e.event);
+        if (e.event.kind === 'permission_settled') {
+          permRespond.release(e.event.requestId); // B09：补帧的 settled 同样是权威结算
+        }
         if (e.event.kind === 'turn_end') agentTurn.done?.();
       }
+      recoveryResult = await recoverPermissions(captured);
       scheduleAgentFlush();
     } catch {
       // 已 ready 还 replay 失败，基本是 bridge 重启丢了会话：本地收尾，不再死等
-      agentTurn.interrupt?.('bridge 已重启，本轮上下文丢失；请重新发送');
+      if (agentTurn === captured.at) agentTurn.interrupt?.('bridge 已重启，本轮上下文丢失；请重新发送');
+    } finally {
+      // R3-06：核验的结束权属于当前代次——旧恢复操作收尾时已有新恢复在跑（换代）就不清
+      // 开关，由新恢复自己的 finally 收（旧无条件清除会让旧收尾提前解除新轮的核验禁用）
+      if (gen === permRecoveryGen) permRecoveryVerifying = false;
+      // 核验结束按对账结果分流（B09 + R2-07②③）：只有 'ok'（对账完成、桥侧权威确认）
+      // 才解除当前卡的核验禁用；'failed' / 'unsupported' / 未完成一律显式 lock——旧桥
+      // 无权威状态源按 TRD §3.3 保守禁用，结果未知时开放会让人对可能已收场的请求再
+      // 应答，等下次对账（重连会再跑 catchUp）。当前卡本地已是 'sent'（已发送结果未知）
+      // 时保持锁定不解除也不降格（R2-07②：sent 只能由权威结算或轮次结束释放，「桥侧
+      // 仍 open」不洗掉它——评审复现 finally 无条件 release 后同一请求可再次发送）。
+      // 并强制下一帧重建过程块（没补到事件时 changed 标志是干净的，不置位就不会重画，
+      // 禁用态会一直留在屏上）
+      if (gen === permRecoveryGen && agentTurn === captured.at && agentTurn?.sessionId === captured.sessionId && agentTurn.state.permission) {
+        const curReq = agentTurn.state.permission.requestId;
+        // r43 S04-01：分流只属于当前代次——旧恢复的收尾不得在新恢复核验期动卡（旧快照 +
+        // verifying 遮蔽下的 stateOf 会把已 sent 的锁误 release）。sent 判定走原始查询，
+        // 不受核验遮蔽（R2-07②：sent 只能由权威结算或轮收尾释放）。
+        if (!permRespond.sentRaw(curReq)) {
+          // R3-06：只有对账 ok 且权威快照明确把当前请求列为 open 才自动开放——快照里缺席
+          //（已结算无事件帧 / 登记被挤出 / 属别的轮次）不算确认，保持锁定（验收 7d）
+          if (recoveryResult?.status === 'ok' && recoveryResult.currentOpen === true) {
+            permRespond.release(curReq);
+          } else {
+            permRespond.lock(curReq);
+          }
+        }
+        agentTurn.state.changed.meta = true;
+        scheduleAgentFlush();
+      }
+    }
+  }
+
+  // 审批恢复对账：perm.recovery 返回完整有效审批集合及权威状态（R3-06：open 与 settled
+  // 都不按 seq 过滤——respond 收场不发事件帧，滤了会把已结算从快照里滤没）。
+  // 对账按 requestId 逐条处理（R2-07②）：settled 条目是权威结算，释放对应本地锁
+  // （含 sent）；当前卡被权威结算时合成真实收场事件经 applyEvent 落地撤卡（R3-06——
+  // 用户 respond 的收场 replay 永远只有发卡帧，不落地就会留下可操作的失效旧卡，验收 7d）；
+  // 只有「桥侧仍 open 且本地没在画」的才补 permission_request（恢复卡先禁用，核对完成后
+  // 由 catchUp 的 finally 按对账结果分流）；已收场的跳过不复活可操作旧卡（普通与红线同路）。
+  // 返回对象（B09 三态 + R3-06 开放确认）：{status:'ok', currentOpen}——currentOpen 表示
+  // 权威快照明确把当前请求列为 open（finally 只有 ok 且 currentOpen 才自动开放）；|
+  // {status:'unsupported'}（旧桥无权威状态源——catchUp 的 finally 按禁用分流，R2-07③）|
+  // {status:'failed'}（形状不齐 / 过期帧 / 查询失败 / 轮次已换代——核验没有完成，卡保持
+  // 禁用等下次对账，不能当作「没有挂起审批」放行）。
+  async function recoverPermissions(captured) {
+    try {
+      const r = await agentClient.permRecovery(captured.sessionId, null, captured.at.lastSeq);
+      // R2-07③：await 后核对轮次引用——同会话换轮的新轮不受旧恢复结果影响
+      if (!agentTurn || agentTurn !== captured.at || agentTurn.sessionId !== captured.sessionId) return { status: 'failed', currentOpen: false };
+      // r43 S04-01：代次核对——已有新恢复在跑（换代）时，旧对账不再落任何状态写入
+      //（release / 补卡 / openIds 收集），交给新恢复自己的对账；failed 按核验未完成收口
+      if (captured.gen !== permRecoveryGen) return { status: 'failed', currentOpen: false };
+      if (r === PERM_RECOVERY_UNSUPPORTED) return { status: 'unsupported', currentOpen: false }; // 旧桥：无权威状态源，保守不补
+      if (!isValidRecoveryResponse(r)) return { status: 'failed', currentOpen: false }; // 形状不齐：整体丢弃（保守）
+      if (recoveryResponseIsStale(r, agentTurn.lastSeq)) return { status: 'failed', currentOpen: false }; // 过期帧：丢弃
+      const curReq = agentTurn.state.permission?.requestId || '';
+      const openIds = new Set(); // r43 R4-05：权威 open 集合——开放判定推迟到补卡落地之后
+      for (const req of r.requests) {
+        if (!req || typeof req !== 'object' || typeof req.requestId !== 'string' || req.requestId === '') continue;
+        if (req.state === 'settled') {
+          permRespond.release(req.requestId); // R2-07②：权威结算逐条释放（open/sent 均释）
+          // R3-06：当前卡被权威结算 → 合成收场事件经真实 applyEvent 撤下（禁替身 UI 状态；
+          // 对照冻结的进门前当前请求——补卡落地后才出现的卡不在画上，无需撤）
+          if (req.requestId === curReq) {
+            applyEvent(agentTurn.state, { kind: 'permission_settled', requestId: req.requestId, outcome: req.settledOutcome ?? 'deny' });
+          }
+        } else if (req.state === 'open') {
+          openIds.add(req.requestId);
+        }
+      }
+      for (const ev of recoveryApplyEvents(r.requests, agentTurn.state.permission?.requestId)) {
+        applyEvent(agentTurn.state, ev);
+      }
+      // r43 R4-05：补卡之后再判开放——发卡帧被挤出 replay 缓冲时本地无卡，进门前 curReq
+      // 是空串，提前判会把权威确认的 open 漏成 false，finally 反把补回来的卡 lock 死
+      //（首次恢复无法响应，第二次恢复才解锁）。按补卡落地的最终当前请求对照权威 open 集合。
+      const finalReq = agentTurn.state.permission?.requestId || '';
+      return { status: 'ok', currentOpen: openIds.has(finalReq) };
+    } catch {
+      // 恢复查询失败（瞬断 / 超时）：核验没完成——返回 failed，保持禁用等下次对账
+      return { status: 'failed', currentOpen: false };
     }
   }
 
@@ -1905,8 +2015,11 @@ export async function createChatView() {
       // 不继承上一任务的禁试 URL / 失败计数 / 新标签页额度 / 待验证动作。判定不了按新任务算
       const pausedGuard = navGuards.get(conv.id);
       const isContinuation = pausedGuard?.paused && isContinuationText(userItem?.content);
+      // r43 A：放弃续轮 / 新任务 → dispose 旧守卫（释放探针、窗口内实例终判，不悬挂）
+      if (pausedGuard?.guard && !isContinuation && typeof pausedGuard.guard.dispose === 'function') pausedGuard.guard.dispose();
       const navGuard = isContinuation ? pausedGuard.guard : createNavGuard({ getTab: guardGetTab });
       navGuards.delete(conv.id);
+      if (isContinuation && typeof navGuard.resume === 'function') navGuard.resume(); // r43 A：续轮 resume（按原 windowDeadlineTs，不重开窗口）
       turnState = { shotUsed: 0, navGuard };
       const prov = settings.providers.find((p) => p.id === sel.providerId);
       turnReceiver = `${sel.model}${prov?.name ? `（${prov.name}）` : ''}`;
@@ -2150,16 +2263,23 @@ export async function createChatView() {
             ? `图片未能被模型可靠识别（${result.error}）。已执行的操作与已取得的文本结果保留在上方，可直接继续提问。`
             : result.error;
         } else if (result.stopReason === 'max_steps') {
+          // r43 A max_steps 时序（D1）：先 pause（账本与额度原样保留，在途探针不打断）——
+          // 「保存正文」在这之后；不 settleAsync（窗口不终判），「继续」resume 接回。
+          // 组合逻辑在 finishNavTurn（nav-guard.js 导出，verify-nav-ledger-qa 同源共用）
+          await finishNavTurn(turnState?.navGuard, 'max_steps');
           localContent += `${localContent ? '\n\n' : ''}> 已达到单轮最多 ${toolMaxSteps} 步工具调用，任务暂停。回复「继续」可从中断处接着做，或在设置页调大步数上限（已开的聊天窗即时生效）。`;
           // 「继续」=同一任务延续（owner 2026-12-28 裁决③）：守卫三本账跨轮保留，下一轮接回
           navGuards.set(conv.id, { guard: turnState?.navGuard, paused: true });
         }
-        // r42 导航守卫收尾结算（TRD §3.8）：'end' 收尾但守卫状态不干净（阻断态 / 未解除的
-        // 待验证动作 / 未闭环失败 / 待确认导航）→ 机器交还结果在此渲染并持久化；
-        // stopReason 'returned'（守卫 terminal block / B12 终态停轮）也在此结算——五字段 JSON
-        // 的唯一正文通道就是这里（B13①：进正文并持久化，不靠步骤详情；finish 写进工具结果的
-        // 同一份 JSON 只落在步骤行 / 轨迹里，两者同源不矛盾）
-        const navSettled = turnState?.navGuard?.settle(result.stopReason);
+        // r42 导航守卫收尾结算（TRD §3.8；r43 A 改走 settleAsync，D1 时序）：'end' 收尾但
+        // 守卫状态不干净（阻断态 / 未解除的待验证动作 / 未闭环失败 / 待确认导航）→ 机器交还
+        // 结果在此渲染并持久化；stopReason 'returned'（守卫 terminal block / B12 终态停轮）也在
+        // 此结算——五字段 JSON 的唯一正文通道就是这里（B13①：进正文并持久化，不靠步骤详情；
+        // finish 写进工具结果的同一份 JSON 只落在步骤行 / 轨迹里，两者同源不矛盾）。
+        // settleAsync 幂等：先等在途候选探针（剩余窗口预算内）→ 窗口内全部实例终判 → 任务级
+        // 判定；实例级 returned/cancelled 不触任务终态，任务终态只由这里的返回值驱动（D1 分离）。
+        // 收尾组合（max_steps → pause 不结算、其余 → settleAsync）在 finishNavTurn 一处收口
+        const navSettled = await finishNavTurn(turnState?.navGuard, result.stopReason);
         if (navSettled && navSettled.terminal === 'returned' && navSettled.message) {
           localContent += `${localContent ? '\n\n' : ''}${navSettled.message}`;
         }
@@ -2221,41 +2341,54 @@ export async function createChatView() {
 
   // ---- agent turn：bridge 会话 + 事件流渲染 + 审批卡 ----
   // 与 runAssistantTurn 同一套持久化纪律：内存权威、写入串行化、500ms 节流、结束强制落盘。
-  let agentRaf = 0;
-  // 增量渲染：changed 标志在节流窗口内被消费却不渲染时并入 pending，防止丢帧
-  const agentPending = { content: false, thought: false, steps: false, meta: false };
-  let agentBodyTimer = 0; // 正文节流兜底：模型思考间隙没有新事件也要补渲染
-  let agentBodyAt = 0; // 上次正文 Markdown 重渲染时间
+  // 渲染调度走 turn-scheduler（r43 B 包）：rAF 竞速去重 / 旧轮回调隔离 / 隐藏页可见性补渲染，
+  // pending 标志与正文兜底定时器纳入轮生命周期（begin/end）
+  const agentScheduler = createTurnScheduler({
+    bodyMs: BODY_RENDER_MS,
+    flush: () => flushAgentTurn(),
+  });
+  // 审批响应锁（r43 B 包）：requestId → 'open'|'sent'|'locked'。最多发送一次（验收 7f）：
+  // 只有 open 可发；发送后结果未知保持 sent；恢复核验期间一律 locked（S12，verifying 全局开关）
+  const permRespond = createPermRespondTable({ verifying: () => permRecoveryVerifying });
+  let permRecoveryVerifying = false; // 恢复核验进行中：审批卡先出禁用态，对账完成后开放
+  let permRecoveryGen = 0; // R3-06：恢复代次——只有最新一次恢复操作可以结束核验（旧操作换代后收尾不清开关）
 
   function scheduleAgentFlush() {
-    if (!agentRaf) agentRaf = requestAnimationFrame(flushAgentTurn);
+    // r43 B08：待渲染标志在调度时落地——此前只在 flushAgentTurn 进入时才从 state.changed
+    // 复制，隐藏页 rAF 悬挂时兜底竞速回查 anyPending 看到全空、永不接管。审批事件
+    //（permission_request）走的就是这条路径：卡片渲染不依赖 flush 先跑过一次
+    const at = agentTurn;
+    if (at) {
+      const c = at.state.changed;
+      const flags = agentScheduler.flags;
+      if (c.content) flags.content = true;
+      if (c.thought) flags.thought = true;
+      if (c.steps) flags.steps = true;
+      if (c.meta) flags.meta = true;
+    }
+    agentScheduler.schedule();
   }
 
   function scheduleBodyCatchup() {
-    if (agentBodyTimer) return;
-    agentBodyTimer = setTimeout(() => {
-      agentBodyTimer = 0;
-      agentPending.content = true;
-      scheduleAgentFlush();
-    }, BODY_RENDER_MS);
+    agentScheduler.scheduleBodyCatchup();
   }
 
   function flushAgentTurn() {
-    agentRaf = 0;
     if (!agentTurn) return;
     const { state, liveEl, answer } = agentTurn;
     const wrap = R.column.querySelector(`[data-item-id='${answer.id}']`);
     if (!wrap) return;
     const c = state.changed;
-    if (c.content) agentPending.content = true;
-    if (c.thought) agentPending.thought = true;
-    if (c.steps) agentPending.steps = true;
-    if (c.meta) agentPending.meta = true;
+    const flags = agentScheduler.flags;
+    if (c.content) flags.content = true;
+    if (c.thought) flags.thought = true;
+    if (c.steps) flags.steps = true;
+    if (c.meta) flags.meta = true;
     markRendered(state);
     let touched = false;
     // 思考/步骤/审批卡按各自事件到达重建——文本增量帧完全不碰这三块。
     // 步骤整块重建仍是 O(n)，但每轮只发生 ~步骤数次，不再逐 token 触发
-    if (agentPending.thought || agentPending.steps || agentPending.meta) {
+    if (flags.thought || flags.steps || flags.meta) {
       // 重建前记下时间线的展开态：整块重建不把用户手动展开的时间线折回去
       const tlOpen = liveEl.querySelector('.om-timeline')?.open ?? null;
       liveEl.querySelector('.om-agent-live-top')?.remove();
@@ -2272,22 +2405,21 @@ export async function createChatView() {
       // 计时头常驻最顶：过程块插在它后面（轮结束 renderMessages 全量重建时一并消失）
       const anchor = liveEl.querySelector('.om-agent-running');
       if (anchor) anchor.after(top); else liveEl.prepend(top);
-      agentPending.thought = false;
-      agentPending.steps = false;
-      agentPending.meta = false;
+      flags.thought = false;
+      flags.steps = false;
+      flags.meta = false;
       touched = true;
     }
     // 正文全量重解析按 250ms 节流；轮结束强制渲染一次
-    if (agentPending.content) {
-      const now = Date.now();
-      if (state.stopReason || now - agentBodyAt >= BODY_RENDER_MS) {
+    if (flags.content) {
+      if (state.stopReason || agentScheduler.shouldRenderBodyNow()) {
         const bodyEl = wrap.querySelector('.om-body');
         if (bodyEl) renderBodyInto(bodyEl, state.content);
-        agentBodyAt = now;
-        agentPending.content = false;
+        agentScheduler.noteBodyRendered();
+        flags.content = false;
         touched = true;
       } else {
-        scheduleBodyCatchup();
+        agentScheduler.scheduleBodyCatchup();
       }
     }
     if (touched && scrollPinned) R.messages.scrollTop = R.messages.scrollHeight;
@@ -2714,6 +2846,12 @@ export async function createChatView() {
       card.append(...parts);
       return card;
     }
+    // 响应锁（r43 B 包 / 验收 7f）：建卡时捕获身份，渲染按状态表定按钮可用性——
+    // 'locked'（恢复核验中，S12：先出禁用卡，对账完成后整体重画开放）/'sent'（已发送
+    // 结果未知，保持锁定）→ 禁用；'open' → 可点。locked 是核验期的临时态（verifying
+    // 全局开关），不写进状态表，核验结束自然开放
+    const captured = { sessionId: agentTurn.sessionId, requestId: perm.requestId, at: agentTurn };
+    const respondState = permRespond.stateOf(perm.requestId);
     const actions = document.createElement('div');
     actions.className = 'om-perm-actions';
     const allow = document.createElement('button');
@@ -2722,12 +2860,28 @@ export async function createChatView() {
     const deny = document.createElement('button');
     deny.className = 'om-perm-deny';
     deny.textContent = '拒绝';
+    if (respondState !== 'open') {
+      allow.disabled = true;
+      deny.disabled = true;
+      if (respondState === 'locked') {
+        const note = document.createElement('div');
+        note.className = 'om-perm-reason';
+        note.textContent = '恢复核验中，稍候可操作…';
+        parts.push(note);
+      }
+    }
     const respond = (outcome) => {
+      // 最多发送一次（B09 三重身份：会话 + 轮次 + 请求）；非 open 状态的点击一律忽略，
+      // 旧 DOM 回调（会话已换代 / 已占锁 / 请求已收场）不发送
+      if (!canSendResponse(permRespond, captured, agentTurn)) return;
       applyEvent(agentTurn.state, { kind: 'permission_settled', requestId: perm.requestId });
-      agentClient.respondPermission(agentTurn.sessionId, perm.requestId, outcome).catch((e) => {
+      agentClient.respondPermission(captured.sessionId, perm.requestId, outcome).catch((e) => {
+        // 已发送结果未知：保持锁定不回退可点，等桥侧 settled / 超时收场
         showToast(R.toast, `审批发送失败：${e.message}`, 'error');
       });
       card.remove();
+      // B09：发送后不在这里释放——结果未知时保持锁定（'sent'），等权威结算才释放
+      // （handleAgentFrame / catchUp 补帧的 permission_settled 事件、轮收尾 permRespond.clear()）
       // 形态即状态（二十五轮）：应答即回「running」（与 bridge 回帧的 settled 复位重复也无妨，状态幂等）
       notifyHostTask('running');
     };
@@ -2877,8 +3031,7 @@ export async function createChatView() {
         ({ sessionId, workspacePath } = await agentClient.newSession({ agentId, ...bridgeParams }));
       }
       conv.agentId = agentId;
-      agentPending.content = agentPending.thought = agentPending.steps = agentPending.meta = false;
-      agentBodyAt = 0;
+      agentScheduler.begin(); // 轮生命周期起点：清 pending 标志与正文时间，作废上一轮在途回调
       agentTurn = {
         sessionId,
         state: createTurnState(),
@@ -2920,10 +3073,8 @@ export async function createChatView() {
       showToast(R.toast, `本轮发送失败：${localError}`, 'error');
     }
     await persist();
-    if (agentRaf) cancelAnimationFrame(agentRaf);
-    agentRaf = 0;
-    clearTimeout(agentBodyTimer);
-    agentBodyTimer = 0;
+    agentScheduler.end(); // 轮收尾：作废在途 rAF / 正文兜底回调（幂等）
+    permRespond.clear(); // 响应锁随轮清空：旧 DOM 回调（持有旧 requestId）不能再对任何请求占锁
     clearInterval(runTimer);
     answerWrap?.classList.remove('om-streaming');
     liveEl.querySelector('.om-perm')?.remove();

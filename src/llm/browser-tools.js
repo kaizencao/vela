@@ -2417,6 +2417,7 @@ export const BROWSER_TOOLS = [
       // dispatched-unknown-final），hold 保持不结算，回执带 K6 五字段块
       const unknownOut = () => {
         guardOff(); // R2-01：结果未知不挂候选观察（保守：证据治理不给未知结果登记冲销证据）
+        if (typeArmed && nav && typeof nav.releaseSubmitStage === 'function') nav.releaseSubmitStage(typeArmed.actionId, 'unknown'); // R3-01：删预挂提交记录（未知不留幽灵待验证；暂存的候选证据一并作废）
         if (typeArmed && nav && typeof nav.settleAction === 'function') nav.settleAction(typeArmed.actionId, 'dispatched-unknown');
         return {
           text: formatNavErrorText({ code: '', reason: '', message: TYPE_TEXT_MESSAGES.uncertain, deterministic: false, dispatchState: 'dispatch-unknown' }),
@@ -2432,6 +2433,17 @@ export const BROWSER_TOOLS = [
         ? guardNewTabs(bind.tabId, 'allow', '', String(tabNow.url || ''), { nav, submitWord: text })
         : null;
       const guardOff = () => { if (typeGuard) { try { typeGuard.finish(); } catch { /* 摘护栏不扰动回执 */ } } };
+      // r43 R3-01：提交记录在写入分发前预挂（staged，与 actionId 绑定）——修复挂在成功回执之后，
+      // 「候选探针先于回执核销」时 noteProbe 找不到待验证记录就把在途实例直接结算成功，随后
+      // expectSubmit 又无条件挂进一条幽灵待验证记录（收尾按「操作结果未得到确认」交还，与已成功
+      // 的实例矛盾）；未知回执同样无法把已被提前结算的终态实例改回未知态。回执未分类期间候选
+      // 证据暂存在预挂记录上（noteProbe 不结算），明确成功后 releaseSubmitStage 一次性核销；
+      // 未知 / 明确失败按各自规则删记录
+      if (args.submit === true && nav && typeof nav.expectSubmit === 'function') {
+        try {
+          nav.expectSubmit({ tabId: bind.tabId, key: ledgerKey, baseline: { submitWord: text }, actionId: typeArmed && typeArmed.actionId, staged: true });
+        } catch { /* 预挂失败不影响写入主流程 */ }
+      }
       let r = null;
       try {
         r = bind.docId
@@ -2444,6 +2456,7 @@ export const BROWSER_TOOLS = [
           // 无 K6 字段的确定性错误给保留原码块——code/reason 空缺）
           holdClear(nav, holdRec);
           guardOff(); // R2-01：未分发（未输入未提交）——候选观察摘除
+          if (typeArmed && nav && typeof nav.releaseSubmitStage === 'function') nav.releaseSubmitStage(typeArmed.actionId, 'failed'); // R3-01：删预挂提交记录
           if (ledgerKey) nav.recordAttempt(ledgerKey, true, bind.tabId, typeArmed && typeArmed.actionId);
           return { text: `${TYPE_TEXT_MESSAGES.identityChanged}\n${formatNavErrorText(navErrorBlock(e))}`, isError: true };
         }
@@ -2464,6 +2477,7 @@ export const BROWSER_TOOLS = [
         const code = errText;
         if (code) holdClear(nav, holdRec);
         guardOff(); // R2-01：明确未写入或写入失败——候选观察摘除
+        if (typeArmed && nav && typeof nav.releaseSubmitStage === 'function') nav.releaseSubmitStage(typeArmed.actionId, 'failed'); // R3-01：删预挂提交记录（已知拒绝 = 未写入或明确失败，不留幽灵待验证）
         if (code !== 'sensitive' && ledgerKey) nav.recordAttempt(ledgerKey, true, bind.tabId, typeArmed && typeArmed.actionId);
         // r43 R2-10③：结构化回执文本化——文案头 + K6 五字段块（pageRefusalK6 换算，与 SW do
         // 同源单一映射）；write-failed 不是页内身份分类，走保留原码出口（code/reason 空缺，
@@ -2486,20 +2500,23 @@ export const BROWSER_TOOLS = [
       if (ledgerKey && args.submit !== true) nav.recordAttempt(ledgerKey, false, bind.tabId, typeArmed && typeArmed.actionId);
       holdClear(nav, holdRec); // r43 E：写入回执明确（成功）——解除（submit 的提交验证走既有 pending 账，与本条无关）
       await noteObsBounded(nav, { tabId: bind.tabId, url: String(tabNow.url || '') });
-      // submit=true：登记待验证 expect（提交前基线由内核回执带回，r43 D2②：基线补提交词文本
-      // 字段 submitWord 供候选内容证据比对）；Enter 回执不作证据（§3.8）。
+      // submit=true：待验证 expect 已在分发前预挂（r43 R3-01）——回执明确成功后在这里收场：
+      // 解除 staged 标记、补内核基线（提交前基线由内核回执带回，r43 D2②：基线补提交词文本
+      // 字段 submitWord 供候选内容证据比对）；候选探针先于回执到达的（证据暂存在预挂记录上）
+      // 在此一次性核销结算。Enter 回执不作证据（§3.8）。
       // 账本键加 submit 前缀（修复轮 2 B10）：提交验证与普通代输入是两条账——不分开的话，
       // 非提交成功会解除同键提交失败的历史，重试上限永不触发。登记身份与本函数失败记录点
       // 一致（修复轮 4 ②：都走 ledgerKey，不再各自拼）
-      if (args.submit === true && typeof nav?.expectSubmit === 'function') {
-        try {
-          nav.expectSubmit({
-            tabId: bind.tabId,
-            key: ledgerKey,
-            baseline: r.baseline && typeof r.baseline === 'object' ? { submitWord: text, ...r.baseline } : { submitWord: text },
-            actionId: typeArmed && typeArmed.actionId,
-          });
-        } catch { /* 登记失败不影响本次回执 */ }
+      if (args.submit === true) {
+        if (typeof nav?.releaseSubmitStage === 'function') {
+          try {
+            nav.releaseSubmitStage(
+              typeArmed && typeArmed.actionId,
+              'success',
+              r.baseline && typeof r.baseline === 'object' ? { submitWord: text, ...r.baseline } : { submitWord: text },
+            );
+          } catch { /* 收场失败不影响本次回执 */ }
+        }
         // R2-01：观察护栏转入后台生命周期——本工具即将带着回执返回，Enter 开新页可能晚于
         // 返回数秒，监听不能随返回摘除。finishAwait（宽限 → 有界等已出现标签页加载 → 摘监听）
         // 恒定自终止；接了探针管线时挂为守卫探针：settleAsync 收尾等待覆盖其证据结算，

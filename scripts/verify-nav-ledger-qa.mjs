@@ -740,7 +740,12 @@ test('验收 R2-01c：归属边界不放宽——普通代输入 / read / wait �
 
 // 提交路径假浏览器：typeByRef 注入按固定成功回执（带基线）；新标签页事件由 emitNewTab()
 // 手动触发（评审复现时序——原页验证失败先行、候选迟到），探针读新页正文
-const fakeTypeBrowser = ({ query, orderUrl, orderTitle, orderText }) => {
+const fakeTypeBrowser = ({ query, orderUrl, orderTitle, orderText,
+  // R3-01：写入注入挂起回调 + 宏任务放行 + 未知回执——复现「候选探针先于写入回执」时序：
+  // onTypeInject 在写入注入发出时同步调用（测试在此时机 emitNewTab），typeStallMs>0 让注入
+  // 回执晚一个宏任务到达（微任务里的候选探针链先跑完），typeDispatchUnknown 让回执带
+  // dispatch-unknown 标志
+  onTypeInject = null, typeStallMs = 0, typeDispatchUnknown = false }) => {
   const SRC = 1, NEW = 2;
   const SHOP = 'https://vela.test/search'; // 源页（搜索框所在页；路径与提交词都避开红线词表）
   const SIGNALS = { password: false, otpInputs: 0, oneCharInputs: 0, cardNumber: false };
@@ -779,7 +784,11 @@ const fakeTypeBrowser = ({ query, orderUrl, orderTitle, orderText }) => {
         }
         if (func === injected.typeByRef) {
           inj.push({ func: 'type', tabId: tid });
-          return [{ result: { ok: true, typedLen: query.length, baseline: { title: '搜索页', chars: 120, nodes: 30 } } }];
+          if (onTypeInject) { try { onTypeInject(); } catch { /* 测试钩子异常不打断注入 */ } }
+          const row = { ok: true, typedLen: query.length, baseline: { title: '搜索页', chars: 120, nodes: 30 } };
+          if (typeDispatchUnknown) row.dispatchState = 'dispatch-unknown';
+          if (typeStallMs > 0) return new Promise((res) => setTimeout(() => res([{ result: row }]), typeStallMs));
+          return [{ result: row }];
         }
         if (func === injected.snapInteractive) {
           inj.push({ func: 'snap', tabId: tid });
@@ -1544,4 +1553,105 @@ test('验收 R3-03c：候选胜出先过资格筛选——零归属成功候选�
   const prop = await g.proposeCandidateTarget({ taskId: g.taskId });
   assert.equal(prop.tabId, 3, '提案落到唯一归属合法候选（修复前池子被清空 → target-invalid）');
   assert.notEqual(prop.code, 'target-invalid', '不是无效目标');
+});
+
+// ---------- 验收 R3-01：提交候选先于写入回执——预挂提交记录 + 候选证据暂存 ----------
+
+// R3-01 生产复现（成功回执）：写入注入期间 Enter 开出新页、候选探针在回执前完成——修复前
+// noteProbe 找不到待验证记录直接把在途实例结算成功，随后成功回执又挂进一条幽灵待验证记录
+//（收尾按「操作结果未得到确认」交还，与已成功的实例矛盾）。修复后回执分发前预挂 staged 提交
+// 记录、候选证据暂存其上，明确成功后一次性核销
+test('验收 R3-01a：候选探针先于成功回执——实例结算成功且零幽灵待验证记录，收尾正常完成', async () => {
+  const clk = mkClock();
+  const QUERY = 'vela 协议';
+  const fb = fakeTypeBrowser({
+    query: QUERY, orderUrl: 'https://vela.test/results?q=vela%20协议', orderTitle: 'vela 协议 - 搜索',
+    orderText: `「${QUERY}」的搜索结果 约 1,234 条。`,
+    // 写入注入期间 Enter 开出新页；注入回执晚一个宏任务——候选探针链（全微任务）先于回执完成
+    onTypeInject: () => fb.emitNewTab(),
+    typeStallMs: 5,
+  });
+  const g = mkGuard(clk, async (id) => {
+    try { return await globalThis.chrome.tabs.get(id); } catch { return null; }
+  });
+  const gate = async ({ tool, args, bag }) => {
+    const target = await resolveTarget(tool, args, bag && bag.navGuard);
+    if (bag) bag.target = target;
+    const gv = bag && bag.navGuard ? await bag.navGuard.gateTool({ tool, args, target }) : null;
+    if (gv) return gv;
+    const pg = createPermGate({ getMode: () => 'bypassPermissions', isAllowed: () => false, getSiteState: async () => 'none' });
+    return pg({ tool, args, target, nav: bag && bag.navGuard });
+  };
+  const tools = [byName('snapshot_interactive'), byName('type_text')];
+  let turn = 0;
+  const callModel = async () => {
+    turn += 1;
+    if (turn === 1) return { toolCalls: [{ id: 'p1', name: 'snapshot_interactive', arguments: {} }] };
+    if (turn === 2) return { toolCalls: [{ id: 'p2', name: 'type_text', arguments: { ref: 1, text: QUERY, submit: true } }] };
+    return {};
+  };
+  const r = await runToolLoop({
+    messages: [{ role: 'user', content: `搜索 ${QUERY} 并确认结果` }],
+    tools, callModel, gate, state: { navGuard: g }, maxSteps: 6,
+  });
+  assert.equal(r.stopReason, 'end');
+  await drainProbesType(g);
+  const cand = g.candidates.find((c) => c.tabId === fb.NEW);
+  assert.ok(cand, '候选已登记');
+  assert.ok(cand.probes.some((p) => p.verdict === 'verified-success'), '候选证据 verified-success');
+  const typeAct = [...g.actions.values()].find((e) => e.kind === 'type');
+  assert.ok(typeAct, '输入实例在账');
+  assert.equal(typeAct.status, 'settled-success', '实例按候选证据+明确成功回执结算成功（一次性，不矛盾）');
+  assert.equal(g.pendingFor(fb.SRC).length, 0, '零幽灵待验证记录（修复前成功回执再挂进 1 条）');
+  const fin = await finishNavTurn(g, 'end');
+  assert.deepEqual(fin, { terminal: 'completed' }, '收尾正常完成（修复前按「操作结果未得到确认」交还）');
+});
+
+// R3-01 生产复现（未知回执）：候选探针先于回执完成 + 写入回执 dispatch-unknown——修复前候选
+// 证据把实例提前结算成 settled-success，未知回执无法再把终态实例改回未知态。修复后暂存证据
+// 不结算，未知回执按未知收场（实例 dispatched-unknown）
+test('验收 R3-01b：候选探针先于未知回执——未知结论不被候选提前覆盖，实例改回未知态', async () => {
+  const clk = mkClock();
+  const QUERY = 'vela 协议';
+  const fb = fakeTypeBrowser({
+    query: QUERY, orderUrl: 'https://vela.test/results?q=vela%20协议', orderTitle: 'vela 协议 - 搜索',
+    orderText: `「${QUERY}」的搜索结果 约 1,234 条。`,
+    onTypeInject: () => fb.emitNewTab(),
+    typeStallMs: 5,
+    typeDispatchUnknown: true, // 写入回执带 dispatch-unknown：结果未知
+  });
+  const g = mkGuard(clk, async (id) => {
+    try { return await globalThis.chrome.tabs.get(id); } catch { return null; }
+  });
+  const gate = async ({ tool, args, bag }) => {
+    const target = await resolveTarget(tool, args, bag && bag.navGuard);
+    if (bag) bag.target = target;
+    const gv = bag && bag.navGuard ? await bag.navGuard.gateTool({ tool, args, target }) : null;
+    if (gv) return gv;
+    const pg = createPermGate({ getMode: () => 'bypassPermissions', isAllowed: () => false, getSiteState: async () => 'none' });
+    return pg({ tool, args, target, nav: bag && bag.navGuard });
+  };
+  const tools = [byName('snapshot_interactive'), byName('type_text')];
+  let turn = 0;
+  const callModel = async () => {
+    turn += 1;
+    if (turn === 1) return { toolCalls: [{ id: 'p1', name: 'snapshot_interactive', arguments: {} }] };
+    if (turn === 2) return { toolCalls: [{ id: 'p2', name: 'type_text', arguments: { ref: 1, text: QUERY, submit: true } }] };
+    return {};
+  };
+  const r = await runToolLoop({
+    messages: [{ role: 'user', content: `搜索 ${QUERY} 并确认结果` }],
+    tools, callModel, gate, state: { navGuard: g }, maxSteps: 6,
+  });
+  assert.equal(r.stopReason, 'end');
+  const typeMsg = r.messages.filter((m) => m.role === 'tool' && m.name === 'type_text').at(-1);
+  assert.ok(typeMsg && typeMsg.isError, '未知回执按错误面返回');
+  await drainProbesType(g);
+  const typeAct = [...g.actions.values()].find((e) => e.kind === 'type');
+  assert.ok(typeAct, '输入实例在账');
+  assert.equal(typeAct.status, 'dispatched-unknown', '未知回执把实例收进未知态（修复前候选证据已把它提前结算成 settled-success，改不回来）');
+  assert.equal(g.pendingFor(fb.SRC).length, 0, '零幽灵待验证记录（预挂记录随未知结论删除）');
+  const fin = await finishNavTurn(g, 'end');
+  assert.equal([...g.actions.values()].find((e) => e.kind === 'type').status, 'dispatched-unknown-final', '收尾终判维持未知态（不被候选证据覆盖成成功）');
+  assert.deepEqual(fin, { terminal: 'completed' }, '任务层面正常收尾（未知记录已按 unknownOut 记回执面）');
 });

@@ -795,10 +795,37 @@ export function createNavGuard(deps = {}) {
     const gen = g.genOf(tabId);
     g.pendingActions.set(`${tabId}:${gen}:overlay`, { kind: 'overlay', tabId, gen, baseline, key, actionId: actionId ?? null, verified: false });
   };
-  // type_text submit=true 用：提交前基线 { title, chars, nodes, submitWord? }（r43 D2②：基线扩提交词文本字段）
-  g.expectSubmit = ({ tabId, baseline, key, actionId }) => {
+  // type_text submit=true 用：提交前基线 { title, chars, nodes, submitWord? }（r43 D2②：基线扩提交词文本字段）。
+  // r43 R3-01：staged=true = 写入分发前预挂的临时提交记录（与 actionId 绑定）——回执未分类期间
+  // 候选探针先到时证据暂存在记录上不结算实例（见 noteProbe / releaseSubmitStage），杜绝「候选先于
+  // 成功回执」时实例被提前结算成功、随后又挂进一条幽灵待验证记录的矛盾
+  g.expectSubmit = ({ tabId, baseline, key, actionId, staged = false }) => {
     const gen = g.genOf(tabId);
-    g.pendingActions.set(`${tabId}:${gen}:submit`, { kind: 'submit', tabId, gen, baseline: baseline || null, key, actionId: actionId ?? null, verified: false });
+    g.pendingActions.set(`${tabId}:${gen}:submit`, { kind: 'submit', tabId, gen, baseline: baseline || null, key, actionId: actionId ?? null, verified: false, staged: staged === true, stagedEvidence: null });
+  };
+  // r43 R3-01：写入回执分类后对预挂提交记录的收场（按 actionId 找）。
+  // outcome 'success'：明确成功——解除 staged 标记、补内核基线（调用方带回的）；暂存过候选证据
+  // 的按既有核销路径一次性结算（删记录 + noteArrival ok → 键级解除 + 实例成功），没暂存过的留作
+  // 正常待验证记录（快照 / 候选证据照旧核销）。
+  // outcome 'unknown' / 'failed'（及其余非成功值）：未知回执 / 明确失败——删记录（不留幽灵待验证），
+  // 实例由调用方按各自规则结算（unknown → dispatched-unknown；明确失败走既有 recordAttempt(true)）
+  g.releaseSubmitStage = (actionId, outcome, baseline = null) => {
+    for (const [pk, p] of g.pendingActions) {
+      if (p.kind !== 'submit' || p.actionId !== actionId || p.verified) continue;
+      const stagedEv = p.staged === true ? p.stagedEvidence : null;
+      if (outcome === 'success') {
+        p.staged = false;
+        p.stagedEvidence = null;
+        if (baseline && typeof baseline === 'object') p.baseline = baseline;
+        if (stagedEv) {
+          g.pendingActions.delete(pk);
+          g.noteArrival('submit', true, { key: p.key, actionId: p.actionId, evidence: String(stagedEv.url || ''), tabId: p.tabId });
+        }
+      } else {
+        g.pendingActions.delete(pk);
+      }
+      break;
+    }
   };
   g.pendingFor = (tabId) => [...g.pendingActions.values()].filter((p) => p.tabId === tabId && !p.verified);
   g.clearPendingFor = (tabId) => {
@@ -1184,6 +1211,14 @@ export function createNavGuard(deps = {}) {
             let settledPending = false;
             for (const [pk, p] of g.pendingActions) {
               if (p.kind !== 'submit' || p.actionId !== aid || p.verified) continue;
+              // r43 R3-01：写入回执还没分类（staged 预挂记录）——证据暂存到记录上，不结算：
+              // 此刻实例仍在途，明确成功前不能提前打成功，也不能核销后让成功回执再挂幽灵记录；
+              // 回执分类后由 releaseSubmitStage 一次性收场
+              if (p.staged === true) {
+                p.stagedEvidence = { url: String((probe && probe.url) || ''), tabId: p.tabId };
+                settledPending = true;
+                break;
+              }
               g.pendingActions.delete(pk);
               g.noteArrival(p.kind, true, { key: p.key, actionId: p.actionId, evidence: String((probe && probe.url) || ''), tabId: p.tabId });
               settledPending = true;

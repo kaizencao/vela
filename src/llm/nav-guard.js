@@ -29,11 +29,6 @@ import {
 const isSubmitTypedAction = (e) =>
   e.kind === 'type' && typeof e.retryKey === 'string' && e.retryKey.startsWith(SUBMIT_KEY_PREFIX);
 
-// r43 R4-03：observationHoldMs「窗口未开、收尾未开始」时让调用方保持一小拍再来问的步长
-//（毫秒）——证据资格未定（提交验证还没落账），观察不抢跑摘除，但也不设长命（窗口开与
-// 否下一拍就见分晓）。值只影响清理延迟，不影响观察能收到的证据（监听活着，事件全收）
-const NAV_OBS_REASK_MS = 250;
-
 // URL 规范化（去 hash）：重试键与禁试集都用它比对
 export function normNavUrl(u) {
   const s = String(u || '');
@@ -1083,7 +1078,23 @@ export function createNavGuard(deps = {}) {
       && e.receiptConclusion !== 'not-dispatched' && e.receiptConclusion !== 'unknown');
     if (!flippable) return 0;
     if (g.windowDeadlineTs != null) return Math.max(0, g.windowDeadlineTs - now());
-    return g.lifecycle.settled ? 0 : NAV_OBS_REASK_MS;
+    if (g.lifecycle.settled) return 0;
+    // r43 R5-02：窗口未开、收尾未开始——不再返回固定一小拍（旧 NAV_OBS_REASK_MS）。
+    // 旧值下 hold 在「首个验证落账前」任何钟域里都是常量：finishAwait 的无变化收摊阈
+    //（15s）把观察截断，归属期限（dispatchedTs + 关联窗口）内迟到的新页事件丢失，失败
+    // 实例无人冲销（评审 R5-02）。改为按可翻转 dispatched 实例的实际分发时刻外推剩余
+    // 归属期限——hold 随钟递减，sig 每拍都在变，收摊阈只留给真没有可等证据的形态。
+    // pending_settle 实例必然已开窗（走上面窗口分支），这里只剩 dispatched；
+    // dispatchedTs 为空的形态生产不存在（dispatch 落账时必记时刻），全部过期 / 缺失按
+    // 0 收（没有归属期限内可等的证据，调用方按自身宽限收尾）。
+    let remain = 0;
+    for (const e of g.actions.values()) {
+      if (e.status !== 'dispatched' || e.dispatchedTs == null) continue;
+      if (e.receiptConclusion === 'not-dispatched' || e.receiptConclusion === 'unknown') continue;
+      const r = e.dispatchedTs + ASSOCIATE_WINDOW_MS - now();
+      if (r > remain) remain = r;
+    }
+    return remain;
   };
 
   // ---------- r43 A：K2 候选 / 内容证据 / 任务目标 ----------

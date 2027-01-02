@@ -10,7 +10,7 @@ import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createNavGuard, finishNavTurn } from '../src/llm/nav-guard.js';
 import { runToolLoop } from '../src/llm/tool-loop.js';
-import { BROWSER_TOOLS, resolveTarget } from '../src/llm/browser-tools.js';
+import { BROWSER_TOOLS, guardNewTabs, resolveTarget } from '../src/llm/browser-tools.js';
 import { createPermGate } from '../src/perm/runtime.js';
 import * as injected from '../src/content/injected.js';
 import {
@@ -2363,6 +2363,76 @@ test('验收 R5-01b：点击候选探针先落、未知回执后到——不提�
   const fin = await finishNavTurn(g, 'end');
   assert.deepEqual(fin, { terminal: 'completed' }, '任务层面正常收尾（未知记录已按 unknownOut 记回执面，与 R3-01b 同形）');
   assert.equal(g.actions.get(cand.actionIds[0]).status, 'dispatched-unknown-final', '实例终判未知收口');
+});
+
+// ---------- 验收 R5-02：观察收摊阈不得截断归属窗口内的合法观察期 ----------
+// R5 评审复现：窗口未开（点击在途、失败还没落账）时 observationHoldMs 恒返固定一小拍
+//（NAV_OBS_REASK_MS=250），finishAwait 的 sig 不随钟变——评审证伪了「生产真实钟下 hold
+// 每拍都在变」的前提（首个验证落账前它就是常量），15 秒无变化收摊阈把监听摘掉；归属期限
+//（dispatchedTs + 20s）内迟到的新标签页无人接收，失败实例无人冲销。修法：窗口未开时按
+// 可翻转 dispatched 实例的实际分发时刻外推剩余归属期限——hold 随钟递减，任何钟域下 sig
+// 每拍都在变，收摊阈只留给真没有可等证据的形态。测试全程手动推进拍（接管 setTimeout，
+// 逐拍放行 + 虚拟钟同步推进），零真实时长等待，确定性复现两种钟域下的同一行为。
+
+test('验收 R5-02：窗口未开的观察按剩余归属期限存活——15 秒收摊不再丢失窗口内迟到候选', async () => {
+  const clk = mkClock();
+  const fb = fakeBrowser({
+    orderUrl: 'https://vela.test/order?no=5', orderTitle: '订单详情',
+    orderText: '您的下一步操作已成功处理，订单已生成，预计 3 天送达。',
+  });
+  const g = mkGuard(clk, async (id) => {
+    try { return await globalThis.chrome.tabs.get(id); } catch { return null; }
+  });
+  const a1 = clickInst(g, { key: 'click_element #1', tabId: 1 }); // dispatchedTs=10000，归属期限 30000
+
+  // 手动推进拍：接管 setTimeout——观察护栏每拍 NAV_OBS_POLL_MS 的等待落进队列、测试逐拍
+  // 放行，每拍虚拟钟 +250ms 与真实时间流逝同构
+  const realSetTimeout = globalThis.setTimeout;
+  const realClearTimeout = globalThis.clearTimeout;
+  const pump = async (beats) => {
+    for (let i = 0; i < beats; i++) {
+      clk.advance(250);
+      const run = q.splice(0);
+      for (const fn of run) fn();
+      await new Promise((r) => realSetTimeout(r, 0)); // 排空微任务与既有真实宏任务
+    }
+  };
+  const q = [];
+  globalThis.setTimeout = (fn) => { q.push(fn); return q.length; };
+  globalThis.clearTimeout = () => {};
+  let finP = null;
+  try {
+    const obs = guardNewTabs(1, 'allow', '', 'https://vela.test/app/cart', { nav: g, submitWord: '下一步' });
+    assert.ok(obs, '前置：allow 观察护栏挂上（导出测试缝）');
+    finP = obs.finishAwait();
+    // 60 拍 = 15000ms：修复前 hold 恒 250、sig 恒定，idle 收摊阈恰在此拍数破循环摘监听；
+    // 修复后 hold = 30000 − now 每拍递减、sig 每拍变，循环继续
+    await pump(60);
+    // 失败此刻落账（窗口开，deadline = 26100 + 20000），实例 pending_settle
+    clk.advance(1100); // now = 26100
+    g.recordAttempt('click_element #1', true, 1, a1.actionId);
+    clk.advance(850); // now = 26950：距分发 16950 ≤ 20000，仍在归属期限内
+    for (const f of [...fb.listeners.created]) f({ id: fb.NEW, openerTabId: 1, url: '', title: '' });
+    fb.releaseNewTab(); // complete → 候选登记 + 探针（监听还活着就该收到）
+    // 探针落定 + finishAwait 正常收尾（修复后：失败实例被冲销 → hold 归 0 → 3 拍宽限后退出）
+    await pump(12);
+    await Promise.race([
+      finP,
+      new Promise((_res, rej) => realSetTimeout(() => rej(new Error('观察护栏未在预期拍数内收尾')), 1000)),
+    ]);
+  } finally {
+    globalThis.setTimeout = realSetTimeout;
+    globalThis.clearTimeout = realClearTimeout;
+  }
+  const cands = g.candidates.filter((c) => c.tabId === fb.NEW);
+  assert.equal(cands.length, 1, '归属期限内迟到的新标签页必须被接收登记（收摊阈不得截断观察期）');
+  assert.ok(
+    cands[0] && cands[0].probes.some((p) => p.verdict === 'verified-success'),
+    '候选探针落定 verified-success',
+  );
+  assert.equal(inst(g, a1.actionId).status, 'cleared', '失败实例被窗口内迟到证据冲销（cleared，不 orphan）');
+  const res = await g.settleAsync('end');
+  assert.equal(res.terminal, 'completed', '正常收尾');
 });
 
 // ---------- S03 内核测试：navLinkProbe 真实命中位置（假 DOM 直驱真实注入函数） ----------

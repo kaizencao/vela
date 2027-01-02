@@ -84,6 +84,18 @@ export const LEDGER_TRANSITIONS = Object.freeze({
 // 否则 null。无法归属一律 null（保守：不冒充重试关系）。
 export const RETRY_OPEN_FAILURE_STATES = Object.freeze(['settled-failed', 'pending_settle']);
 
+// r43 R4-01：回执分类结论 = 动作实例的证据资格状态（armAction 初始 'pending'，由工具层在
+// 回执分类点经 markReceiptConclusion 挂账）。三个消费口径：
+//   · 'not-dispatched'（明确未分发 / 明确失败：写入与点击的结构化拒绝、分发前确定性失败）——
+//     实例不再消费迟到成功证据（noteProbe 结算循环跳过，「拒绝先到、候选迟到」的冲销堵死），
+//     其候选撤销目标提案资格；
+//   · 'unknown'（回执未知：dispatch-unknown / 非确定性异常）——冻结转移表本就不接受
+//     settled-success，这里显式挡的是目标提案资格（评审复现：未知回执场景也能获得目标提案）；
+//   · 'verify-allowed'（回执明确成功）——候选证据消费与提案资格照旧；
+//   · 'pending'（回执尚未分类）——R3-01 暂存语义不变（证据暂存在预挂提交记录上）。
+// 独立阻断证据（loginWall / captchaWall / riskControl / manualStep）不属证据资格，不受影响。
+export const RECEIPT_CONCLUSIONS = Object.freeze(['pending', 'verify-allowed', 'not-dispatched', 'unknown']);
+
 // 失败聚合派生（deriveAttempts 纯函数消费）：attempts 的 count 只数这三个状态；
 // openFailures = 未解除失败实例 actionId 集合（实例 cleared/cancelled/settled-success 时只移自身）。
 export const LEDGER_FAILURE_COUNT_STATES = Object.freeze(['settled-failed', 'pending_settle', 'returned']);

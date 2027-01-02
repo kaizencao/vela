@@ -2193,6 +2193,8 @@ export const BROWSER_TOOLS = [
         const cls = classifyReceipt(c);
         if (cls.verdict === 'refusal') {
           holdKnown = true; // 页内结构化回执（ref-stale / identity-changed / sensitive…）：未分发证明
+          // r43 R4-01：明确未分发挂账——实例不消费迟到成功证据，其候选撤销目标提案资格
+          if (clickArmed && nav && typeof nav.markReceiptConclusion === 'function') nav.markReceiptConclusion(clickArmed.actionId, 'not-dispatched');
           // r43 R2-10①：页内固定分类码经共用转换函数换算 K6 对象（identity-changed →
           // elem-replaced；sensitive → blocked_by_policy / sensitive-input；其余保守 ref-unknown），
           // 循环层 catch 按五字段块文本化——不再只带 message 裸 Error（reviewer 观察到的
@@ -2208,6 +2210,8 @@ export const BROWSER_TOOLS = [
           throw u;
         }
         holdKnown = true;
+        // r43 R4-01：明确成功挂账——allow 候选证据照常消费本实例、提案资格照常（R2-01d 链路不变）
+        if (clickArmed && nav && typeof nav.markReceiptConclusion === 'function') nav.markReceiptConclusion(clickArmed.actionId, 'verify-allowed');
         note = `已点击 ${naOk ? `#${citedRef}` : (c.clicked || ref)}`; // na 模式回显模型引用的编号（K3：页内 token 不出页），不回显 c.clicked 里的页内 token
         if (c.note) note += `（${c.note}）`; // 点的是敏感输入框：返回文本没有原值，行内标注（PS-3）
         if (c.heldNav) {
@@ -2278,6 +2282,9 @@ export const BROWSER_TOOLS = [
         // r43 B12：结果未知不计普通失败次数——实例进 dispatched-unknown，键级账本不动
         //（重试上限不由未知结果推进）；观察回写给守卫（信号 B 定位与 current_url 用），有界等待不悬空
         if (unknownOut) {
+          // r43 R4-01：结果未知挂账（uncertain 回执 / 非确定性异常）——资格改判以最后一次
+          // 分类为准（点击回执成功但子步骤异常的路径从 verify-allowed 覆写为 unknown）
+          if (clickArmed && nav && typeof nav.markReceiptConclusion === 'function') nav.markReceiptConclusion(clickArmed.actionId, 'unknown');
           if (clickArmed && nav && typeof nav.settleAction === 'function') nav.settleAction(clickArmed.actionId, 'dispatched-unknown');
         } else if (nav && typeof nav.recordAttempt === 'function') {
           nav.recordAttempt(`click_element ${ref}`, !!clickErr, tab.id, clickArmed && clickArmed.actionId);
@@ -2442,6 +2449,8 @@ export const BROWSER_TOOLS = [
       // executionHold 拦）；实例进独立未知态 dispatched-unknown（轮收尾终判
       // dispatched-unknown-final），hold 保持不结算，回执带 K6 五字段块
       const unknownOut = () => {
+        // r43 R4-01：证据资格「回执未知」——实例不消费迟到成功证据，其候选撤销目标提案资格
+        if (typeArmed && nav && typeof nav.markReceiptConclusion === 'function') nav.markReceiptConclusion(typeArmed.actionId, 'unknown');
         guardOff(); // R2-01：结果未知不挂候选观察（保守：证据治理不给未知结果登记冲销证据）
         if (typeArmed && nav && typeof nav.releaseSubmitStage === 'function') nav.releaseSubmitStage(typeArmed.actionId, 'unknown'); // R3-01：删预挂提交记录（未知不留幽灵待验证；暂存的候选证据一并作废）
         if (typeArmed && nav && typeof nav.settleAction === 'function') nav.settleAction(typeArmed.actionId, 'dispatched-unknown');
@@ -2482,6 +2491,7 @@ export const BROWSER_TOOLS = [
           // 无 K6 字段的确定性错误给保留原码块——code/reason 空缺）
           holdClear(nav, holdRec);
           guardOff(); // R2-01：未分发（未输入未提交）——候选观察摘除
+          if (typeArmed && nav && typeof nav.markReceiptConclusion === 'function') nav.markReceiptConclusion(typeArmed.actionId, 'not-dispatched'); // r43 R4-01：结构化明确失败 = 未分发证明
           if (typeArmed && nav && typeof nav.releaseSubmitStage === 'function') nav.releaseSubmitStage(typeArmed.actionId, 'failed'); // R3-01：删预挂提交记录
           if (ledgerKey) nav.recordAttempt(ledgerKey, true, bind.tabId, typeArmed && typeArmed.actionId);
           return { text: `${TYPE_TEXT_MESSAGES.identityChanged}\n${formatNavErrorText(navErrorBlock(e))}`, isError: true };
@@ -2505,6 +2515,7 @@ export const BROWSER_TOOLS = [
         const code = cls.code;
         if (code) holdClear(nav, holdRec);
         guardOff(); // R2-01：明确未写入或写入失败——候选观察摘除
+        if (typeArmed && nav && typeof nav.markReceiptConclusion === 'function') nav.markReceiptConclusion(typeArmed.actionId, 'not-dispatched'); // r43 R4-01：已知拒绝 = 明确未分发（证据资格与候选提案资格一并撤销）
         if (typeArmed && nav && typeof nav.releaseSubmitStage === 'function') nav.releaseSubmitStage(typeArmed.actionId, 'failed'); // R3-01：删预挂提交记录（已知拒绝 = 未写入或明确失败，不留幽灵待验证）
         if (code === 'sensitive') {
           if (typeArmed && nav && typeof nav.settleAction === 'function') nav.settleAction(typeArmed.actionId, 'cancelled'); // R3-07：敏感硬拒不进重试账，实例也不滞留 dispatched 占额度
@@ -2523,6 +2534,7 @@ export const BROWSER_TOOLS = [
       // 成功：非提交路径即时清重试键；提交路径推迟到快照验证结算时再清（B11④）——
       // Enter 回执不作证据，此刻就记成功会把该键的历史失败洗掉，提交没生效时重试上限永不触发。
       // 最近观察回写；回执只回字符数（URL 不回执，§3.6 零回显）
+      if (typeArmed && nav && typeof nav.markReceiptConclusion === 'function') nav.markReceiptConclusion(typeArmed.actionId, 'verify-allowed'); // r43 R4-01：明确成功 = 允许候选验证（R3-01 暂存证据照常核销）
       if (ledgerKey && args.submit !== true) nav.recordAttempt(ledgerKey, false, bind.tabId, typeArmed && typeArmed.actionId);
       holdClear(nav, holdRec); // r43 E：写入回执明确（成功）——解除（submit 的提交验证走既有 pending 账，与本条无关）
       await noteObsBounded(nav, { tabId: bind.tabId, url: String(tabNow.url || '') });

@@ -539,7 +539,7 @@ const fakeBrowser = ({ orderUrl, orderTitle, orderText, orderSignalsLogin = fals
     closeNewTab: () => { newTabGone = true; } };
 };
 
-test('验收 1i：生产链全闭环——真实点击经真实 tabs 事件登记候选 + 绑定探针（M1 迟到成功冲销），生产 gate 组合隐式跟随候选 tab，审批期 targetGen 失效拒绝执行', async () => {
+test('验收 1i：生产链全闭环——真实点击经真实 tabs 事件登记候选 + 绑定探针，生产 gate 组合隐式跟随候选 tab，审批期 targetGen 失效拒绝执行', async () => {
   const clk = mkClock();
   const ORDER = 'https://vela.test/order?no=9';
   const fb = fakeBrowser({
@@ -592,9 +592,10 @@ test('验收 1i：生产链全闭环——真实点击经真实 tabs 事件登�
     return {};
   };
 
-  // 第一幕点击的结构化回执故意给明确失败（页面实际处理了点击、扩展读回执丢失）——
-  // 主实例进 pending_settle，等候选探针迟到冲销
-  fb.setClickReply({ ok: false, error: 'identity-changed', ref: 'omx-1' });
+  // 第一幕点击回执明确成功（默认回执）——r43 R4-01 起，结构化拒绝（identity-changed 等）
+  // = 明确未分发证明，不再被迟到候选探针冲销（旧第一幕的「回执说未执行、账本被冲销成
+  // 成功」正是 R4-01 判定的缺陷；明确拒绝方向见下方 1i-R4 与 R4-01a/b 测试），M1 迟到
+  // 冲销语义由 R2-01d（明确成功 + 快照验证失败 → 候选迟到冲销）继续承载
   const r = await runToolLoop({
     messages: [{ role: 'user', content: '下单并确认' }],
     tools, callModel, gate, approve, state: { navGuard: g }, maxSteps: 8,
@@ -602,8 +603,7 @@ test('验收 1i：生产链全闭环——真实点击经真实 tabs 事件登�
   assert.equal(r.stopReason, 'end');
 
   // ---- 第一幕：真实点击（allow）开出新页 → 真实 tabs 事件登记候选 → 绑定探针验证成功。
-  // 点击回执本次故意给结构化明确失败（页面实际处理了点击、扩展回执丢失的形态）——主实例
-  // pending_settle，由候选探针迟到冲销（M1 新页成功冲销的生产闭环）
+  // 点击回执明确成功——实例按成功回执结算，迟到候选证据与成功回执一致（不再承担冲销叙事）
   const cand = g.candidates[0];
   assert.ok(cand, '真实 tabs 事件登记了候选');
   assert.equal(cand.tabId, fb.NEW, '候选是点击开出的新标签页');
@@ -616,7 +616,8 @@ test('验收 1i：生产链全闭环——真实点击经真实 tabs 事件登�
   const clickAct = g.actions.get(cand.actionIds[0]);
   assert.equal(clickAct.kind, 'click', '归属到点击实例');
   assert.ok(cand.probes.some((p) => p.verdict === 'verified-success'), '绑定探针验证成功');
-  assert.equal(clickAct.status, 'cleared', 'M1：pending_settle 被候选探针迟到冲销');
+  assert.equal(clickAct.status, 'settled-success', '点击回执明确成功：实例按回执结算成功（r43 R4-01 起，明确拒绝不被迟到候选冲销——方向见 1i-R4 / R4-01a/b）');
+  assert.equal(clickAct.receiptConclusion, 'verify-allowed', '证据资格状态挂账：明确成功允许候选验证');
   assert.equal(g.openFailures.size, 0, '键级失败同步解除（派生视图为空）');
 
   // ---- 第二幕：生产 gate 隐式解析跟随候选 tab——get_current_page 真实读到新页内容，旧页零动作
@@ -642,7 +643,59 @@ test('验收 1i：生产链全闭环——真实点击经真实 tabs 事件登�
   assert.equal(fb.inj.filter((x) => x.func === 'click').length, 1, '全程仅第一幕点击真实注入一次（被拒点击零注入）');
 
   const fin = await finishNavTurn(g, 'end');
-  assert.deepEqual(fin, { terminal: 'completed' }, 'M1 闭环后正常收尾，不交还');
+  assert.deepEqual(fin, { terminal: 'completed' }, '候选闭环后正常收尾，不交还');
+});
+
+// r43 R4-01（点击方向）：点击回执结构化明确拒绝（identity-changed = 明确未分发证明）后，
+// 迟到的候选探针成功不再冲销 pending_settle 失败实例、该候选撤销目标提案资格——承接 1i
+// 改写前的第一幕场景（「回执说未执行、账本被冲销成成功」的旧语义按 R4-01 裁决废止）
+test('验收 1i-R4：点击回执明确拒绝——失败不被迟到候选冲销、候选不提案、收尾交还', async () => {
+  const clk = mkClock();
+  const ORDER = 'https://vela.test/order?no=9';
+  const fb = fakeBrowser({
+    orderUrl: ORDER, orderTitle: '订单详情',
+    orderText: '您的下一步操作已成功处理，订单已生成，预计 3 天送达。',
+  });
+  const g = mkGuard(clk, async (id) => {
+    try { return await globalThis.chrome.tabs.get(id); } catch { return null; }
+  });
+  const gate = async ({ tool, args, bag }) => {
+    const target = await resolveTarget(tool, args, bag && bag.navGuard);
+    if (bag) bag.target = target;
+    const gv = bag && bag.navGuard ? await bag.navGuard.gateTool({ tool, args, target }) : null;
+    if (gv) return gv;
+    const pg = createPermGate({ getMode: () => 'bypassPermissions', isAllowed: () => false, getSiteState: async () => 'none' });
+    return pg({ tool, args, target, nav: bag && bag.navGuard });
+  };
+  const tools = [byName('snapshot_interactive'), byName('click_element')];
+  let turn = 0;
+  const callModel = async () => {
+    turn += 1;
+    if (turn === 1) return { toolCalls: [{ id: 't1', name: 'snapshot_interactive', arguments: {} }] };
+    if (turn === 2) return { toolCalls: [{ id: 't2', name: 'click_element', arguments: { ref: '#1', on_new_tab: 'allow' } }] };
+    return {};
+  };
+  // 点击回执给结构化明确拒绝——元素身份已变，点击未执行（明确未分发证明）
+  fb.setClickReply({ ok: false, error: 'identity-changed', ref: 'omx-1' });
+  const r = await runToolLoop({
+    messages: [{ role: 'user', content: '下单并确认' }],
+    tools, callModel, gate, state: { navGuard: g }, maxSteps: 6,
+  });
+  assert.equal(r.stopReason, 'end');
+  const clickMsg = r.messages.filter((m) => m.role === 'tool' && m.name === 'click_element').at(-1);
+  assert.ok(clickMsg && clickMsg.isError, '明确拒绝按错误面返回');
+  await drainProbes(g); // 迟到候选探针落定（真实 tabs 事件登记的候选照常探针）
+  const cand = g.candidates[0];
+  assert.ok(cand, '候选照常登记（候选登记链不受回执结论影响）');
+  assert.ok(cand.probes.some((p) => p.verdict === 'verified-success'), '前置：迟到候选带成功证据');
+  const clickAct = g.actions.get(cand.actionIds[0]);
+  assert.equal(clickAct.kind, 'click', '归属到点击实例');
+  assert.equal(clickAct.status, 'pending_settle', '明确未分发的失败保持在可恢复态（不被迟到候选冲销成 cleared）');
+  assert.equal(clickAct.receiptConclusion, 'not-dispatched', '证据资格状态挂账：明确未分发');
+  const prop = await g.proposeCandidateTarget({ taskId: g.taskId });
+  assert.deepEqual(prop, { ...TARGET_INVALID }, '明确未分发实例的候选不得提案为目标');
+  const fin = await finishNavTurn(g, 'end');
+  assert.ok(fin && fin.terminal !== 'completed', `收尾不得 completed（失败交还，实得 ${JSON.stringify(fin)}）`);
 });
 
 test('验收 1i-M2：生产链登录墙阻断——候选探针判出登录墙即有范围阻断，生产 gate 不跟随被阻断候选，收尾交还', async () => {
@@ -787,7 +840,13 @@ const fakeTypeBrowser = ({ query, orderUrl, orderTitle, orderText,
   // onTypeInject 在写入注入发出时同步调用（测试在此时机 emitNewTab），typeStallMs>0 让注入
   // 回执晚一个宏任务到达（微任务里的候选探针链先跑完），typeDispatchUnknown 让回执带
   // dispatch-unknown 标志
-  onTypeInject = null, typeStallMs = 0, typeDispatchUnknown = false }) => {
+  onTypeInject = null, typeStallMs = 0, typeDispatchUnknown = false,
+  // R4-01：写入回执明确拒绝（identity-changed 等 = 本次输入未执行的未分发证明）——复现
+  // 「拒绝先到 / 候选先到」两方向的迟到候选冲销与目标提案资格
+  typeRefusal = null,
+  // R4-01：新页探针延迟（毫秒，只作用于 NEW 页的正文采集）——复现「候选在注入期间登记、
+  // 探针晚于拒绝回执才返回」的迟到证据时序（评审复现步骤 3）
+  probeStallMs = 0 }) => {
   const SRC = 1, NEW = 2;
   const SHOP = 'https://vela.test/search'; // 源页（搜索框所在页；路径与提交词都避开红线词表）
   const SIGNALS = { password: false, otpInputs: 0, oneCharInputs: 0, cardNumber: false };
@@ -832,8 +891,10 @@ const fakeTypeBrowser = ({ query, orderUrl, orderTitle, orderText,
         if (func === injected.typeByRef) {
           inj.push({ func: 'type', tabId: tid });
           if (onTypeInject) { try { onTypeInject(); } catch { /* 测试钩子异常不打断注入 */ } }
-          const row = { ok: true, typedLen: query.length, baseline: { title: '搜索页', chars: 120, nodes: 30 } };
-          if (typeDispatchUnknown) row.dispatchState = 'dispatch-unknown';
+          const row = typeRefusal
+            ? { ok: false, error: typeRefusal }
+            : { ok: true, typedLen: query.length, baseline: { title: '搜索页', chars: 120, nodes: 30 } };
+          if (!typeRefusal && typeDispatchUnknown) row.dispatchState = 'dispatch-unknown';
           if (typeStallMs > 0) return new Promise((res) => setTimeout(() => res([{ result: row }]), typeStallMs));
           return [{ result: row }];
         }
@@ -851,12 +912,14 @@ const fakeTypeBrowser = ({ query, orderUrl, orderTitle, orderText,
         }
         if (func === injected.extractArticle) {
           inj.push({ func: 'article', tabId: tid });
-          return [{
+          const articleRow = [{
             result: tid === SRC
               ? { url: SHOP, title: '搜索页', text: `在搜索框输入并提交${query}。`, stats: { iframes: 0 } }
               : { url: orderUrl, title: orderTitle, text: orderText, stats: { iframes: 0 } },
             documentId: tid === SRC ? 'doc-1' : 'doc-2', // R2-02：回执带出实际执行的文档身份
           }];
+          if (tid === NEW && probeStallMs > 0) return new Promise((res) => setTimeout(() => res(articleRow), probeStallMs));
+          return articleRow;
         }
         if (func === injected.overlayProbe) {
           inj.push({ func: 'overlay', tabId: tid });
@@ -1740,6 +1803,33 @@ test('验收 R3-03c：候选胜出先过资格筛选——零归属成功候选�
   assert.notEqual(prop.code, 'target-invalid', '不是无效目标');
 });
 
+// r43 S04-02：候选胜出与目标提案复用同一资格谓词（candidateQualified）——修复前两处各写
+// 一份且漂移（提案层漏查未闭合阻断）：较早候选带阻断时提案层仍选它、再被选中后的阻断检查
+// 打死 → target-invalid，池内较晚合法候选救不回来。修复后阻断检查并入池子过滤，带阻断的
+// 候选不参赛也不挡死别人
+test('验收 S04-02：胜出与提案同一资格谓词——较早候选带未闭合阻断不再挡死较晚合法候选', async () => {
+  const clk = mkClock();
+  const g = mkGuard(clk);
+  const a1 = clickInst(g, { key: 'click_element #1', tabId: 1 });
+  g.recordAttempt('click_element #1', true, 1, a1.actionId);
+  // 候选甲：唯一归属、探针成功，但目标 tab 有未闭合登录墙阻断事件
+  const cA = g.noteCandidate({ tabId: 2, openerTabId: 1, source: 'tabs-event', baseline: { submitWord: '提交订单', documentId: 42 } });
+  g.noteCandidatePermission(cA.candidateId, true);
+  probeOk(g, cA);
+  g.noteLoginWall({ tabId: 2, url: 'https://vela.test/login', wall: 'login-wall' });
+  clk.advance(10);
+  // 候选乙：晚于甲登记，同一实例唯一归属、无阻断、合法
+  const cB = g.noteCandidate({ tabId: 3, openerTabId: 1, source: 'tabs-event', baseline: { submitWord: '提交订单', documentId: 42 } });
+  assert.deepEqual(cB.actionIds, [a1.actionId], '乙唯一归属到在途点击实例');
+  g.noteCandidatePermission(cB.candidateId, true);
+  probeOk(g, cB);
+  const candB = g.candidates.find((c) => c.candidateId === cB.candidateId);
+  assert.equal(candB.superseded, false, '较晚合法候选不被带阻断候选压制（胜出筛选含阻断资格）');
+  const prop = await g.proposeCandidateTarget({ taskId: g.taskId });
+  assert.equal(prop.tabId, 3, '提案落到较晚合法候选（修复前选中带阻断的甲后被阻断检查打死 → target-invalid）');
+  assert.notEqual(prop.code, 'target-invalid', '不是无效目标');
+});
+
 // ---------- 验收 R3-01：提交候选先于写入回执——预挂提交记录 + 候选证据暂存 ----------
 
 // R3-01 生产复现（成功回执）：写入注入期间 Enter 开出新页、候选探针在回执前完成——修复前
@@ -1839,6 +1929,116 @@ test('验收 R3-01b：候选探针先于未知回执——未知结论不被候�
   const fin = await finishNavTurn(g, 'end');
   assert.equal([...g.actions.values()].find((e) => e.kind === 'type').status, 'dispatched-unknown-final', '收尾终判维持未知态（不被候选证据覆盖成成功）');
   assert.deepEqual(fin, { terminal: 'completed' }, '任务层面正常收尾（未知记录已按 unknownOut 记回执面）');
+});
+
+// ---------- 验收 R4-01：明确未分发的实例不被迟到候选冲销、其候选不得提案 ----------
+// R4 评审复现（真实 runToolLoop + fakeTypeBrowser + type_text）：写入回执明确拒绝
+//（identity-changed =「本次输入未执行」的未分发证明）后，迟到的候选探针仍把 pending_settle
+// 冲销成 cleared、finishNavTurn 变 completed；候选先到的反方向，拒绝回执保留失败但
+// proposeCandidateTarget 仍返回该候选 tab。修法：回执分类结论作为动作实例的证据资格状态挂账
+//（'pending' / 'verify-allowed' / 'not-dispatched' / 'unknown'）——明确未分发禁止消费迟到成功
+// 证据，其候选撤销目标提案资格（独立阻断证据不受影响）。
+
+// 方向一（拒绝先到，评审复现时序）：候选在注入期间登记（护栏尚挂）→ 新页探针 +10ms 返回
+// → 写入拒绝回执 +5ms 先到（明确未分发，观察护栏摘除、staged 记录删）→ 迟到探针 +10ms 返回成功
+test('验收 R4-01a：拒绝先到、候选迟到——明确未分发的失败不被迟到候选冲销，收尾不得 completed', async () => {
+  const clk = mkClock();
+  const QUERY = 'vela 协议';
+  const fb = fakeTypeBrowser({
+    query: QUERY, orderUrl: 'https://vela.test/results?q=vela%20协议', orderTitle: 'vela 协议 - 搜索',
+    orderText: `「${QUERY}」的搜索结果 约 1,234 条。`,
+    onTypeInject: () => fb.emitNewTab(), // 注入期间 Enter 开出新页（此刻候选观察护栏还挂着）
+    typeStallMs: 5, // 写入拒绝回执 +5ms 先到
+    probeStallMs: 10, // 新页正文探针 +10ms 迟到
+    typeRefusal: 'identity-changed', // 写入回执明确拒绝：本次输入未执行
+  });
+  const g = mkGuard(clk, async (id) => {
+    try { return await globalThis.chrome.tabs.get(id); } catch { return null; }
+  });
+  const gate = async ({ tool, args, bag }) => {
+    const target = await resolveTarget(tool, args, bag && bag.navGuard);
+    if (bag) bag.target = target;
+    const gv = bag && bag.navGuard ? await bag.navGuard.gateTool({ tool, args, target }) : null;
+    if (gv) return gv;
+    const pg = createPermGate({ getMode: () => 'bypassPermissions', isAllowed: () => false, getSiteState: async () => 'none' });
+    return pg({ tool, args, target, nav: bag && bag.navGuard });
+  };
+  const tools = [byName('snapshot_interactive'), byName('type_text')];
+  let turn = 0;
+  const callModel = async () => {
+    turn += 1;
+    if (turn === 1) return { toolCalls: [{ id: 'p1', name: 'snapshot_interactive', arguments: {} }] };
+    if (turn === 2) return { toolCalls: [{ id: 'p2', name: 'type_text', arguments: { ref: 1, text: QUERY, submit: true } }] };
+    return {};
+  };
+  const r = await runToolLoop({
+    messages: [{ role: 'user', content: `搜索 ${QUERY} 并确认结果` }],
+    tools, callModel, gate, state: { navGuard: g }, maxSteps: 6,
+  });
+  assert.equal(r.stopReason, 'end');
+  const typeMsg = r.messages.filter((m) => m.role === 'tool' && m.name === 'type_text').at(-1);
+  assert.ok(typeMsg && typeMsg.isError, '明确拒绝按错误面返回');
+  assert.ok(typeMsg.content.includes('本次输入未执行'), '回执明示本次输入未执行（未分发证明）');
+  await drainProbesType(g); // 迟到探针在工具返回后才落——排空守卫探针让它落地
+  const cand = g.candidates.find((c) => c.tabId === fb.NEW);
+  assert.ok(cand && cand.probes.some((p) => p.verdict === 'verified-success'), '前置：迟到候选已带成功证据');
+  const typeAct = [...g.actions.values()].find((e) => e.kind === 'type');
+  assert.ok(typeAct, '输入实例在账');
+  assert.equal(typeAct.status, 'pending_settle', '明确未分发的失败保持在可恢复态（不被迟到候选冲销成 cleared）');
+  assert.equal(typeAct.receiptConclusion, 'not-dispatched', '证据资格状态：明确未分发（回执分类结论挂账）');
+  const prop = await g.proposeCandidateTarget({ taskId: g.taskId });
+  assert.deepEqual(prop, { ...TARGET_INVALID }, '明确未分发实例的候选不得提案为目标');
+  const fin = await finishNavTurn(g, 'end');
+  assert.ok(fin && fin.terminal !== 'completed', `收尾不得 completed（失败交还，实得 ${JSON.stringify(fin)}）`);
+  assert.equal([...g.actions.values()].find((e) => e.kind === 'type').status, 'returned', '实例终判失败交还');
+});
+
+// 方向二（候选先到）：候选探针先成功（证据暂存预挂记录）、拒绝回执后到
+test('验收 R4-01b：候选先到、拒绝回执后到——失败保留，该候选不得提案为目标', async () => {
+  const clk = mkClock();
+  const QUERY = 'vela 协议';
+  const fb = fakeTypeBrowser({
+    query: QUERY, orderUrl: 'https://vela.test/results?q=vela%20协议', orderTitle: 'vela 协议 - 搜索',
+    orderText: `「${QUERY}」的搜索结果 约 1,234 条。`,
+    onTypeInject: () => fb.emitNewTab(), // 写入注入期间 Enter 开出新页（候选先于回执）
+    typeStallMs: 5, // 回执晚一个宏任务——候选探针链（全微任务）先完成
+    typeRefusal: 'identity-changed',
+  });
+  const g = mkGuard(clk, async (id) => {
+    try { return await globalThis.chrome.tabs.get(id); } catch { return null; }
+  });
+  const gate = async ({ tool, args, bag }) => {
+    const target = await resolveTarget(tool, args, bag && bag.navGuard);
+    if (bag) bag.target = target;
+    const gv = bag && bag.navGuard ? await bag.navGuard.gateTool({ tool, args, target }) : null;
+    if (gv) return gv;
+    const pg = createPermGate({ getMode: () => 'bypassPermissions', isAllowed: () => false, getSiteState: async () => 'none' });
+    return pg({ tool, args, target, nav: bag && bag.navGuard });
+  };
+  const tools = [byName('snapshot_interactive'), byName('type_text')];
+  let turn = 0;
+  const callModel = async () => {
+    turn += 1;
+    if (turn === 1) return { toolCalls: [{ id: 'p1', name: 'snapshot_interactive', arguments: {} }] };
+    if (turn === 2) return { toolCalls: [{ id: 'p2', name: 'type_text', arguments: { ref: 1, text: QUERY, submit: true } }] };
+    return {};
+  };
+  const r = await runToolLoop({
+    messages: [{ role: 'user', content: `搜索 ${QUERY} 并确认结果` }],
+    tools, callModel, gate, state: { navGuard: g }, maxSteps: 6,
+  });
+  assert.equal(r.stopReason, 'end');
+  await drainProbesType(g);
+  const cand = g.candidates.find((c) => c.tabId === fb.NEW);
+  assert.ok(cand && cand.probes.some((p) => p.verdict === 'verified-success'), '前置：候选证据先到（verified-success）');
+  const typeAct = [...g.actions.values()].find((e) => e.kind === 'type');
+  assert.ok(typeAct, '输入实例在账');
+  assert.ok(typeAct.status === 'settled-failed' || typeAct.status === 'pending_settle', `拒绝回执后到：失败保留（暂存证据随预挂记录作废，实得 ${typeAct.status}）`);
+  const prop = await g.proposeCandidateTarget({ taskId: g.taskId });
+  assert.deepEqual(prop, { ...TARGET_INVALID }, '明确未分发实例的候选不得提案（修复前返回候选 tab）');
+  assert.equal(typeAct.receiptConclusion, 'not-dispatched', '证据资格状态：明确未分发');
+  const fin = await finishNavTurn(g, 'end');
+  assert.ok(fin && fin.terminal !== 'completed', `收尾不得 completed（实得 ${JSON.stringify(fin)}）`);
 });
 
 // ---------- S03 内核测试：navLinkProbe 真实命中位置（假 DOM 直驱真实注入函数） ----------

@@ -21,6 +21,7 @@ import {
   LEDGER_TERMINAL_STATES, LEDGER_TRANSITIONS, RETRY_OPEN_FAILURE_STATES, LEDGER_ACTION_KINDS,
   ASSOCIATE_WINDOW_MS, MAX_UNSETTLED_ACTIONS, MAX_CANDIDATES_PER_ACTION, deriveAttempts,
   CANDIDATE_FIELDS, TARGET_FIELDS, TARGET_INVALID, createHoldStore, SUBMIT_KEY_PREFIX,
+  RECEIPT_CONCLUSIONS,
 } from './nav-contracts.js';
 
 // R2-01：提交语义的代输入实例（retryKey 带 submit 前缀）与 click/nav 同样具有「产生新页」的
@@ -267,8 +268,20 @@ export function createNavGuard(deps = {}) {
       windowDeadlineTs: null,
       dispatchedTs: null,
       settledTs: null,
+      receiptConclusion: 'pending', // r43 R4-01：证据资格状态（回执分类后由工具层 markReceiptConclusion 挂账）
     });
     return { actionId: id, retryOfActionId: retryOf };
+  };
+
+  // r43 R4-01：回执分类结论挂账（见 nav-contracts RECEIPT_CONCLUSIONS 注释）。工具层在
+  // classifyReceipt 出结论的各分支调用；幂等可覆写（同一次分发先 classify 成功后子步骤
+  // 异常改判 unknown 的路径以最后一次分类为准），实例不存在 / 结论值非法时拒绝不动账
+  g.markReceiptConclusion = (actionId, conclusion) => {
+    const e = g.actions.get(actionId);
+    if (!e) return { ok: false, reason: 'unknown-action' };
+    if (!RECEIPT_CONCLUSIONS.includes(conclusion)) return { ok: false, reason: 'unknown-conclusion' };
+    e.receiptConclusion = conclusion;
+    return { ok: true, receiptConclusion: e.receiptConclusion };
   };
 
   // 按冻结转移表结算一次（终态幂等不改；非法转移拒绝不动账）。效果段管实例域：
@@ -1202,6 +1215,13 @@ export function createNavGuard(deps = {}) {
         for (const aid of cand.actionIds) {
           const e = g.actions.get(aid);
           if (!e || LEDGER_TERMINAL_STATES.includes(e.status)) continue;
+          // r43 R4-01：明确未分发（结构化拒绝 = 本次输入未执行的未分发证明）的实例不再消费
+          // 迟到成功证据——评审复现表：拒绝回执先到（pending_settle）→ 候选探针后到 → 被
+          // 冲销成 cleared、finishNavTurn 变 completed，与工具回执「本次输入未执行」矛盾。
+          // 证据资格已挂账（markReceiptConclusion 'not-dispatched'），这里按资格跳过冲销；
+          // unknown 实例由冻结转移表兜底（dispatched-unknown 无 settled-success 出边，
+          // settleInstanceSuccess 自拒）。独立阻断证据（上方 loginWall 等分支）不受影响
+          if (e.receiptConclusion === 'not-dispatched') continue;
           // R2-01：提交语义输入实例先核销仍在待验证的提交记录（expectSubmit 挂的）——
           // 与原页快照验证成功同一条结算路径（noteArrival ok → recordAttempt(false) →
           // 实例结算），核销后实例已成终态，下面的通用结算自然跳过。候选证据先到、原页
@@ -1273,18 +1293,28 @@ export function createNavGuard(deps = {}) {
     return { ok: true, permissionState: cand.permissionState };
   };
 
+  // r43 R4-01 + S04-02：候选资格单一谓词——胜出筛选与目标提案共同消费，不再两处各写一份
+  //（漂移点：提案层此前漏查未闭合阻断，胜出层查；带阻断的较早候选把提案打死成 target-invalid，
+  // 较晚合法候选救不回来）。R4-01 增补：唯一归属动作的证据资格是明确未分发 / 未知的候选
+  // 不合格（回执分类结论挂账，markReceiptConclusion）——拒绝回执后提案不再返回该候选 tab，
+  // 未知回执场景同样拿不到目标提案（评审复现两行）。归属动作查不到按不合格算（保守）
+  const candidateQualified = (c) => !c.superseded && !c.ambiguous
+    && Array.isArray(c.actionIds) && c.actionIds.length === 1
+    && c.permissionState === 'granted'
+    && c.probes.some((pr) => pr.verdict === 'verified-success')
+    && (() => {
+      const owner = g.actions.get(c.actionIds[0]);
+      return !!owner && owner.receiptConclusion !== 'not-dispatched' && owner.receiptConclusion !== 'unknown';
+    })()
+    && !unclosedEvents().some((e) => e.tabIds.has(c.tabId));
+
   // 多成功候选选取（D2④）：最早验证成功者胜（detectedTs 最小且证据等价），其余 superseded
   //（诊断保留，不删账）。r43 R3-03：胜出先过资格筛选（唯一归属 + 权限已过 + 目标 tab 无
   // 未闭合阻断）——修复前只筛 verified-success，较早的零归属 / 歧义候选会把后续合法候选标
   // superseded，提案层资格过滤后池子清空 → target-invalid
   const resolveCandidateWinner = () => {
-    const qualified = (c) => !c.superseded && !c.ambiguous
-      && Array.isArray(c.actionIds) && c.actionIds.length === 1
-      && c.permissionState === 'granted'
-      && c.probes.some((pr) => pr.verdict === 'verified-success')
-      && !unclosedEvents().some((e) => e.tabIds.has(c.tabId));
     const winners = g.candidates
-      .filter(qualified)
+      .filter(candidateQualified)
       .sort((a, b) => a.detectedTs - b.detectedTs);
     if (winners.length < 2) return winners[0] || null;
     const w = winners[0];
@@ -1301,21 +1331,17 @@ export function createNavGuard(deps = {}) {
   };
 
   // 目标提案（D2④ 条件冻结）：候选合法 + tab 存活 + verified-success + 无优先阻断 + 权限已过。
-  // 触发点冻结在 nextToolGate 与 resolveTarget 同点串行（接线在 browser-tools / tool-loop）
+  // 触发点冻结在 nextToolGate 与 resolveTarget 同点串行（接线在 browser-tools / tool-loop）。
+  // r43 S04-02：资格谓词与胜出筛选同源（candidateQualified）——未闭合阻断检查从「选中后
+  // 单查」并入池子过滤，带阻断的较早候选不再挡死池内较晚合法候选
   g.proposeCandidateTarget = async ({ taskId, actionId } = {}) => {
     // r43 R2-03（B02）：目标提案要求有效且唯一的归属——只排除 ambiguous 不够，零归属候选
     //（opener 上没有在途动作）同样不是任何已记账动作的结果页，提案会把无关页当成任务目标
-    const ok = (c) => !c.superseded && !c.ambiguous
-      && c.actionIds.length === 1
-      && c.permissionState === 'granted'
-      && c.probes.some((pr) => pr.verdict === 'verified-success');
-    const pool = g.candidates.filter(ok);
+    const pool = g.candidates.filter(candidateQualified);
     let cand = null;
     if (actionId) cand = pool.find((c) => c.actionIds.includes(actionId)) || null;
     if (!cand) cand = pool.sort((a, b) => a.detectedTs - b.detectedTs)[0] || null;
     if (!cand || cand.tabId == null) return { ...TARGET_INVALID };
-    // 无优先阻断：目标 tab 有未闭合阻断事件 → 不提案
-    if (unclosedEvents().some((e) => e.tabIds.has(cand.tabId))) return { ...TARGET_INVALID };
     // tab 存活（deps.getTab 在场才复核；不在场按候选账本存活口径）
     if (getTab) {
       const tab = await getTab(cand.tabId);

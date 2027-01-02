@@ -322,6 +322,31 @@ export function isKnownPageRefusal(err) {
   return PAGE_REFUSAL_TEXT_PREFIXES.some((p) => s.startsWith(p));
 }
 
+// classifyReceipt：完整回执统一分类（R3-07）——LLM type / LLM click / SW type / SW click 四条
+// 消费路径共用同一次序，分类不再各写一份（修复前 type 路径只看错误串命中词表、缺 ok:false 的
+// 形状不可信回执也判确定性失败；成功回执带 uncertain / error 冲突标志会被当成功，与点击 / SW
+// 路径（要求 ok===false）两端漂移）。次序固定：
+//   1. 未知标志（dispatch-unknown / uncertain）、缺失结果、非法形状、矛盾字段（成功带 error）
+//      → 'unknown'（结果未知，调用方按未知结果收口：保留 executionHold、不计普通失败）；
+//   2. 明确 ok:false 且错误属已知未分发拒绝（isKnownPageRefusal：结构化码 + 内核文案）→
+//      'refusal'（带页内码 code，调用方按确定性失败处理）；
+//   3. 明确 ok:true 且无冲突标志 → 'success'；
+//   4. 其余一律 'unknown'（ok:false 但错误分类不可信 / ok 缺失或非布尔，兜底保守）。
+export function classifyReceipt(r) {
+  if (!r || typeof r !== 'object' || Array.isArray(r)) return { verdict: 'unknown' };
+  if (r.dispatchState === 'dispatch-unknown' || r.uncertain === true) return { verdict: 'unknown' };
+  const err = typeof r.error === 'string' ? r.error : '';
+  if (r.ok === false) {
+    if (isKnownPageRefusal(err)) return { verdict: 'refusal', code: err };
+    return { verdict: 'unknown' };
+  }
+  if (r.ok === true) {
+    if (err) return { verdict: 'unknown' };
+    return { verdict: 'success' };
+  }
+  return { verdict: 'unknown' };
+}
+
 // 传输帧加法载荷（SW / client 入口用）：旧 code/message 字段原样保留（无码错误 fallbackCode
 // 兜底，形状与旧接线一致），结构化错误追加 K6 字段——下游据 deterministic 判定，传输兼容面
 // 零破坏。K6 四码装 navCode（code 槽留旧码）；「保留原码」出口只有 deterministic/dispatchState。

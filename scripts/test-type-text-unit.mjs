@@ -308,6 +308,64 @@ test('type_text 执行链（R2-11 回执统一分类）：空回执 / 未知标�
   }
 });
 
+test('type_text 执行链（R3-07 ①缺 ok）：已知拒绝码但缺 ok:false——形状不可信按未知收口，不判确定性失败', async () => {
+  // 点击 / SW 路径本来要求 ok===false 才判确定性；type 路径此前只看错误串命中词表（r.ok !== true
+  // && isKnownPageRefusal）——缺 ok:false 的回执也判确定性失败：hold 解除 + 记一次普通失败 +
+  // 实例 pending_settle，两端分类出现差异。统一后按未知结果收口
+  const env = fakeChromeForRun({ kernel: { error: 'identity-changed' } });
+  const s = setup();
+  const r = await withChrome(env, () => TYPE_TOOL.run({ ref: 3, text: '张三' }, s.ctx));
+  assert.equal(r.isError, true, '缺 ok:false 的回执按未知收口（修复前判确定性 identityChanged 失败）');
+  assert.ok(!String(r.text).includes('本次输入未执行'), '未知收口不声明未执行；实际：' + String(r.text).slice(0, 120));
+  assert.equal(k6Field(r.text, 'deterministic'), 'false', '形状不可信不判确定性（修复前 true）');
+  assert.equal(k6Field(r.text, 'dispatchState'), 'dispatch-unknown');
+  const k = s.nav.typeTextKey({ desc: '<input「收件人」>', text: '张三' });
+  assert.equal(s.nav.attempts.get(k), undefined, '不计普通失败次数（修复前 count=1）');
+  const inst = [...s.nav.actions.values()].find((e) => e.kind === 'type');
+  assert.equal(inst && inst.status, 'dispatched-unknown', '实例进未知态（修复前 pending_settle）');
+});
+
+test('type_text 执行链（R3-07 ②uncertain 单标志）：与成功并存——不给成功回执，按未知收口', async () => {
+  const env = fakeChromeForRun({ kernel: { ok: true, typedLen: 5, uncertain: true } });
+  const s = setup();
+  const r = await withChrome(env, () => TYPE_TOOL.run({ ref: 3, text: '张三' }, s.ctx));
+  assert.equal(r.isError, true, 'uncertain 单标志 → 未知收口（修复前按成功回执「已输入 5 个字符」）');
+  assert.ok(String(r.text).includes(TYPE_TEXT_MESSAGES.uncertain), '带不确定文案；实际：' + String(r.text).slice(0, 120));
+  assert.equal(k6Field(r.text, 'deterministic'), 'false');
+  assert.equal(k6Field(r.text, 'dispatchState'), 'dispatch-unknown');
+  const k = s.nav.typeTextKey({ desc: '<input「收件人」>', text: '张三' });
+  assert.equal(s.nav.attempts.get(k), undefined, '不记成功清键也不记失败');
+  assert.equal(s.nav.pendingFor(7).length, 0, '不登记提交待验证');
+  const inst = [...s.nav.actions.values()].find((e) => e.kind === 'type');
+  assert.equal(inst && inst.status, 'dispatched-unknown', '实例进未知态（修复前 settled-success）');
+});
+
+test('type_text 执行链（R3-07 ③矛盾字段）：成功回执携带 error——不给成功面，按未知收口', async () => {
+  const env = fakeChromeForRun({ kernel: { ok: true, typedLen: 5, error: 'identity-changed' } });
+  const s = setup();
+  const r = await withChrome(env, () => TYPE_TOOL.run({ ref: 3, text: '张三' }, s.ctx));
+  assert.equal(r.isError, true, '成功带 error → 未知收口（修复前按成功回执）');
+  assert.ok(String(r.text).includes(TYPE_TEXT_MESSAGES.uncertain), '带不确定文案；实际：' + String(r.text).slice(0, 120));
+  const inst = [...s.nav.actions.values()].find((e) => e.kind === 'type');
+  assert.equal(inst && inst.status, 'dispatched-unknown', '实例进未知态（修复前 settled-success）');
+});
+
+test('type_text 执行链（R3-07 ④敏感实例收场）：sensitive 硬拒回执文本口径不变，实例显式 cancelled', async () => {
+  // 明确 ok:false 的已知拒绝仍是确定性失败（deterministic=true / not-dispatched、不进重试账本）；
+  // 实例此前滞留 dispatched 占未决额度（Codex 复现表第三行）——显式转 cancelled
+  const env = fakeChromeForRun({ kernel: { ok: false, error: 'sensitive' } });
+  const s = setup();
+  const r = await withChrome(env, () => TYPE_TOOL.run({ ref: 3, text: '张三' }, s.ctx));
+  assert.equal(r.isError, true);
+  assert.ok(String(r.text).startsWith(TYPE_TEXT_MESSAGES.sensitive), '敏感硬拒文案不变；实际：' + String(r.text).slice(0, 80));
+  assert.equal(k6Field(r.text, 'deterministic'), 'true', '明确 ok:false 的已知拒绝仍是确定性失败');
+  assert.equal(k6Field(r.text, 'dispatchState'), 'not-dispatched');
+  const k = s.nav.typeTextKey({ desc: '<input「收件人」>', text: '张三' });
+  assert.equal(s.nav.attempts.get(k), undefined, 'sensitive 不进重试账本（既有口径）');
+  const inst = [...s.nav.actions.values()].find((e) => e.kind === 'type');
+  assert.equal(inst && inst.status, 'cancelled', '敏感硬拒实例显式 cancelled（修复前滞留 dispatched）');
+});
+
 test('type_text 执行链：同动作原样重试 ≤1——两次失败后第三次在重试预检就被拦，返回五字段 JSON', async () => {
   const env = fakeChromeForRun({ kernel: { ok: false, error: 'write-failed' } });
   const { nav, ctx } = setup();

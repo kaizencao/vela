@@ -487,6 +487,10 @@ test('接线结构钉：SW om:page-snapshot / om:page-click 处理端（页内�
   assert.ok(src.includes('const PAGE_ACT_NAV_GRACE_MS = 600'));
   assert.ok(src.includes("navError('click-failed'"), 'click do 明确失败改走 navError（K6 stale_ref/ref-unknown）');
   assert.ok(src.includes("navError('tab-gone', '目标标签页已关闭或不存在'"), 'do tab-gone 改走 navError');
+  // R3-07：click / type 两条 do 路径的回执分类统一走 classifyReceipt（与 LLM 侧同一次序：
+  // 未知标志 / 缺失结果 / 矛盾字段 → 未知收口；明确 ok:false + 已知拒绝才确定性失败）
+  assert.ok((src.match(/classifyReceipt\(/g) || []).length >= 2, 'click 与 type 两处消费点都走统一分类函数（R3-07）');
+  assert.ok(src.includes("from '../llm/nav-contracts.js'") && src.includes('classifyReceipt'), '分类函数从契约单一源 import');
 });
 
 test('接线结构钉：server.js requestExt 的 failText 加法可选参数（缺省保既有文案逐字节）', () => {

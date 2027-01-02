@@ -242,3 +242,28 @@ test('click 账本（r43 B12）：SW uncertain 回执（ok + dispatchState=dispa
   assert.equal(inst && inst.status, 'dispatched-unknown', '实例进独立未知态（修复前 settled-success）');
   assert.equal(nav.holds.holdsForTask(nav.taskId).length, 1, 'hold 记录保持');
 });
+
+test('click 账本（R3-07 回执统一分类）：uncertain 单标志 / 成功带 error 矛盾回执——不声明已点击、实例进未知态', async () => {
+  // ① uncertain 单标志与成功并存：修复前 ok=true 直接落成功面（「已点击 omx-3」+ settled-success
+  // + 解除 hold），允许后续自动重发已可能发生的点击；统一分类后成功要求无冲突标志
+  let nav = seedSnap(mkNav());
+  let env = fakeClickChrome({ clickResults: [{ ok: true, clicked: 'omx-3', uncertain: true }] });
+  let out = await withChrome(env, () => CLICK_TOOL.run({ ref: 3 }, mkCtx(nav)));
+  assert.equal(out && out.isError, true, 'uncertain 单标志按未知收口（修复前按成功回执「已点击」）');
+  assert.ok(!String(out.text).includes('已点击'), `不声明已点击；实际：${String(out.text).slice(0, 120)}`);
+  assert.ok(String(out.text).includes('deterministic=false') && String(out.text).includes('dispatchState=dispatch-unknown'), '带 K6 未知块');
+  assert.equal(nav.attempts.get('click_element omx-3'), undefined, '不计普通失败次数');
+  let inst = [...nav.actions.values()].find((e) => e.kind === 'click');
+  assert.equal(inst && inst.status, 'dispatched-unknown', '实例进未知态（修复前 settled-success）');
+  assert.equal(nav.holds.holdsForTask(nav.taskId).length, 1, 'hold 记录保持');
+
+  // ② 矛盾字段：成功回执携带 error——结果自相矛盾，不给成功面（修复前按成功回执）
+  nav = seedSnap(mkNav());
+  env = fakeClickChrome({ clickResults: [{ ok: true, clicked: 'omx-3', error: 'identity-changed' }] });
+  out = await withChrome(env, () => CLICK_TOOL.run({ ref: 3 }, mkCtx(nav)));
+  assert.equal(out && out.isError, true, '成功带 error 按未知收口（修复前按成功回执「已点击」）');
+  assert.ok(!String(out.text).includes('已点击'), `不声明已点击；实际：${String(out.text).slice(0, 120)}`);
+  assert.equal(nav.attempts.get('click_element omx-3'), undefined, '不计普通失败次数');
+  inst = [...nav.actions.values()].find((e) => e.kind === 'click');
+  assert.equal(inst && inst.status, 'dispatched-unknown', '实例进未知态');
+});

@@ -28,7 +28,7 @@ import {
   NAV_ERROR_FIELDS, NAV_ERROR_JSON_FIELDS, NAV_ERROR_TEXT_FIELDS, NAV_ERROR_TEXT_PREFIX, formatNavErrorText,
   HOLD_RECORD_FIELDS, HOLD_SOURCES, HOLD_REFUSE_TEXT, HOLD_CARD_LINE,
   semanticKeyOf, createHoldStore, pageRefusalK6,
-  PAGE_REFUSAL_CODES, PAGE_REFUSAL_TEXT_PREFIXES, isKnownPageRefusal,
+  PAGE_REFUSAL_CODES, PAGE_REFUSAL_TEXT_PREFIXES, isKnownPageRefusal, classifyReceipt,
 } from '../src/llm/nav-contracts.js';
 import * as extContracts from '../src/llm/nav-contracts.js';
 import { createDeliveryLedger } from '../src/llm/nav-guard.js';
@@ -119,11 +119,42 @@ test('isKnownPageRefusal：已知未分发拒绝判定（结构化码 + 内核�
   const inj = read('../src/content/injected.js');
   assert.ok(inj.includes("'ref 已过期（页面可能已重渲染或已跳转），请重新 snapshot_interactive'"), '内核 ref 过期文案在场');
   assert.ok(inj.includes("'该元素不是文本输入框（page_type 只支持 input 与 textarea）'"), '内核非输入框文案在场');
-  // 双入口单一源钉：LLM 工具链与 SW do 都走 isKnownPageRefusal（R2-11 统一回执分类顺序）
+  // 双入口单一源钉（R3-07 演进）：LLM 工具链与 SW do 都走 classifyReceipt——共用判定收进
+  // 统一分类函数（内部消费 isKnownPageRefusal），四条消费路径同一次序防漂移
   const bt = read('../src/llm/browser-tools.js');
-  assert.ok(bt.includes('isKnownPageRefusal'), 'browser-tools 点击/写入回执走共用判定');
+  assert.ok(bt.includes('classifyReceipt'), 'browser-tools 点击/写入回执走统一分类函数');
   const sw = read('../src/background/service-worker.js');
-  assert.ok(sw.includes('isKnownPageRefusal'), 'SW click/type do 走共用判定');
+  assert.ok(sw.includes('classifyReceipt'), 'SW click/type do 走统一分类函数');
+});
+
+// ---------- R3-07：完整回执统一分类——classifyReceipt 单一分类源 ----------
+
+test('classifyReceipt：完整回执统一分类（LLM type / LLM click / SW type / SW click 四条消费路径同一次序）——未知标志、缺失结果、非法形状、矛盾字段一律 unknown；明确 ok:false 且错误属已知未分发拒绝才 refusal；明确成功且无冲突标志才 success', () => {
+  // 1. 未知标志 / 缺失结果 / 非法形状 / 矛盾字段 → unknown（保守收口，调用方按未知结果处理）
+  assert.equal(classifyReceipt(undefined).verdict, 'unknown', '缺失结果（null/undefined）');
+  assert.equal(classifyReceipt(null).verdict, 'unknown');
+  assert.equal(classifyReceipt('ok').verdict, 'unknown', '非法形状（非对象）');
+  assert.equal(classifyReceipt([]).verdict, 'unknown', '非法形状（数组）');
+  assert.equal(classifyReceipt({}).verdict, 'unknown', '缺 ok：结果标志缺失（修复前 type 路径 error 命中词表就判确定性失败）');
+  assert.equal(classifyReceipt({ error: 'identity-changed' }).verdict, 'unknown', '已知拒绝码但缺 ok:false——回执形状不可信（R3-07 复现表第一行）');
+  assert.equal(classifyReceipt({ ok: 1, typedLen: 2 }).verdict, 'unknown', 'ok 非布尔：形状不可信');
+  assert.equal(classifyReceipt({ ok: true, typedLen: 5, uncertain: true }).verdict, 'unknown', 'uncertain 单标志与成功并存（R3-07 复现表第二行）');
+  assert.equal(classifyReceipt({ ok: true, typedLen: 5, error: 'identity-changed' }).verdict, 'unknown', '矛盾字段：成功回执携带 error');
+  assert.equal(classifyReceipt({ ok: true, typedLen: 5, dispatchState: 'dispatch-unknown' }).verdict, 'unknown', '显式未知标志（R2-11 既有口径保持）');
+  assert.equal(classifyReceipt({ ok: false, error: 'kernel-junk-unknown' }).verdict, 'unknown', 'ok:false 但错误分类不可信——不判确定拒绝（R2-11 既有口径保持）');
+  // 2. 明确 ok:false 且错误属已知未分发拒绝（结构化码 + 内核文案）→ refusal（带页内码）
+  assert.deepEqual(classifyReceipt({ ok: false, error: 'identity-changed' }), { verdict: 'refusal', code: 'identity-changed' });
+  assert.deepEqual(classifyReceipt({ ok: false, error: 'ref-stale' }), { verdict: 'refusal', code: 'ref-stale' });
+  assert.deepEqual(classifyReceipt({ ok: false, error: 'sensitive' }), { verdict: 'refusal', code: 'sensitive' });
+  assert.deepEqual(classifyReceipt({ ok: false, error: 'write-failed' }), { verdict: 'refusal', code: 'write-failed' });
+  assert.deepEqual(
+    classifyReceipt({ ok: false, error: 'ref 已过期（页面可能已重渲染或已跳转），请重新 snapshot_interactive' }),
+    { verdict: 'refusal', code: 'ref 已过期（页面可能已重渲染或已跳转），请重新 snapshot_interactive' },
+    '内核纯文案拒绝同为未分发证明（词表镜像）',
+  );
+  // 3. 明确成功且不存在冲突标志 → success（附加非冲突字段照常成功）
+  assert.deepEqual(classifyReceipt({ ok: true, typedLen: 5 }), { verdict: 'success' });
+  assert.deepEqual(classifyReceipt({ ok: true, typedLen: 5, note: '敏感输入框', url: 'https://sample.test/a' }), { verdict: 'success' }, '非冲突附加字段不降格');
 });
 
 // ---------- mainDomain 四类用例 ----------
@@ -487,7 +518,7 @@ test('r43 镜像一致性：bridge/agents/contracts.js 与扩展权威源逐导�
   //（按行为面比对）；EXT_ONLY / BRIDGE_ONLY = 单端独有（运行时文案上限 / 桥链 helper，无共享
   // 常量面，各自列明——新独有导出必须登记进对应清单才许过闸）
   const FUNCS_NAMES = ['createHoldStore', 'deriveAttempts', 'formatNavErrorText', 'navError', 'navErrorBlock', 'navErrorPayload', 'semanticKeyOf', 'semanticNormText', 'semanticNormUrl', 'semanticTextHash'];
-  const EXT_ONLY = ['NAV_DETOUR_LIMIT', 'NAV_MESSAGES', 'NAV_QUIET_MS', 'NAV_REDLINE_MESSAGE', 'NAV_TIMEOUT_MS', 'PAGE_REFUSAL_CODES', 'PAGE_REFUSAL_TEXT_PREFIXES', 'RETRY_LIMIT', 'RETURN_SCHEMA_KEYS', 'SUBMIT_KEY_PREFIX', 'TERMINAL_STATES', 'TYPE_TEXT_MESSAGES', 'isKnownPageRefusal', 'pageRefusalK6'];
+  const EXT_ONLY = ['NAV_DETOUR_LIMIT', 'NAV_MESSAGES', 'NAV_QUIET_MS', 'NAV_REDLINE_MESSAGE', 'NAV_TIMEOUT_MS', 'PAGE_REFUSAL_CODES', 'PAGE_REFUSAL_TEXT_PREFIXES', 'RETRY_LIMIT', 'RETURN_SCHEMA_KEYS', 'SUBMIT_KEY_PREFIX', 'TERMINAL_STATES', 'TYPE_TEXT_MESSAGES', 'classifyReceipt', 'isKnownPageRefusal', 'pageRefusalK6'];
   const BRIDGE_ONLY = ['APPROVAL_OUTCOME_EXITS', 'approvalRefusalText', 'createDeliverySlot', 'navApprovalBlock'];
   const sortedNames = (a) => [...a].sort();
   assert.deepEqual(Object.keys(extContracts).sort(), sortedNames([...MIRROR_EXPORTS, ...FUNCS_NAMES, ...EXT_ONLY]),

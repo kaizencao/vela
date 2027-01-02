@@ -402,16 +402,20 @@ export function createHub() {
     }
   }
 
-  // perm.recovery 的状态源（K5）：按「最后见过的 seq」给出发过的审批的权威状态
-  //（open=卡还挂着 / settled=已收场带结果）。形状钉 PERM_RECOVERY_REQUEST_ITEM_FIELDS。
+  // perm.recovery 的状态源（K5）：给出发过的审批的权威状态（open=卡还挂着 / settled=已收场
+  // 带结果）。形状钉 PERM_RECOVERY_REQUEST_ITEM_FIELDS。
   // B09 口径：open 的审批不受 sinceSeq 过滤——UI 侧先 replay 推进 lastSeq 再来查询，
   // sinceSeq 可能已越过发卡帧（审批帧甚至已被环形缓冲挤出），按 seq 滤会把仍挂着、
-  // 需要补回的当前有效审批漏掉；settled 保持原口径：状态变化晚于 sinceSeq 才返回
-  //（补收场状态，已见过的收场不重发）。
+  // 需要补回的当前有效审批漏掉。
+  // R3-06：settled 同样不再按 seq 过滤——快照是「完整有效审批集合」（open 全量 + settled
+  // 全量，口径与 sinceSeq 无关）。用户 respond 的收场 settledEvent=null 不发事件帧，replay
+  // 永远只有发卡帧；按发卡 emitSeq 滤 settled 会把「已结算」从快照里滤没，UI 把「对账 ok」
+  // 当「桥侧确认当前卡还开着」释放卡锁，重新开放已结算的失效旧卡（验收 7d）。对账逐条
+  // 幂等：release 已释放的锁是 no-op，settled 不补卡。sinceSeq 参数保留（op 契约形状不变），
+  // 不再参与过滤。
   function recoveryRequests(session, turnId, sinceSeq) {
     const items = [];
     for (const rec of session.permLog.values()) {
-      if (rec.state !== 'open' && rec.emitSeq <= sinceSeq) continue;
       if (turnId != null && rec.turnId !== turnId) continue;
       items.push({
         requestId: rec.requestId,

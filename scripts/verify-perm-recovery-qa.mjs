@@ -391,12 +391,12 @@ section('B09③ 恢复核验失败保持禁用（recoverPermissions 三态结果
   ok(at > 0, 'recoverPermissions 存在');
   const end = src.indexOf('\n  // ---- 设置页', at);
   const seg = src.slice(at, end);
-  ok(/return 'failed'/.test(seg), 'B09：核验失败返回 failed（不再静默吞掉）');
-  ok(/return 'ok'/.test(seg) && /return 'unsupported'/.test(seg), 'B09：ok / unsupported 与 failed 三态可分');
+  ok(/return \{ status: 'failed'/.test(seg), 'B09：核验失败返回 failed（不再静默吞掉；R3-06 起对象形带 currentOpen）');
+  ok(/return \{ status: 'ok'/.test(seg) && /return \{ status: 'unsupported'/.test(seg), 'B09：ok / unsupported 与 failed 三态可分（R3-06 起对象形）');
   const fin = src.indexOf('permRecoveryVerifying = false');
-  const finSeg = src.slice(fin, fin + 900);
+  const finSeg = src.slice(fin, fin + 1400); // R3-06：finally 注释加长，窗口随之放宽
   ok(finSeg.includes('permRespond.lock('), 'B09：核验未完成 → 显式 lock 保持禁用');
-  ok(/recoveryResult === 'ok'/.test(finSeg) || /!== 'ok'/.test(finSeg), 'B09：finally 按对账结果分流开放/禁用');
+  ok(/recoveryResult\?\.status === 'ok'/.test(finSeg), 'B09：finally 按对账结果分流开放/禁用（R3-06：对象形 status）');
 }
 
 section('B09④ perm.recovery 覆盖当前有效审批：open 不受 sinceSeq 过滤 + 挤出兜底');
@@ -408,19 +408,22 @@ section('B09④ perm.recovery 覆盖当前有效审批：open 不受 sinceSeq �
   const open = hub.recoveryRequests(s, null, cardSeq);
   eq(open.map((i) => i.state), ['open'], 'B09：open 审批不受 sinceSeq 过滤（当前有效审批必须补回）');
   eq(open[0].requestId, [...s.pending.keys()][0], 'B09：补回的正是这张挂着卡');
-  // settled 保持原口径：状态变化不晚于 sinceSeq → 不重发；晚于 → 补收场状态
+  // R3-06 口径取代 B09 旧 settled 过滤：respond 收场不发事件帧，按发卡 seq 滤 settled 会把
+  // 已结算审批从权威快照里滤没（UI 把「对账 ok」当「桥侧确认还开着」，重新开放已结算的卡）
   hub.respondPermission(s, [...s.pending.keys()][0], 'allow');
   await p1;
-  eq(hub.recoveryRequests(s, null, cardSeq).length, 0, 'B09：settled 且变化早于 sinceSeq → 不重发（已见过的收场）');
+  eq(hub.recoveryRequests(s, null, cardSeq).map((i) => i.state), ['settled'],
+    'R3-06：已结算（respond 收场、无事件帧）进权威快照——不再按发卡 seq 滤没');
   eq(hub.recoveryRequests(s, null, cardSeq - 1).map((i) => i.state), ['settled'],
-    'B09：settled 且变化晚于 sinceSeq → 返回（补收场状态）');
+    'R3-06：快照口径与 sinceSeq 无关（完整有效审批集合）');
   // permLog 挤出兜底：open 登记被挤出登记簿时卡还挂着，从 pending 补回
   const p2 = hub.requestPermission(s, { title: '挤出后仍有效' }, { sessionCtx: ctx });
   const rid2 = [...s.pending.keys()][0];
   s.permLog.delete(rid2); // 模拟 PERM_LOG_LIMIT 溢出把 open 登记挤出
   const backstop = hub.recoveryRequests(s, null, s.seq);
-  eq(backstop.map((i) => i.state), ['open'], 'B09：permLog 被挤出的 open 审批从 pending 兜底补回');
-  eq(backstop[0].requestId, rid2, 'B09：兜底条目身份正确');
+  // R3-06：快照是完整有效审批集合——settled p1 也返回，挤出兜底的 open 照样补回（排序：登记簿在前、pending 兜底在后）
+  eq(backstop.map((i) => i.state), ['settled', 'open'], 'B09：permLog 被挤出的 open 审批从 pending 兜底补回（R3-06 起 settled 同在快照）');
+  eq(backstop[1].requestId, rid2, 'B09：兜底条目身份正确');
   hub.abortAllPermissions(ctx);
   await p2.catch(() => {});
 }
@@ -736,8 +739,8 @@ section('hub：perm.recovery 状态源——只给发过的审批、形状逐字
   }
   const byTurn = hub.recoveryRequests(s, ctx.turnId, 0);
   ok(byTurn.length === items.length, '同轮登记按 turnId 过滤后一致');
-  eq(hub.recoveryRequests(s, null, s.seq).map((i) => i.state), ['open'],
-    'B09：sinceSeq 已越过发卡 seq——settled 不重发，仍开的审批照样返回（当前有效审批）');
+  eq(hub.recoveryRequests(s, null, s.seq).map((i) => i.state), ['settled', 'settled', 'open'],
+    'R3-06：快照是完整有效审批集合——settled 全量返回（不按 seq 滤），仍开的审批照样在');
   hub.abortAllPermissions(ctx); // open 卡撤销 + 排队条目封闭落地
   await pOpen;
   const after = hub.recoveryRequests(s, null, 0);
@@ -841,6 +844,62 @@ section('R2-07 恢复链收严：sent 不被恢复释放 / unsupported 禁用 / 
   const rpAt = cuSeg.indexOf('async function recoverPermissions');
   const rpSeg = cuSeg.slice(rpAt);
   ok(rpSeg.includes("req.state === 'settled'"), 'R2-07②：对账按 requestId 逐条处理——settled 是权威结算，逐条释放对应锁');
+}
+
+section('R3-06：respond 收场（无 settled 事件帧）的审批必须进权威快照——UI 据此撤当前卡');
+{
+  // 评审复现（真实 createHub）：桥发卡 p1 → 用户点「允许」（respondPermission 以
+  // settledEvent=null 结算，不发事件帧）→ replay 永远只有发卡帧 → UI 带 lastSeq=发卡 seq
+  // 来对账 → 旧口径按发卡 emitSeq 过滤 settled，p1 被滤没 → 快照为空 → UI 把「对账 ok」
+  // 当「桥侧确认当前卡还开着」释放卡锁——已结算的失效旧卡重新可操作（违反验收 7d）
+  const hub = createHub();
+  const { s, ctx } = makeTurn(hub);
+  const p = hub.requestPermission(s, { title: 'page_click', detail: 'x' }, { sessionCtx: ctx });
+  const openFrame = hub.replay(s, 0).at(-1);
+  const reqId = openFrame.event.requestId;
+  const lastSeq = openFrame.seq; // UI replay 只推进到发卡帧
+  hub.respondPermission(s, reqId, 'allow'); // 用户点「允许」：settledEvent=null，无事件帧
+  eq(await p, 'allow', 'respond 收场');
+  eq(hub.replay(s, 0).filter((f) => f.event.kind === 'permission_settled').length, 0,
+    '评审复现前置：respond 收场不发 settled 事件帧（replay 永远只有发卡帧）');
+  const items = hub.recoveryRequests(s, ctx.turnId, lastSeq); // 评审复现第 4 步：UI 携 lastSeq 对账
+  const rec = items.find((i) => i.requestId === reqId);
+  ok(!!rec, 'R3-06：已结算审批出现在权威快照（不再按发卡 emitSeq 滤没）');
+  ok(rec?.state === 'settled' && rec?.settledOutcome === 'allow',
+    'R3-06：结算状态与结果可辨——UI 合成收场事件撤卡，不把「对账 ok」当「桥侧确认还开着」');
+  const items0 = hub.recoveryRequests(s, ctx.turnId, 0);
+  ok(items0.length === items.length && items0.every((i, k) => i.requestId === items[k].requestId && i.state === items[k].state),
+    'R3-06：快照 = 完整有效审批集合，口径与 sinceSeq 无关');
+}
+
+section('R3-06：权威结算合成事件形状与 render.js 分支兼容（无 reason → 撤卡）');
+{
+  const st = createTurnState();
+  applyEvent(st, { kind: 'permission_request', requestId: 'p1', title: 'x' });
+  applyEvent(st, { kind: 'permission_settled', requestId: 'p1', outcome: 'allow' }); // R3-06 合成形状
+  eq(st.permission, null, 'R3-06：合成收场事件（无 reason、带 outcome）经 applyEvent 撤下当前卡——可操作旧卡消失');
+}
+
+section('R3-06：chat-ui 恢复对账结构钉——当前卡权威结算经真实 applyEvent 撤下 / 快照缺席不自动开放 / 恢复代次隔离');
+{
+  const src = readFileSync(join(dirname(fileURLToPath(import.meta.url)), '..', 'src', 'ui', 'chat-ui.js'), 'utf8');
+  const cuAt = src.indexOf('async function catchUpAgentTurn');
+  ok(cuAt > 0, 'catchUpAgentTurn 存在');
+  const cuEnd = src.indexOf('\n  // ---- 设置页', cuAt);
+  const cuSeg = src.slice(cuAt, cuEnd);
+  ok(cuSeg.includes('const gen = ++permRecoveryGen'), 'R3-06：恢复操作记代次');
+  ok(cuSeg.includes('if (gen === permRecoveryGen) permRecoveryVerifying = false'),
+    'R3-06：只有当前代次的恢复操作能结束核验（旧恢复收尾不清新轮的核验开关——:878 无条件清除的修法）');
+  ok(cuSeg.includes("recoveryResult?.status === 'ok'"), 'R3-06：对账结果升级为对象形（status + currentOpen）');
+  ok(cuSeg.includes('recoveryResult.currentOpen === true'),
+    'R3-06：自动开放加严——ok 且权威快照明确列当前请求为 open 才开放（缺席 / 已结算不算确认）');
+  const rpAt = cuSeg.indexOf('async function recoverPermissions');
+  const rpSeg = cuSeg.slice(rpAt);
+  ok(rpSeg.includes("kind: 'permission_settled'"),
+    'R3-06：当前卡被权威结算 → 合成真实收场事件（respond 收场无事件帧，replay 永远只有发卡帧）');
+  ok((rpSeg.match(/applyEvent\(agentTurn\.state/g) || []).length >= 2,
+    'R3-06：收场事件与补卡事件都经真实 applyEvent 落地（禁替身 UI 状态）');
+  ok(rpSeg.includes('currentOpen = true'), 'R3-06：open 确认来自权威快照逐条判定');
 }
 
 section('R2-08 撤销不可逆：turn.js 撤销标记结构钉（落一处、查四处）');

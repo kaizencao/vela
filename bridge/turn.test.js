@@ -207,7 +207,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   assert('grant 审批超时返回明确 timeout（R2-09，旧值 deny 冒充用户拒绝）', gt.ok === false && gt.outcome === 'timeout');
 }
 
-// 恢复登记：perm.recovery 的状态源（state / settledOutcome 按 emitSeq 过滤）
+// 恢复登记：perm.recovery 的状态源（R3-06：完整有效审批集合——open 与 settled 都不再按 seq 过滤）
 {
   const s12 = hub.create({ agentId: 'claude-code' });
   const tc = beginTurn(hub, s12);
@@ -226,7 +226,10 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   assert('恢复：item 字段形状钉死', JSON.stringify(Object.keys(all[0])) === JSON.stringify(
     ['requestId', 'kind', 'title', 'issuedTs', 'expiresTs', 'state', 'settledOutcome']));
   const since = hub.recoveryRequests(s12, tc.turnId, 1);
-  assert('恢复：sinceSeq 过滤生效', since.length === 1 && since[0].requestId === bId);
+  // R3-06：respond 收场不发事件帧，settled 按发卡 emitSeq 过滤会把已结算审批从权威快照
+  // 里滤没（UI 把「对账 ok」当「桥侧确认还开着」，重新开放已结算的失效旧卡）——快照改为
+  // 完整有效审批集合（open 全量 + settled 全量），口径与 sinceSeq 无关
+  assert('恢复：完整有效审批集合与 sinceSeq 无关（R3-06）', since.length === 2 && since.every((r) => r.state === 'settled'));
 }
 
 // 发事件帧的辅助：取该会话最后一帧的 event（无帧返回 requestId:null 的空壳）

@@ -1105,6 +1105,13 @@ export function createNavGuard(deps = {}) {
   // 归属索引并入不新建。超 MAX_CANDIDATES_PER_ACTION：第 5+ 候选不登记，标 candidates-truncated
   g.noteCandidate = ({ tabId, openerTabId, source, baseline, detectedTs: tsHint } = {}) => {
     if (g.lifecycle.disposed) return { error: 'disposed' };
+    // r43 R5-03：关联截止时间是成功证据消费的硬边界——窗口已开且已到期，登记拒收
+    //（登记、探针回填与冲销都服从剩余预算；到期保守终判不重开窗，加载宽限不能延长
+    // 证据有效期——评审 R5-03：窗口内创建、归属明确的新页过截止后才送 complete，
+    // 旧口径按创建时刻归属照收、探针照冲销，pending_settle 被洗成 cleared）
+    if (g.windowDeadlineTs != null && now() >= g.windowDeadlineTs) {
+      return { candidateId: null, expired: true };
+    }
     // R3-03：登记方可带「创建时刻」（tabs 创建事件当场记录的时钟值）——归属按创建时刻算，
     // 登记（complete / finish 迟到）不再把「创建后、登记前」分发的动作错收归属。缺省按现刻
     //（QA 手工布置等旧口径不变）
@@ -1268,6 +1275,10 @@ export function createNavGuard(deps = {}) {
         for (const aid of cand.actionIds) {
           const e = g.actions.get(aid);
           if (!e || LEDGER_TERMINAL_STATES.includes(e.status)) continue;
+          // r43 R5-03：已开窗实例的关联截止时间同样约束已登记候选的探针回填——截止后
+          // 迟到到达的成功证据不再冲销（第二道硬边界：登记拒收盖不住截止前已登记、
+          // 回填晚到的候选；到期保守终判，不重开窗）
+          if (e.windowDeadlineTs != null && now() >= e.windowDeadlineTs) continue;
           // r43 R4-01：明确未分发（结构化拒绝 = 本次输入未执行的未分发证明）的实例不再消费
           // 迟到成功证据——评审复现表：拒绝回执先到（pending_settle）→ 候选探针后到 → 被
           // 冲销成 cleared、finishNavTurn 变 completed，与工具回执「本次输入未执行」矛盾。

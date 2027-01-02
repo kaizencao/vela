@@ -2435,6 +2435,83 @@ test('验收 R5-02：窗口未开的观察按剩余归属期限存活——15 �
   assert.equal(res.terminal, 'completed', '正常收尾');
 });
 
+// ---------- 验收 R5-03：关联截止时间是成功证据消费的硬边界 ----------
+// R5 评审复现：窗口内创建、归属明确的新标签页迟迟不送 complete（模型在途），过截止后
+// 613ms 才到——登记按创建时刻归属照收、探针回填照冲销，pending_settle 被洗成 cleared、
+// finishNavTurn 变 completed。TRD 口径：到期保守终判，不重开窗；加载宽限不能延长证据
+// 有效期。修法两层：登记服从剩余预算（截止后 noteCandidate 拒收）+ 探针回填服从剩余
+// 预算（已登记候选的 owner 消费按实例截止时间硬跳过）。
+
+test('验收 R5-03：截止后迟到的加载完成不再冲销失败——登记与探针都服从剩余预算', async () => {
+  const clk = mkClock();
+  const fb = fakeBrowser({
+    orderUrl: 'https://vela.test/order?no=6', orderTitle: '订单详情',
+    orderText: '您的下一步操作已成功处理，订单已生成，预计 3 天送达。',
+  });
+  const g = mkGuard(clk, async (id) => {
+    try { return await globalThis.chrome.tabs.get(id); } catch { return null; }
+  });
+  const a1 = clickInst(g, { key: 'click_element #1', tabId: 1 }); // dispatchedTs=10000
+  clk.advance(100); // 10100
+  g.recordAttempt('click_element #1', true, 1, a1.actionId); // 失败开窗：deadline = 10100 + 20000 = 30100
+  assert.equal(inst(g, a1.actionId).status, 'pending_settle', '前置：失败实例在账（pending_settle）');
+
+  // 新页创建事件在窗口内到达（归属明确：距分发 100ms），complete 迟迟不来（模型在途）
+  const realSetTimeout = globalThis.setTimeout;
+  const realClearTimeout = globalThis.clearTimeout;
+  const q = [];
+  const pump = async (beats) => {
+    for (let i = 0; i < beats; i++) {
+      clk.advance(250);
+      const run = q.splice(0);
+      for (const fn of run) fn();
+      await new Promise((r) => realSetTimeout(r, 0));
+    }
+  };
+  globalThis.setTimeout = (fn) => { q.push(fn); return q.length; };
+  globalThis.clearTimeout = () => {};
+  let finP = null;
+  try {
+    const obs = guardNewTabs(1, 'allow', '', 'https://vela.test/app/cart', { nav: g, submitWord: '下一步' });
+    assert.ok(obs, '前置：allow 观察护栏挂上');
+    finP = obs.finishAwait();
+    for (const f of [...fb.listeners.created]) f({ id: fb.NEW, openerTabId: 1, url: '', title: '' });
+    await pump(82); // now = 30600：过截止（30100）+500ms，complete 仍未送（模型在途）
+    fb.releaseNewTab(); // 截止后 complete 才到（评审复现的 +613ms 迟到宽限同类形态）
+    await pump(12); // 探针链落定 + finishAwait 收尾（观察侧 hold 已随窗口归 0）
+    await Promise.race([
+      finP,
+      new Promise((_res, rej) => realSetTimeout(() => rej(new Error('观察护栏未在预期拍数内收尾')), 1000)),
+    ]);
+  } finally {
+    globalThis.setTimeout = realSetTimeout;
+    globalThis.clearTimeout = realClearTimeout;
+  }
+  const cands = g.candidates.filter((c) => c.tabId === fb.NEW);
+  assert.equal(cands.length, 0, '截止后的登记拒收（证据消费硬边界：登记服从剩余预算）');
+  assert.equal(inst(g, a1.actionId).status, 'pending_settle', '截止后的迟到成功证据不冲销失败实例');
+  const res = await g.settleAsync('end');
+  assert.equal(res.terminal, 'returned', '到期保守终判：失败实例 returned，不得 completed');
+  assert.equal(inst(g, a1.actionId).status, 'returned', '终判 returned');
+});
+
+test('验收 R5-03b：已登记候选的探针回填同样服从关联截止——owner 消费按实例截止时间硬跳过', async () => {
+  const clk = mkClock();
+  const g = mkGuard(clk);
+  const a1 = clickInst(g, { key: 'click_element #2', tabId: 1 });
+  clk.advance(100); // 10100
+  g.recordAttempt('click_element #2', true, 1, a1.actionId); // deadline = 10100 + 20000 = 30100，pending_settle
+  const c = candidate(g, { tabId: 2 });
+  assert.ok(c.candidateId, '前置：窗口内登记成立');
+  clk.advance(20613); // now = 30713：截止后 613ms（评审复现的迟到宽限）
+  const v = probeOk(g, c);
+  assert.ok(v, '前置：探针回执在（回填本身不被拒，消费被边界跳过）');
+  assert.equal(inst(g, a1.actionId).status, 'pending_settle', '截止后的迟到成功证据不冲销失败实例（不重开窗）');
+  const res = await g.settleAsync('end');
+  assert.equal(res.terminal, 'returned', '收尾 returned 非 completed');
+  assert.equal(inst(g, a1.actionId).status, 'returned', '终判 returned');
+});
+
 // ---------- S03 内核测试：navLinkProbe 真实命中位置（假 DOM 直驱真实注入函数） ----------
 // 修复前 QA 夹具预构造 {hit, navOnly} 返回值（executeScript 假体直接回填），探针内核零覆盖
 //——评审复现：导航链接 Vela + 正文 Article about Vela 仍 navOnly:true（「删全部链接同文词」

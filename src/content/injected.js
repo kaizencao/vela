@@ -535,7 +535,10 @@ export function overlayProbe(ref) {
 // 不引外部辅助）
 export function navLinkProbe(word) {
   try {
-    const w = String(word || '').trim().toLowerCase();
+    // r43 R5-04：浏览器空白折叠——跨内联节点的文本在渲染时折叠连续空白（"Vela <b> Pro</b>"
+    // 渲染成 "Vela Pro"），聚合串原样拼接会多出空格判不中；聚合与词统一折叠后比对
+    const fold = (s) => String(s || '').toLowerCase().replace(/\s+/g, ' ');
+    const w = fold(word).trim();
     if (!w) return { hit: false, navOnly: false };
     let navHit = false;
     let bodyHit = false;
@@ -547,8 +550,34 @@ export function navLinkProbe(word) {
       }
       return false;
     };
+    // r43 R5-04：渲染层面的隐藏判定（hidden 属性 / display:none / visibility:hidden）——
+    // 与正文采集（innerText 读面）统一的可见文本规则：不在渲染树里的文本不是页面内容。
+    // 链接聚合读到隐藏后代会把可见词拼错（<a>Ve<span display:none>x</span>la</a> 聚合成
+    // Vexla，可见的 Vela 判不出命中位置——评审 R5-04）；正文侧读到它会造成隐藏内容的假
+    // 命中。判定链：hidden 属性 → checkVisibility（Chromium，祖先 display:none 一并算）→
+    // getComputedStyle 降级（只看元素自身；Node 测试环境无此全局自动跳过）。判不了的按可见算。
+    // visCache：同一元素的判定只做一次（祖先链逐节点都要问）
+    const visCache = new Map();
+    const isHiddenEl = (el) => {
+      if (visCache.has(el)) return visCache.get(el);
+      let v = false;
+      try { if (el.hidden === true) v = true; } catch { /* 判不了按可见 */ }
+      if (!v) {
+        try {
+          if (typeof el.checkVisibility === 'function' && !el.checkVisibility({ checkVisibilityCSS: true })) v = true;
+        } catch { /* 判不了按可见 */ }
+      }
+      if (!v) {
+        try {
+          const cs = typeof getComputedStyle === 'function' ? getComputedStyle(el) : null;
+          if (cs && (cs.display === 'none' || cs.visibility === 'hidden')) v = true;
+        } catch { /* 判不了按可见 */ }
+      }
+      visCache.set(el, v);
+      return v;
+    };
     const walker = document.createTreeWalker(document.body || document.documentElement, 4); // 4 = SHOW_TEXT
-    const seenLinks = new Set(); // 已聚合过的最近 <a> 祖先（每条链接只聚合一次）
+    const linkAgg = new Map(); // 最近 <a> 祖先 → 聚合串（r43 R5-04：随主遍历逐可见节点累加）
     for (let n = walker.nextNode(); n; n = walker.nextNode()) {
       let linkEl = null;
       let hidden = false;
@@ -556,28 +585,27 @@ export function navLinkProbe(word) {
         const tag = e.tagName;
         if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'TEMPLATE' || tag === 'NOSCRIPT') { hidden = true; break; }
         if (!linkEl && tag === 'A') linkEl = e;
+        if (isHiddenEl(e)) { hidden = true; break; }
       }
       if (hidden) continue;
       if (linkEl) {
         // r43 R4-07：按链接祖先聚合可见文本——词跨内联节点拆分（<a>Ve<b>la</b></a>）时逐
         // 节点匹配两头都不完整（无单节点完整命中），而 extractArticle 的聚合读面（innerText）
-        // 拼得出完整词，纯链接命中会被误当正文成功证据。整词只活在链接里就算导航命中：对
-        // 最近 <a> 祖先聚合全部可见文本判一次；聚合是逐节点匹配的超集，单节点完整命中的
-        // 旧形状不受影响；聚合仍排除隐藏容器（与正文采集一致的可见范围）
-        if (!seenLinks.has(linkEl)) {
-          seenLinks.add(linkEl);
-          let agg = '';
-          const lw = document.createTreeWalker(linkEl, 4);
-          for (let t = lw.nextNode(); t; t = lw.nextNode()) {
-            if (!hiddenFrom(t.parentElement)) agg += String(t.nodeValue || '').toLowerCase();
-          }
-          if (agg.includes(w)) navHit = true;
-        }
+        // 拼得出完整词，纯链接命中会被误当正文成功证据。整词只活在链接里就算导航命中。
+        // r43 R5-04：聚合随主遍历逐可见节点累加（隐藏后代节点在祖先链检查处已跳过，天然
+        // 不进串），不再对 linkEl 单独开 walker——隐藏 span 夹在拆分文本之间的评审复现页
+        // （Ve<span display:none>x</span>la）不再拼出 Vexla；位置归属（最近 <a> 祖先）不变
+        linkAgg.set(linkEl, (linkAgg.get(linkEl) || '') + String(n.nodeValue || '').toLowerCase());
       } else {
         const s = String(n.nodeValue || '').toLowerCase();
-        if (s && s.includes(w)) { bodyHit = true; break; } // 正文命中即定 navOnly=false，无需扫完
+        if (s && fold(s).includes(w)) { bodyHit = true; break; } // 正文命中即定 navOnly=false，无需扫完
       }
       if (bodyHit) break;
+    }
+    // r43 R4-07：聚合是逐节点匹配的超集，单节点完整命中的旧形状不受影响；
+    // r43 R5-04：聚合串与词统一过空白折叠再比对
+    for (const agg of linkAgg.values()) {
+      if (fold(agg).includes(w)) { navHit = true; break; }
     }
     const hit = navHit || bodyHit;
     const title = String(document.title || '').toLowerCase();

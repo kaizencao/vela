@@ -2663,3 +2663,108 @@ test('R4-07 判定贯通：真实探针 + 生产 classifyContentEvidence——�
     globalThis.document = savedDoc;
   }
 });
+
+// ---------- R5-04/R5-05 内核测试 fixture：带可见性信息的富假 DOM ----------
+// mkProbeHelpers 的元素没有样式 / hidden 语义——navLinkProbe 的渲染层隐藏判定在真实
+// 浏览器走 checkVisibility / getComputedStyle，两者在 Node 都不存在（按可见降级）。
+// 本 fixture 补两类可见性信号：① el.hidden = true（真实 DOM 的 hidden 属性布尔）；
+// ② globalThis.getComputedStyle 桩（读元素挂的 __display / __visibility）——覆盖
+// display:none 与 visibility:hidden 两条降级路径。既有三处夹具本体不动。
+const mkVisProbeHelpers = () => {
+  const base = mkProbeHelpers();
+  // vis = { hidden: true } | { display: 'none' } | { visibility: 'hidden' } | 组合
+  const E = (tag, kids = [], parent = null, vis = null) => {
+    const el = base.E(tag, kids, parent);
+    if (vis) {
+      if (vis.hidden) el.hidden = true;
+      if (vis.display) el.__display = vis.display;
+      if (vis.visibility) el.__visibility = vis.visibility;
+    }
+    return el;
+  };
+  const withStyleStub = (fn) => {
+    const saved = globalThis.getComputedStyle;
+    globalThis.getComputedStyle = (el) => ({
+      display: el.__display || 'block',
+      visibility: el.__visibility || 'visible',
+    });
+    try {
+      return fn();
+    } finally {
+      if (saved === undefined) delete globalThis.getComputedStyle;
+      else globalThis.getComputedStyle = saved;
+    }
+  };
+  return { T: base.T, E, doc: base.doc, withStyleStub };
+};
+
+// ---------- 验收 R5-04 内核：链接聚合与正文采集统一可见文本规则 ----------
+// Codex R5 复现：<a href="/menu">Ve<span style="display:none">x</span>la</a> 提交词 Vela
+// ——聚合读到隐藏 span 的 x 拼成 Vexla，纯链接命中判不出（{hit:false,navOnly:false}），
+// 而真浏览器 innerText 正文 = Vela（display:none 不进渲染树）→ bodyHit=true → 纯链接
+// 命中误获成功资格。修法：链接聚合排除隐藏后代（hidden 属性 / display:none /
+// visibility:hidden），位置归属（最近 <a> 祖先）不变；正文侧同规则（隐藏容器里的同文词
+// 不是页面内容）。
+
+test('R5-04 navLinkProbe 内核：链接聚合排除隐藏后代——渲染层不可见的拆分文本不进聚合', () => {
+  const { T, E, doc, withStyleStub } = mkVisProbeHelpers();
+  const savedDoc = globalThis.document;
+  try {
+    // 评审复现页（style 路径）：display:none 的 span 夹在拆分文本之间——聚合只拼可见的 Ve+la
+    withStyleStub(() => {
+      globalThis.document = doc([E('a', [T('Ve'), E('span', [T('x')], null, { display: 'none' }), T('la')], null, { display: null })], 'Shop');
+      let r = injected.navLinkProbe('Vela');
+      assert.deepEqual(r, { hit: true, navOnly: true }, `display:none 后代不进聚合（评审复现）：${JSON.stringify(r)}`);
+      // hidden 属性路径：真实 DOM 的 [hidden] 同样不进渲染树
+      globalThis.document = doc([E('a', [T('Ve'), E('span', [T('x')], null, { hidden: true }), T('la')])], 'Shop');
+      r = injected.navLinkProbe('Vela');
+      assert.deepEqual(r, { hit: true, navOnly: true }, `hidden 属性后代不进聚合：${JSON.stringify(r)}`);
+      // visibility:hidden 路径：降级判定链的第三条
+      globalThis.document = doc([E('a', [T('Ve'), E('span', [T('x')], null, { visibility: 'hidden' }), T('la')])], 'Shop');
+      r = injected.navLinkProbe('Vela');
+      assert.deepEqual(r, { hit: true, navOnly: true }, `visibility:hidden 后代不进聚合：${JSON.stringify(r)}`);
+    });
+    // 正文侧统一可见规则：display:none 容器里的同文词不是页面内容——不产生正文命中
+    withStyleStub(() => {
+      globalThis.document = doc([E('a', [T('menu')]), E('p', [T('Article about Vela')], null, { display: 'none' })], 'Shop');
+      let r = injected.navLinkProbe('Vela');
+      assert.deepEqual(r, { hit: false, navOnly: false }, `隐藏正文不产生命中（与 innerText 读面一致）：${JSON.stringify(r)}`);
+    });
+    // 整条链接隐藏：可见文本里词不存在 → 零命中（此前聚合会误报 navOnly，方向同是保守，
+    // 但统一规则后应与 innerText 读面一致判未命中）
+    withStyleStub(() => {
+      globalThis.document = doc([E('nav', [E('a', [T('Vela')], null, { display: 'none' })])], 'Shop');
+      let r = injected.navLinkProbe('Vela');
+      assert.deepEqual(r, { hit: false, navOnly: false }, `整条隐藏链接不构成命中：${JSON.stringify(r)}`);
+    });
+    // 无样式信息环境（Node 无 getComputedStyle、元素无 hidden）：降级按可见，既有形状不变
+    globalThis.document = doc([E('a', [T('Ve'), E('b', [T('la')])])], 'Shop');
+    const r = injected.navLinkProbe('Vela');
+    assert.deepEqual(r, { hit: true, navOnly: true }, `无可见性信号环境按可见降级（R4-07 形状保持）：${JSON.stringify(r)}`);
+  } finally {
+    globalThis.document = savedDoc;
+  }
+});
+
+test('R5-04 空白折叠：浏览器折叠后的跨内联词按折叠比对——聚合串多空格不再漏判', () => {
+  const { T, E, doc } = mkVisProbeHelpers();
+  const savedDoc = globalThis.document;
+  try {
+    // Codex R5-04 反例：<a>Vela <b> Pro</b></a> 提交词 "Vela Pro"——源码里跨元素边界
+    // 有两段空白（'Vela ' + ' Pro'），浏览器渲染折叠成 "Vela Pro"；聚合原样拼接是
+    // 'vela  pro'（双空格），includes 判不中 → 纯链接命中漏报。折叠后应判 navOnly
+    globalThis.document = doc([E('a', [T('Vela '), E('b', [T(' Pro')])])], 'Shop');
+    let r = injected.navLinkProbe('Vela Pro');
+    assert.deepEqual(r, { hit: true, navOnly: true }, `跨内联空白折叠命中：${JSON.stringify(r)}`);
+    // 折叠不放宽：可见文本拼不出词照旧未命中（隐藏侧规则不因折叠失效）
+    globalThis.document = doc([E('a', [T('Ve'), E('b', [T('l a')])])], 'Shop');
+    r = injected.navLinkProbe('Vela');
+    assert.deepEqual(r, { hit: false, navOnly: false }, `折叠不制造命中：${JSON.stringify(r)}`);
+    // 词侧折叠：提交词自带多余空白同样折叠后比对
+    globalThis.document = doc([E('a', [T('Vela '), E('b', [T(' Pro')])])], 'Shop');
+    r = injected.navLinkProbe('Vela   Pro');
+    assert.deepEqual(r, { hit: true, navOnly: true }, `词侧空白同样折叠：${JSON.stringify(r)}`);
+  } finally {
+    globalThis.document = savedDoc;
+  }
+});

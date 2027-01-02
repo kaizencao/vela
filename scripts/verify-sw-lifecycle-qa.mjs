@@ -498,8 +498,8 @@ test('四态交叉表②③ 旧协议降级（只读快照不受限，B06 后副
   // 结构钉 SW 源的 naMode 判定形状（四象限浏览器行为面由 verify-error-contract 盖）
   const sw = readFileSync(new URL('../src/background/service-worker.js', import.meta.url), 'utf8');
   // R2-06③：do 侧身份门从只查 taskId 收严为 taskId+toolUseId+swGen 全字段——缺任一即
-  // 证据不足（cap-missing 拒绝），不降级不注入
-  assert.ok(sw.includes("const naMode = !!(na && na.taskId != null && na.toolUseId != null && String(na.toolUseId) !== '' && na.swGen != null && String(na.swGen) !== '')") , '扩展 do 身份门收严为全字段（taskId+toolUseId+swGen，R2-06③）');
+  // 证据不足（cap-missing 拒绝），不降级不注入；R3-05：taskId 空串同按缺失算（关联槽口径）
+  assert.ok(sw.includes("const naMode = !!(na && na.taskId != null && String(na.taskId) !== '' && na.toolUseId != null && String(na.toolUseId) !== '' && na.swGen != null && String(na.swGen) !== '')") , '扩展 do 身份门收严为全字段（taskId+toolUseId+swGen，R2-06③；R3-05 taskId 空串同拒）');
   assert.ok(sw.split('const naMode = !!(na && na.taskId != null').length - 1 === 2, '点击与输入两处 do 身份门同款收严');
   assert.equal(fullOp3.params.swGen, undefined, '③ 旧协议请求不带代次字段（不加法强求）');
 });

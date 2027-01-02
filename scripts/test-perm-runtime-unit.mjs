@@ -1988,7 +1988,8 @@ const fakeNewTab = (landed, sourceUrl = SHOP, after = '') => {
       onUpdated: { addListener: (f) => listeners.updated.push(f), removeListener: (f) => { listeners.updated = listeners.updated.filter((x) => x !== f); } },
     },
     scripting: {
-      // 点击那一次注入带回「已点击」；之后注入的是读新标签页的正文
+      // 点击那一次注入带回「已点击」；之后注入的是读新标签页的正文。
+      // credProbe（R3-02 读取凭据）：返回行带 documentId（真框架由注入行附上），身份才可证明
       executeScript: async ({ func }) => {
         if (func === injected.clickByRef) {
           clicked = true;
@@ -1998,6 +1999,7 @@ const fakeNewTab = (landed, sourceUrl = SHOP, after = '') => {
           }, 0);
           return [{ result: { ok: true, clicked: '打开本机后台', url: sourceUrl, heldNav: null } }];
         }
+        if (func === injected.credProbe) return [{ result: { url: landed }, documentId: 'doc-1' }];
         reads.push(1);
         return [{ result: { title: '后台', url: landed, text: 'ADMIN-MARKER 正文' } }];
       },

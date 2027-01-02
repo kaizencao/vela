@@ -524,7 +524,7 @@ test('r43 镜像一致性：bridge/agents/contracts.js 与扩展权威源逐导�
   //（按行为面比对）；EXT_ONLY / BRIDGE_ONLY = 单端独有（运行时文案上限 / 桥链 helper，无共享
   // 常量面，各自列明——新独有导出必须登记进对应清单才许过闸）
   const FUNCS_NAMES = ['createHoldStore', 'deriveAttempts', 'formatNavErrorText', 'navError', 'navErrorBlock', 'navErrorPayload', 'semanticKeyOf', 'semanticNormText', 'semanticNormUrl', 'semanticTextHash'];
-  const EXT_ONLY = ['NAV_DETOUR_LIMIT', 'NAV_MESSAGES', 'NAV_QUIET_MS', 'NAV_REDLINE_MESSAGE', 'NAV_TIMEOUT_MS', 'PAGE_REFUSAL_CODES', 'PAGE_REFUSAL_TEXT_PREFIXES', 'RETRY_LIMIT', 'RETURN_SCHEMA_KEYS', 'SUBMIT_KEY_PREFIX', 'TERMINAL_STATES', 'TYPE_TEXT_MESSAGES', 'classifyReceipt', 'isKnownPageRefusal', 'pageRefusalK6'];
+  const EXT_ONLY = ['NAV_DETOUR_LIMIT', 'NAV_MESSAGES', 'NAV_QUIET_MS', 'NAV_REDLINE_MESSAGE', 'NAV_TIMEOUT_MS', 'PAGE_REFUSAL_CODES', 'PAGE_REFUSAL_TEXT_PREFIXES', 'RECEIPT_CONCLUSIONS', 'RETRY_LIMIT', 'RETURN_SCHEMA_KEYS', 'SUBMIT_KEY_PREFIX', 'TERMINAL_STATES', 'TYPE_TEXT_MESSAGES', 'classifyReceipt', 'isKnownPageRefusal', 'pageRefusalK6'];
   const BRIDGE_ONLY = ['APPROVAL_OUTCOME_EXITS', 'approvalRefusalText', 'classifyWireReceipt', 'createDeliverySlot', 'navApprovalBlock'];
   const sortedNames = (a) => [...a].sort();
   assert.deepEqual(Object.keys(extContracts).sort(), sortedNames([...MIRROR_EXPORTS, ...FUNCS_NAMES, ...EXT_ONLY]),
@@ -580,6 +580,32 @@ test('R3-08 classifyWireReceipt：wire 回执两态——未知标志 / 形状�
   assert.equal(c({ url: 'https://a.test/page', before: 'https://a.test/page', clicked: '保存', note: '', heldNav: null, wait: null, navChanged: false, newTabs: { closed: [], extra: 0 } }), 'success', 'SW do wire 回执真实形状（ok 缺席 + 页面地址证据）——确定回执不误伤');
   assert.equal(c({ url: '' }), 'unknown', '空地址不算证据');
   assert.equal(c({ url: 42 }), 'unknown', '非字符串地址不算证据');
+});
+
+// ---------- R4-06：成功分支前统一排除错误字段与冲突分发状态（评审复现表五形状） ----------
+
+test('R4-06 classifyReceipt：成功回执遵循 K6「省略 dispatchState」约定——ok:true 带任何分发状态即冲突字段，按 unknown 收口', () => {
+  const c = (r) => extContracts.classifyReceipt(r).verdict;
+  // 评审复现表逐行（URL 带哨兵仅为对齐评审记录；扩展侧判据不消费 url）
+  assert.equal(c({}), 'unknown', '第一行：空回执');
+  assert.equal(c({ url: 'https://a.test/?q=SENTINEL', dispatchState: 'dispatch-unknown' }), 'unknown', '第二行：显式未知标志（既有口径保持）');
+  assert.equal(c({ url: 'https://a.test/?q=SENTINEL', error: 'identity-changed' }), 'unknown', '第三行：ok 缺席即形状不可信（扩展侧既有口径保持）');
+  assert.equal(c({ url: 'https://a.test/?q=SENTINEL', dispatchState: 'not-dispatched' }), 'unknown', '第四行：ok 缺席即形状不可信（扩展侧既有口径保持）');
+  assert.equal(c({ ok: true, typedLen: 5, dispatchState: 'not-dispatched' }), 'unknown', '第五行：成功回执携带冲突分发状态（修复前 success）');
+  assert.equal(c({ ok: true, url: 'https://a.test/?q=SENTINEL', dispatchState: 'dispatched' }), 'unknown', '成功回执带任何分发状态都是冲突（K6 约定：成功省略 dispatchState）');
+  assert.deepEqual(extContracts.classifyReceipt({ ok: true, typedLen: 5 }), { verdict: 'success' }, '干净成功回执不误伤（省略 dispatchState 的约定形状）');
+});
+
+test('R4-06 classifyWireReceipt：ok 缺席的地址证据分支同样排除错误字段与冲突分发状态；ok:true 带分发状态即冲突', () => {
+  const c = (r) => bridgeContracts.classifyWireReceipt(r).verdict;
+  // 评审复现表逐行（修复前第三、四、五行都从桥侧漏成 success）
+  assert.equal(c({}), 'unknown', '第一行：空回执');
+  assert.equal(c({ url: 'https://a.test/?q=SENTINEL', dispatchState: 'dispatch-unknown' }), 'unknown', '第二行：显式未知标志（既有口径保持）');
+  assert.equal(c({ url: 'https://a.test/?q=SENTINEL', error: 'identity-changed' }), 'unknown', '第三行：地址证据 + 错误字段并存=冲突（修复前 success）');
+  assert.equal(c({ url: 'https://a.test/?q=SENTINEL', dispatchState: 'not-dispatched' }), 'unknown', '第四行：地址证据 + 冲突分发状态（修复前 success）');
+  assert.equal(c({ ok: true, dispatchState: 'not-dispatched' }), 'unknown', '第五行：ok:true 带冲突分发状态（修复前 success）');
+  assert.equal(c({ ok: true, dispatchState: 'dispatched' }), 'unknown', 'ok:true 带任何分发状态都是冲突（K6 约定：成功省略 dispatchState）');
+  assert.equal(c({ url: 'https://a.test/page?q=SENTINEL', error: '' }), 'success', '空串 error 不是错误字段主张（非冲突附加字段照旧成功）');
 });
 
 // ---------- K1：动作实例账本（独立期望值 + deriveAttempts / D1 反例闭环） ----------

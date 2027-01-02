@@ -1840,3 +1840,90 @@ test('验收 R3-01b：候选探针先于未知回执——未知结论不被候�
   assert.equal([...g.actions.values()].find((e) => e.kind === 'type').status, 'dispatched-unknown-final', '收尾终判维持未知态（不被候选证据覆盖成成功）');
   assert.deepEqual(fin, { terminal: 'completed' }, '任务层面正常收尾（未知记录已按 unknownOut 记回执面）');
 });
+
+// ---------- S03 内核测试：navLinkProbe 真实命中位置（假 DOM 直驱真实注入函数） ----------
+// 修复前 QA 夹具预构造 {hit, navOnly} 返回值（executeScript 假体直接回填），探针内核零覆盖
+//——评审复现：导航链接 Vela + 正文 Article about Vela 仍 navOnly:true（「删全部链接同文词」
+// 把正文里的同文词一并删掉）。本组用编程式假 DOM 直驱 exported navLinkProbe 本体：夹具给
+// 输入（DOM 结构），命中位置由真实内核算出来。假 DOM 同时带老读面（querySelectorAll /
+// textContent）与新读面（createTreeWalker / nodeValue / parentElement / tagName）。
+
+const mkProbeHelpers = () => {
+  const textOf = (n) => n.nodeType === 3 ? String(n.nodeValue || '') : n.children.map(textOf).join('');
+  const T = (s) => ({ nodeType: 3, nodeValue: s, parentElement: null, children: [] });
+  const E = (tag, kids = [], parent = null) => {
+    const el = { nodeType: 1, tagName: tag.toUpperCase(), children: kids, parentElement: parent };
+    Object.defineProperty(el, 'textContent', { get: () => textOf(el) });
+    for (const k of kids) k.parentElement = el;
+    return el;
+  };
+  const collectA = (n, out = []) => {
+    for (const c of n.children) {
+      if (c.nodeType !== 1) continue;
+      if (c.tagName === 'A') out.push(c);
+      collectA(c, out);
+    }
+    return out;
+  };
+  const walkText = function* (root) {
+    for (const c of root.children) {
+      if (c.nodeType === 3) yield c; else yield* walkText(c);
+    }
+  };
+  const doc = (bodyKids, title) => {
+    const body = E('body', bodyKids);
+    return {
+      body,
+      title,
+      documentElement: E('html', [body]),
+      querySelectorAll: (sel) => (sel === 'a' ? collectA(body) : []),
+      createTreeWalker: (root) => {
+        const it = walkText(root);
+        return { nextNode: () => { const r = it.next(); return r.done ? null : r.value; } };
+      },
+    };
+  };
+  return { T, E, doc };
+};
+
+test('S03 navLinkProbe 内核：按文本节点祖先判定命中位置——正文同文词不再被链接删词吃掉', () => {
+  const { T, E, doc } = mkProbeHelpers();
+  const savedDoc = globalThis.document;
+  const mount = (kids, title) => {
+    const d = doc(kids, title);
+    globalThis.document = d;
+    return d;
+  };
+  try {
+    // 复现页（评审原文）：导航链接 Vela + 正文 Article about Vela——词在链接祖先之外也有命中
+    mount([E('nav', [E('a', [T('Vela')])]), E('p', [T('Article about Vela')])], 'Shop');
+    let r = injected.navLinkProbe('Vela');
+    assert.deepEqual(r, { hit: true, navOnly: false }, `正文同文词不再吃掉：${JSON.stringify(r)}`);
+    // 菜单恰好列着提交词（词只活在 <a> 文本里）——navOnly 语义保持 true
+    mount([E('nav', [E('a', [T('取消订单')])]), E('p', [T('订单已确认，感谢购买')])], 'Shop');
+    r = injected.navLinkProbe('取消订单');
+    assert.deepEqual(r, { hit: true, navOnly: true }, `菜单专属词仍 navOnly：${JSON.stringify(r)}`);
+    // 可见范围：script 里的同文词不算正文命中（与正文采集一致——不可见代码不是页面内容）
+    mount([E('nav', [E('a', [T('Vela')])]), E('script', [T('var vela = 1;')])], 'Shop');
+    r = injected.navLinkProbe('Vela');
+    assert.deepEqual(r, { hit: true, navOnly: true }, `script 同文词不计正文：${JSON.stringify(r)}`);
+    // 标题闸门保持：词在链接里 + 标题也有 → navOnly=false（不算导航专属）
+    mount([E('nav', [E('a', [T('Vela')])]), E('p', [T('nothing here')])], 'Vela — 搜索结果');
+    r = injected.navLinkProbe('Vela');
+    assert.deepEqual(r, { hit: true, navOnly: false }, `标题命中闸门保持：${JSON.stringify(r)}`);
+    // 词只在正文（页面没有导航链接）——真实命中位置：hit=true（找到）、navOnly=false
+    mount([E('p', [T('Article about Vela')])], 'Shop');
+    r = injected.navLinkProbe('Vela');
+    assert.deepEqual(r, { hit: true, navOnly: false }, `正文专属词 hit 真实化：${JSON.stringify(r)}`);
+    // 词哪儿都没有 → 未命中
+    mount([E('p', [T('nothing at all')])], 'Shop');
+    r = injected.navLinkProbe('Vela');
+    assert.deepEqual(r, { hit: false, navOnly: false }, `零命中：${JSON.stringify(r)}`);
+    // 空词 / body 缺失防御
+    assert.deepEqual(injected.navLinkProbe('  '), { hit: false, navOnly: false }, '空词未命中');
+    globalThis.document = { title: 'x', body: null, documentElement: null, querySelectorAll: () => [], createTreeWalker: () => ({ nextNode: () => null }) };
+    assert.deepEqual(injected.navLinkProbe('x'), { hit: false, navOnly: false }, '无 body 防御不抛');
+  } finally {
+    globalThis.document = savedDoc;
+  }
+});

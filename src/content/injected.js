@@ -525,24 +525,39 @@ export function overlayProbe(ref) {
 }
 
 // R2-03 S03：提交词命中位置探针——候选内容证据的真实采集端。判定一个词（提交词）在活
-// DOM 里是否【只】出现在导航链接（<a> 文本）里：hit=链接文本里找得到；navOnly=找得到
-// 且去掉全部链接文本后的正文剩余部分与 document.title 都不再包含它。正文 / 标题命中若
-// 全部来自导航链接（页面菜单恰好列着提交词），不算「提交结果页」的证据。自包含：
-// executeScript func 注入（只序列化函数本体，不引外部辅助）
+// DOM 里是否【只】出现在导航链接（<a> 文本）里：hit=活内容里找得到（链接文本或正文）；
+// navOnly=找得到且正文（链接祖先之外的文本节点）与 document.title 都不再包含它。正文 /
+// 标题命中若全部来自导航链接（页面菜单恰好列着提交词），不算「提交结果页」的证据。
+// S03 内核改按文本节点 + 祖先元素判定命中位置——修复前「把每条链接文本从 body.textContent
+// 里删掉」会连同正文里的同文词一并删掉（导航链接 Vela + 正文 Article about Vela 误判
+// navOnly:true）。script/style/template/noscript 里的文本不采（与正文采集一致的可见范围：
+// 不可见代码里的同文词不是页面内容）。自包含：executeScript func 注入（只序列化函数本体，
+// 不引外部辅助）
 export function navLinkProbe(word) {
   try {
     const w = String(word || '').trim().toLowerCase();
     if (!w) return { hit: false, navOnly: false };
-    const links = [];
-    for (const a of document.querySelectorAll('a')) {
-      const t = String(a.textContent || '').toLowerCase();
-      if (t && t.includes(w)) links.push(t);
+    let navHit = false;
+    let bodyHit = false;
+    const walker = document.createTreeWalker(document.body || document.documentElement, 4); // 4 = SHOW_TEXT
+    for (let n = walker.nextNode(); n; n = walker.nextNode()) {
+      const s = String(n.nodeValue || '').toLowerCase();
+      if (!s || !s.includes(w)) continue;
+      let inLink = false;
+      let hidden = false;
+      for (let e = n.parentElement; e && e.nodeType === 1; e = e.parentElement) {
+        const tag = e.tagName;
+        if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'TEMPLATE' || tag === 'NOSCRIPT') { hidden = true; break; }
+        if (tag === 'A') inLink = true;
+      }
+      if (hidden) continue;
+      if (inLink) navHit = true;
+      else bodyHit = true;
+      if (bodyHit) break; // 正文命中即定 navOnly=false，无需扫完
     }
-    if (!links.length) return { hit: false, navOnly: false };
-    let rest = String((document.body && document.body.textContent) || '').toLowerCase();
-    for (const t of links) rest = rest.split(t).join(' ');
+    const hit = navHit || bodyHit;
     const title = String(document.title || '').toLowerCase();
-    return { hit: true, navOnly: !rest.includes(w) && !title.includes(w) };
+    return { hit, navOnly: hit && !bodyHit && !title.includes(w) };
   } catch { return { hit: false, navOnly: false }; }
 }
 

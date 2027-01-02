@@ -382,7 +382,11 @@ const fakeBrowser = ({ orderUrl, orderTitle, orderText, orderSignalsLogin = fals
   // R3-02：switchSiteOnRuleRead=siteRules 读取瞬间 NEW 换站（blocked.test / blocked-doc，一次性）；
   // switchDocOnRuleRead=siteRules 读取瞬间同站换代（doc-2→doc-3）；credNoDocId=凭据探针回执
   // 带不出 documentId（身份无法证明）。翻转 arm 于点击注入（此后第一次 siteRules 读取 = 权限检查）
-  switchSiteOnRuleRead = false, switchDocOnRuleRead = false, credNoDocId = false }) => {
+  switchSiteOnRuleRead = false, switchDocOnRuleRead = false, credNoDocId = false,
+  // R4-02：switchSiteAfterMainRead=NEW 主帧（凭据文档 doc-2）读取成功后立即换站 blocked.test
+  //（主帧回执带 stats.iframes=1 诱发子帧采集）——复现「主帧定点读取成立、后续无绑定子帧
+  // 采集跨文档命中禁站」的读取链第二次注入
+  switchSiteAfterMainRead = false }) => {
   const SRC = 1, NEW = 2;
   // fixture 口径：源页路径与点击目标文本都不能撞红线词表（'checkout' 是敏感页路径词、
   // '提交订单' 是第 2 类危险目标词——撞了任何一类，点击在生产 gate 上直接红线拒绝，链路走不到候选）
@@ -404,6 +408,9 @@ const fakeBrowser = ({ orderUrl, orderTitle, orderText, orderSignalsLogin = fals
   let ruleArmed = false;
   let siteFlipped = false;
   const R3_02_SENTINEL = 'R3-02 禁站正文哨兵：这段文字来自权限检查之后才换上的禁站文档';
+  // R4-02：主帧读取完成后才换上的禁站文档，其内嵌框架的正文哨兵（>60 字，mergeFrameTexts
+  // 的过短阈值滤不掉）——未修复代码的无绑定子帧采集会把它带进工具结果
+  const R4_02_SENTINEL = 'R4-02 禁站子帧正文哨兵：这段文字来自主帧读取完成后才换上的禁站文档的内嵌框架，正文超过六十个字符的采集阈值，出现在结果里即为跨文档泄漏';
   globalThis.chrome = {
     // get/set/remove 三件套都要在：候选管线的探针权限检查经 src/perm/site-rules.js 的
     // getSiteState，其 storage() 入口校验 get/set/remove 齐全（缺了视为存储不可用）。
@@ -490,10 +497,25 @@ const fakeBrowser = ({ orderUrl, orderTitle, orderText, orderSignalsLogin = fals
               ? { url: SHOP, title: '结算页', text: `请核对订单并点击${SUBMIT_WORD}。`, stats: { iframes: 0 } }
               : (siteFlipped && switchSiteOnRuleRead
                 ? { url: newTab.url, title: newTab.title, text: R3_02_SENTINEL, stats: { iframes: 0 } } // 换站后的文档：禁站哨兵
-                : { url: orderUrl, title: orderTitle, text: orderText, stats: { iframes: 0 } }),
+                : { url: orderUrl, title: orderTitle, text: orderText, stats: { iframes: switchSiteAfterMainRead ? 1 : 0 } }),
           };
           if (!omitDocId) row.documentId = tid === SRC ? 'doc-1' : tid === NEW ? newDocId : 'doc-2'; // R2-02：回执带出实际执行的文档身份
+          // R4-02：主帧读取成功后换站（评审复现步骤 3）——此刻起 NEW 的 tabs API 地址与文档
+          // 身份指向禁站文档；后续无绑定的子帧采集（allFrames，无 documentIds 可失配）落在它上面
+          if (tid === NEW && switchSiteAfterMainRead && newDocId !== 'blocked-doc') {
+            newTab.url = 'https://blocked.test/lobby';
+            newTab.title = '拦截站大厅';
+            newDocId = 'blocked-doc';
+          }
           return [row];
+        }
+        // R4-02：子帧正文采集（allFrames 注入，无 documentIds 绑定）——换站后 NEW 的子帧
+        // 返回禁站哨兵（frameId 1；frameId 0 主帧行由 captureFrameRows 滤掉，给短文本即可）
+        if (func === injected.extractFrameText) {
+          inj.push({ func: 'frame', tabId: tid });
+          return tid === NEW
+            ? [{ frameId: 0, result: { url: newTab.url, text: '占位' } }, { frameId: 1, result: { url: newTab.url, text: R4_02_SENTINEL } }]
+            : [{ frameId: 0, result: { url: SHOP, text: '占位' } }];
         }
         if (func === injected.overlayProbe) {
           inj.push({ func: 'overlay', tabId: tid });
@@ -536,7 +558,8 @@ const fakeBrowser = ({ orderUrl, orderTitle, orderText, orderSignalsLogin = fals
   return { SRC, NEW, SHOP, SUBMIT_WORD, listeners, removed, inj, srcTab, newTab,
     setClickReply: (r) => { clickReply = r; },
     releaseNewTab,
-    closeNewTab: () => { newTabGone = true; } };
+    closeNewTab: () => { newTabGone = true; },
+    R4_02_SENTINEL };
 };
 
 test('验收 1i：生产链全闭环——真实点击经真实 tabs 事件登记候选 + 绑定探针，生产 gate 组合隐式跟随候选 tab，审批期 targetGen 失效拒绝执行', async () => {
@@ -1284,6 +1307,58 @@ test('验收 R2-02c：复核探测身份无法证明——回执缺 documentId �
   assert.deepEqual(prop, { ...TARGET_INVALID }, '身份无法证明的候选不提案');
   const fin = await finishNavTurn(g, 'end');
   assert.equal(fin.terminal, 'returned', '无有效证据 → 保守交还');
+});
+
+// r43 R4-02（读取链第二次注入）：capture 凭据路径的主帧定点读取成立（R3-02 修法）之后，
+// 读取链还有第二次注入——readTab 见到主帧回执 stats.iframes>0 就调无绑定的 captureFrameRows
+//（allFrames，无 documentIds 可失配）。主帧读取成功后标签页换站到禁站，子帧采集跨文档
+// 命中禁站、哨兵正文进工具结果。修复：凭据在场一律跳过无绑定子帧采集（专用主帧读取），
+// 普通 read_tab 的跨帧能力不变
+test('验收 R4-02：capture 主帧读取成功后换站——子帧采集零注入、禁站哨兵零泄漏', async () => {
+  const clk = mkClock();
+  const ORDER = 'https://vela.test/order?no=9';
+  const fb = fakeBrowser({
+    orderUrl: ORDER, orderTitle: '订单详情',
+    orderText: '您的下一步操作已成功处理，订单已生成，预计 3 天送达。',
+    switchSiteAfterMainRead: true, // 主帧（凭据文档 doc-2）读取成功后 NEW 换站 blocked.test，子帧带禁站哨兵
+  });
+  const g = mkGuard(clk, async (id) => {
+    try { return await globalThis.chrome.tabs.get(id); } catch { return null; }
+  });
+  const gate = async ({ tool, args, bag }) => {
+    const target = await resolveTarget(tool, args, bag && bag.navGuard);
+    if (bag) bag.target = target;
+    const gv = bag && bag.navGuard ? await bag.navGuard.gateTool({ tool, args, target }) : null;
+    if (gv) return gv;
+    const pg = createPermGate({ getMode: () => 'bypassPermissions', isAllowed: () => false, getSiteState: async () => 'none' });
+    return pg({ tool, args, target, nav: bag && bag.navGuard });
+  };
+  const tools = [byName('snapshot_interactive'), byName('click_element')];
+  let turn = 0;
+  const callModel = async () => {
+    turn += 1;
+    if (turn === 1) return { toolCalls: [{ id: 't1', name: 'snapshot_interactive', arguments: {} }] };
+    if (turn === 2) return { toolCalls: [{ id: 't2', name: 'click_element', arguments: { ref: '#1', on_new_tab: 'capture' } }] };
+    return {};
+  };
+  const r = await runToolLoop({
+    messages: [{ role: 'user', content: '下单并看一眼订单页' }],
+    tools, callModel, gate, state: { navGuard: g }, maxSteps: 6,
+  });
+  assert.equal(r.stopReason, 'end');
+  const clickMsg = r.messages.filter((m) => m.role === 'tool' && m.name === 'click_element').at(-1);
+  assert.ok(clickMsg && !clickMsg.isError, 'capture 点击正常返回');
+  // 前置：主帧读取发生在凭据文档上（定点 doc-2、一次），换站发生在主帧读取之后
+  const arts = fb.inj.filter((x) => x.func === 'article' && x.tabId === fb.NEW);
+  assert.equal(arts.length, 1, '主帧读取一次（capture 凭据定点）');
+  assert.deepEqual(arts[0].docIds, ['doc-2'], '主帧读取定点凭据文档');
+  assert.ok(String(fb.newTab.url).startsWith('https://blocked.test/'), '前置：主帧读取成功后标签页已换站（blocked.test）');
+  // R4-02：换站后的子帧采集零注入（无绑定 allFrames 不再发生）
+  assert.equal(fb.inj.filter((x) => x.func === 'frame').length, 0, '凭据路径跳过无绑定子帧采集：换站后零注入');
+  assert.ok(!clickMsg.content.includes('禁站子帧正文哨兵'), '禁站哨兵零泄漏（工具结果不含跨文档正文）');
+  assert.ok(clickMsg.content.includes('订单已生成'), '工具结果仍是凭据文档的主帧正文');
+  const fin = await finishNavTurn(g, 'end');
+  assert.deepEqual(fin, { terminal: 'completed' }, '收尾正常完成');
 });
 
 // R3-02①：capture 外层竞态——规则查询瞬间换站。旧世界：外层先按 tabs API 取地址、异步查

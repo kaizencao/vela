@@ -937,7 +937,11 @@ async function readTab(tab, maxChars, documentId = '') {
   // 采集一次（无子帧页零额外注入），任何失败静默降级为主帧-only（输出与改动前逐字节一致）
   const stats = a.stats && typeof a.stats === 'object' ? a.stats : {};
   const mainText = String(a.text || '（页面没有可提取的正文）');
-  const merged = (stats.iframes | 0) > 0
+  // r43 R4-02：凭据绑定路径（capture 的定点读取）专用主帧读取——凭据只证明主帧文档，主帧
+  // 读取成功后标签页可能已换站 / 换文档，此时无绑定的 allFrames 子帧采集会读到没被权限
+  // 检查过的文档（禁站 / 本机），正文跨文档泄漏。凭据在场一律跳过 captureFrameRows；
+  // 普通 read_tab（无凭据 = 调用方自己面对当前实况页）的跨帧能力不变
+  const merged = (stats.iframes | 0) > 0 && !documentId
     ? mergeFrameTexts(mainText, await captureFrameRows(tab.id), { mainUrl: String(a.url || '') })
     : { text: mainText, captured: 0, dropped: 0 };
   const body = `标题：${a.title || '（无标题）'}\n网址：${a.url}\n\n${cut(merged.text, clampChars(maxChars))}`;

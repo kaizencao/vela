@@ -979,6 +979,13 @@ const NEW_TAB_MODES = ['capture', 'block', 'allow'];
 const NEW_TAB_MAX = 3;
 const NEW_TAB_LOAD_MS = 9000;
 const NEW_TAB_GRACE_MS = 700;
+// r43 R4-03：allow 观察服从关联窗口后的轮询步长——每拍问一次守卫「观察还应活多久」
+//（observationHoldMs），活就小步睡、死就收尾。只影响清理延迟，不影响观察收到的事件
+const NAV_OBS_POLL_MS = 250;
+// r43 R4-03：无变化收摊阈——观察循环连续这么久（真实墙钟）没有任何状态变化就收尾，
+// 保「恒定自终止」在冻结虚拟钟的测试夹具里也成立。取值需盖过 QA 迟到事件的真实等待
+//（>9s 睡眠后释放，见验收 1m-R4），留 5 秒余量
+const NAV_OBS_IDLE_CAP_MS = 15000;
 // 同页导航检测的宽限：点击提交导航（含 SPA pushState 的地址变更）通常几十 ms 内
 // 反映到 tabs API，600ms 足够覆盖慢一拍的站点
 const CLICK_NAV_GRACE_MS = 600;
@@ -1096,7 +1103,7 @@ export function guardNewTabs(sourceTabId, mode, allowedLocal = '', sourceUrl = '
       chrome.tabs.remove(tab.id).catch(() => {});
       return;
     }
-    const rec = { id: tab.id, url: tab.url || '', title: tab.title || '', createdTs: navNow() }; // createdTs（R3-03）：创建事件当场记录时刻
+    const rec = { id: tab.id, url: tab.url || '', title: tab.title || '', createdTs: navNow(), done: false }; // createdTs（R3-03）：创建事件当场记录时刻
     rec.loaded = new Promise((res) => { rec.resolve = res; });
     if (mode === 'block') rec.loaded.then(() => { chrome.tabs.remove(rec.id).catch(() => {}); }); // URL 一到就关，不等整轮结束
     byId.set(tab.id, rec); // onUpdated 回填真实 URL / 标题（创建事件里往往还没有）
@@ -1109,6 +1116,7 @@ export function guardNewTabs(sourceTabId, mode, allowedLocal = '', sourceUrl = '
     if (info.title) rec.title = info.title;
     // block 拿到 URL 就放行（不整页等加载）；capture 等 status complete
     if (rec.resolve && (info.status === 'complete' || (mode === 'block' && info.url))) {
+      rec.done = true; // r43 R4-03：加载完成（或 block 的 URL 到手）落标志，finishAwait 凭它判断「已见标签页是否还欠加载」
       rec.resolve();
       rec.resolve = null;
     }
@@ -1195,15 +1203,57 @@ export function guardNewTabs(sourceTabId, mode, allowedLocal = '', sourceUrl = '
     finish: () => finishImpl(),
     // R2-01：提交语义输入的后台观察生命周期。type_text submit 的 Enter 开新页由页面 JS
     // 自己触发（window.open / 表单提交），可能晚于工具返回数秒——allow 模式的 finish()
-    // 即返即摘监听，onCreated 已错过。finishAwait() 先等宽限（新页出现的窗口），再等已
-    // 出现标签页加载落定（有界），然后走同一份收尾（allow 分支返回空串、摘监听）。
+    // 即返即摘监听，onCreated 已错过。finishAwait() 恒定自终止，然后走同一份收尾（allow
+    // 分支返回空串、摘监听）。
+    // r43 R4-03：观察寿命服从动作的有效关联截止时间（20s 关联窗口），不再按固定 700ms
+    // 创建宽限 / 9000ms 加载上限提前摘除——窗口内迟到的新页创建与加载完成事件照常接收
+    //（评审复现表：850ms 才创建的新页距窗口截止还有 19s+，旧宽限外监听已摘，失败实例
+    // 无人冲销）。守卫每拍被问「观察还应活多久」（observationHoldMs：无带资格可翻转实例 /
+    // 窗口截止 / 收尾终判 / dispose → 0）；另有两个本侧条件——已见标签页还没加载完继续等
+    //（有界），实例已终判成功也保留 ≈700ms 创建宽限（complete 可能仍晚于返回，R2-03a）。
+    // 问不出（旧 nav 形状）退回旧常量。
     // r43 R3-03：走闭包内 finishImpl（修复前这里引用不到对象方法 finish，正常结束必然抛错）
     // 调用方（type_text 成功路径）把它挂为守卫探针：settleAsync 收尾等待覆盖、dispose 中止
     //（abort 走 finish()，监听同步摘除；重复收尾经 finishImpl 幂等共用同一次）
     async finishAwait() {
-      await settle(NEW_TAB_GRACE_MS);
-      if (seen.some((t) => t.loaded)) {
-        await Promise.race([Promise.all(seen.map((t) => t.loaded)), settle(NEW_TAB_LOAD_MS)]);
+      if (typeof nav?.observationHoldMs !== 'function') {
+        await settle(NEW_TAB_GRACE_MS);
+        if (seen.some((t) => t.loaded)) {
+          await Promise.race([Promise.all(seen.map((t) => t.loaded)), settle(NEW_TAB_LOAD_MS)]);
+        }
+        return finishImpl();
+      }
+      // 三个独立条件都空才收尾（r43 R4-03）：
+      // ① 守卫侧窗口（observationHoldMs）：还有带证据资格的可翻转实例且关联窗口没关就继续——
+      //    迟到的创建 / 加载完成事件照常被接收并冲销实例（评审复现表 850ms 组）；
+      // ② 已见标签页还没加载完（rec.done）：纯加载等待有 loadTicks 上限（≈旧 9000ms 口径），
+      //    不因窗口开着就无限等单个标签页；
+      // ③ 创建宽限 graceTicks（≈旧 700ms）：实例已终判成功（settled-success → 守卫 hold 归 0）
+      //    但新页 complete 可能仍晚于工具返回（R2-03a：点击成功即时返回）——连宽限都不等
+      //    会在 complete 到达前摘监听、丢候选。
+      // 每拍 NAV_OBS_POLL_MS；守卫问不出（旧 nav 形状）走上面的旧常量路径。
+      let graceTicks = Math.ceil(NEW_TAB_GRACE_MS / NAV_OBS_POLL_MS);
+      let loadTicks = Math.ceil(NEW_TAB_LOAD_MS / NAV_OBS_POLL_MS);
+      // 无变化收摊阈（真实墙钟）——观察靠「变化」活着：hold 随钟走（生产真实钟下每拍都在
+      // 变小）、新页创建 / 加载完成改 seen、实例落账改 hold。连续这么久真实时间毫无变化
+      //（注入虚拟钟冻结且 tabs 事件再不来的单测夹具环境），再等也等不到窗口截止——按
+      // 「恒定自终止」契约收摊。生产真实钟下 hold 每拍都在变，此阈永不触发；QA 的迟到
+      // 事件（>9s 真实睡眠后释放）也在阈内到达。
+      let idleWallMs = 0;
+      let lastSig = '';
+      const sig = () => JSON.stringify([nav.observationHoldMs(), seen.length, seen.filter((t) => t.done).length]);
+      lastSig = sig();
+      for (;;) {
+        const hold = nav.observationHoldMs();
+        const loadsPending = seen.some((t) => !t.done);
+        if (hold <= 0 && !loadsPending && graceTicks <= 0) break;
+        await settle(NAV_OBS_POLL_MS);
+        const nextSig = sig();
+        if (nextSig !== lastSig) { lastSig = nextSig; idleWallMs = 0; }
+        else if ((idleWallMs += NAV_OBS_POLL_MS) >= NAV_OBS_IDLE_CAP_MS) break;
+        if (graceTicks > 0) graceTicks -= 1;
+        if (hold <= 0 && loadsPending && loadTicks > 0) loadTicks -= 1;
+        if (hold <= 0 && loadsPending && loadTicks <= 0) break;
       }
       return finishImpl();
     },

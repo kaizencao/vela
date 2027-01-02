@@ -869,7 +869,10 @@ const fakeTypeBrowser = ({ query, orderUrl, orderTitle, orderText,
   typeRefusal = null,
   // R4-01：新页探针延迟（毫秒，只作用于 NEW 页的正文采集）——复现「候选在注入期间登记、
   // 探针晚于拒绝回执才返回」的迟到证据时序（评审复现步骤 3）
-  probeStallMs = 0 }) => {
+  probeStallMs = 0,
+  // R4-03：创建事件与加载完成事件分离——emitNewTab() 只发 onCreated，complete 由
+  // releaseNewTab() 手动补发（评审要求覆盖「加载完成晚于旧 9s 上限」的迟到时序）
+  deferNewTabComplete = false }) => {
   const SRC = 1, NEW = 2;
   const SHOP = 'https://vela.test/search'; // 源页（搜索框所在页；路径与提交词都避开红线词表）
   const SIGNALS = { password: false, otpInputs: 0, oneCharInputs: 0, cardNumber: false };
@@ -883,6 +886,9 @@ const fakeTypeBrowser = ({ query, orderUrl, orderTitle, orderText,
     if (emitted) return;
     emitted = true;
     for (const f of [...listeners.created]) f({ id: NEW, openerTabId: SRC, url: '', title: '' });
+    if (!deferNewTabComplete) for (const f of [...listeners.updated]) f(NEW, { status: 'complete', url: orderUrl, title: orderTitle });
+  };
+  const releaseNewTab = () => {
     for (const f of [...listeners.updated]) f(NEW, { status: 'complete', url: orderUrl, title: orderTitle });
   };
   globalThis.chrome = {
@@ -975,7 +981,7 @@ const fakeTypeBrowser = ({ query, orderUrl, orderTitle, orderText,
     },
   };
   // R3-03：暴露监听器账（观察护栏正常收敛 → 两表归零；修复前 finishAwait 抛错监听器残留）
-  return { SRC, NEW, SHOP, listeners, emitNewTab, inj, setOrigPageChanged: (v) => { origPageChanged = v; } };
+  return { SRC, NEW, SHOP, listeners, emitNewTab, releaseNewTab, inj, setOrigPageChanged: (v) => { origPageChanged = v; } };
 };
 
 // 提交路径的探针排空与通用 drainProbes 同一实现（R2-03 起点击 allow 也挂生命周期探针）
@@ -1596,6 +1602,125 @@ test('验收 1m：生产收尾入口——模型结束早于窗口收敛，窗�
     const res = await finishNavTurn(g, 'end');
     assert.ok(Date.now() - t0 < 2000, `不无限等待探针（实际耗时 ${Date.now() - t0}ms）`);
     assert.equal(res.terminal, 'returned', '窗口结束仍无可靠证据 → 保守记账');
+  }
+  // (D) r43 R4-03：真实 tabs 事件迟到候选（评审复现表第二行）——type_text submit 成功、
+  // 原页快照验证失败进 pending_settle（窗口 20s）之后，新页 850ms 才创建（旧观察的 700ms
+  // 创建宽限此刻已摘监听，距窗口截止仍有 19s+）。候选必须经真实 onCreated/onUpdated 登记、
+  // 探针冲销失败实例；修复前监听已摘，失败实例无人冲销、保守交还
+  {
+    const clk = mkClock();
+    const QUERY = 'vela 协议';
+    const ORDER = 'https://vela.test/results?q=vela%20协议';
+    const fb = fakeTypeBrowser({
+      query: QUERY, orderUrl: ORDER, orderTitle: 'vela 协议 - 搜索',
+      orderText: `「${QUERY}」的搜索结果 约 1,234 条。`,
+    });
+    const g = mkGuard(clk, async (id) => {
+      try { return await globalThis.chrome.tabs.get(id); } catch { return null; }
+    });
+    const gate = async ({ tool, args, bag }) => {
+      const target = await resolveTarget(tool, args, bag && bag.navGuard);
+      if (bag) bag.target = target;
+      const gv = bag && bag.navGuard ? await bag.navGuard.gateTool({ tool, args, target }) : null;
+      if (gv) return gv;
+      const pg = createPermGate({ getMode: () => 'bypassPermissions', isAllowed: () => false, getSiteState: async () => 'none' });
+      return pg({ tool, args, target, nav: bag && bag.navGuard });
+    };
+    const tools = [byName('snapshot_interactive'), byName('type_text')];
+    let turn = 0;
+    const callModel = async () => {
+      turn += 1;
+      if (turn === 1) return { toolCalls: [{ id: 'd1', name: 'snapshot_interactive', arguments: {} }] };
+      if (turn === 2) return { toolCalls: [{ id: 'd2', name: 'type_text', arguments: { ref: 1, text: QUERY, submit: true } }] };
+      // 评审复现步骤 2：原页快照验证失败在前（实例进 pending_settle，窗口 20s 开）
+      if (turn === 3) { fb.setOrigPageChanged(true); return { toolCalls: [{ id: 'd3', name: 'snapshot_interactive', arguments: { tab_id: 1 } }] }; }
+      // 评审复现步骤 4：850ms 后创建与加载完成事件才到（真实 timer；>700ms 旧宽限），
+      // 账本钟同步迟到量——距窗口截止仍有 19s+
+      if (turn === 4) {
+        await new Promise((r) => setTimeout(r, 850));
+        clk.advance(850);
+        fb.emitNewTab();
+        await drainProbesType(g);
+        return {};
+      }
+      return {};
+    };
+    const r = await runToolLoop({
+      messages: [{ role: 'user', content: `搜索 ${QUERY} 并确认结果` }],
+      tools, callModel, gate, state: { navGuard: g }, maxSteps: 8,
+    });
+    assert.equal(r.stopReason, 'end');
+    const cand = g.candidates[0];
+    assert.ok(cand, '850ms 迟到创建仍被观察接收（修复前：700ms 宽限外监听已摘，候选数量 0）');
+    assert.equal(cand.tabId, fb.NEW, '迟到候选是 850ms 时才开出的新标签页');
+    assert.ok(cand.probes.some((p) => p.verdict === 'verified-success'), '迟到候选探针验证成功');
+    assert.equal(inst(g, cand.actionIds[0]).status, 'cleared', '失败实例被迟到候选冲销（修复前 returned）');
+    const fin = await finishNavTurn(g, 'end');
+    assert.deepEqual(fin, { terminal: 'completed' }, '迟到证据在关联窗口内到达：正常收尾不交还（修复前 returned）');
+  }
+});
+
+// 验收 1m-R4（r43 R4-03）：加载完成晚于旧 9s 加载上限的迟到候选——创建事件 100ms 到
+//（旧宽限内，标签页已入观察集），加载完成 ~9.9s 才到（旧观察在 700ms 宽限 + 9000ms 加载
+// 封顶处已摘监听）；关联窗口 20s 内必须仍能经真实 onUpdated 登记候选并冲销失败实例
+test('验收 1m-R4：真实 tabs 事件迟到候选（加载完成 >9000ms）——晚于旧观察寿命的加载完成仍登记候选、冲销失败实例、正常收尾', async () => {
+  {
+    const clk = mkClock();
+    const QUERY = 'vela 协议';
+    const ORDER = 'https://vela.test/results?q=vela%20协议';
+    const fb = fakeTypeBrowser({
+      query: QUERY, orderUrl: ORDER, orderTitle: 'vela 协议 - 搜索',
+      orderText: `「${QUERY}」的搜索结果 约 1,234 条。`,
+      deferNewTabComplete: true, // complete 由 releaseNewTab 手动补发（迟到 >9s）
+    });
+    const g = mkGuard(clk, async (id) => {
+      try { return await globalThis.chrome.tabs.get(id); } catch { return null; }
+    });
+    const gate = async ({ tool, args, bag }) => {
+      const target = await resolveTarget(tool, args, bag && bag.navGuard);
+      if (bag) bag.target = target;
+      const gv = bag && bag.navGuard ? await bag.navGuard.gateTool({ tool, args, target }) : null;
+      if (gv) return gv;
+      const pg = createPermGate({ getMode: () => 'bypassPermissions', isAllowed: () => false, getSiteState: async () => 'none' });
+      return pg({ tool, args, target, nav: bag && bag.navGuard });
+    };
+    const tools = [byName('snapshot_interactive'), byName('type_text')];
+    let turn = 0;
+    const callModel = async () => {
+      turn += 1;
+      if (turn === 1) return { toolCalls: [{ id: 'e1', name: 'snapshot_interactive', arguments: {} }] };
+      if (turn === 2) return { toolCalls: [{ id: 'e2', name: 'type_text', arguments: { ref: 1, text: QUERY, submit: true } }] };
+      // 评审复现表第一行时序：创建事件 100ms 先到（旧宽限内，观察集收下标签页）
+      if (turn === 3) {
+        await new Promise((r) => setTimeout(r, 100));
+        clk.advance(100);
+        fb.emitNewTab();
+        fb.setOrigPageChanged(true); // 原页快照验证失败在后（窗口 20s 开）
+        return { toolCalls: [{ id: 'e3', name: 'snapshot_interactive', arguments: { tab_id: 1 } }] };
+      }
+      // 加载完成 ~9.9s 才到（>700ms 宽限 + 9000ms 加载封顶；距窗口截止仍有 ~10s）
+      if (turn === 4) {
+        await new Promise((r) => setTimeout(r, 9800));
+        clk.advance(9800);
+        fb.releaseNewTab();
+        await drainProbesType(g);
+        return {};
+      }
+      return {};
+    };
+    const r = await runToolLoop({
+      messages: [{ role: 'user', content: `搜索 ${QUERY} 并确认结果` }],
+      tools, callModel, gate, state: { navGuard: g }, maxSteps: 8,
+    });
+    assert.equal(r.stopReason, 'end');
+    const cand = g.candidates[0];
+    assert.ok(cand, '晚于 9s 加载上限的 complete 仍被观察接收（修复前：监听已摘，候选数量 0）');
+    assert.equal(cand.tabId, fb.NEW, '迟到候选是加载完成时才登记的新标签页');
+    assert.ok(cand.probes.some((p) => p.verdict === 'verified-success'), '迟到候选探针验证成功（新页正文真实读过）');
+    assert.ok(fb.inj.some((x) => x.func === 'article' && x.tabId === fb.NEW), '探针链真实读过新页正文');
+    assert.equal(inst(g, cand.actionIds[0]).status, 'cleared', '失败实例被迟到候选冲销（修复前 returned）');
+    const fin = await finishNavTurn(g, 'end');
+    assert.deepEqual(fin, { terminal: 'completed' }, '窗口内迟到加载证据：正常收尾不交还（修复前 returned）');
   }
 });
 

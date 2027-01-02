@@ -29,6 +29,11 @@ import {
 const isSubmitTypedAction = (e) =>
   e.kind === 'type' && typeof e.retryKey === 'string' && e.retryKey.startsWith(SUBMIT_KEY_PREFIX);
 
+// r43 R4-03：observationHoldMs「窗口未开、收尾未开始」时让调用方保持一小拍再来问的步长
+//（毫秒）——证据资格未定（提交验证还没落账），观察不抢跑摘除，但也不设长命（窗口开与
+// 否下一拍就见分晓）。值只影响清理延迟，不影响观察能收到的证据（监听活着，事件全收）
+const NAV_OBS_REASK_MS = 250;
+
 // URL 规范化（去 hash）：重试键与禁试集都用它比对
 export function normNavUrl(u) {
   const s = String(u || '');
@@ -1042,6 +1047,30 @@ export function createNavGuard(deps = {}) {
     }
     for (const res of (g.lifecycle.disposeWaiters || []).splice(0)) { try { res(); } catch { /* 唤醒失败不阻断 */ } }
     g.lifecycle.mode = 'disposed';
+  };
+
+  // r43 R4-03：allow 观察护栏（browser-tools guardNewTabs 的 onCreated/onUpdated 监听）的
+  // 生命周期询问——返回观察还应继续存活的毫秒数（0 = 没有要等的东西，可按本侧宽限 /
+  // 加载上限收尾）。口径与 settleAsync 的等待一致，观察寿命服从动作的有效关联截止时间
+  //（评审 R4-03：旧观察 = 固定 700ms 创建宽限 + 9000ms 加载上限，短于 20s 关联窗口——
+  // 窗口内迟到的新页创建 / 加载完成事件无人接收，失败实例无人冲销）：
+  // - 可翻转实例 = pending_settle / dispatched 且证据资格未否决（receiptConclusion 不是
+  //   not-dispatched / unknown——R4-01：明确未分发与回执未知的实例不消费迟到成功证据，
+  //   它们的候选已被撤销提案资格，观察再久也不会有可用的证据，提前清理）；
+  // - 有可翻转实例、窗口开着 → 剩余窗口毫秒（迟到候选仍可冲销 / 归属，观察活到窗口截止）；
+  // - 有可翻转实例、窗口未开：收尾未开始（轮次还在跑，提交验证还没落账）→ 保持一小拍再问
+  //   （证据资格未定，不抢跑摘除——R2-01d 的验证失败在下一轮快照才开窗）；收尾已开始且
+  //   窗口未开（settleAsync 对这种形态预算为 0、马上终判）→ 0。
+  // - 其余（无可翻转实例 / 已 dispose）→ 0。已见标签页还没加载完的等待（complete 迟到
+  //   登记，R2-03a）由调用方按自己的加载上限补等，不在这里管。
+  g.observationHoldMs = () => {
+    if (g.lifecycle.disposed) return 0;
+    const flippable = [...g.actions.values()].some((e) =>
+      (e.status === 'pending_settle' || e.status === 'dispatched')
+      && e.receiptConclusion !== 'not-dispatched' && e.receiptConclusion !== 'unknown');
+    if (!flippable) return 0;
+    if (g.windowDeadlineTs != null) return Math.max(0, g.windowDeadlineTs - now());
+    return g.lifecycle.settled ? 0 : NAV_OBS_REASK_MS;
   };
 
   // ---------- r43 A：K2 候选 / 内容证据 / 任务目标 ----------

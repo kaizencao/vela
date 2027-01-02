@@ -927,13 +927,17 @@ export function typeByRef(ref, text, clearFirst, submit, expect, identityStrict,
     return { value: '（已隐藏）', note: '这是敏感输入框' };
   }
   const view = sensitiveFieldView(el);
-  // R3-04：meta（focus 前）命中即刻入集——硬化路径按开关分流：硬拒在 focus 与写入之前收口
-  //（执行那一刻它是敏感框，不碰不写；页面把普通框换成密码框、focus 处理器又翻回去的动态
-  // 类型变化，旧世界在这条路径上丢掉命中）；桥路径（方案 A）记注记不拒写。非硬化旧路径
-  // 行为不变（view 原样进旧回执）
-  if (view && hardened) {
+  // r43 R4-04：meta（focus 前）判敏与预检 / focus 后复核统一成同一把尺子（全规则 + 裸
+  // password/email/tel 类型，同 pageFacts 预检与复核二段）——只按 view（isSensitiveInput
+  // 全规则）判时，快照后、执行前被换成 email / tel 的框漏判（裸 email/tel 不在全规则里，
+  // focus 处理器再翻回 text 后复核二段的显式类型检查同样落空）→ 桥侧 submit 跳转地址
+  // 原样回显写入值、LLM 侧不硬拒。命中照旧单调累积：硬拒在 focus 与写入之前收口（硬化
+  // 路径按开关分流，R3-04 口径），桥路径记注记不拒写。非硬化旧路径行为不变
+  const metaType = String(el.type || '').toLowerCase();
+  const metaHit = view || metaType === 'password' || metaType === 'email' || metaType === 'tel';
+  if (metaHit && hardened) {
     if (sensitiveHardReject === true) return { ok: false, error: 'sensitive' }; // 回执形状与复核二段硬拒一致（R2-05 钉死）
-    sensNote = view.note || '这是敏感输入框';
+    sensNote = (view && view.note) || '这是敏感输入框';
   }
   const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
   const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;

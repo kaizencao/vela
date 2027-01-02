@@ -15,6 +15,7 @@ import { judge } from '../src/perm/runtime.js';
 import { createNavGuard } from '../src/llm/nav-guard.js';
 import { NAV_MESSAGES, RETURN_SCHEMA_KEYS, TYPE_TEXT_MESSAGES } from '../src/llm/nav-contracts.js';
 import * as injected from '../src/content/injected.js';
+import { formatPageTypeResult } from '../bridge/agents/page-type.js';
 
 const read = (p) => readFileSync(new URL(p, import.meta.url), 'utf8');
 const SOURCE = read('../src/content/injected.js');
@@ -805,15 +806,16 @@ test('内核结构钉（typeByRef）：七参签名 + hardened 三段次序—�
   // r43 R3-04：敏感信号单调累积——meta（focus 前）命中即刻入集，实际回读值入集；后续阶段
   // 只能置位不能清除。三处入集点：meta（⑤段之前、focus 之前收口）、复核二段、回读段
   assert.ok(SOURCE.includes('敏感信号单调累积'), 'R3-04 并集契约写在文档注释里');
-  const iMetaHit = KERNEL.indexOf('if (view && hardened) {');
+  const iMetaHit = KERNEL.indexOf('if (metaHit && hardened) {'); // r43 R4-04：meta 判敏统一为 view（全规则）或裸 password/email/tel 类型
   const iFocus = KERNEL.indexOf('el.focus()');
   assert.ok(iMetaHit > marks[0] && iMetaHit < marks[1] && iMetaHit < iFocus, 'meta 命中入集在⑤段之前、focus 之前');
   assert.ok(KERNEL.includes("if (sensitiveHardReject === true) return { ok: false, error: 'sensitive' }; // 回执形状与复核二段硬拒一致（R2-05 钉死）"), 'meta 硬拒回执形状与复核二段一致');
-  assert.ok(KERNEL.includes('sensNote = view.note || \'这是敏感输入框\';'), 'meta 桥路径命中记注记不拒写');
+  assert.ok(KERNEL.includes("sensNote = (view && view.note) || '这是敏感输入框';"), 'meta 桥路径命中记注记不拒写');
+  assert.ok(KERNEL.includes("metaType === 'password' || metaType === 'email' || metaType === 'tel'"), 'r43 R4-04：meta 判敏与预检/复核二段统一（全规则 + 裸 password/email/tel）');
   const iBack = KERNEL.indexOf("isSensitiveInput({ ...attrs2, type: backType, value: backValue })");
   const iWrote0 = KERNEL.indexOf(')) wrote = false;');
   assert.ok(iBack > iWrote0 && iBack < KERNEL.indexOf("if (hardened && !wrote) {"), '回读值入集在写后回读之后、write-failed 早退之前');
-  assert.ok(!KERNEL.includes('sensNote = \'\'') || KERNEL.indexOf("let sensNote = '';") < KERNEL.indexOf('if (view && hardened) {'), 'sensNote 只在声明处初始化（单调：无清除路径）');
+  assert.ok(!KERNEL.includes('sensNote = \'\'') || KERNEL.indexOf("let sensNote = '';") < KERNEL.indexOf('if (metaHit && hardened) {'), 'sensNote 只在声明处初始化（单调：无清除路径）');
   assert.ok(KERNEL.includes('isSensitiveInput(attrs2)'));
   assert.ok(KERNEL.includes("type2 === 'email'") && KERNEL.includes("type2 === 'tel'"));
   // 修复轮 2 B01：现值同样查敏——预置值本身像验证码 / 卡号的框，最终值表达式在 clear_first
@@ -966,6 +968,49 @@ test('内核（R3-04 D8③回读值）：页面归一化把写入值变成卡号
   assert.equal(llm.out.error, 'sensitive', '敏感分类码');
   assert.deepEqual(llm.events, [], '回读命中不再派发事件');
 });
+
+// ---------- r43 R4-04：focus 前后判据统一——email / tel 纳入单调累积 ----------
+// 评审 R4-04 复现：meta（focus 前）普通框、do 执行前变 email / tel、focus 处理器翻回 text。
+// focus 前只按 sensitiveFieldView（= isSensitiveInput 全规则）判，裸 email / tel 类型不在全
+// 规则里 → 漏判：桥侧无注记，submit 跳转地址（?q=<写入值>）原样回显；LLM 侧不硬拒。
+// password 行为 R3-04 D8①② 已闭合，这里把同一形状参数化成三种类型钉死统一判据，并串接
+// 真实 formatPageTypeResult 断言地址出口只留 origin（桥侧保留审批后写入，LLM 保留硬拒）。
+const R4_TYPE_FILL = '哨兵写入值';
+for (const t of ['password', 'email', 'tel']) {
+  test(`内核（r43 R4-04 桥路径·${t}）：执行时变 ${t}、focus 后翻回 text——注记带回且真实格式化结果不回显写入值`, () => {
+    const el = mkFieldEl({
+      attrs: { name: 'note', placeholder: '备注' },
+      onFocus: (e) => { e._type = 'text'; }, // focus 处理器把动态类型翻回 text
+    });
+    el._type = t; // 快照后、执行前：普通框已换成动态类型
+    registerEl(el);
+    const { events, out } = withKernelDom(el, () =>
+      injected.typeByRef('omx-3', R4_TYPE_FILL, true, false, { token: 'tok-1', ref: 'omx-3' }, true, false));
+    assert.equal(out.ok, true, '桥路径（sensitiveHardReject=false）审批后照写入');
+    assert.equal(out.note, '这是敏感输入框', `focus 前 ${t} 命中不清除：注记随回执带回（实际：` + JSON.stringify(out.note) + '）');
+    assert.ok(events.includes('input') && events.includes('change'), '写入照常派发');
+    // 串接真实结果格式化：submit 表单 GET 跳转把写入值带进查询串，敏感收口必须只留 origin
+    const text = formatPageTypeResult({
+      ok: true, note: out.note, typedLen: R4_TYPE_FILL.length, submit: true,
+      navChanged: true, navTo: `https://a.test/?q=${R4_TYPE_FILL}`, url: `https://a.test/?q=${R4_TYPE_FILL}`,
+    });
+    assert.ok(!text.includes(R4_TYPE_FILL), '真实格式化结果零回显写入值（地址出口只留 origin）');
+  });
+  test(`内核（r43 R4-04 LLM 路径·${t}）：执行时变 ${t}、focus 后翻回 text——硬拒在 focus 之前收口`, () => {
+    const el = mkFieldEl({
+      attrs: { name: 'note', placeholder: '备注' },
+      onFocus: (e) => { e._type = 'text'; },
+    });
+    el._type = t;
+    registerEl(el);
+    const { events, out } = withKernelDom(el, () =>
+      injected.typeByRef('omx-3', R4_TYPE_FILL, true, false, { token: 'tok-1', ref: 'omx-3' }, true, true));
+    assert.equal(out.ok, false, `LLM 路径对 ${t} 维持硬拒（实际：` + JSON.stringify(out) + '）');
+    assert.equal(out.error, 'sensitive', '敏感分类码');
+    assert.deepEqual(events, [], '硬拒在任何派发之前（focus 前收口，零事件）');
+    assert.equal(el.value, '', '值未写入');
+  });
+}
 
 test('内核结构钉（pageFacts 探针）：omx 序号白名单、三种分类码、机器载荷字段、describe 的 value 不进 desc', () => {
   assert.ok(PROBE.includes("want.probe && typeof want.probe === 'object'"));

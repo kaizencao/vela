@@ -801,3 +801,39 @@ test('内核结构钉（snapInteractive）：隔离世界身份账本——token
   assert.ok(SNAP.includes('ok: struct && grew && !errClue'), '三条件同时成立才算提交生效');
   assert.ok(SNAP.includes('[role="alert"],[class*="error" i],[class*="alert" i]'), '错误页线索（可见的 alert/error）直接否决');
 });
+
+// ---------- R3-03：观察护栏生命周期（finishAwait 正常完成 + 监听器零残留） ----------
+
+test('R3-03：allow 观察护栏 finishAwait 正常完成——Promise 落定空串且两个 tabs 监听器全部摘除', async () => {
+  const ns = await import('../src/llm/browser-tools.js');
+  const { guardNewTabs } = ns;
+  assert.equal(typeof guardNewTabs, 'function', '观察护栏可单测（命名导出存在；修复前未导出）');
+  const created = [];
+  const updated = [];
+  const nav = mkNav();
+  // 哑事件面：护栏挂 / 摘监听器都记账，断言归零
+  const env = {
+    chrome: {
+      tabs: {
+        onCreated: {
+          addListener: (f) => created.push(f),
+          removeListener: (f) => { const i = created.indexOf(f); if (i >= 0) created.splice(i, 1); },
+        },
+        onUpdated: {
+          addListener: (f) => updated.push(f),
+          removeListener: (f) => { const i = updated.indexOf(f); if (i >= 0) updated.splice(i, 1); },
+        },
+      },
+    },
+  };
+  await withChrome(env, async () => {
+    const guard = guardNewTabs(7, 'allow', '', TAB.url, { nav, submitWord: '下一步' });
+    assert.ok(guard, 'allow + 候选管线在场 → 观察护栏挂着');
+    // 修复前：finishAwait 词法作用域里没有 finish 绑定 → return finish() 抛 ReferenceError
+    //（被生产调用端的 .catch(() => '') 吞掉），监听器长期残留
+    const out = await guard.finishAwait();
+    assert.equal(out, '', '正常完成返回空串（allow 只观察）');
+    assert.equal(created.length, 0, 'onCreated 监听器零残留');
+    assert.equal(updated.length, 0, 'onUpdated 监听器零残留');
+  });
+});

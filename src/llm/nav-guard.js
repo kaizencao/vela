@@ -127,6 +127,7 @@ export function createNavGuard(deps = {}) {
     candidateSeq: 0,
     probes: new Map(), // probeId → { promise, abort? }（在途候选探针；dispose abort、settleAsync 有界等待）
     probeSeq: 0,
+    now, // R3-03：注入时钟外露——接线层（browser-tools guardNewTabs）在 tabs 创建事件当场记时刻，归属按创建时刻算（与账本同一时间域，QA 受控时钟才不出岔）
     target: null, // 当前生效 Target（TARGET_FIELDS 形状）
     targetGen: 0,
     lifecycle: { mode: 'normal', settled: false, settlePromise: null, disposed: false, pausedAt: null },
@@ -1009,9 +1010,12 @@ export function createNavGuard(deps = {}) {
   // settled-failed / pending_settle 者——迟到关联证据仍可见），存 candidate.actionIds
   // 直至该实例窗口收敛；ambiguous = 归属索引 ≥2（不冲销任何一方）。同 tab 重复登记 →
   // 归属索引并入不新建。超 MAX_CANDIDATES_PER_ACTION：第 5+ 候选不登记，标 candidates-truncated
-  g.noteCandidate = ({ tabId, openerTabId, source, baseline } = {}) => {
+  g.noteCandidate = ({ tabId, openerTabId, source, baseline, detectedTs: tsHint } = {}) => {
     if (g.lifecycle.disposed) return { error: 'disposed' };
-    const detectedTs = now();
+    // R3-03：登记方可带「创建时刻」（tabs 创建事件当场记录的时钟值）——归属按创建时刻算，
+    // 登记（complete / finish 迟到）不再把「创建后、登记前」分发的动作错收归属。缺省按现刻
+    //（QA 手工布置等旧口径不变）
+    const detectedTs = Number.isFinite(tsHint) ? tsHint : now();
     const owners = [];
     for (const e of g.actions.values()) {
       // 能开出新候选的动作类：click / nav，以及提交语义的代输入（R2-01——Enter 开出的
@@ -1235,10 +1239,17 @@ export function createNavGuard(deps = {}) {
   };
 
   // 多成功候选选取（D2④）：最早验证成功者胜（detectedTs 最小且证据等价），其余 superseded
-  //（诊断保留，不删账）
+  //（诊断保留，不删账）。r43 R3-03：胜出先过资格筛选（唯一归属 + 权限已过 + 目标 tab 无
+  // 未闭合阻断）——修复前只筛 verified-success，较早的零归属 / 歧义候选会把后续合法候选标
+  // superseded，提案层资格过滤后池子清空 → target-invalid
   const resolveCandidateWinner = () => {
+    const qualified = (c) => !c.superseded && !c.ambiguous
+      && Array.isArray(c.actionIds) && c.actionIds.length === 1
+      && c.permissionState === 'granted'
+      && c.probes.some((pr) => pr.verdict === 'verified-success')
+      && !unclosedEvents().some((e) => e.tabIds.has(c.tabId));
     const winners = g.candidates
-      .filter((c) => !c.superseded && c.probes.some((pr) => pr.verdict === 'verified-success'))
+      .filter(qualified)
       .sort((a, b) => a.detectedTs - b.detectedTs);
     if (winners.length < 2) return winners[0] || null;
     const w = winners[0];

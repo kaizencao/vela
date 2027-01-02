@@ -787,8 +787,9 @@ const fakeTypeBrowser = ({ query, orderUrl, orderTitle, orderText }) => {
             ? { url: SHOP, title: origPageChanged ? '结果页' : '搜索页', total: 1, truncated: false, items: [{ n: 1, tag: 'input', text: '', path: 'html>body>input' }], tokens: { 'omx-1': 'tok-search' } }
             : { url: orderUrl, title: orderTitle, total: 1, truncated: false, items: [{ n: 1, tag: 'button', text: '查看订单', path: 'html>body>button' }], tokens: { 'omx-1': 'tok-ord' } };
           const verifies = args[1];
-          if (tid === SRC && origPageChanged && Array.isArray(verifies) && verifies.length) {
-            base.verifies = verifies.map((v) => ({ actionId: v.actionId, key: v.key, ok: false, evidence: '原页已跳转，基线不符' }));
+          if (tid === SRC && Array.isArray(verifies) && verifies.length) {
+            // R3-03a：页面没变 → 核对成功回 ok:true（R2-01d 的失败路径不变：origPageChanged → ok:false）
+            base.verifies = verifies.map((v) => ({ actionId: v.actionId, key: v.key, ok: !origPageChanged, evidence: origPageChanged ? '原页已跳转，基线不符' : '' }));
           }
           return [{ result: base, documentId: tid === SRC ? 'doc-1' : 'doc-2' }];
         }
@@ -831,7 +832,8 @@ const fakeTypeBrowser = ({ query, orderUrl, orderTitle, orderText }) => {
       },
     },
   };
-  return { SRC, NEW, SHOP, emitNewTab, inj, setOrigPageChanged: (v) => { origPageChanged = v; } };
+  // R3-03：暴露监听器账（观察护栏正常收敛 → 两表归零；修复前 finishAwait 抛错监听器残留）
+  return { SRC, NEW, SHOP, listeners, emitNewTab, inj, setOrigPageChanged: (v) => { origPageChanged = v; } };
 };
 
 // 提交路径的探针排空与通用 drainProbes 同一实现（R2-03 起点击 allow 也挂生命周期探针）
@@ -1421,4 +1423,125 @@ test('quota 上限与 K6 出口：MAX_UNSETTLED_ACTIONS 拒绝不淘汰旧实例
   assert.ok(src.includes("reason: 'quota'"), '主动作 quota 走 K6 错误协议');
   assert.ok(src.includes("dispatchState: 'not-dispatched'"), 'K6 dispatchState 冻结值');
   assert.ok(src.includes('任务内未结算动作已达上限'), 'quota 交还文案冻结');
+});
+
+// ---------- 验收 R3-03：观察护栏生命周期收敛 + 创建时刻归属 + 胜出资格筛选 ----------
+
+// R3-03 生产复现（type_text submit）：finishAwait 词法作用域没有 finish 绑定 → 正常结束
+// 必然 ReferenceError，调用端 .catch(() => '') 吞掉 → onCreated / onUpdated 监听器长期残留
+//（旧任务持续响应新标签页事件）。修复后 Promise 正常完成、监听器零残留
+test('验收 R3-03a：type_text submit 的后台观察正常收敛——finishAwait 正常完成，tabs 两个监听器零残留', async () => {
+  const clk = mkClock();
+  const QUERY = 'vela 协议';
+  const fb = fakeTypeBrowser({
+    query: QUERY, orderUrl: 'https://vela.test/results?q=vela%20协议', orderTitle: 'vela 协议 - 搜索',
+    orderText: `「${QUERY}」的搜索结果 约 1,234 条。`,
+  });
+  const g = mkGuard(clk, async (id) => {
+    try { return await globalThis.chrome.tabs.get(id); } catch { return null; }
+  });
+  const gate = async ({ tool, args, bag }) => {
+    const target = await resolveTarget(tool, args, bag && bag.navGuard);
+    if (bag) bag.target = target;
+    const gv = bag && bag.navGuard ? await bag.navGuard.gateTool({ tool, args, target }) : null;
+    if (gv) return gv;
+    const pg = createPermGate({ getMode: () => 'bypassPermissions', isAllowed: () => false, getSiteState: async () => 'none' });
+    return pg({ tool, args, target, nav: bag && bag.navGuard });
+  };
+  const tools = [byName('snapshot_interactive'), byName('type_text')];
+  let turn = 0;
+  const callModel = async () => {
+    turn += 1;
+    if (turn === 1) return { toolCalls: [{ id: 'p1', name: 'snapshot_interactive', arguments: {} }] };
+    // submit=true：Enter 不开新页（不 emitNewTab）——观察护栏走空观察，必须自行正常收敛
+    if (turn === 2) return { toolCalls: [{ id: 'p2', name: 'type_text', arguments: { ref: 1, text: QUERY, submit: true } }] };
+    // 原页快照核对：提交生效（无新页场景的正常确认路径），提交记录核销后收尾才谈得上「正常完成」
+    if (turn === 3) return { toolCalls: [{ id: 'p3', name: 'snapshot_interactive', arguments: {} }] };
+    return {};
+  };
+  const r = await runToolLoop({
+    messages: [{ role: 'user', content: `搜索 ${QUERY} 并确认结果` }],
+    tools, callModel, gate, state: { navGuard: g }, maxSteps: 6,
+  });
+  assert.equal(r.stopReason, 'end');
+  await drainProbesType(g);
+  assert.equal(fb.listeners.created.length, 0, 'onCreated 监听器零残留（修复前 finishAwait 抛 ReferenceError 被 catch 吞掉、监听器长期残留）');
+  assert.equal(fb.listeners.updated.length, 0, 'onUpdated 监听器零残留');
+  const fin = await finishNavTurn(g, 'end');
+  assert.deepEqual(fin, { terminal: 'completed' }, '观察收敛后正常收尾');
+});
+
+// R3-03 归属缺口①：allow 候选在加载完成后才登记，归属时间按登记时刻算——新页创建后、
+// 加载完成前分发的第二个动作被错收归属（ambiguous），证据指认不了任何一个。修复后创建
+// 事件当场记录时间，归属按创建时刻算
+test('验收 R3-03b：候选归属按创建时刻算——新页创建后、加载完成前分发的第二个动作不进归属', async () => {
+  const clk = mkClock();
+  const ORDER = 'https://vela.test/order?no=9';
+  const fb = fakeBrowser({
+    orderUrl: ORDER, orderTitle: '订单详情',
+    orderText: '您的下一步操作已成功处理，订单已生成，预计 3 天送达。',
+    deferNewTabComplete: true, // 创建事件在点击注入期间发出，complete 迟到（评审复现窗口）
+  });
+  const g = mkGuard(clk, async (id) => {
+    try { return await globalThis.chrome.tabs.get(id); } catch { return null; }
+  });
+  const gate = async ({ tool, args, bag }) => {
+    const target = await resolveTarget(tool, args, bag && bag.navGuard);
+    if (bag) bag.target = target;
+    const gv = bag && bag.navGuard ? await bag.navGuard.gateTool({ tool, args, target }) : null;
+    if (gv) return gv;
+    const pg = createPermGate({ getMode: () => 'bypassPermissions', isAllowed: () => false, getSiteState: async () => 'none' });
+    return pg({ tool, args, target, nav: bag && bag.navGuard });
+  };
+  const tools = [byName('snapshot_interactive'), byName('click_element')];
+  let turn = 0;
+  const callModel = async () => {
+    turn += 1;
+    if (turn === 1) return { toolCalls: [{ id: 't0', name: 'snapshot_interactive', arguments: {} }] };
+    // 第一个动作 allow：工具即返，观察生命周期挂在后台（创建事件此刻发出）
+    if (turn === 2) return { toolCalls: [{ id: 't1', name: 'click_element', arguments: { ref: '#1', on_new_tab: 'allow' } }] };
+    // 第二个动作在「创建之后、complete 之前」分发（时钟推进 50ms 钉住先后）
+    if (turn === 3) { clk.advance(50); return { toolCalls: [{ id: 't2', name: 'click_element', arguments: { ref: '#1' } }] }; }
+    // complete 现在才到——修复前此刻登记候选，第二个动作因 dispatchedTs <= 登记时刻被错收
+    if (turn === 4) { fb.releaseNewTab(); await drainProbesType(g); return {}; }
+    return {};
+  };
+  const r = await runToolLoop({
+    messages: [{ role: 'user', content: '下单并确认' }],
+    tools, callModel, gate, state: { navGuard: g }, maxSteps: 8,
+  });
+  assert.equal(r.stopReason, 'end');
+  const cand = g.candidates.find((c) => c.tabId === fb.NEW);
+  assert.ok(cand, '候选已登记（complete 迟到不丢事件）');
+  const clicks = [...g.actions.values()].filter((e) => e.kind === 'click');
+  assert.equal(clicks.length, 2, '两次点击都进了账本');
+  assert.deepEqual(cand.actionIds, [clicks[0].actionId], '归属只含创建时刻在途的第一个动作（修复前第二个动作被错收归属）');
+  assert.equal(cand.ambiguous, false, '归属唯一不歧义（修复前 2 个归属 → ambiguous，证据指认不了任何一个）');
+  const fin = await finishNavTurn(g, 'end');
+  assert.deepEqual(fin, { terminal: 'completed' }, '收尾正常完成');
+});
+
+// R3-03 归属缺口②：胜出筛选早于资格过滤——较早的零归属成功候选把后续合法候选标
+// superseded，提案层资格过滤后池子清空 → target-invalid。修复后胜出先过唯一归属 / 权限 /
+// 阻断资格筛选，不合格候选不参赛也不压制别人
+test('验收 R3-03c：候选胜出先过资格筛选——零归属成功候选不再压制后续唯一归属合法候选', async () => {
+  const clk = mkClock();
+  const g = mkGuard(clk);
+  // 候选甲：opener 上没有在途动作（零归属）但探针验证成功
+  const cA = g.noteCandidate({ tabId: 2, openerTabId: 99, source: 'tabs-event', baseline: { submitWord: '提交订单', documentId: 42 } });
+  g.noteCandidatePermission(cA.candidateId, true);
+  probeOk(g, cA);
+  // 候选乙：唯一归属合法实例，晚于甲登记
+  const a1 = clickInst(g, { key: 'click_element #1', tabId: 1 });
+  g.recordAttempt('click_element #1', true, 1, a1.actionId);
+  clk.advance(10);
+  const cB = g.noteCandidate({ tabId: 3, openerTabId: 1, source: 'tabs-event', baseline: { submitWord: '提交订单', documentId: 42 } });
+  assert.deepEqual(cB.actionIds, [a1.actionId], '乙唯一归属到在途点击实例');
+  g.noteCandidatePermission(cB.candidateId, true);
+  probeOk(g, cB);
+  const candB = g.candidates.find((c) => c.candidateId === cB.candidateId);
+  assert.equal(candB.superseded, false, '合法候选不被零归属候选压制（修复前被标 superseded）');
+  const prop = await g.proposeCandidateTarget({ taskId: g.taskId });
+  assert.equal(prop.tabId, 3, '提案落到唯一归属合法候选（修复前池子被清空 → target-invalid）');
+  assert.notEqual(prop.code, 'target-invalid', '不是无效目标');
 });

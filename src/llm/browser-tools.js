@@ -995,7 +995,9 @@ const tabUrlNow = async (tabId, fallback) => {
 // complete 触发（rec.candKicked 防重），探针经守卫 registerProbe 异步存续（settleAsync 收尾
 // 等待）；block URL 一到就关、无活页可探、不登记。无 navCtx = 全部旧行为（allow 也不挂）。
 // 探针命中登录墙 / 验证码经 noteLoginWall 立即进有范围阻断（M2 生产闭环）
-function guardNewTabs(sourceTabId, mode, allowedLocal = '', sourceUrl = '', navCtx = null) {
+// 导出仅作测试缝（test-type-text-unit R3-03 直接驱动观察护栏生命周期）；生产调用方只有
+// click_element / type_text 两处
+export function guardNewTabs(sourceTabId, mode, allowedLocal = '', sourceUrl = '', navCtx = null) {
   if (!NEW_TAB_MODES.includes(mode)) return null;
   const nav = navCtx && typeof navCtx.nav === 'object' ? navCtx.nav : null;
   const candidateEnabled = !!(nav && typeof nav.noteCandidate === 'function' && typeof nav.noteProbe === 'function');
@@ -1004,6 +1006,15 @@ function guardNewTabs(sourceTabId, mode, allowedLocal = '', sourceUrl = '', navC
   const byId = new Map();
   let extra = 0;
   const settle = (ms) => new Promise((r) => setTimeout(r, ms));
+  // R3-03：候选归属时间源 = 守卫的注入时钟（nav.now，QA 受控时钟 / 生产同一时间域）。
+  // 创建事件当场记录时刻（rec.createdTs），归属按创建时刻算——登记（allow 的 complete /
+  // capture 的 finish）迟到不再把「创建后、登记前」分发的动作错收归属
+  const navNow = () => {
+    try {
+      const t = nav && typeof nav.now === 'function' ? Number(nav.now()) : NaN;
+      return Number.isFinite(t) ? t : undefined;
+    } catch { return undefined; }
+  };
   // R2-02：网站规则现读（与 kickCandidate 登记检查同一决策源）。存储读不出来不算禁止——
   // 权限层口径：规则读不出，只读操作照常
   const siteBlockedNow = async (url) => {
@@ -1012,7 +1023,7 @@ function guardNewTabs(sourceTabId, mode, allowedLocal = '', sourceUrl = '', navC
   // 候选登记与绑定探针（D2①/②）：权限检查（红线 open / 网站禁止）→ probeDocId 取登记时
   // 文档代次作基线 → noteCandidate → granted → 探针（原始读 + 二次 probeDocId → noteProbe，
   // 基线换代由 noteProbe 拒收）。任何一步失败按没有候选算（保守：实例保持原状，不误冲销）
-  const kickCandidate = async (tabId) => {
+  const kickCandidate = async (tabId, rec = null) => {
     try {
       if (!candidateEnabled) return;
       const url = await tabUrlNow(tabId, '');
@@ -1021,7 +1032,9 @@ function guardNewTabs(sourceTabId, mode, allowedLocal = '', sourceUrl = '', navC
       if ((await getSiteState(url)) === 'block') return; // 网站被禁止：不登记
       const baseDoc = await probeDocId(tabId, 4000);
       if (!baseDoc) return; // 文档代次读不出 = 身份绑不住，探针无意义
-      const reg = nav.noteCandidate({ tabId, openerTabId: sourceTabId, source: 'tabs-event', baseline: { submitWord: String(navCtx.submitWord || ''), documentId: baseDoc } });
+      // R3-03：归属时间带创建时刻（创建事件当场记录；拿不到按现刻算——QA 手工路径）
+      const createdTs = rec && Number.isFinite(rec.createdTs) ? rec.createdTs : undefined;
+      const reg = nav.noteCandidate({ tabId, openerTabId: sourceTabId, source: 'tabs-event', baseline: { submitWord: String(navCtx.submitWord || ''), documentId: baseDoc }, detectedTs: createdTs });
       if (!reg || !reg.candidateId) return;
       if (typeof nav.noteCandidatePermission === 'function') nav.noteCandidatePermission(reg.candidateId, true);
       const p = (async () => {
@@ -1059,7 +1072,7 @@ function guardNewTabs(sourceTabId, mode, allowedLocal = '', sourceUrl = '', navC
       chrome.tabs.remove(tab.id).catch(() => {});
       return;
     }
-    const rec = { id: tab.id, url: tab.url || '', title: tab.title || '' };
+    const rec = { id: tab.id, url: tab.url || '', title: tab.title || '', createdTs: navNow() }; // createdTs（R3-03）：创建事件当场记录时刻
     rec.loaded = new Promise((res) => { rec.resolve = res; });
     if (mode === 'block') rec.loaded.then(() => { chrome.tabs.remove(rec.id).catch(() => {}); }); // URL 一到就关，不等整轮结束
     byId.set(tab.id, rec); // onUpdated 回填真实 URL / 标题（创建事件里往往还没有）
@@ -1079,13 +1092,21 @@ function guardNewTabs(sourceTabId, mode, allowedLocal = '', sourceUrl = '', navC
     // 触发（候选照常探针、标签页照常保留），每 tab 只登记一次
     if (candidateEnabled && mode === 'allow' && info.status === 'complete' && !rec.candKicked) {
       rec.candKicked = true;
-      kickCandidate(tabId);
+      kickCandidate(tabId, rec);
     }
   };
   chrome.tabs.onCreated.addListener(onCreated);
   chrome.tabs.onUpdated.addListener(onUpdated);
-  return {
-    async finish() {
+  // r43 R3-03：收尾逻辑提取为闭包内幂等函数——正常完成（finish / finishAwait）、异常、
+  // 取消、dispose（abort 回调走 finish）共用同一次收尾，监听器摘除在其 finally 里必然
+  // 发生。修复前 finishAwait 里 `return finish()` 引用不到对象方法绑定（词法作用域没有
+  // 这个名字），正常结束必然 ReferenceError——调用端 `.catch(() => '')` 吞掉后监听器长期
+  // 残留（旧任务持续响应新标签页事件、跨动作重复登记），探针 promise 异常落定被
+  // registerProbe 即刻摘除，dispose 再也找不到 abort 回调
+  let finishResult = null;
+  const finishImpl = () => {
+    if (finishResult) return finishResult; // 幂等：并发 / 重复收尾共用同一次
+    finishResult = (async () => {
       try {
         if (mode === 'allow') {
           // 只观察候选的护栏：不读结果、不关标签页（allow 语义不变）；候选登记已由
@@ -1114,7 +1135,7 @@ function guardNewTabs(sourceTabId, mode, allowedLocal = '', sourceUrl = '', navC
               // 照样收到 extractArticle 注入、正文进了工具结果
               notes.push('点开的新标签页所在网站已被禁止，没有读取，已关闭');
             } else {
-              if (candidateEnabled) kickCandidate(t.id); // 读取正文之前登记候选（页面还活着；探针与读取并发）
+              if (candidateEnabled) kickCandidate(t.id, t); // 读取正文之前登记候选（页面还活着；探针与读取并发；R3-03 归属带创建时刻）
               try {
                 const body = await readTab({ id: t.id, url: t.url }, 4000);
                 notes.push(`点开的新标签页已读取并关闭：\n${body}`);
@@ -1133,19 +1154,24 @@ function guardNewTabs(sourceTabId, mode, allowedLocal = '', sourceUrl = '', navC
         chrome.tabs.onCreated.removeListener(onCreated);
         chrome.tabs.onUpdated.removeListener(onUpdated);
       }
-    },
+    })();
+    return finishResult;
+  };
+  return {
+    finish: () => finishImpl(),
     // R2-01：提交语义输入的后台观察生命周期。type_text submit 的 Enter 开新页由页面 JS
     // 自己触发（window.open / 表单提交），可能晚于工具返回数秒——allow 模式的 finish()
     // 即返即摘监听，onCreated 已错过。finishAwait() 先等宽限（新页出现的窗口），再等已
-    // 出现标签页加载落定（有界），然后走同一 finish()（allow 分支返回空串、摘监听）。
+    // 出现标签页加载落定（有界），然后走同一份收尾（allow 分支返回空串、摘监听）。
+    // r43 R3-03：走闭包内 finishImpl（修复前这里引用不到对象方法 finish，正常结束必然抛错）
     // 调用方（type_text 成功路径）把它挂为守卫探针：settleAsync 收尾等待覆盖、dispose 中止
-    //（abort 走 finish()，监听同步摘除；挂起的 settle 计时到点后重复 finish 幂等无害）
+    //（abort 走 finish()，监听同步摘除；重复收尾经 finishImpl 幂等共用同一次）
     async finishAwait() {
       await settle(NEW_TAB_GRACE_MS);
       if (seen.some((t) => t.loaded)) {
         await Promise.race([Promise.all(seen.map((t) => t.loaded)), settle(NEW_TAB_LOAD_MS)]);
       }
-      return finish();
+      return finishImpl();
     },
   };
 }

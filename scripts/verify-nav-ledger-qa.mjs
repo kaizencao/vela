@@ -91,6 +91,9 @@ test('验收 1b + 1k：关联结果页先成功、原页验证迟到失败 → �
   const clk = mkClock();
   const g = mkGuard(clk);
   const a1 = clickInst(g, { key: 'click_element #5', tabId: 1 });
+  // r43 R5-01 起生产不变量：候选成功证据只在点击回执明确成功（verify-allowed）后消费；
+  // 手工布置同步补挂回执分类，代表「点击已确认分发、结果页随后报成功」的时序（断言不变）。
+  g.markReceiptConclusion(a1.actionId, 'verify-allowed');
   clk.advance(100);
   // 候选先于失败出现：归属索引在登记时计算，dispatched 实例同样可归属
   const c = candidate(g, { tabId: 2 });
@@ -2239,6 +2242,127 @@ test('验收 R4-01b：候选先到、拒绝回执后到——失败保留，该�
   assert.equal(typeAct.receiptConclusion, 'not-dispatched', '证据资格状态：明确未分发');
   const fin = await finishNavTurn(g, 'end');
   assert.ok(fin && fin.terminal !== 'completed', `收尾不得 completed（实得 ${JSON.stringify(fin)}）`);
+});
+
+// ---------- 验收 R5-01：点击路径回执未分类（pending）时候选探针先到——成功证据暂存，不提前结算 ----------
+// R5 评审复现（真实 runToolLoop + fakeBrowser + click_element on_new_tab:'allow'）：点击回执
+// 延迟 60ms 且为拒绝 / 未知，候选探针链（全微任务）先完成——探针见到的证据资格仍是
+// 'pending'，修复前 noteProbe 直接 settleInstanceSuccess 提前打成成功终态；回执分类后到时
+// 实例已终态：明确拒绝的失败被 recordAttempt 终态守卫丢弃（finishNavTurn completed、闭环
+// 失败 0），未知回执的 dispatched-unknown 结算被终态幂等拒收——都与账面成功矛盾。修法：
+// 回执未分类时成功证据暂存到实例上（stagedSuccessEvidence），明确成功（verify-allowed）才
+// 消费结算；明确拒绝 / 未知废弃暂存资格；独立阻断证据（loginWall 等）不受影响。
+
+test('验收 R5-01a：点击候选探针先落、明确拒绝回执后到——不提前结算成功，失败闭环入账', async () => {
+  const clk = mkClock();
+  const ORDER = 'https://vela.test/order?no=11';
+  const fb = fakeBrowser({
+    orderUrl: ORDER, orderTitle: '订单详情',
+    orderText: '您的下一步操作已成功处理，订单已生成，预计 3 天送达。',
+  });
+  const g = mkGuard(clk, async (id) => {
+    try { return await globalThis.chrome.tabs.get(id); } catch { return null; }
+  });
+  // 点击回执延迟 60ms（评审复现时序）：候选链（tabs 事件 → 凭据 → 权限 → 登记 → 探针）
+  // 全微任务，先于回执落定——探针见到的证据资格还是 pending
+  const origExec = globalThis.chrome.scripting.executeScript;
+  globalThis.chrome.scripting.executeScript = async (opts) => {
+    const out = await origExec(opts);
+    if (opts.func === injected.clickByRef) await new Promise((r) => setTimeout(r, 60));
+    return out;
+  };
+  const gate = async ({ tool, args, bag }) => {
+    const target = await resolveTarget(tool, args, bag && bag.navGuard);
+    if (bag) bag.target = target;
+    const gv = bag && bag.navGuard ? await bag.navGuard.gateTool({ tool, args, target }) : null;
+    if (gv) return gv;
+    const pg = createPermGate({ getMode: () => 'bypassPermissions', isAllowed: () => false, getSiteState: async () => 'none' });
+    return pg({ tool, args, target, nav: bag && bag.navGuard });
+  };
+  const tools = [byName('snapshot_interactive'), byName('click_element')];
+  let turn = 0;
+  const callModel = async () => {
+    turn += 1;
+    if (turn === 1) return { toolCalls: [{ id: 'p1', name: 'snapshot_interactive', arguments: {} }] };
+    if (turn === 2) return { toolCalls: [{ id: 'p2', name: 'click_element', arguments: { ref: '#1', on_new_tab: 'allow' } }] };
+    return {};
+  };
+  // 点击回执明确拒绝：identity-changed = 本次输入未执行的未分发证明
+  fb.setClickReply({ ok: false, error: 'identity-changed', ref: 'omx-1' });
+  const r = await runToolLoop({
+    messages: [{ role: 'user', content: '下单并确认' }],
+    tools, callModel, gate, state: { navGuard: g }, maxSteps: 6,
+  });
+  assert.equal(r.stopReason, 'end');
+  const clickMsg = r.messages.filter((m) => m.role === 'tool' && m.name === 'click_element').at(-1);
+  assert.ok(clickMsg && clickMsg.isError, '明确拒绝按错误面返回');
+  await drainProbes(g); // 观察护栏探针排空（回执已落地，观察寿命按资格归零，不吊真实钟）
+  const cand = g.candidates.find((c) => c.tabId === fb.NEW);
+  assert.ok(cand && cand.probes.some((p) => p.verdict === 'verified-success'), '前置：候选探针先于回执落定（verified-success）');
+  const clickAct = g.actions.get(cand.actionIds[0]);
+  assert.ok(clickAct, '点击实例在账');
+  assert.equal(clickAct.receiptConclusion, 'not-dispatched', '证据资格：明确未分发（拒绝回执分类挂账）');
+  assert.ok(clickAct.status === 'pending_settle' || clickAct.status === 'settled-failed',
+    `拒绝后到：失败闭环入账（不得提前结算成成功终态，实得 ${clickAct.status}）`);
+  const prop = await g.proposeCandidateTarget({ taskId: g.taskId });
+  assert.deepEqual(prop, { ...TARGET_INVALID }, '明确未分发实例的候选不得提案为目标');
+  const fin = await finishNavTurn(g, 'end');
+  assert.ok(fin && fin.terminal !== 'completed', `收尾不得 completed（失败交还，实得 ${JSON.stringify(fin)}）`);
+  assert.equal(g.actions.get(cand.actionIds[0]).status, 'returned', '实例终判失败交还');
+});
+
+test('验收 R5-01b：点击候选探针先落、未知回执后到——不提前结算成功，实例进 dispatched-unknown', async () => {
+  const clk = mkClock();
+  const ORDER = 'https://vela.test/order?no=12';
+  const fb = fakeBrowser({
+    orderUrl: ORDER, orderTitle: '订单详情',
+    orderText: '您的下一步操作已成功处理，订单已生成，预计 3 天送达。',
+  });
+  const g = mkGuard(clk, async (id) => {
+    try { return await globalThis.chrome.tabs.get(id); } catch { return null; }
+  });
+  const origExec = globalThis.chrome.scripting.executeScript;
+  globalThis.chrome.scripting.executeScript = async (opts) => {
+    const out = await origExec(opts);
+    if (opts.func === injected.clickByRef) await new Promise((r) => setTimeout(r, 60));
+    return out;
+  };
+  const gate = async ({ tool, args, bag }) => {
+    const target = await resolveTarget(tool, args, bag && bag.navGuard);
+    if (bag) bag.target = target;
+    const gv = bag && bag.navGuard ? await bag.navGuard.gateTool({ tool, args, target }) : null;
+    if (gv) return gv;
+    const pg = createPermGate({ getMode: () => 'bypassPermissions', isAllowed: () => false, getSiteState: async () => 'none' });
+    return pg({ tool, args, target, nav: bag && bag.navGuard });
+  };
+  const tools = [byName('snapshot_interactive'), byName('click_element')];
+  let turn = 0;
+  const callModel = async () => {
+    turn += 1;
+    if (turn === 1) return { toolCalls: [{ id: 'q1', name: 'snapshot_interactive', arguments: {} }] };
+    if (turn === 2) return { toolCalls: [{ id: 'q2', name: 'click_element', arguments: { ref: '#1', on_new_tab: 'allow' } }] };
+    return {};
+  };
+  // 未知回执（dispatch-unknown 标志）：点没点上不能确认——资格改判 unknown、实例进独立未知态
+  fb.setClickReply({ dispatchState: 'dispatch-unknown' });
+  const r = await runToolLoop({
+    messages: [{ role: 'user', content: '下单并确认' }],
+    tools, callModel, gate, state: { navGuard: g }, maxSteps: 6,
+  });
+  assert.equal(r.stopReason, 'end');
+  const clickMsg = r.messages.filter((m) => m.role === 'tool' && m.name === 'click_element').at(-1);
+  assert.ok(clickMsg && clickMsg.isError, '未知结果按错误面返回');
+  assert.ok(clickMsg.content.includes('不能确认点击是否已经发生'), '回执明示结果未知');
+  await drainProbes(g);
+  const cand = g.candidates.find((c) => c.tabId === fb.NEW);
+  assert.ok(cand && cand.probes.some((p) => p.verdict === 'verified-success'), '前置：候选探针先于回执落定（verified-success）');
+  const clickAct = g.actions.get(cand.actionIds[0]);
+  assert.ok(clickAct, '点击实例在账');
+  assert.equal(clickAct.receiptConclusion, 'unknown', '证据资格：未知（改判以最后一次分类为准）');
+  assert.equal(clickAct.status, 'dispatched-unknown', `未知回执后到：实例进独立未知态（不得提前结算成成功终态，实得 ${clickAct.status}）`);
+  const fin = await finishNavTurn(g, 'end');
+  assert.deepEqual(fin, { terminal: 'completed' }, '任务层面正常收尾（未知记录已按 unknownOut 记回执面，与 R3-01b 同形）');
+  assert.equal(g.actions.get(cand.actionIds[0]).status, 'dispatched-unknown-final', '实例终判未知收口');
 });
 
 // ---------- S03 内核测试：navLinkProbe 真实命中位置（假 DOM 直驱真实注入函数） ----------

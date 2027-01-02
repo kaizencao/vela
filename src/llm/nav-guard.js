@@ -286,6 +286,19 @@ export function createNavGuard(deps = {}) {
     if (!e) return { ok: false, reason: 'unknown-action' };
     if (!RECEIPT_CONCLUSIONS.includes(conclusion)) return { ok: false, reason: 'unknown-conclusion' };
     e.receiptConclusion = conclusion;
+    // r43 R5-01：暂存成功证据的收场（消费 / 废弃）。noteProbe 在回执未分类时把候选成功证据
+    // 暂存到在途实例上不结算（点击路径此前直接提前打成成功终态，拒绝 / 未知回执后到无法
+    // 纠正）；这里按回执分类一次性收场——verify-allowed（明确成功）消费暂存证据走统一成功
+    // 结算入口（settleInstanceSuccess：dispatched→settled-success、pending_settle→cleared
+    // 冲销，终态自拒）；not-dispatched / unknown 废弃暂存资格，实例按各自路径收场
+    //（明确拒绝 → recordAttempt 失败入账；未知 → dispatched-unknown）
+    if (e.stagedSuccessEvidence) {
+      const stash = e.stagedSuccessEvidence;
+      delete e.stagedSuccessEvidence;
+      if (conclusion === 'verify-allowed' && !LEDGER_TERMINAL_STATES.includes(e.status)) {
+        settleInstanceSuccess(actionId, { via: 'staged-candidate', tabId: stash.tabId });
+      }
+    }
     return { ok: true, receiptConclusion: e.receiptConclusion };
   };
 
@@ -1274,6 +1287,19 @@ export function createNavGuard(deps = {}) {
               break;
             }
             if (settledPending) continue;
+          }
+          // r43 R5-01：点击路径回执未分类（pending）——不提前结算成功。评审复现：候选探针
+          // 先落（全微任务）而点击回执延迟，此前的直接结算把在途实例提前打成 settled-success，
+          // 随后的明确拒绝 / 未知回执无法纠正（失败被终态守卫丢弃 / 未知结算被幂等拒收，
+          // finishNavTurn 变 completed、闭环失败 0）。成功证据暂存到实例上，回执分类为
+          // verify-allowed 时由 markReceiptConclusion 一次性消费结算（R3-01 提交暂存的收场
+          // 范本）；分类为 not-dispatched / unknown 废弃暂存资格。仅在途（dispatched）实例
+          // 暂存——已进失败账（pending_settle / settled-failed）的实例按既有迟到冲销语义照常
+          // 结算（验收 1a/1b/1g/1j 的手工与生产路径不变）；独立阻断证据（上方 loginWall 等
+          // 分支）不受影响
+          if (e.receiptConclusion === 'pending' && e.status === 'dispatched') {
+            e.stagedSuccessEvidence = { url: String((probe && probe.url) || ''), tabId: cand.tabId };
+            continue;
           }
           // R2-04：与确认成功收敛同一实例成功结算入口（settleInstanceSuccess）——
           // dispatched → settled-success（重试链解除走效果段）；pending_settle → cleared

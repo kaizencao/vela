@@ -361,6 +361,9 @@ export function classifyReceipt(r) {
   }
   if (r.ok === true) {
     if (err) return { verdict: 'unknown' };
+    // r43 R4-06：成功回执遵循 K6 已冻结的「省略 dispatchState」约定——带任何分发状态
+    //（not-dispatched / dispatched / dispatch-unknown）都是冲突字段，无法证明成功按 unknown 收口
+    if (r.dispatchState != null) return { verdict: 'unknown' };
     return { verdict: 'success' };
   }
   return { verdict: 'unknown' };

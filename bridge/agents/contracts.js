@@ -287,8 +287,14 @@ export function classifyWireReceipt(r) {
   if (r.ok === false) return { verdict: 'unknown' };
   if (r.ok === true) {
     if (typeof r.error === 'string' && r.error) return { verdict: 'unknown' };
+    // r43 R4-06：成功回执遵循 K6 已冻结的「省略 dispatchState」约定——带任何分发状态都是
+    // 冲突字段，无法证明成功按 unknown 收口（真实 SW 正常成功回执省略 dispatchState，不误伤）
+    if (r.dispatchState != null) return { verdict: 'unknown' };
     return { verdict: 'success' };
   }
+  // r43 R4-06：ok 缺席的地址证据分支同样先排除冲突字段——错误串与分发状态并存时，页面
+  // 地址证明不了成功（评审复现表第三、四行：修复前非空 url 直接构成成功判据，绕过冲突检查）
+  if ((typeof r.error === 'string' && r.error) || r.dispatchState != null) return { verdict: 'unknown' };
   return typeof r.url === 'string' && r.url !== '' ? { verdict: 'success' } : { verdict: 'unknown' };
 }
 

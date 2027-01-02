@@ -858,3 +858,24 @@ test('R3-08 输入 handler：确定回执（带页面地址证据）照旧成功
   assert.ok(t.includes('已写入 5 个字符'), '成功措辞');
   assert.equal(store.holdsForTask('b-test').length, 0, '确定回执解除 hold（既有结算路径保持）');
 });
+
+test('R4-06 输入 handler：地址证据 + 错误字段 / 冲突分发状态（评审复现表第三、四行）——不再漏成「已写入」成功形状，isError + 哨兵零回显 + hold 保持', async () => {
+  for (const conflict of [{ error: 'identity-changed' }, { dispatchState: 'not-dispatched' }]) {
+    const store = createHoldStore();
+    const { deps } = makeDeps({
+      do: {
+        url: 'https://a.test/form?q=TYPE-SENTINEL', before: 'https://a.test/form', typedLen: 0, note: '',
+        submit: undefined, wait: null, uncertain: undefined, navChanged: false, newTabs: { closed: [], extra: 0 },
+        ...conflict,
+      },
+    });
+    deps.holds = { store, taskId: 'b-test' };
+    const r = await pageTypeHandler(deps, { ref: '#1', text: '哨兵写入值' });
+    assert.equal(r.isError, true, `isError（${JSON.stringify(conflict)}：修复前「已写入 0 个字符」成功形状）`);
+    const t = resultText(r);
+    assert.ok(!/已写入 \d+ 个字符/.test(t), '禁成功措辞');
+    assert.ok(!t.includes('TYPE-SENTINEL') && !t.includes('哨兵写入值'), '查询串哨兵与写入值零回显（未知回执动态地址只留 origin）');
+    assert.ok(t.includes('deterministic=false dispatchState=dispatch-unknown'), 'K6 未知块照旧');
+    assert.equal(store.holdsForTask('b-test').length, 1, 'hold 保持（修复前按成功 settle cleared 解除）');
+  }
+});

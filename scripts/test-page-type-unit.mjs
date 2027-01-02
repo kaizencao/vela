@@ -21,7 +21,7 @@ import {
   typeDetail, formatPageTypeResult, pageTypeHandler, createPageTypeTools,
 } from '../bridge/agents/page-type.js';
 import { PAGE_ACT_SERVER_NAME, PAGE_ACT_SERVER_VERSION, PAGE_CLICK_TOOL_FULL_NAME, PAGE_SNAPSHOT_TOOL_FULL_NAME } from '../bridge/agents/page-act.js';
-import { createDeliverySlot } from '../bridge/agents/contracts.js';
+import { createDeliverySlot, createHoldStore } from '../bridge/agents/contracts.js';
 import { PAGE_SERVER_NAME, parseCaps } from '../bridge/agents/page-tool.js';
 import { redactToolInput, preToolUseHook, claudeAdapter, setQueryForTests } from '../bridge/agents/claude.js';
 import { createTurnState, applyEvent, turnStateToMeta } from '../src/agent/render.js';
@@ -626,8 +626,9 @@ test('B3/B4：do 回执 note 判敏合并 + 敏感时三个地址出口只留 or
   // B4 uncertain 分支同口径（地址出口在 if/else 外，Codex 指出的旁路）
   const uncB4 = formatPageTypeResult({ url: '', typedLen: 0, note: '这是敏感输入框', element: null, uncertain: true, navChanged: true, navTo: `https://vela.test/next?code=${CODE}`, newTabs: { closed: [], extra: 0 } });
   assert.ok(!uncB4.includes(CODE) && uncB4.includes('导航到了 https://vela.test'), 'uncertain 分支地址出口同口径');
-  // 敏感 + 地址解析失败 → 占位文案，绝不退回原文
-  const opaque = formatPageTypeResult({ url: '', typedLen: 2, note: '这是敏感输入框', element: el, newTabs: { closed: [], extra: 0 } });
+  // 敏感 + 地址解析失败 → 占位文案，绝不退回原文（R3-08：fixture 对齐 wire 形状——空串地址
+  // 的回执证明不了结果已定、按未知收口，测「解析失败」用不成形的非空地址）
+  const opaque = formatPageTypeResult({ url: 'not-a-url', typedLen: 2, note: '这是敏感输入框', element: el, newTabs: { closed: [], extra: 0 } });
   assert.ok(opaque.includes('（页面：（地址不展示））'), opaque);
   // 非敏感完全不受影响：地址原样（含查询参数）
   const plainEl = { tag: 'input', role: '', text: '', aria: 'q', value: '', href: '', link: null, disabled: false };
@@ -803,4 +804,55 @@ test('R2-05 内核行为（方案 A 拆分）：桥路径敏感框审批后照�
     assert.ok('url' in r3, '旧路径回执带 URL（旧回执形状不变）');
     assert.equal(env.el.value, KSECRET, '旧路径照写入');
   } finally { env.restore(); }
+});
+
+// ---------- R3-08：桥侧回执可信性单一分类源——单标志未知 / 空回执不再漏成成功文案与地址 ----------
+
+test('R3-08 输入 handler：单标志 dispatch-unknown 回执（缺 uncertain）——isError + K6 未知块，禁成功措辞，敏感收口与地址脱敏', async () => {
+  const { deps } = makeDeps({
+    do: {
+      url: 'https://a.test/form?q=URL-SENTINEL', before: 'https://a.test/form', typedLen: 0, note: '',
+      dispatchState: 'dispatch-unknown',
+      navChanged: true, navTo: 'https://pay.test/search?q=NAV-SENTINEL',
+      newTabs: { closed: ['https://pay.test/pop?q=TAB-SENTINEL'], extra: 0 },
+    },
+  });
+  const r = await pageTypeHandler(deps, { ref: '#3', text: '内容' });
+  assert.equal(r.isError, true, '单标志未知回执 isError（R3-08 复现表第二行：修复前「已写入 0 个字符」+ 完整地址）');
+  const t = resultText(r);
+  assert.ok(!t.includes('已写入'), '禁成功措辞（展示层判定与 handler / hold 结算同一分类源）');
+  for (const s of ['URL-SENTINEL', 'NAV-SENTINEL', 'TAB-SENTINEL']) {
+    assert.ok(!t.includes(s), `动态地址出口零回显：${s}`);
+  }
+  assert.ok(t.includes('输入已发出'), '未知回执走不确定措辞分支（敏感收口并入未知标志，B14③ 同口径）');
+  assert.ok(t.includes('deterministic=false dispatchState=dispatch-unknown'), 'K6 未知块照旧');
+  assert.ok(t.includes('导航到了 https://pay.test'), '导航事实保留（地址只留 origin）');
+});
+
+test('R3-08 输入 handler：空回执 {}（传输层 result ?? {} 兜底）——按未知收口：isError + K6 块 + 禁成功措辞，hold 记录保持', async () => {
+  const store = createHoldStore();
+  const { deps } = makeDeps({ do: {} });
+  deps.holds = { store, taskId: 'b-test' };
+  const r = await pageTypeHandler(deps, { ref: '#3', text: '内容' });
+  assert.equal(r.isError, true, '空回执不以成功形状返回（修复前「已写入 0 个字符」成功形状）');
+  const t = resultText(r);
+  assert.ok(!t.includes('已写入'), '禁成功措辞');
+  assert.ok(t.includes('deterministic=false dispatchState=dispatch-unknown'), '空回执带 K6 未知块');
+  assert.equal(store.holdsForTask('b-test').length, 1, 'hold 保持（修复前正常回执分支 settle cleared 解除）');
+});
+
+test('R3-08 输入 handler：确定回执（带页面地址证据）照旧成功措辞 + hold 结算解除——单一分类源不误伤成功面', async () => {
+  const store = createHoldStore();
+  const { deps } = makeDeps({
+    do: {
+      url: 'https://a.test/form?q=可见参数', before: 'https://a.test/form', typedLen: 5, note: '',
+      submit: undefined, wait: null, navChanged: false, newTabs: { closed: [], extra: 0 },
+    },
+  });
+  deps.holds = { store, taskId: 'b-test' };
+  const r = await pageTypeHandler(deps, { ref: '#3', text: '内容' });
+  assert.ok(!r.isError, '确定回执保持成功形状');
+  const t = resultText(r);
+  assert.ok(t.includes('已写入 5 个字符'), '成功措辞');
+  assert.equal(store.holdsForTask('b-test').length, 0, '确定回执解除 hold（既有结算路径保持）');
 });

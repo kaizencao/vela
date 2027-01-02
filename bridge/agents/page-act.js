@@ -35,7 +35,7 @@
 // 本文件刻意不 createSdkMcpServer：server 仍由 page-tool.js 组装（三个工具同属一个
 // server），这里只借 SDK 的 tool() 定义工具
 import { tool } from '@anthropic-ai/claude-agent-sdk';
-import { formatNavErrorText, navErrorBlock, approvalRefusalText, semanticKeyOf, HOLD_CARD_LINE } from './contracts.js';
+import { formatNavErrorText, navErrorBlock, approvalRefusalText, semanticKeyOf, HOLD_CARD_LINE, classifyWireReceipt } from './contracts.js';
 
 // 与 page-tool.js 的 PAGE_SERVER_NAME 同值（import 会成环，留同值副本 + 单测钉相等）
 export const PAGE_ACT_SERVER_NAME = 'vela-page';
@@ -181,11 +181,14 @@ export function formatPageClickResult(r = {}) {
   const ref = r.ref || '';
   // r43 R2-12（D8 两条动作链统一）：未知回执的动态地址一律只留 origin——navTo /
   // newTabs.closed 是「页面可能正在跳转」的实证 outlet，查询串可能带着敏感值回显
-  //（page_type B14③ 复现同款：uncertain 回执完整输出跳转地址）。确定回执照旧完整地址
-  const unknown = r.uncertain === true || r.dispatchState === 'dispatch-unknown';
+  //（page_type B14③ 复现同款：uncertain 回执完整输出跳转地址）。确定回执照旧完整地址。
+  // r43 R3-08：未知判定与 handler / hold 结算统一走 classifyWireReceipt 单一分类源——
+  // 单标志 dispatch-unknown 回执不再从展示层漏成成功文案，空回执 {} 同按未知收口；
+  // url / heldNav 两个动态地址出口只在 success 分支出现，未知回执到不了那里
+  const unknown = classifyWireReceipt(r).verdict !== 'success';
   const addr = (u) => (unknown ? originOnlyAddress(u) : String(u ?? ''));
   let note;
-  if (r.uncertain) {
+  if (unknown) {
     // 点击注入预算超时 / 撞文档销毁窗口：点没点上不知道，叮嘱模型先重新快照（导航检测照跑，
     // 页面去了哪仍会注明——那是「页面可能正在跳转」的实证）
     note = '点击已发出，但页面没有按时返回点击结果（页面可能正在跳转或没有响应），不能确认点击是否已经生效；不要假定点击成功，请重新 page_snapshot_interactive 确认页面状态后再决定下一步';
@@ -444,9 +447,10 @@ export async function pageClickHandler(deps = {}, input = {}) {
     const msgLine = text.replace(/\s+/g, ' ').trim(); // K6 块 message 必须单行（行式解析）
     return textResult(`${text}\n${formatNavErrorText({ code: '', reason: '', message: msgLine, deterministic: false, dispatchState: 'dispatch-unknown' })}`);
   }
-  // r43 E：回执证据结算——正常回执 = 结果已确定 → 解除本条；uncertain 回执
-  //（扩展显式 dispatchState='dispatch-unknown'）= 点没点上不知道 → 记录保持
-  const unknownReceipt = r.uncertain === true || r.dispatchState === 'dispatch-unknown';
+  // r43 E：回执证据结算——确定回执 = 结果已定 → 解除本条；未知回执（未知标志 / 形状违约 /
+  // 空对象等证明不了成功的形状，R3-08 统一走 classifyWireReceipt）= 点没点上不知道 → 记录保持。
+  // 空回执 {}（传输层 result ?? {} 兜底）证明不了成功，不再走「正常回执」分支解除 hold
+  const unknownReceipt = classifyWireReceipt(r).verdict !== 'success';
   if (holdTask && holdRec && !unknownReceipt) {
     holdTask.store.settle(holdTask.taskId, holdRec.holdId, 'cleared');
   }

@@ -23,7 +23,7 @@ import {
   PAGE_CLICK_UNCERTAIN_TEXT, PAGE_ACT_GRANT_STALE_TEXT, omxRefOf, formatPageSnapshotResult, formatPageClickResult,
   clickDetail, pageSnapshotHandler, pageClickHandler, createPageActTools,
 } from '../bridge/agents/page-act.js';
-import { createDeliverySlot } from '../bridge/agents/contracts.js';
+import { createDeliverySlot, createHoldStore } from '../bridge/agents/contracts.js';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const read = (p) => readFileSync(`${root}${p}`, 'utf8');
@@ -470,17 +470,19 @@ test('formatPageClickResult：普通点击 / 拦下同页链接注明地址 / �
   assert.ok(held.includes('本轮不代读链接内容'), held);
   const anchor = formatPageClickResult({ ...base, url: 'https://vela.test/list', clicked: '跳到底部', heldNav: 'https://vela.test/list#foot', wait: null, navChanged: false, newTabs: { closed: [], extra: 0 } });
   assert.ok(anchor.includes('页内锚点，无内容要读'), anchor);
-  const wOk = formatPageClickResult({ ...base, clicked: '加载', heldNav: null, wait: { ok: true, ms: 320 }, navChanged: false, newTabs: { closed: [], extra: 0 } });
+  // R3-08：fixture 对齐 wire 回执真实形状（SW do 回执恒带 url）——无页面地址的回执证明不了
+  // 结果已定，分类为未知（success 措辞与完整地址出口只属于带证据的确定回执）
+  const wOk = formatPageClickResult({ ...base, url: 'https://vela.test/list', clicked: '加载', heldNav: null, wait: { ok: true, ms: 320 }, navChanged: false, newTabs: { closed: [], extra: 0 } });
   assert.ok(wOk.includes('；等待信号已满足'), wOk);
-  const wTo = formatPageClickResult({ ...base, clicked: '加载', heldNav: null, wait: { ok: false, ms: 8000, timeout: true }, navChanged: false, newTabs: { closed: [], extra: 0 } });
+  const wTo = formatPageClickResult({ ...base, url: 'https://vela.test/list', clicked: '加载', heldNav: null, wait: { ok: false, ms: 8000, timeout: true }, navChanged: false, newTabs: { closed: [], extra: 0 } });
   assert.ok(wTo.includes('；等待信号超时（目标内容可能没加载出来）'), wTo);
-  const nav = formatPageClickResult({ ...base, clicked: '下一页', heldNav: null, wait: null, navChanged: true, navTo: 'https://vela.test/list?page=2', newTabs: { closed: [], extra: 0 } });
+  const nav = formatPageClickResult({ ...base, url: 'https://vela.test/list', clicked: '下一页', heldNav: null, wait: null, navChanged: true, navTo: 'https://vela.test/list?page=2', newTabs: { closed: [], extra: 0 } });
   assert.ok(nav.includes('本次点击把当前页导航到了 https://vela.test/list?page=2'), nav);
   assert.ok(nav.includes('旧快照序号已失效') && nav.includes('重新 page_snapshot_interactive'), nav);
-  const tabs = formatPageClickResult({ ...base, clicked: '开窗', heldNav: null, wait: null, navChanged: false, newTabs: { closed: ['https://vela.test/pop', 'https://vela.test/pop2'], extra: 1 } });
+  const tabs = formatPageClickResult({ ...base, url: 'https://vela.test/list', clicked: '开窗', heldNav: null, wait: null, navChanged: false, newTabs: { closed: ['https://vela.test/pop', 'https://vela.test/pop2'], extra: 1 } });
   assert.ok(tabs.includes('已拦截并关闭新标签页：https://vela.test/pop'), tabs);
   assert.ok(tabs.includes('另有 1 个新标签页多开超上限，已直接关闭'), tabs);
-  const sens = formatPageClickResult({ ...base, clicked: '（已隐藏）', note: '这是敏感输入框', heldNav: null, wait: null, navChanged: false, newTabs: { closed: [], extra: 0 } });
+  const sens = formatPageClickResult({ ...base, url: 'https://vela.test/list', clicked: '（已隐藏）', note: '这是敏感输入框', heldNav: null, wait: null, navChanged: false, newTabs: { closed: [], extra: 0 } });
   assert.ok(sens.includes('已点击 （已隐藏）（这是敏感输入框）'), sens);
   assert.ok(formatPageClickResult({ ...base, uncertain: true, clicked: '', heldNav: null, wait: null, navChanged: true, navTo: 'https://vela.test/next', newTabs: { closed: [], extra: 0 } })
     .includes('不能确认点击是否已经生效'), '不确定点击注明状态');
@@ -577,4 +579,58 @@ test('page-tool.js 装配：server 版本取 PAGE_ACT_SERVER_VERSION，act 位�
   assert.ok(src.includes("from './page-act.js'"));
   const act = read('bridge/agents/page-act.js');
   assert.ok(!act.includes("from './page-tool.js'"), 'page-act 不回头 import page-tool（防环）');
+});
+
+// ---------- R3-08：桥侧回执可信性单一分类源——单标志未知 / 空回执不再漏成成功文案与地址 ----------
+
+test('R3-08 点击 handler：单标志 dispatch-unknown 回执（缺 uncertain）——isError + K6 未知块，禁成功措辞，url / heldNav / navTo / newTabs.closed 四出口零回显', async () => {
+  const { deps } = makeDeps({
+    click: {
+      url: 'https://a.test/page?q=URL-SENTINEL', before: 'https://a.test/page', clicked: 'omx-1', note: '',
+      heldNav: 'https://a.test/held?q=HELD-SENTINEL',
+      dispatchState: 'dispatch-unknown',
+      navChanged: true, navTo: 'https://pay.test/next?q=NAV-SENTINEL',
+      newTabs: { closed: ['https://pay.test/pop?q=TAB-SENTINEL'], extra: 0 },
+    },
+  });
+  const r = await pageClickHandler(deps, { ref: '#1' });
+  assert.equal(r.isError, true, '单标志未知回执 isError（R3-08 复现表第一行：修复前「已点击」+ 完整地址）');
+  const t = resultText(r);
+  assert.ok(!t.includes('已点击'), '禁成功措辞（展示层判定与 handler / hold 结算同一分类源）');
+  for (const s of ['URL-SENTINEL', 'HELD-SENTINEL', 'NAV-SENTINEL', 'TAB-SENTINEL']) {
+    assert.ok(!t.includes(s), `动态地址出口零回显：${s}`);
+  }
+  assert.ok(t.includes('点击已发出'), '未知回执走不确定措辞分支');
+  assert.ok(t.includes('deterministic=false dispatchState=dispatch-unknown'), 'K6 未知块照旧');
+  assert.ok(t.includes('导航到了 https://pay.test'), '导航事实保留（地址只留 origin）');
+  assert.ok(t.includes('已拦截并关闭新标签页：https://pay.test'), '拦截事实保留（地址只留 origin）');
+});
+
+test('R3-08 点击 handler：空回执 {}（传输层 result ?? {} 兜底）——按未知收口：isError + K6 块 + 禁成功措辞，hold 记录保持', async () => {
+  const store = createHoldStore();
+  const { deps } = makeDeps({ click: {} });
+  deps.holds = { store, taskId: 'b-test' };
+  const r = await pageClickHandler(deps, { ref: '#1' });
+  assert.equal(r.isError, true, '空回执不以成功形状返回（修复前「已点击」成功形状）');
+  const t = resultText(r);
+  assert.ok(!t.includes('已点击'), '禁成功措辞');
+  assert.ok(t.includes('deterministic=false dispatchState=dispatch-unknown'), '空回执带 K6 未知块');
+  assert.equal(store.holdsForTask('b-test').length, 1, 'hold 保持（修复前正常回执分支 settle cleared 解除）');
+});
+
+test('R3-08 点击 handler：确定回执（带页面地址证据）照旧成功措辞 + 完整地址 + hold 结算解除——单一分类源不误伤成功面', async () => {
+  const store = createHoldStore();
+  const { deps } = makeDeps({
+    click: {
+      url: 'https://a.test/page?q=可见参数', before: 'https://a.test/page', clicked: '保存', note: '',
+      heldNav: null, wait: null, navChanged: false, newTabs: { closed: [], extra: 0 },
+    },
+  });
+  deps.holds = { store, taskId: 'b-test' };
+  const r = await pageClickHandler(deps, { ref: '#1' });
+  assert.ok(!r.isError, '确定回执保持成功形状');
+  const t = resultText(r);
+  assert.ok(t.includes('已点击 保存'), '成功措辞');
+  assert.ok(t.includes('（页面：https://a.test/page?q=可见参数）'), '确定回执完整地址（脱敏只给未知回执）');
+  assert.equal(store.holdsForTask('b-test').length, 0, '确定回执解除 hold（既有结算路径保持）');
 });

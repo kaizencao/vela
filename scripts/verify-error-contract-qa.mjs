@@ -2159,5 +2159,58 @@ test('r43 R2-12 桥侧未知回执统一收口：page_click / page_type 的 unce
   assert.equal(fD.dispatchState, 'dispatch-unknown');
 });
 
+// ---------- r43 R3-08：桥侧回执可信性单一分类源——单标志未知 / 空回执按未知收口（评审复现表） ----------
+// 修复前：展示层只认 r.uncertain——只传 dispatchState:'dispatch-unknown'（缺 uncertain）的回执
+// 从展示层漏成成功文案 + 完整地址回显（复现表两行）；空回执 {}（server.js / client.js 的
+// result ?? {} 兜底）以成功形状返回且正常回执分支解除 hold。R2-12 既有测试两标志齐传，发现
+// 不了单标志差异——本组按评审原样单标志复现。
+
+test('r43 R3-08 桥侧 wire 回执统一分类：单标志 dispatch-unknown 不漏成功文案、url / navTo / newTabs.closed 零回显（page_click / page_type 两行复现表）；空回执 {} 按未知收口、hold 不解除', async () => {
+  // A. 复现表第一行：page_click 只传 dispatchState:'dispatch-unknown'，URL 放哨兵
+  const tA = mkClickDeps({
+    click: {
+      ok: true, clicked: 'omx-1', url: 'https://a.test/page?q=SENTINEL', before: 'https://a.test/page',
+      heldNav: null, wait: null,
+      dispatchState: 'dispatch-unknown',
+      navChanged: true, navTo: 'https://pay.test/next?q=NAV-SENTINEL',
+      newTabs: { closed: ['https://pay.test/pop?q=TAB-SENTINEL'], extra: 0 },
+    },
+  });
+  const rA = await pageClickHandler(tA.deps, { ref: '#1' });
+  assert.equal(rA.isError, true, 'page_click 单标志未知回执 isError（修复前「已点击 omx-1（页面：…SENTINEL）」）');
+  const txtA = resultText(rA);
+  assert.ok(!txtA.includes('已点击'), '禁成功措辞');
+  assert.ok(!txtA.includes('SENTINEL'), 'url / navTo / newTabs.closed 哨兵零回显');
+  assert.ok(txtA.includes('点击已发出'), '不确定措辞');
+  const fA = parseNavErrorLine(txtA);
+  assert.ok(fA && fA.deterministic === 'false' && fA.dispatchState === 'dispatch-unknown', 'K6 未知块照旧');
+
+  // B. 空回执 {}：证明不了成功 → 未知收口 + hold 保持（修复前「已点击」成功形状 + settle cleared）
+  const store = createHoldStore();
+  const tB = mkClickDeps({ click: {}, holds: { store, taskId: 'sess-r3-08', source: 'bridge' } });
+  const rB = await pageClickHandler(tB.deps, { ref: '#1' });
+  assert.equal(rB.isError, true, '空回执 isError');
+  assert.ok(!resultText(rB).includes('已点击'), '空回执禁成功措辞');
+  const fB = parseNavErrorLine(resultText(rB));
+  assert.ok(fB && fB.deterministic === 'false' && fB.dispatchState === 'dispatch-unknown', '空回执带 K6 未知块');
+  assert.equal(store.holdsForTask('sess-r3-08').length, 1, '空回执不解除 hold（修复前正常回执分支解除）');
+
+  // C. 复现表第二行：page_type 单标志 dispatchState，URL 哨兵（敏感收口并入未知标志 → 地址脱敏）
+  const tC = mkTypeDeps({
+    typed: {
+      ok: true, url: 'https://a.test/form?q=SENTINEL', typedLen: 0,
+      dispatchState: 'dispatch-unknown',
+      navChanged: true, navTo: 'https://pay.test/search?q=NAV-SENTINEL',
+      newTabs: { closed: [], extra: 0 },
+    },
+  });
+  const rC = await pageTypeHandler(tC.deps, { ref: '#3', text: '内容' });
+  assert.equal(rC.isError, true, 'page_type 单标志未知回执 isError（修复前「已写入 0 个字符（页面：…SENTINEL）」）');
+  const txtC = resultText(rC);
+  assert.ok(!txtC.includes('已写入'), '禁成功措辞');
+  assert.ok(!txtC.includes('SENTINEL'), '输入未知回执地址哨兵零回显');
+  assert.ok(txtC.includes('deterministic=false'), 'K6 未知块照旧');
+});
+
 // 兜底：清干净未决定时器，不给同进程后续测试组留悬挂回调
 await drain();

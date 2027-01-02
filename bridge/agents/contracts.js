@@ -267,6 +267,31 @@ export function semanticKeyOf({ kind, url, tag, role, text } = {}) {
     semanticTextHash(text)].join('|');
 }
 
+// classifyWireReceipt：桥侧 wire 回执统一分类（r43 R3-08 单一分类源）。扩展侧
+// nav-contracts.classifyReceipt 判的是内核回执（clickByRef / typeByRef 的返回，必带 ok 布尔）；
+// 本函数判的是 wire 回执——SW do 返回给桥的传输形状（不带 ok，以页面地址为「结果已定」证据）。
+// 修复前 handler / 展示层 / hold 结算三处各自拼「未知标志」判断：handler 认双标志
+//（uncertain + dispatchState），展示层只认 uncertain——单标志 dispatch-unknown 回执从展示层
+// 漏成成功文案 + 完整地址回显（评审复现表两行）；空回执 {}（server.js / client.js 的
+// result ?? {} 兜底）以成功形状返回且解除 hold。此后 handler、formatPageClickResult /
+// formatPageTypeResult（含敏感收口）与 hold 结算共同消费本函数的分类结果，判定不再各写一份。
+// 判据（次序与扩展侧同精神，wire 形状特有）：
+//   1. 未知标志（uncertain === true / dispatchState === 'dispatch-unknown'）→ unknown；
+//   2. ok:false（wire 回执不该带——扩展侧已知拒绝已转成确定性错误抛出）形状违约 → unknown；
+//   3. ok:true 带错误串（矛盾字段）→ unknown；ok:true 干净 → success；
+//   4. ok 缺席：只有带非空页面地址（url）的回执才算「结果已定」证据——空对象 / 杂散字段对象
+//      证明不了成功，一律 unknown（hold 保持、禁成功措辞、动态地址脱敏）。
+export function classifyWireReceipt(r) {
+  if (!r || typeof r !== 'object' || Array.isArray(r)) return { verdict: 'unknown' };
+  if (r.uncertain === true || r.dispatchState === 'dispatch-unknown') return { verdict: 'unknown' };
+  if (r.ok === false) return { verdict: 'unknown' };
+  if (r.ok === true) {
+    if (typeof r.error === 'string' && r.error) return { verdict: 'unknown' };
+    return { verdict: 'success' };
+  }
+  return typeof r.url === 'string' && r.url !== '' ? { verdict: 'success' } : { verdict: 'unknown' };
+}
+
 // executionHold 存储纯操作（任务下多记录集合；src/llm/nav-contracts.js 逐行镜像，一致性由
 // 桥侧镜像单测断言）。HoldRecord 字段恒为 HOLD_RECORD_FIELDS 五字段（unknown 结算只升级
 // source，不增不减字段；多条 unknown 记录互不覆盖）。settle 一次性：按 holdId 精确结算，移除后

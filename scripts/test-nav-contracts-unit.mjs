@@ -519,7 +519,7 @@ test('r43 镜像一致性：bridge/agents/contracts.js 与扩展权威源逐导�
   // 常量面，各自列明——新独有导出必须登记进对应清单才许过闸）
   const FUNCS_NAMES = ['createHoldStore', 'deriveAttempts', 'formatNavErrorText', 'navError', 'navErrorBlock', 'navErrorPayload', 'semanticKeyOf', 'semanticNormText', 'semanticNormUrl', 'semanticTextHash'];
   const EXT_ONLY = ['NAV_DETOUR_LIMIT', 'NAV_MESSAGES', 'NAV_QUIET_MS', 'NAV_REDLINE_MESSAGE', 'NAV_TIMEOUT_MS', 'PAGE_REFUSAL_CODES', 'PAGE_REFUSAL_TEXT_PREFIXES', 'RETRY_LIMIT', 'RETURN_SCHEMA_KEYS', 'SUBMIT_KEY_PREFIX', 'TERMINAL_STATES', 'TYPE_TEXT_MESSAGES', 'classifyReceipt', 'isKnownPageRefusal', 'pageRefusalK6'];
-  const BRIDGE_ONLY = ['APPROVAL_OUTCOME_EXITS', 'approvalRefusalText', 'createDeliverySlot', 'navApprovalBlock'];
+  const BRIDGE_ONLY = ['APPROVAL_OUTCOME_EXITS', 'approvalRefusalText', 'classifyWireReceipt', 'createDeliverySlot', 'navApprovalBlock'];
   const sortedNames = (a) => [...a].sort();
   assert.deepEqual(Object.keys(extContracts).sort(), sortedNames([...MIRROR_EXPORTS, ...FUNCS_NAMES, ...EXT_ONLY]),
     '扩展权威源导出集合漂移：新契约数据加进 MIRROR_EXPORTS、纯函数加进 FUNCS、运行时独有加进 EXT_ONLY');
@@ -551,6 +551,29 @@ test('r43 镜像一致性：bridge/agents/contracts.js 与扩展权威源逐导�
   ]) {
     assert.equal(bridgeContracts.formatNavErrorText(err), extContracts.formatNavErrorText(err));
   }
+});
+
+// ---------- R3-08：桥侧 wire 回执统一分类——classifyWireReceipt 单一分类源 ----------
+// 扩展侧 classifyReceipt 判内核回执（clickByRef / typeByRef 返回，必带 ok 布尔）；桥侧判的是
+// wire 回执（SW do 返回的传输形状，不带 ok、以页面地址为「结果已定」证据）。R3-08 修复前
+// handler 认两标志、展示层只认 uncertain：单标志 dispatch-unknown 回执漏成成功文案 + 完整
+// 地址回显；空回执 {}（server.js / client.js 的 result ?? {} 兜底）以成功形状返回并解除 hold。
+test('R3-08 classifyWireReceipt：wire 回执两态——未知标志 / 形状违约 / 空对象一律 unknown；干净 ok:true 或带页面地址证据才 success', () => {
+  const c = (r) => bridgeContracts.classifyWireReceipt(r).verdict;
+  assert.equal(c(undefined), 'unknown', '缺失结果');
+  assert.equal(c(null), 'unknown');
+  assert.equal(c([]), 'unknown', '非法形状（数组）');
+  assert.equal(c('ok'), 'unknown', '非法形状（字符串）');
+  assert.equal(c({}), 'unknown', '空对象证明不了成功（R3-08 复现表：修复前以成功形状返回并解除 hold）');
+  assert.equal(c({ clicked: 'omx-1', note: 'ok' }), 'unknown', '杂散字段无页面地址证据，同样收口');
+  assert.equal(c({ uncertain: true, url: 'https://a.test/' }), 'unknown', '单标志 uncertain');
+  assert.equal(c({ dispatchState: 'dispatch-unknown', url: 'https://a.test/' }), 'unknown', '单标志 dispatchState（R3-08 复现表：修复前展示层只认 uncertain，漏成成功文案）');
+  assert.equal(c({ ok: false, url: 'https://a.test/' }), 'unknown', 'wire 回执不带 ok:false（扩展侧已知拒绝已转确定性错误抛出）——形状违约按未知收口');
+  assert.equal(c({ ok: true, error: 'identity-changed', url: 'https://a.test/' }), 'unknown', '矛盾字段：成功带错误串（与扩展侧 classifyReceipt 同一次序）');
+  assert.equal(c({ ok: true }), 'success', 'ok:true 干净');
+  assert.equal(c({ url: 'https://a.test/page', before: 'https://a.test/page', clicked: '保存', note: '', heldNav: null, wait: null, navChanged: false, newTabs: { closed: [], extra: 0 } }), 'success', 'SW do wire 回执真实形状（ok 缺席 + 页面地址证据）——确定回执不误伤');
+  assert.equal(c({ url: '' }), 'unknown', '空地址不算证据');
+  assert.equal(c({ url: 42 }), 'unknown', '非字符串地址不算证据');
 });
 
 // ---------- K1：动作实例账本（独立期望值 + deriveAttempts / D1 反例闭环） ----------

@@ -39,7 +39,7 @@ import { tool } from '@anthropic-ai/claude-agent-sdk';
 // omxRefOf 沿 page-act.js 复用（同文件单向 import 不成环）；server 名留同值副本 + 单测钉相等。
 // r43 B 包：执行授权票据失效文案同源复用（page_type 与 click 同一授权通道）
 import { omxRefOf, PAGE_ACT_SERVER_NAME, PAGE_ACT_GRANT_STALE_TEXT, originOnlyAddress } from './page-act.js';
-import { formatNavErrorText, navErrorBlock, approvalRefusalText, semanticKeyOf, HOLD_CARD_LINE } from './contracts.js';
+import { formatNavErrorText, navErrorBlock, approvalRefusalText, semanticKeyOf, HOLD_CARD_LINE, classifyWireReceipt } from './contracts.js';
 
 // 与 page-tool.js 的 PAGE_SERVER_NAME 同值（import page-tool 会成环，留同值副本 + 单测钉相等）
 export const PAGE_TYPE_SERVER_NAME = 'vela-page';
@@ -136,12 +136,15 @@ export function typeDetail({ ref, element, text, clearFirst, submit }) {
 // 内容原文，这里也翻不出来
 export function formatPageTypeResult(r = {}) {
   // 敏感合并全阶段信号（r41 复审第 2 轮 B3 + r43 修复轮 B14②）：meta 反查
-  //（element.note / element.sensitive）、do 回执（r.note）、结果不确定（r.uncertain）——
-  // 任一命中即按敏感收口。uncertain 并入：未知回执往往伴随 submit 跳转，navTo / newTabs
-  // 带着写入值的查询串回显=泄漏（B14③ 复现：uncertain 回执完整输出跳转地址）；未知回执
-  // 的动态地址一律只留 origin（「未知回执不输出动态地址」）
+  //（element.note / element.sensitive）、do 回执（r.note）、回执不可信（R3-08 classifyWireReceipt
+  // 判非 success：未知标志 / 形状违约 / 空对象）——任一命中即按敏感收口。未知并入：未知回执
+  // 往往伴随 submit 跳转，navTo / newTabs 带着写入值的查询串回显=泄漏（B14③ 复现：uncertain
+  // 回执完整输出跳转地址）；未知回执的动态地址一律只留 origin（「未知回执不输出动态地址」）。
+  // r43 R3-08：未知判定与 handler / hold 结算同一分类源——单标志 dispatch-unknown 回执
+  // 不再从展示层漏成成功文案与完整地址
   const d = r.element && typeof r.element === 'object' && r.element.ok !== false ? r.element : null;
-  const sensitive = r.uncertain === true || r.note === '这是敏感输入框' || d?.note === '这是敏感输入框' || d?.sensitive === true;
+  const unknown = classifyWireReceipt(r).verdict !== 'success';
+  const sensitive = unknown || r.note === '这是敏感输入框' || d?.note === '这是敏感输入框' || d?.sensitive === true;
   // 敏感时的地址脱敏（r41 复审第 2 轮 B4）：submit 的表单 GET 跳转会把写入值带进 URL 查询
   // 参数，r.url / r.navTo / newTabs.closed 三个地址出口原样拼进结果文本=回显敏感原文（含
   // 查询参数值）。sensitive 为真只保留 origin（协议+主机+端口），path / query / hash 全去；
@@ -151,7 +154,7 @@ export function formatPageTypeResult(r = {}) {
   // 「未知回执不输出动态地址」单点防漂移）
   const addr = (u) => (sensitive ? originOnlyAddress(u) : String(u ?? ''));
   let note;
-  if (r.uncertain) {
+  if (unknown) {
     // 写入注入预算超时 / 撞文档销毁窗口：写没写上不知道，叮嘱模型先重新快照（导航检测照跑，
     // 页面去了哪仍会注明——那是「页面可能正在跳转」的实证；地址出口同过 addr 脱敏）
     note = '输入已发出，但页面没有按时返回写入结果（页面可能正在跳转或没有响应），不能确认输入是否已经生效；不要假定输入已发生或提交已发生，请重新 page_snapshot_interactive 确认页面状态后再决定下一步';
@@ -342,9 +345,10 @@ export async function pageTypeHandler(deps = {}, input = {}) {
     const msgLine = text.replace(/\s+/g, ' ').trim(); // K6 块 message 必须单行（行式解析）
     return textResult(`${text}\n${formatNavErrorText({ code: '', reason: '', message: msgLine, deterministic: false, dispatchState: 'dispatch-unknown' })}`);
   }
-  // r43 E：回执证据结算——正常回执 = 结果已确定 → 解除本条；uncertain 回执
-  //（扩展显式 dispatchState='dispatch-unknown'）= 写没写上不知道 → 记录保持
-  const unknownReceipt = r.uncertain === true || r.dispatchState === 'dispatch-unknown';
+  // r43 E：回执证据结算——确定回执 = 结果已定 → 解除本条；未知回执（未知标志 / 形状违约 /
+  // 空对象等证明不了成功的形状，R3-08 统一走 classifyWireReceipt）= 写没写上不知道 → 记录保持。
+  // 空回执 {}（传输层 result ?? {} 兜底）证明不了成功，不再走「正常回执」分支解除 hold
+  const unknownReceipt = classifyWireReceipt(r).verdict !== 'success';
   if (holdTask && holdRec && !unknownReceipt) {
     holdTask.store.settle(holdTask.taskId, holdRec.holdId, 'cleared');
   }

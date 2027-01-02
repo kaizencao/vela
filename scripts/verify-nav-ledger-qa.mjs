@@ -378,7 +378,11 @@ const drainProbes = async (g) => {
 const fakeBrowser = ({ orderUrl, orderTitle, orderText, orderSignalsLogin = false, deferNewTabComplete = false, navLinkOnly = false,
   // R2-02：omitDocId=读取回执带不出 documentId（身份无法证明）；siteRuleBlock=vela.test 被禁；
   // switchDocOnProbe=基线代次探到旧文档后 NEW 文档立即换代（检查后换文档）
-  omitDocId = false, siteRuleBlock = false, switchDocOnProbe = false }) => {
+  omitDocId = false, siteRuleBlock = false, switchDocOnProbe = false,
+  // R3-02：switchSiteOnRuleRead=siteRules 读取瞬间 NEW 换站（blocked.test / blocked-doc，一次性）；
+  // switchDocOnRuleRead=siteRules 读取瞬间同站换代（doc-2→doc-3）；credNoDocId=凭据探针回执
+  // 带不出 documentId（身份无法证明）。翻转 arm 于点击注入（此后第一次 siteRules 读取 = 权限检查）
+  switchSiteOnRuleRead = false, switchDocOnRuleRead = false, credNoDocId = false }) => {
   const SRC = 1, NEW = 2;
   // fixture 口径：源页路径与点击目标文本都不能撞红线词表（'checkout' 是敏感页路径词、
   // '提交订单' 是第 2 类危险目标词——撞了任何一类，点击在生产 gate 上直接红线拒绝，链路走不到候选）
@@ -394,12 +398,35 @@ const fakeBrowser = ({ orderUrl, orderTitle, orderText, orderSignalsLogin = fals
   const newTab = { id: NEW, url: orderUrl, title: orderTitle, windowId: 1, status: 'complete', openerTabId: SRC, active: false };
   let newTabGone = false;
   let newDocId = 'doc-2'; // R2-02：NEW 文档代次可换代（switchDocOnProbe）
+  // R3-02：规则读取瞬间的换站 / 换代复现窗口——点击注入时 arm，此后第一次 siteRules 读取 =
+  // 权限检查（一次性 flip）。flip 后 NEW 的 article 回执返回禁站哨兵：读取落到没被检查过的
+  // 文档上就能看到它，零读取的断言据此成立
+  let ruleArmed = false;
+  let siteFlipped = false;
+  const R3_02_SENTINEL = 'R3-02 禁站正文哨兵：这段文字来自权限检查之后才换上的禁站文档';
   globalThis.chrome = {
     // get/set/remove 三件套都要在：候选管线的探针权限检查经 src/perm/site-rules.js 的
     // getSiteState，其 storage() 入口校验 get/set/remove 齐全（缺了视为存储不可用）。
     // R2-02：siteRuleBlock 时 vela.test 有 block 规则（假存储无 onChanged，规则模块不缓存，
     // 每次都从当前假存储现读）
-    storage: { local: { get: async (k) => (siteRuleBlock && k === 'siteRules' ? { siteRules: { v: 1, rules: { 'vela.test': { mode: 'block', updatedAt: 1 } } } } : {}), set: async () => {}, remove: async () => {} } },
+    storage: {
+      local: {
+        get: async (k) => {
+          // R3-02：权限检查的 await 期间 tabs API 地址与主帧文档同步变化——flip 同步改
+          // newTab 与 newDocId，检查之后的读取 / 探针落到没被检查过的文档上
+          if (ruleArmed && !siteFlipped && k === 'siteRules' && (switchSiteOnRuleRead || switchDocOnRuleRead)) {
+            siteFlipped = true;
+            if (switchSiteOnRuleRead) {
+              newTab.url = 'https://blocked.test/lobby';
+              newTab.title = '拦截站大厅';
+            }
+            newDocId = switchSiteOnRuleRead ? 'blocked-doc' : 'doc-3';
+          }
+          return siteRuleBlock && k === 'siteRules' ? { siteRules: { v: 1, rules: { 'vela.test': { mode: 'block', updatedAt: 1 } } } } : {};
+        },
+        set: async () => {}, remove: async () => {},
+      },
+    },
     tabs: {
       query: async () => [srcTab],
       get: async (id) => {
@@ -421,8 +448,19 @@ const fakeBrowser = ({ orderUrl, orderTitle, orderText, orderSignalsLogin = fals
           const cur = tid === SRC ? 'doc-1' : tid === NEW ? newDocId : null;
           if (!target.documentIds.includes(cur)) throw new Error(`No frame with documentId ${target.documentIds[0]}`);
         }
+        // R3-02：读取凭据探针（injected.credProbe）——同一次注入带回本帧地址与注入命中的文档
+        // id。返回读取当时的实况（此之后才发生的换站 / 换代由后续 documentIds 失配暴露）
+        if (func === injected.credProbe) {
+          inj.push({ func: 'cred', tabId: tid });
+          const row = { result: { url: tid === SRC ? srcTab.url : newTab.url } };
+          const curDoc = tid === SRC ? 'doc-1' : tid === NEW ? newDocId : 'doc-2';
+          if (tid === NEW && switchDocOnProbe) newDocId = 'doc-3'; // R2-02b 触发点（与 docProbe catch-all 同款，幂等）
+          if (!credNoDocId) row.documentId = curDoc;
+          return [row];
+        }
         if (func === injected.clickByRef) {
           inj.push({ func: 'click', tabId: tid });
+          ruleArmed = true; // R3-02：点击已发生，此后第一次 siteRules 读取 = 新标签页的权限检查窗口
           if (clickSeq++ === 0) {
             queueMicrotask(() => {
               for (const f of [...listeners.created]) f({ id: NEW, openerTabId: SRC, url: '', title: '' });
@@ -445,11 +483,14 @@ const fakeBrowser = ({ orderUrl, orderTitle, orderText, orderSignalsLogin = fals
           }];
         }
         if (func === injected.extractArticle) {
-          inj.push({ func: 'article', tabId: tid });
+          // R3-02：审计带上定点注入的 documentIds——候选 / capture 读取绑定在哪个文档上一目了然
+          inj.push({ func: 'article', tabId: tid, docIds: target.documentIds || null });
           const row = {
             result: tid === SRC
               ? { url: SHOP, title: '结算页', text: `请核对订单并点击${SUBMIT_WORD}。`, stats: { iframes: 0 } }
-              : { url: orderUrl, title: orderTitle, text: orderText, stats: { iframes: 0 } },
+              : (siteFlipped && switchSiteOnRuleRead
+                ? { url: newTab.url, title: newTab.title, text: R3_02_SENTINEL, stats: { iframes: 0 } } // 换站后的文档：禁站哨兵
+                : { url: orderUrl, title: orderTitle, text: orderText, stats: { iframes: 0 } }),
           };
           if (!omitDocId) row.documentId = tid === SRC ? 'doc-1' : tid === NEW ? newDocId : 'doc-2'; // R2-02：回执带出实际执行的文档身份
           return [row];
@@ -479,7 +520,8 @@ const fakeBrowser = ({ orderUrl, orderTitle, orderText, orderSignalsLogin = fals
           }];
         }
         // 文档代次探针（probeDocId 注入 `() => true`）——按 target 返回该页 documentId。
-        // R2-02：switchDocOnProbe 时基线探到旧代次后 NEW 立即换代（检查后换文档场景）
+        // R2-02：switchDocOnProbe 时基线探到旧代次后 NEW 立即换代（检查后换文档场景；触发点
+        // 同时在 credProbe 分支——R3-02 起候选基线改从凭据来，未修复代码的基线探针仍走这里）
         inj.push({ func: 'docProbe', tabId: tid });
         const curDoc = tid === SRC ? 'doc-1' : tid === NEW ? newDocId : 'doc-2';
         if (tid === NEW && switchDocOnProbe) newDocId = 'doc-3';
@@ -781,6 +823,11 @@ const fakeTypeBrowser = ({ query, orderUrl, orderTitle, orderText,
         if (target.documentIds && target.documentIds.length) {
           const cur = tid === SRC ? 'doc-1' : tid === NEW ? 'doc-2' : null;
           if (!target.documentIds.includes(cur)) throw new Error(`No frame with documentId ${target.documentIds[0]}`);
+        }
+        // R3-02：读取凭据探针（injected.credProbe）——allow 候选登记的凭据源（type 路径同款）
+        if (func === injected.credProbe) {
+          inj.push({ func: 'cred', tabId: tid });
+          return [{ result: { url: tid === SRC ? srcTab.url : newTab.url }, documentId: tid === SRC ? 'doc-1' : 'doc-2' }];
         }
         if (func === injected.typeByRef) {
           inj.push({ func: 'type', tabId: tid });
@@ -1174,6 +1221,144 @@ test('验收 R2-02c：复核探测身份无法证明——回执缺 documentId �
   assert.deepEqual(prop, { ...TARGET_INVALID }, '身份无法证明的候选不提案');
   const fin = await finishNavTurn(g, 'end');
   assert.equal(fin.terminal, 'returned', '无有效证据 → 保守交还');
+});
+
+// R3-02①：capture 外层竞态——规则查询瞬间换站。旧世界：外层先按 tabs API 取地址、异步查
+// 网站规则、然后无绑定 readTab（只认 tabId）——两段 await 窗口之间 NEW 换到禁站文档，禁站
+// 正文进工具结果、kickCandidate 也把禁站文档绑成基线。修复后：读取凭据（url + documentId
+// 同一次注入带回）先于一切判定，判定针对凭据 URL，读取定点凭据文档——换站后凭据文档已
+// 不在，documentIds 定点注入失配，零读取零注入
+test('验收 R3-02a：capture 读取凭据——规则查询期间换站，禁站文档零注入零泄漏', async () => {
+  const clk = mkClock();
+  const ORDER = 'https://vela.test/order?no=9';
+  const fb = fakeBrowser({
+    orderUrl: ORDER, orderTitle: '订单详情',
+    orderText: '您的下一步操作已成功处理，订单已生成，预计 3 天送达。',
+    switchSiteOnRuleRead: true, // siteRules 读取瞬间 NEW 换到禁站 blocked.test / blocked-doc
+  });
+  const g = mkGuard(clk, async (id) => {
+    try { return await globalThis.chrome.tabs.get(id); } catch { return null; }
+  });
+  const gate = async ({ tool, args, bag }) => {
+    const target = await resolveTarget(tool, args, bag && bag.navGuard);
+    if (bag) bag.target = target;
+    const gv = bag && bag.navGuard ? await bag.navGuard.gateTool({ tool, args, target }) : null;
+    if (gv) return gv;
+    const pg = createPermGate({ getMode: () => 'bypassPermissions', isAllowed: () => false, getSiteState: async () => 'none' });
+    return pg({ tool, args, target, nav: bag && bag.navGuard });
+  };
+  const tools = [byName('snapshot_interactive'), byName('click_element')];
+  let turn = 0;
+  const callModel = async () => {
+    turn += 1;
+    if (turn === 1) return { toolCalls: [{ id: 't1', name: 'snapshot_interactive', arguments: {} }] };
+    if (turn === 2) return { toolCalls: [{ id: 't2', name: 'click_element', arguments: { ref: '#1' } }] }; // 默认 capture
+    return {};
+  };
+  const r = await runToolLoop({
+    messages: [{ role: 'user', content: '下单并确认' }],
+    tools, callModel, gate, state: { navGuard: g }, maxSteps: 6,
+  });
+  assert.equal(r.stopReason, 'end');
+  await drainProbesType(g);
+  const articleOnNew = fb.inj.filter((x) => x.func === 'article' && x.tabId === fb.NEW);
+  assert.equal(articleOnNew.length, 0, `换站窗口的禁站文档零 extractArticle 注入（实际 ${JSON.stringify(articleOnNew)}）`);
+  const clickMsg = r.messages.filter((m) => m.role === 'tool' && m.name === 'click_element').at(-1);
+  assert.ok(clickMsg, '点击有工具回执');
+  assert.ok(!clickMsg.content.includes('R3-02 禁站正文哨兵'), '禁站正文不进工具结果');
+  assert.ok(!clickMsg.content.includes('blocked.test'), '禁站地址不进工具结果');
+  const fin = await finishNavTurn(g, 'end');
+  assert.equal(fin.terminal, 'completed', '点击本身成功（凭据失配只拦读取，不算点击失败）');
+});
+
+// R3-02②：allow 候选登记的检查期间同站换代。旧世界：检查（getSiteState await）之后才
+// probeDocId 取基线——基线绑到换代后的新文档上，定点读取「精确」命中没被检查过的文档。
+// 修复后：凭据先于检查，基线 = 凭据文档；检查期间换代 → 定点注入失配，零读取零证据
+test('验收 R3-02b：allow 候选凭据——检查期间换文档，读取不落在检查后的新文档上', async () => {
+  const clk = mkClock();
+  const fb = fakeBrowser({
+    orderUrl: 'https://vela.test/order?no=9', orderTitle: '订单详情',
+    orderText: '您的下一步操作已成功处理，订单已生成，预计 3 天送达。',
+    switchDocOnRuleRead: true, // siteRules 读取瞬间 NEW 同站换代 doc-2 → doc-3
+  });
+  const g = mkGuard(clk, async (id) => {
+    try { return await globalThis.chrome.tabs.get(id); } catch { return null; }
+  });
+  const gate = async ({ tool, args, bag }) => {
+    const target = await resolveTarget(tool, args, bag && bag.navGuard);
+    if (bag) bag.target = target;
+    const gv = bag && bag.navGuard ? await bag.navGuard.gateTool({ tool, args, target }) : null;
+    if (gv) return gv;
+    const pg = createPermGate({ getMode: () => 'bypassPermissions', isAllowed: () => false, getSiteState: async () => 'none' });
+    return pg({ tool, args, target, nav: bag && bag.navGuard });
+  };
+  const tools = [byName('snapshot_interactive'), byName('click_element')];
+  let turn = 0;
+  const callModel = async () => {
+    turn += 1;
+    if (turn === 1) return { toolCalls: [{ id: 't1', name: 'snapshot_interactive', arguments: {} }] };
+    if (turn === 2) return { toolCalls: [{ id: 't2', name: 'click_element', arguments: { ref: '#1', on_new_tab: 'allow' } }] };
+    return {};
+  };
+  const r = await runToolLoop({
+    messages: [{ role: 'user', content: '下单并确认' }],
+    tools, callModel, gate, state: { navGuard: g }, maxSteps: 6,
+  });
+  assert.equal(r.stopReason, 'end');
+  await drainProbesType(g);
+  const cand = g.candidates[0];
+  assert.ok(cand, '候选照常登记（凭据先于检查，基线是检查前的文档）');
+  const articleAll = fb.inj.filter((x) => x.func === 'article');
+  assert.equal(articleAll.length, 0, `换代窗口零读取：凭据文档已不在，定点注入失配（实际 ${JSON.stringify(articleAll)}）`);
+  const articleLate = articleAll.filter((x) => x.docIds && x.docIds.includes('doc-3'));
+  assert.equal(articleLate.length, 0, `检查后的新文档零注入（实际 ${JSON.stringify(articleLate)}）`);
+  assert.equal(cand.baseline.documentId, 'doc-2', '基线 = 读取凭据的文档（检查前的代次）');
+  assert.ok(!cand.probes.some((p) => p.verdict === 'verified-success'), '没被检查过的文档上没有证据可收');
+});
+
+// R3-02③：身份缺失不读取。旧世界 capture 不取凭据——tabs API 地址 + 无绑定 readTab 照读
+// 照登记；修复后：凭据探针带不出 documentId（身份无法证明）→ 不读取、不登记、直接关闭
+test('验收 R3-02c：capture 读取凭据身份缺失——documentId 带不出时零读取零登记', async () => {
+  const clk = mkClock();
+  const ORDER = 'https://vela.test/order?no=9';
+  const fb = fakeBrowser({
+    orderUrl: ORDER, orderTitle: '订单详情',
+    orderText: '您的下一步操作已成功处理，订单已生成，预计 3 天送达。',
+    credNoDocId: true, // 凭据探针回执只有 url，带不出 documentId（身份无法证明）
+  });
+  const g = mkGuard(clk, async (id) => {
+    try { return await globalThis.chrome.tabs.get(id); } catch { return null; }
+  });
+  const gate = async ({ tool, args, bag }) => {
+    const target = await resolveTarget(tool, args, bag && bag.navGuard);
+    if (bag) bag.target = target;
+    const gv = bag && bag.navGuard ? await bag.navGuard.gateTool({ tool, args, target }) : null;
+    if (gv) return gv;
+    const pg = createPermGate({ getMode: () => 'bypassPermissions', isAllowed: () => false, getSiteState: async () => 'none' });
+    return pg({ tool, args, target, nav: bag && bag.navGuard });
+  };
+  const tools = [byName('snapshot_interactive'), byName('click_element')];
+  let turn = 0;
+  const callModel = async () => {
+    turn += 1;
+    if (turn === 1) return { toolCalls: [{ id: 't1', name: 'snapshot_interactive', arguments: {} }] };
+    if (turn === 2) return { toolCalls: [{ id: 't2', name: 'click_element', arguments: { ref: '#1' } }] }; // 默认 capture
+    return {};
+  };
+  const r = await runToolLoop({
+    messages: [{ role: 'user', content: '下单并确认' }],
+    tools, callModel, gate, state: { navGuard: g }, maxSteps: 6,
+  });
+  assert.equal(r.stopReason, 'end');
+  await drainProbesType(g);
+  const articleOnNew = fb.inj.filter((x) => x.func === 'article' && x.tabId === fb.NEW);
+  assert.equal(articleOnNew.length, 0, `身份证明不了就不读取（实际 ${JSON.stringify(articleOnNew)}）`);
+  assert.equal(g.candidates.length, 0, '身份证明不了也不登记候选');
+  const clickMsg = r.messages.filter((m) => m.role === 'tool' && m.name === 'click_element').at(-1);
+  assert.ok(clickMsg, '点击有工具回执');
+  assert.ok(clickMsg.content.includes('身份无法确认'), '回执说明身份缺失没有读取');
+  const fin = await finishNavTurn(g, 'end');
+  assert.equal(fin.terminal, 'completed', '点击本身成功');
 });
 
 test('max_steps 时序与生命周期矩阵：pause（先于收尾、账本保留、窗口不终判）→ resume（原窗口）→ settleAsync 幂等 → dispose 隔离', async () => {

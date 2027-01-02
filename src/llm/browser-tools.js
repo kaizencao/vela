@@ -923,9 +923,14 @@ async function knownPage(getTab, spec, known) {
   try { return await pageFactsOf(await getTab(), spec); } catch { return { ok: false }; }
 }
 
-async function readTab(tab, maxChars) {
+// R3-02：第三参 documentId = 读取凭据的文档身份（guardNewTabs capture 传入）。在场时注入
+// 定点到凭据代表的文档——核准之后文档换了（换站 / 换代），注入框架对失配的 documentId
+// 直接报错，读取零发生；缺省保持旧行为（无绑定，read_tab / fetch_url 类调用方不受影响）
+async function readTab(tab, maxChars, documentId = '') {
   if (!readable(tab.url)) throw new Error('浏览器内置页、扩展页与应用商店页面无法读取');
-  const a = await runIn(tab.id, injected.extractArticle);
+  const a = documentId
+    ? (await runInDoc(tab.id, injected.extractArticle, [], 8000, [documentId])).result
+    : await runIn(tab.id, injected.extractArticle);
   if (!a) throw new Error('页面没有返回内容');
   // 三十八轮：主帧正文之外的可见 iframe 里往往藏着正文（嵌入文档 / 评论区 / 内嵌页）。
   // 主帧路径（runIn 的预算、错误文案）逐字节不动；子帧只在主帧数到可见 iframe 时才独立
@@ -1020,18 +1025,33 @@ export function guardNewTabs(sourceTabId, mode, allowedLocal = '', sourceUrl = '
   const siteBlockedNow = async (url) => {
     try { return (await getSiteState(url)) === 'block'; } catch { return false; }
   };
-  // 候选登记与绑定探针（D2①/②）：权限检查（红线 open / 网站禁止）→ probeDocId 取登记时
-  // 文档代次作基线 → noteCandidate → granted → 探针（原始读 + 二次 probeDocId → noteProbe，
-  // 基线换代由 noteProbe 拒收）。任何一步失败按没有候选算（保守：实例保持原状，不误冲销）
-  const kickCandidate = async (tabId, rec = null) => {
+  // R3-02：读取凭据——同一次注入带回「本帧地址」与「注入命中的文档 id」（injected.credProbe，
+  // documentId 由注入框架附在返回行上）。url 与 documentId 成对才算身份可证明，任一缺失
+  // 返回 null（调用方按没有凭据算：不判定、不读取）。探测读不出（超时 / 页面不让注入）同样 null
+  const probeReadCredential = async (tabId, budgetMs = 4000) => {
+    try {
+      const row = (await runInDoc(tabId, injected.credProbe, [], budgetMs)) || {};
+      const url = row.result && typeof row.result.url === 'string' ? row.result.url : '';
+      const docId = row.documentId ? String(row.documentId) : '';
+      return url && docId ? { url, documentId: docId } : null;
+    } catch { return null; }
+  };
+  // 候选登记与绑定探针（D2①/②）：读取凭据（capture 传入自己核准用的那份 = 共同消费；
+  // 没传的 allow 管线自取一份）→ 权限检查针对凭据 URL → 基线 = 凭据文档 → noteCandidate
+  // → granted → 探针（原始读定点基线 + noteProbe，基线换代由 noteProbe 拒收）。
+  // R3-02 前的顺序是检查在前、probeDocId 在后：检查的 await 窗口里换文档，基线会绑到没被
+  // 检查过的新文档上、定点读取反而精确命中。凭据先于检查后，检查期间换文档 = 凭据文档
+  // 已不在，定点注入失配，零读取。任何一步失败按没有候选算（保守：实例保持原状，不误冲销）
+  const kickCandidate = async (tabId, rec = null, cred = null) => {
     try {
       if (!candidateEnabled) return;
-      const url = await tabUrlNow(tabId, '');
+      const c = cred && typeof cred.url === 'string' && cred.documentId ? cred : await probeReadCredential(tabId);
+      if (!c) return; // 身份无法证明：不登记（登记了也探不出证据）
+      const url = c.url;
       if (!readable(url)) return;
       if (detectRedLine({ kind: 'open', url })) return; // 本机 / 内网等红线地址不登记（allowedLocal / 同源豁免是读取口径，不是跟随口径）
       if ((await getSiteState(url)) === 'block') return; // 网站被禁止：不登记
-      const baseDoc = await probeDocId(tabId, 4000);
-      if (!baseDoc) return; // 文档代次读不出 = 身份绑不住，探针无意义
+      const baseDoc = c.documentId; // 凭据代表的文档 = 基线（检查针对 cred.url，读取定点 baseDoc）
       // R3-03：归属时间带创建时刻（创建事件当场记录；拿不到按现刻算——QA 手工路径）
       const createdTs = rec && Number.isFinite(rec.createdTs) ? rec.createdTs : undefined;
       const reg = nav.noteCandidate({ tabId, openerTabId: sourceTabId, source: 'tabs-event', baseline: { submitWord: String(navCtx.submitWord || ''), documentId: baseDoc }, detectedTs: createdTs });
@@ -1121,26 +1141,36 @@ export function guardNewTabs(sourceTabId, mode, allowedLocal = '', sourceUrl = '
         const notes = [];
         for (const t of seen) {
           if (mode === 'capture') {
-            // 新标签页的最终地址（跟着跳转落定的那个）是本机 / 内网，而且不是用户在红线卡上看到并
-            // 允许的那个地址、不和源网页同源：不读正文，直接关。点击前的闸门只看得到点击目标带回来的
-            // 链接地址——页面脚本自己 window.open 开的、公网链接跟着跳转落到内网的，这个地址没给用户看过。
-            // 和源网页同源的照常读（用户正开着这个网站，没有跨到新的服务上去）。
-            // 判定用 redline.js 的 detectRedLine，与闸门同一套地址规则
-            const finalUrl = await tabUrlNow(t.id, t.url);
-            if (finalUrl && detectRedLine({ kind: 'open', url: finalUrl }) && finalUrl !== allowedLocal && !sameOrigin(finalUrl, sourceUrl)) {
-              notes.push(`点开的新标签页落到了本机 / 内网地址，没有读取，已关闭：${finalUrl}`);
-            } else if (finalUrl && (await siteBlockedNow(finalUrl))) {
-              // R2-02：网站被禁止——与候选登记（kickCandidate 内部同款检查）统一决策，读取
-              // 与登记都不发生。此前只有 kickCandidate 查，外层独立的 readTab 照读，禁站页面
-              // 照样收到 extractArticle 注入、正文进了工具结果
-              notes.push('点开的新标签页所在网站已被禁止，没有读取，已关闭');
+            // R3-02：读取凭据——核准 URL 与主帧 documentId 绑成同一份凭据（credProbe 同一次
+            // 注入带回），作为这次读取的全部依据：权限判定针对凭据 URL，正文读取定点凭据
+            // 文档，候选登记共同消费同一凭据。身份证明不了不读取（旧路径先按 tabs API 的
+            // 地址判定、再无绑定 readTab——两段异步窗口里换站 / 换文档，禁站 / 未核准文档的
+            // 正文会进工具结果）
+            const cred = await probeReadCredential(t.id);
+            if (!cred) {
+              notes.push('点开的新标签页身份无法确认，没有读取，已直接关闭');
             } else {
-              if (candidateEnabled) kickCandidate(t.id, t); // 读取正文之前登记候选（页面还活着；探针与读取并发；R3-03 归属带创建时刻）
-              try {
-                const body = await readTab({ id: t.id, url: t.url }, 4000);
-                notes.push(`点开的新标签页已读取并关闭：\n${body}`);
-              } catch (e) {
-                notes.push(`点开的新标签页（${t.title || t.url || t.id}）读取失败（${e.message}），已直接关闭`);
+              // 新标签页落点（凭据代表的文档所在地址）是本机 / 内网，而且不是用户在红线卡上看到并
+              // 允许的那个地址、不和源网页同源：不读正文，直接关。点击前的闸门只看得到点击目标带回来的
+              // 链接地址——页面脚本自己 window.open 开的、公网链接跟着跳转落到内网的，这个地址没给用户看过。
+              // 和源网页同源的照常读（用户正开着这个网站，没有跨到新的服务上去）。
+              // 判定用 redline.js 的 detectRedLine，与闸门同一套地址规则
+              const finalUrl = cred.url;
+              if (finalUrl && detectRedLine({ kind: 'open', url: finalUrl }) && finalUrl !== allowedLocal && !sameOrigin(finalUrl, sourceUrl)) {
+                notes.push(`点开的新标签页落到了本机 / 内网地址，没有读取，已关闭：${finalUrl}`);
+              } else if (finalUrl && (await siteBlockedNow(finalUrl))) {
+                // R2-02：网站被禁止——与候选登记（kickCandidate 内部同款检查）统一决策，读取
+                // 与登记都不发生。此前只有 kickCandidate 查，外层独立的 readTab 照读，禁站页面
+                // 照样收到 extractArticle 注入、正文进了工具结果
+                notes.push('点开的新标签页所在网站已被禁止，没有读取，已关闭');
+              } else {
+                if (candidateEnabled) kickCandidate(t.id, t, cred); // 读取正文之前登记候选（共同消费同一凭据；探针与读取并发；R3-03 归属带创建时刻）
+                try {
+                  const body = await readTab({ id: t.id, url: finalUrl }, 4000, cred.documentId); // 定点凭据文档：核准后换文档 = 注入失配零读取
+                  notes.push(`点开的新标签页已读取并关闭：\n${body}`);
+                } catch (e) {
+                  notes.push(`点开的新标签页（${t.title || t.url || t.id}）读取失败（${e.message}），已直接关闭`);
+                }
               }
             }
           } else {

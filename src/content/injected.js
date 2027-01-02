@@ -546,6 +546,15 @@ export function navLinkProbe(word) {
   } catch { return { hit: false, navOnly: false }; }
 }
 
+// R3-02：读取凭据探针——同一次注入带回【本帧自己的地址】与【注入命中的文档 id】
+//（documentId 由注入框架附在返回行上，函数本体只回 URL）。读取凭据 = url + documentId
+// 成对：权限判定针对 cred.url 所代表的文档，之后的一切读取以 cred.documentId 定点注入
+//（身份失配注入框架直接报错 = 结构性强迫零读取）。自包含：executeScript func 注入
+//（只序列化函数本体，不引外部辅助）
+export function credProbe() {
+  return { url: location.href };
+}
+
 // 按 ref 真实点击：完整鼠标事件序列（pointer/mouse down-up-click，中心点坐标，事件冒泡穿透
 // shadow 边界），比 el.click() 兼容 React 合成事件与 mousedown/mouseup 分步监听的站点。
 // 合成事件 isTrusted=false，行为检测严格的站点可能不响应——已知边界。

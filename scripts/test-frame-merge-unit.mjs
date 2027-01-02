@@ -160,8 +160,11 @@ test('接线结构钉：read_tab 子帧注入与 needsShotHint 修正在场，�
   assert.ok(src.includes("target: { tabId, allFrames: true }"));
   assert.ok(src.includes('FRAME_TEXT_BUDGET_MS'));
   assert.ok(src.includes('mergeFrameTexts(mainText, await captureFrameRows(tab.id)'));
-  // 主帧路径逐字节不动：runIn(extractArticle)、错误文案、body 组装公式
-  assert.ok(src.includes('const a = await runIn(tab.id, injected.extractArticle);'));
+  // 主帧路径零回归：runIn(extractArticle)、错误文案、body 组装公式。
+  // R3-02 演进：readTab 增加凭据绑定分支（capture 传 documentId 时定点注入），无绑定缺省
+  // 路径仍是 runIn(extractArticle)——read_tab / fetch_url 类调用方行为不变
+  assert.ok(src.includes('await runIn(tab.id, injected.extractArticle)'));
+  assert.ok(src.includes('runInDoc(tab.id, injected.extractArticle, [], 8000, [documentId])'));
   assert.ok(src.includes("if (!a) throw new Error('页面没有返回内容');"));
   assert.ok(src.includes("标题：${a.title || '（无标题）'}\\n网址：${a.url}"));
   // 只在主帧数到可见 iframe 时才注入子帧（无子帧页零额外注入）

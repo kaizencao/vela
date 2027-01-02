@@ -578,13 +578,23 @@ export function navLinkProbe(word) {
     };
     const walker = document.createTreeWalker(document.body || document.documentElement, 4); // 4 = SHOW_TEXT
     const linkAgg = new Map(); // 最近 <a> 祖先 → 聚合串（r43 R5-04：随主遍历逐可见节点累加）
+    // r43 R5-05：正文分支与链接分支一致的跨内联节点匹配——无链接祖先的文本节点按最近
+    // 块级祖先分桶累加（相邻文本节点块级祖先不同则不拼接，跨块边界不误拼）。逐节点匹配
+    // 在词被 inline 标签拆分（Article about Ve+<em>la</em>）时两头都不完整，链接命中会
+    // 整体否决真实正文证据（评审 R5-05：navOnly:true → insufficient → returned，8870202
+    // 的 verified-success 行为回归）。块级标签清单与正文采集（htmlToText 的 BLOCK）同口径
+    const BODY_BLOCK_TAGS = ['P', 'DIV', 'SECTION', 'ARTICLE', 'LI', 'TR', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6',
+      'PRE', 'BLOCKQUOTE', 'DD', 'DT', 'TABLE', 'UL', 'OL', 'HEADER', 'FOOTER', 'MAIN'];
+    const bodyAgg = new Map(); // 最近块级祖先（null = 直挂 body 的裸文本哨兵桶）→ 聚合串
     for (let n = walker.nextNode(); n; n = walker.nextNode()) {
       let linkEl = null;
+      let blk = null;
       let hidden = false;
       for (let e = n.parentElement; e && e.nodeType === 1; e = e.parentElement) {
         const tag = e.tagName;
         if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'TEMPLATE' || tag === 'NOSCRIPT') { hidden = true; break; }
         if (!linkEl && tag === 'A') linkEl = e;
+        if (!blk && BODY_BLOCK_TAGS.indexOf(tag) !== -1) blk = e;
         if (isHiddenEl(e)) { hidden = true; break; }
       }
       if (hidden) continue;
@@ -596,16 +606,21 @@ export function navLinkProbe(word) {
         // 不进串），不再对 linkEl 单独开 walker——隐藏 span 夹在拆分文本之间的评审复现页
         // （Ve<span display:none>x</span>la）不再拼出 Vexla；位置归属（最近 <a> 祖先）不变
         linkAgg.set(linkEl, (linkAgg.get(linkEl) || '') + String(n.nodeValue || '').toLowerCase());
-      } else {
-        const s = String(n.nodeValue || '').toLowerCase();
-        if (s && fold(s).includes(w)) { bodyHit = true; break; } // 正文命中即定 navOnly=false，无需扫完
+      } else if (String(n.nodeValue || '').trim()) {
+        // r43 R5-05：正文节点按最近块级祖先累加（保留命中所属位置：正文命中记正文、
+        // 链接命中记链接，两桶互不混）；纯空白节点不进桶（无行盒的折叠空白不构成内容）
+        const key = blk;
+        bodyAgg.set(key, (bodyAgg.get(key) || '') + String(n.nodeValue || '').toLowerCase());
       }
-      if (bodyHit) break;
     }
     // r43 R4-07：聚合是逐节点匹配的超集，单节点完整命中的旧形状不受影响；
     // r43 R5-04：聚合串与词统一过空白折叠再比对
     for (const agg of linkAgg.values()) {
       if (fold(agg).includes(w)) { navHit = true; break; }
+    }
+    // r43 R5-05：正文聚合判定——同块内 inline 拆分（含词侧空白折叠）拼得完整词即正文命中
+    for (const agg of bodyAgg.values()) {
+      if (fold(agg).includes(w)) { bodyHit = true; break; }
     }
     const hit = navHit || bodyHit;
     const title = String(document.title || '').toLowerCase();

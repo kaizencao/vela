@@ -2768,3 +2768,67 @@ test('R5-04 空白折叠：浏览器折叠后的跨内联词按折叠比对—�
     globalThis.document = savedDoc;
   }
 });
+
+// ---------- 验收 R5-05 内核：正文与链接一致的跨内联节点匹配 ----------
+// Codex R5 复现：链接（Ve+<b>la</b>）和合法正文（Article about Ve+<em>la</em>）同时跨
+// 内联节点时，正文逐节点匹配两头都不完整 → bodyHit=false → 纯链接命中整体否决
+//（{hit:true,navOnly:true} → insufficient → returned），真实正文证据被吃掉。8870202
+//（R4 修复前链接侧也逐节点）同页形是 verified-success。修法：正文分支与链接分支一致
+// 的跨内联节点匹配——按最近块级祖先聚合（相邻文本节点块级祖先不同则不拼接，跨块边界
+// 不误拼），保留命中所属位置（链接命中记链接、正文命中记正文）。
+
+test('R5-05 navLinkProbe 内核：正文按块级祖先聚合跨内联节点——链接拆分不再是正文命中的一票否决', () => {
+  const { T, E, doc } = mkVisProbeHelpers();
+  const savedDoc = globalThis.document;
+  try {
+    // Codex R5-05 复现页：链接与正文同时拆分——正文命中必须保留（navOnly=false）
+    globalThis.document = doc([E('nav', [E('a', [T('Ve'), E('b', [T('la')])])]), E('span', [T('Article about Ve'), E('em', [T('la')])])], 'Shop');
+    let r = injected.navLinkProbe('Vela');
+    assert.deepEqual(r, { hit: true, navOnly: false }, `链接与正文同时拆分，正文证据保留（8870202 行为恢复）：${JSON.stringify(r)}`);
+    // 正文专属拆分（链接无同文词）：正文聚合命中照常
+    globalThis.document = doc([E('a', [T('menu')]), E('span', [T('Article about Ve'), E('em', [T('la')])])], 'Shop');
+    r = injected.navLinkProbe('Vela');
+    assert.deepEqual(r, { hit: true, navOnly: false }, `正文拆分命中（链接无同文词）：${JSON.stringify(r)}`);
+    // 同块内 inline 拆分照常拼（块级祖先相同的相邻文本节点）
+    globalThis.document = doc([E('p', [T('Article about Ve'), E('em', [T('la')]), T(' released today')])], 'Shop');
+    r = injected.navLinkProbe('Vela');
+    assert.deepEqual(r, { hit: true, navOnly: false }, `同块 inline 拆分正文命中：${JSON.stringify(r)}`);
+    // 跨块不误拼：相邻两个块级祖先各持半词——不同桶不拼接，仍不算命中
+    globalThis.document = doc([E('p', [T('end of prev Ve')]), E('p', [T('la start of next')])], 'Shop');
+    r = injected.navLinkProbe('Vela');
+    assert.deepEqual(r, { hit: false, navOnly: false }, `跨块级祖先不误拼：${JSON.stringify(r)}`);
+    // 位置归属保持：正文命中在无链接页面照常报 hit（S03 形状，块级聚合是逐节点超集）
+    globalThis.document = doc([E('p', [T('Article about Vela')])], 'Shop');
+    r = injected.navLinkProbe('Vela');
+    assert.deepEqual(r, { hit: true, navOnly: false }, `单节点正文命中形状保持：${JSON.stringify(r)}`);
+  } finally {
+    globalThis.document = savedDoc;
+  }
+});
+
+test('R5-05 判定贯通：真实探针 + 生产 classifyContentEvidence——链接与正文同时拆分恢复正文证据（8870202 行为）', () => {
+  const { T, E, doc } = mkVisProbeHelpers();
+  const savedDoc = globalThis.document;
+  try {
+    // R4-07 贯通测试同款接线派生（hitIsNavLink = !!(hit && navOnly)）直驱真实分类器：
+    // 复现页探针应报 navOnly=false → hitIsNavLink=false → 正文读面（innerText 聚合）
+    // 的命中恢复正向证据 → ok=true（8870202 的 verified-success 行为）
+    const d = doc([E('nav', [E('a', [T('Ve'), E('b', [T('la')])])]), E('span', [T('Article about Ve'), E('em', [T('la')])])], 'Shop');
+    globalThis.document = d;
+    const link = injected.navLinkProbe('Vela');
+    const g = mkGuard(mkClock());
+    const c = candidate(g, { tabId: 2, submitWord: 'Vela' });
+    const ev = g.classifyContentEvidence({
+      candidate: g.candidates.find((x) => x.candidateId === c.candidateId),
+      probe: {
+        url: 'https://vela.test/article', title: 'Shop', text: 'Article about Vela',
+        hitIsNavLink: !!(link.hit === true && link.navOnly === true),
+      },
+    });
+    assert.equal(ev.bodyHit, true, '前置：正文聚合读面确有命中');
+    assert.equal(ev.ok, true, `链接与正文同时拆分恢复正文证据（verified-success 行为）：${JSON.stringify(ev)}`);
+    assert.equal(ev.positive, true, `正向证据恢复（不被 navBlocked 拦下）：${JSON.stringify(ev)}`);
+  } finally {
+    globalThis.document = savedDoc;
+  }
+});

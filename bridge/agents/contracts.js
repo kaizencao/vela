@@ -353,7 +353,10 @@ export const HOLD_CARD_LINE = '注意：上一次对相似目标的操作结果�
 // R2-06①：read 一次性消费——读走即清槽（cur 清空），已消费的旧关联不得被下一个没有
 // 新关联的工具调用复用（旧语义只清 pending 保留 cur，评审复现旧关联喂给下一次 meta+do）。
 // 配套 R2-06②：arm 只发生在页面工具（claude.js canUseTool / bypass 钩子按工具名甄别），
-// 普通工具不占槽、不制造冲突
+// 普通工具不占槽、不制造冲突。
+// R3-05：arm 空 id = 显式作废——关联通道没带到 id 的页面工具调用，连同上次遗留的未消费
+// 关联一起清掉（评审复现：无效调用遗留 A、arm('') 当没看见，下一次合法调用照带 A）；
+// conflicted 黏住本轮的语义不动（只有 reset 解）
 export function createDeliverySlot() {
   let cur = ''; // 槽内当前关联（未消费）
   let pending = false; // 已 arm 但还没被读走（未决关联）
@@ -361,7 +364,13 @@ export function createDeliverySlot() {
   return {
     arm(id) {
       const next = String(id ?? '');
-      if (!next) return; // 空 id 不算关联（通道缺席不制造冲突、不复活旧关联）
+      if (!next) {
+        // 空 id 不算关联：不制造冲突，但要作废遗留——通道缺席说明上一次未消费的关联
+        // 已经不属于自己的调用，留着只会黏给下一次调用
+        cur = '';
+        pending = false;
+        return;
+      }
       if (pending && cur !== next) conflicted = true; // 上一关联还没读走又 arm 不同关联 = 多未决交错
       cur = next;
       pending = true;

@@ -350,6 +350,73 @@ test('R2-06① handler 级：关联被消费后，下一次未 arm 的 page_clic
   assert.equal(second.calls[PAGE_CLICK_OP].length, 0, '零 do 反向请求（旧关联不复用，评审复现收口）');
 });
 
+// ---- R3-05：关联在任何提前返回前领取——无效调用 / 空关联 / hook 拒绝都显式作废 ----
+
+test('R3-05 交付槽：arm 空 id = 显式作废遗留的未消费关联（评审复现：无效调用遗留 A、arm("") 不作废，下一次合法调用照带 A）', () => {
+  const slot = createDeliverySlot();
+  slot.arm('tu-a');
+  slot.arm(''); // 下一次页面工具调用关联通道缺席（toolUseID 没带到）
+  assert.equal(slot.read(), '', '空 id 作废遗留：读出空串（naOn=false / 结构化拒绝），不复活 tu-a');
+});
+
+test('R3-05 点击 handler：无效 ref 提前返回作废本次关联——arm 空关联后下一次调用结构化拒绝、零反向请求', async () => {
+  const slot = createDeliverySlot();
+  slot.arm('tu-a'); // 上一次调用的关联（那次调用参数无效提前返回，没消费）
+  const bad = makeDeps();
+  bad.deps.deliveryCtx = () => slot.read();
+  const rb = await pageClickHandler(bad.deps, { ref: 'abc' });
+  assert.ok(rb.isError, '无效 ref 直接报错');
+  assert.equal(bad.calls[PAGE_CLICK_OP].length, 0, '无效调用零反向请求');
+  slot.arm(''); // 下一次调用：关联通道缺席
+  const next = makeDeps();
+  next.deps.deliveryCtx = () => slot.read();
+  const r2 = await pageClickHandler(next.deps, { ref: '#1' });
+  assert.ok(r2.isError && resultText(r2).includes('cap-missing'), `遗留关联已作废 → 结构化拒绝（${resultText(r2).slice(0, 80)}）`);
+  assert.equal(next.calls[PAGE_CLICK_OP].length, 0, '零反向请求：tu-a 不得喂给这一次调用');
+});
+
+test('R3-05 点击 handler：无效 ref 提前返回不黏下一次——arm 新关联后合法调用照常走且带本次关联', async () => {
+  const slot = createDeliverySlot();
+  slot.arm('tu-a');
+  const bad = makeDeps();
+  bad.deps.deliveryCtx = () => slot.read();
+  await pageClickHandler(bad.deps, { ref: 'abc' });
+  slot.arm('tu-b'); // 下一次合法调用的关联
+  const good = makeDeps();
+  good.deps.deliveryCtx = () => slot.read();
+  const rg = await pageClickHandler(good.deps, { ref: '#1' });
+  assert.ok(!rg.isError, `合法调用不被上一次无效调用拖累（冲突黏住退化）（${resultText(rg).slice(0, 80)}）`);
+  assert.equal(good.calls[PAGE_CLICK_OP][0]?.params?.na?.toolUseId, 'tu-b', 'meta 反向请求带本次关联');
+  assert.equal(good.calls[PAGE_CLICK_OP][1]?.params?.na?.toolUseId, 'tu-b', 'do 反向请求同');
+});
+
+test('R3-05 快照 handler：caps 缺位提前返回同样作废本次关联——下一次快照 na 不再带上旧关联（交付登记链不挂假关联）', async () => {
+  const slot = createDeliverySlot();
+  slot.arm('tu-a');
+  const bad = makeDeps({ caps: { pageRead: true } });
+  bad.deps.deliveryCtx = () => slot.read();
+  const rb = await pageSnapshotHandler(bad.deps, {});
+  assert.ok(rb.isError, 'caps 缺位直接报错');
+  assert.ok(!bad.calls[PAGE_SNAPSHOT_OP]?.length, '零反向请求');
+  slot.arm('');
+  const next = makeDeps();
+  next.deps.deliveryCtx = () => slot.read();
+  const r2 = await pageSnapshotHandler(next.deps, {});
+  assert.ok(!r2.isError, '快照只读：关联缺失走旧协议仍可用（fail-closed 由提交缺口兜底）');
+  const full = next.calls[PAGE_SNAPSHOT_OP].find((c) => c.params?.mode !== 'meta');
+  assert.equal(full?.params?.na, undefined, '空关联已作废：na 不附带（stale toolUseId 不进交付登记链）');
+});
+
+test('R3-05 SW 身份门：click / type 两处 do naMode 门对 taskId 同样排除空串（与 toolUseId / swGen 同一规范）', () => {
+  const sw = read('src/background/service-worker.js');
+  const naModes = sw.match(/const naMode = !!\(na &&[^\n]*/g) || [];
+  assert.equal(naModes.length, 2, 'click / type 两处 do 身份门');
+  for (const line of naModes) {
+    assert.ok(line.includes("String(na.taskId) !== ''"), `taskId 空串排除（空串 taskId 不得算 naMode）：${line.slice(0, 90)}`);
+    assert.ok(line.includes("String(na.toolUseId) !== ''") && line.includes("String(na.swGen) !== ''"), '既有字段规范保留');
+  }
+});
+
 test('点击 handler：结构化明确回执（deterministic）→ 失败文案+K6 错误块；已发未观察（带旧码但不确定）→ 原样转述；桥侧超时 → 不确定措辞', async () => {
   // r43 D6 七层映射反转（TRD §3.4）：仅 e.deterministic === true 判「扩展结构化明确回执」——
   // 旧接线按 e?.code 存在与否分流已废除（注入超时携带旧码不得误判成明确失败，也不降格 stale_ref）

@@ -20,7 +20,8 @@ import {
   PAGE_TYPE_UNSUPPORTED_TEXT, PAGE_TYPE_DENIED_TEXT, PAGE_TYPE_UNCERTAIN_TEXT, PAGE_TYPE_META_TIMEOUT_TEXT,
   typeDetail, formatPageTypeResult, pageTypeHandler, createPageTypeTools,
 } from '../bridge/agents/page-type.js';
-import { PAGE_ACT_SERVER_NAME, PAGE_ACT_SERVER_VERSION, PAGE_CLICK_TOOL_FULL_NAME } from '../bridge/agents/page-act.js';
+import { PAGE_ACT_SERVER_NAME, PAGE_ACT_SERVER_VERSION, PAGE_CLICK_TOOL_FULL_NAME, PAGE_SNAPSHOT_TOOL_FULL_NAME } from '../bridge/agents/page-act.js';
+import { createDeliverySlot } from '../bridge/agents/contracts.js';
 import { PAGE_SERVER_NAME, parseCaps } from '../bridge/agents/page-tool.js';
 import { redactToolInput, preToolUseHook, claudeAdapter, setQueryForTests } from '../bridge/agents/claude.js';
 import { createTurnState, applyEvent, turnStateToMeta } from '../src/agent/render.js';
@@ -539,6 +540,57 @@ test('B1：bypass 钩子对 page_type 剥除 text/wait_text 再扫——不再�
   assert.equal(req?.redLine, true, '负对照走红线卡管线');
   assert.ok(Array.isArray(req?.matched) && req.matched.length > 0, 'matched 非空（防扫描失效回归）');
   assert.equal(pc.hookSpecificOutput?.permissionDecision, 'allow', '允许后照常放行');
+});
+
+// ---- R3-05：关联在任何提前返回前领取 + hook 拒绝出口同样作废 ----
+
+test('R3-05 输入 handler：空 text 提前返回作废本次关联——arm 新关联后合法调用照常走带本次关联；arm 空关联后结构化拒绝零反向请求', async () => {
+  const slot = createDeliverySlot();
+  slot.arm('tu-a'); // 上一次调用的关联（那次调用空 text 提前返回，没消费）
+  const bad = makeDeps();
+  bad.deps.deliveryCtx = () => slot.read();
+  const rb = await pageTypeHandler(bad.deps, { ref: '#1', text: '' });
+  assert.ok(rb.isError, '空 text 直接报错');
+  assert.equal(bad.calls[PAGE_TYPE_OP].length, 0, '无效调用零反向请求');
+  slot.arm('tu-b');
+  const good = makeDeps();
+  good.deps.deliveryCtx = () => slot.read();
+  const rg = await pageTypeHandler(good.deps, { ref: '#1', text: 'hello' });
+  assert.ok(!rg.isError, `合法调用不被上一次无效调用拖累（冲突黏住退化）（${resultText(rg).slice(0, 80)}）`);
+  assert.equal(good.calls[PAGE_TYPE_OP][0]?.params?.na?.toolUseId, 'tu-b', 'meta 反向请求带本次关联');
+  slot.arm(''); // 再下一次：关联通道缺席
+  const next = makeDeps();
+  next.deps.deliveryCtx = () => slot.read();
+  const r2 = await pageTypeHandler(next.deps, { ref: '#1', text: 'hello' });
+  assert.ok(r2.isError && resultText(r2).includes('cap-missing'), `遗留关联已作废 → 结构化拒绝（${resultText(r2).slice(0, 80)}）`);
+  assert.equal(next.calls[PAGE_TYPE_OP].length, 0, '零反向请求：旧关联不复用');
+});
+
+test('R3-05 钩子红线拒绝：拒绝出口同样作废关联通道——下一次合法调用不被黏成冲突读空', async () => {
+  const slot = createDeliverySlot();
+  // claude.js bypass 钩子的关联通道接线原样（只对页面工具 arm）
+  const onToolUse = (id, toolName) => {
+    if (toolName === PAGE_SNAPSHOT_TOOL_FULL_NAME || toolName === PAGE_CLICK_TOOL_FULL_NAME || toolName === PAGE_TYPE_TOOL_FULL_NAME) slot.arm(id);
+  };
+  const hook = preToolUseHook({ onPermission: async () => 'deny', onToolUse });
+  const res = await hook({ tool_name: PAGE_CLICK_TOOL_FULL_NAME, tool_input: { ref: '#3', url: 'http://localhost:39217/admin' } }, 'tu-red', {});
+  assert.equal(res.hookSpecificOutput?.permissionDecision, 'deny', '红线拒绝生效（工具不会执行）');
+  assert.equal(slot.read(), '', '被拒调用的关联已作废（handler 永远到不了，没人消费）');
+  slot.arm('tu-next');
+  assert.equal(slot.read(), 'tu-next', '下一次合法调用带自己的关联，不再冲突黏住读空（整轮退化）');
+});
+
+test('R3-05 钩子 aborted 拒绝：同样作废关联（轮已停止，工具永远到不了 handler）', async () => {
+  const slot = createDeliverySlot();
+  const onToolUse = (id, toolName) => {
+    if (toolName === PAGE_SNAPSHOT_TOOL_FULL_NAME || toolName === PAGE_CLICK_TOOL_FULL_NAME || toolName === PAGE_TYPE_TOOL_FULL_NAME) slot.arm(id);
+  };
+  const hook = preToolUseHook({ onPermission: async () => 'allow', onToolUse, turnSignal: { aborted: true } });
+  const res = await hook({ tool_name: PAGE_TYPE_TOOL_FULL_NAME, tool_input: { ref: '#1', text: 'hello' } }, 'tu-ab', {});
+  assert.equal(res.hookSpecificOutput?.permissionDecision, 'deny', 'aborted 按 deny 收口');
+  assert.equal(slot.read(), '', 'aborted 拒绝同样作废刚写下的关联');
+  slot.arm('tu-next');
+  assert.equal(slot.read(), 'tu-next', '下一次调用不受影响');
 });
 
 test('B3/B4：do 回执 note 判敏合并 + 敏感时三个地址出口只留 origin、注记不吞', () => {

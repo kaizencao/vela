@@ -293,13 +293,16 @@ const PAGE_ACT_INPUT_SCHEMA = actToolSchema();
 // 同步核销（票据失效 / 身份不符 / 任务已取消 → 操作不发生）。每次调用恰好一次确认（红线）。
 export async function pageSnapshotHandler(deps = {}, input = {}) {
   const { caps, requestExt, onPermissionWithGrant, consumeGrant, naTaskId, deliveryCtx, deliveryRecord } = deps;
+  // R3-05：本次 tool_use 关联在任何提前返回前先领取——canUseTool / 钩子对页面工具先 arm，
+  // handler 的每个提前返回（caps 缺位 / 确认管线缺失）都属于本次调用，领取即消费或作废，
+  // 上次遗留的未消费关联不得黏给下一次调用
+  const toolUseId = typeof deliveryCtx === 'function' ? String(deliveryCtx() || '') : '';
   if (!caps?.act) return textResult(PAGE_ACT_UNSUPPORTED_TEXT);
   if (typeof onPermissionWithGrant !== 'function') return textResult(PAGE_SNAPSHOT_DENIED_TEXT);
   // r43 C 包：refContractV1 双向生效（桥 hello caps 已带 + 扩展 caps.refContract）才走交付
   // 登记链——关联通道（canUseTool / PreToolUse 钩子）写下的 tool_use_id 在 handler 开头捕获，
   // 快照经 na 参数进 SW 权威登记并带回外部整数映射；关联缺失（两条通道都没到）→ 不带 na，
   // 走旧协议（fail-closed 由提交缺口兜底：staging 没建立就不会有授权）
-  const toolUseId = typeof deliveryCtx === 'function' ? String(deliveryCtx() || '') : '';
   const naOn = caps?.refContract === true && !!naTaskId && !!toolUseId;
   let meta;
   try {
@@ -350,6 +353,9 @@ export async function pageSnapshotHandler(deps = {}, input = {}) {
 
 export async function pageClickHandler(deps = {}, input = {}) {
   const { caps, requestExt, onPermissionWithGrant, consumeGrant, naTaskId, deliveryCtx, deliverySwGen, holds } = deps;
+  // R3-05：本次 tool_use 关联在任何提前返回前先领取（无效 ref / caps 缺位等提前返回都算
+  // 本次调用消费或作废自己的关联，上次遗留的未消费关联不得黏给下一次调用）
+  const toolUseId = typeof deliveryCtx === 'function' ? String(deliveryCtx() || '') : '';
   if (!caps?.act) return textResult(PAGE_ACT_UNSUPPORTED_TEXT);
   if (typeof onPermissionWithGrant !== 'function') return textResult(PAGE_CLICK_DENIED_TEXT);
   const ref = omxRefOf(input?.ref);
@@ -369,7 +375,6 @@ export async function pageClickHandler(deps = {}, input = {}) {
   // B06 身份严格（双向拒绝桥侧半边）：点击不再退旧协议——身份链四要素（能力位 / taskId /
   // toolUseId 关联 / swGen 代次）缺任一 → 结构化拒绝（cap-missing），零请求零审批。
   // 快照（只读）不受限，旧协议照旧
-  const toolUseId = typeof deliveryCtx === 'function' ? String(deliveryCtx() || '') : '';
   const swGen = String(deliverySwGen?.() ?? '');
   if (caps?.refContract !== true) return textResult(PAGE_CLICK_CAP_MISSING_TEXT);
   if (!naTaskId || !toolUseId || !swGen) return textResult(PAGE_CLICK_IDENTITY_TEXT);

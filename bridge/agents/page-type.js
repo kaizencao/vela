@@ -250,6 +250,9 @@ const PAGE_TYPE_INPUT_SCHEMA = typeToolSchema();
 // → 这次输入不发生。每次调用恰好一次确认（红线）
 export async function pageTypeHandler(deps = {}, input = {}) {
   const { caps, requestExt, onPermissionWithGrant, consumeGrant, naTaskId, deliveryCtx, deliverySwGen, holds } = deps;
+  // R3-05：本次 tool_use 关联在任何提前返回前先领取（无效 ref / 空 text / caps 缺位等
+  // 提前返回都算本次调用消费或作废自己的关联，上次遗留的未消费关联不得黏给下一次调用）
+  const toolUseId = typeof deliveryCtx === 'function' ? String(deliveryCtx() || '') : '';
   if (!caps?.type) return textResult(PAGE_TYPE_UNSUPPORTED_TEXT);
   if (typeof onPermissionWithGrant !== 'function') return textResult(PAGE_TYPE_DENIED_TEXT);
   const ref = omxRefOf(input?.ref);
@@ -272,7 +275,6 @@ export async function pageTypeHandler(deps = {}, input = {}) {
   // B07③：na 携带 swGen（同 page_click——快照回执绑定的桥侧当前代次，SW do 前核换代）。
   // B06 身份严格（双向拒绝桥侧半边）：写入不再退旧协议——身份链四要素缺任一 → 结构化拒绝
   //（cap-missing），零请求零审批（覆盖原「敏感框 + 缺 refContractV1」分支：全场景收严）
-  const toolUseId = typeof deliveryCtx === 'function' ? String(deliveryCtx() || '') : '';
   const swGen = String(deliverySwGen?.() ?? '');
   if (caps?.refContract !== true) return textResult(PAGE_TYPE_CAP_MISSING_TEXT);
   if (!naTaskId || !toolUseId || !swGen) return textResult(PAGE_TYPE_IDENTITY_TEXT);

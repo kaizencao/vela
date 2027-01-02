@@ -130,7 +130,11 @@ export function preToolUseHook({ onPermission, turnSignal, onToolUse, timeoutMs 
     // R2-06②：onToolUse 第二参带 tool_name（钩子第一参 tool_name 原样透传）——交付槽
     // 关联方据此只对页面工具 arm，普通工具不占槽
     if (typeof onToolUse === 'function') { try { onToolUse(String(toolUseID ?? ''), String(input?.tool_name || '')); } catch { /* 关联失败不拦工具 */ } }
-    if (turnSignal?.aborted) return redlineDeny('aborted'); // 轮已停止后才到的钩子：不再问，直接拒
+    // R3-05：钩子拒绝 = 这个 tool_use 永远到不了 handler（没人来消费刚写下的关联）——
+    // 每个拒绝出口先作废再返回（arm('') = 显式清槽），否则遗留的未决关联会把下一次
+    // 合法页面调用黏成冲突（read 一律空串，整轮 naOn=false 退化）
+    const voidAssociation = () => { if (typeof onToolUse === 'function') { try { onToolUse('', String(input?.tool_name || '')); } catch { /* 作废失败不拦工具 */ } } };
+    if (turnSignal?.aborted) { voidAssociation(); return redlineDeny('aborted'); } // 轮已停止后才到的钩子：不再问，直接拒
     // page_type 的 text / wait_text 是自由文本（往表单里输内网地址是合法用法，r41 复审第 2 轮 B1）：
     // 原文参与扫描会把命中地址原样回显进红线卡（matched 渲染审批卡=回显），且钩子先于
     // pageTypeHandler 的每调用确认发生=同一调用问两次。构造剥除这两键的副本再扫（ref /
@@ -155,6 +159,7 @@ export function preToolUseHook({ onPermission, turnSignal, onToolUse, timeoutMs 
     if (outcome === 'allow') {
       return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'allow', permissionDecisionReason: '用户在 Vela 中允许了该操作' } };
     }
+    voidAssociation(); // R3-05：拒绝 / 超时 / 中止都不执行工具，关联跟着作废
     return redlineDeny(outcome);
   };
 }
